@@ -29,7 +29,7 @@ function errorMessage(error: unknown, retry?: () => void) {
   el("error").hidden = false;
   el("retry").dataset.retry = String(!!retry);
   el("retry").textContent = t(retry ? "重试" : "知道了");
-  el("retry").onclick = () => { el("error").hidden = true; if (retry) retry(); else void drainShellFiles(); };
+  el("retry").onclick = () => { el("error").hidden = true; waitForStartupNotice = false; if (retry) retry(); else void drainShellFiles(); };
 }
 
 function open(note: Note, clearSearch = false) {
@@ -223,17 +223,20 @@ async function action(task: () => Promise<void>, saveFirst = true) {
   }
 }
 
-let shellPending = false, draining = false, composing = false;
+let shellPending = false, draining = false, composing = false, waitForStartupNotice = false;
 // An Explorer launch may arrive during IME input, a modal dialog, or an in-flight save.
 async function drainShellFiles() {
   if (!shellPending || !ready || busy || draining || composing || document.querySelector("dialog[open]")) return;
+  if (waitForStartupNotice && !el("error").hidden) return;
+  waitForStartupNotice = false;
   draining = true;
   shellPending = false;
   const opened = await action(async () => {
     await standby.display(false);
     quickLayout(false);
-    let desk: Desk | null;
-    while ((desk = await library.openNextTxt()) !== null) show(desk);
+    const batch = await library.openShellFiles();
+    if (batch.desk) show(batch.desk);
+    if (batch.errors.length) errorMessage(batch.errors.join("\n"));
     writing.focus();
   });
   draining = false;
@@ -400,11 +403,15 @@ document.addEventListener("keydown", e => {
 async function boot() {
   try {
     await standby.setLanguage(locale === "en");
-    show(await library.start());
+    const initial = await library.start();
+    show(initial.desk);
     const prefs=await standby.read();
     initKeys(prefs.bindings,prefs.autostart);
-    quickLayout(prefs.compact);
-    for(const b of Object.values(prefs.bindings))if(b.issue)errorMessage(b.issue);
+    if (initial.shell) await standby.display(false);
+    quickLayout(!initial.shell && prefs.compact);
+    const notices = [initial.desk.note.notice, ...initial.errors, ...Object.values(prefs.bindings).map(b => b.issue)].filter(Boolean);
+    waitForStartupNotice = !!initial.desk.note.notice;
+    if (notices.length) errorMessage(notices.join("\n"));
     await desktop.listen<Intent | "open-files">("standby-action", e => {
       if (e.payload === "open-files") requestShellOpen();
       else void dispatch(e.payload);

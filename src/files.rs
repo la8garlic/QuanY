@@ -336,7 +336,7 @@ pub fn publish(
     Ok(target.to_string_lossy().into_owned())
 }
 
-pub fn open(db: &mut Connection, path: &Path) -> Result<crate::storage::Desk> {
+pub fn import(db: &mut Connection, path: &Path) -> Result<()> {
     let data = fs::read(path)?;
     let text = Text::read(&data)?;
     let title = path
@@ -375,9 +375,8 @@ pub fn open(db: &mut Connection, path: &Path) -> Result<crate::storage::Desk> {
     // 重新打开已移除的 TXT 时复用原稿的标签、位置和版本历史。
     tx.execute("DELETE FROM hidden_notes WHERE note=?1", [id])?;
     tx.execute("UPDATE desk SET note=?1 WHERE slot=1", [id])?;
-    let desk = crate::storage::desk(&tx)?;
     tx.commit()?;
-    Ok(desk)
+    Ok(())
 }
 
 /// 打开已关联的稿件时重读磁盘。移动盘离线或外部文件损坏时仍能打开恢复稿。

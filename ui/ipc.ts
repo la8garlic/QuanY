@@ -44,7 +44,7 @@ export const library = {
   writeMemo:(body:string)=>invoke<void>("memo_write",{body}),
   deleteMemo:()=>invoke<void>("memo_delete"),
   closeMemos:()=>invoke<void>("exit_editor"),
-  start: () => invoke<Desk>("start"),
+  start: () => invoke<{desk: Desk; shell: boolean; errors: string[]}>("start"),
   select: (id: number) => invoke<Note>("select_note", { id }),
   create: (title: string, body: string) => invoke<Desk>("create_note", { title, body }),
   stage: (note: DraftEdits) => invoke<void>("stage_note", {note}),
@@ -54,7 +54,7 @@ export const library = {
   remove: (id: number, operation: {kind: "hide"} | {kind: "delete"; path: string | null}) =>
     invoke<Desk | null>("remove_note", {id, operation}),
   hasShellFiles: () => invoke<boolean>("has_shell_files"),
-  openNextTxt: () => invoke<Desk | null>("open_next_txt"),
+  openShellFiles: () => invoke<{desk: Desk | null; errors: string[]}>("open_shell_files"),
   open: () => invoke<Desk|null>("open_text"),
   saveAs: (id:number) => invoke<Saved|null>("save_as",{id}),
   chooseFolder: () => invoke<string|null>("choose_folder"),

@@ -75,19 +75,52 @@ fn publish(db: &mut Connection, id: i64, target: Option<&Path>) -> files::Result
 }
 
 /// 恢复上次使用的稿件、目录和保存设置。
+#[derive(Serialize)]
+pub struct Startup {
+    desk: Desk,
+    shell: bool,
+    errors: Vec<String>,
+}
+
 #[tauri::command]
-pub async fn start(state: State<'_, Library>) -> Result<Desk, String> {
+pub async fn start(
+    state: State<'_, Library>,
+    queue: State<'_, crate::launch::OpenQueue>,
+) -> Result<Startup, String> {
+    let queue = queue.inner().clone();
     state
-        .with_files(|db| {
+        .with_files(move |db| {
             let id = db.query_row("SELECT note FROM desk WHERE slot=1", [], |r| r.get(0))?;
             let recovered = files::recover_deletions(db)?;
+            let pending: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE note=?1)",
+                [id],
+                |r| r.get(0),
+            )?;
+            let mut errors = Vec::new();
+            // 未写出的旧稿仍走编辑器保存门槛，不能被命令行参数跳过。
+            if !pending && recovered.is_none() {
+                let batch = queue.open_files(db)?;
+                errors = batch.errors;
+                if let Some(desk) = batch.desk {
+                    return Ok(Startup {
+                        desk,
+                        shell: true,
+                        errors,
+                    });
+                }
+            }
             let notice = match recovered {
                 Some(message) => Some(message),
                 None => files::refresh(db, id)?,
             };
             let mut desk = storage::desk(db)?;
             desk.note.notice = notice;
-            Ok(desk)
+            Ok(Startup {
+                desk,
+                shell: false,
+                errors,
+            })
         })
         .await
 }
@@ -249,7 +282,10 @@ pub async fn open_text(window: Window, state: State<'_, Library>) -> Result<Opti
     match file {
         Some(file) => {
             state
-                .with_files(move |db| files::open(db, file.path()).map(Some))
+                .with_files(move |db| {
+                    files::import(db, file.path())?;
+                    Ok(Some(storage::desk(db)?))
+                })
                 .await
         }
         None => Ok(None),

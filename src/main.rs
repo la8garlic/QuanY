@@ -40,7 +40,7 @@ fn main() {
         .append_invoke_initialization_script(
             "\n;window.addEventListener('contextmenu', event => event.preventDefault(), true);",
         )
-        .manage(OpenQueue(Mutex::new(launch.files)));
+        .manage(OpenQueue(Mutex::new(launch.files).into()));
     if launch.workspace.is_none() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             // The sender already validated the arguments. Resolve relative paths against its cwd.
@@ -88,7 +88,7 @@ fn main() {
             association::register_txt_handler,
             association::open_default_apps,
             launch::has_shell_files,
-            launch::open_next_txt,
+            launch::open_shell_files,
             archive::search_notes,
             archive::reference_note,
             archive::revisions,
