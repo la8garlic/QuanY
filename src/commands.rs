@@ -4,7 +4,7 @@ use crate::{
     files,
     storage::{self, Desk, Entry, Library, Note, Place},
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tauri::{State, Window};
@@ -35,12 +35,22 @@ pub struct Saved {
 }
 
 fn publish(db: &mut Connection, id: i64, target: Option<&Path>) -> files::Result<Saved> {
-    let (title, body): (String, String) = db.query_row(
-        "SELECT title,body FROM manuscript_text WHERE id=?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
     let entry = storage::read_entry(db, id)?;
+    if target.is_none() {
+        let saved_path = db
+            .query_row(
+                "SELECT path FROM links WHERE note=?1
+            AND NOT EXISTS(SELECT 1 FROM outbox WHERE note=?1)",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(path) = saved_path {
+            return Ok(Saved { entry, path });
+        }
+    }
+    let title: String = db.query_row("SELECT title FROM notes WHERE id=?1", [id], |r| r.get(0))?;
+    let body = crate::chunks::read_body(db, id)?;
     let name = if title.trim().is_empty() {
         body.trim_start().lines().next().unwrap_or("")
     } else {
@@ -177,7 +187,7 @@ pub async fn remove_note(
             // 老稿本可能只有本地正文。先完成待写 TXT，移除后仍可从文件打开。
             let pending: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE note=?1)
                 OR (NOT EXISTS(SELECT 1 FROM links WHERE note=?1) AND EXISTS(
-                    SELECT 1 FROM notes WHERE id=?1 AND (title<>'' OR body<>'')))", [id], |r| r.get(0))?;
+                    SELECT 1 FROM manuscript_text WHERE id=?1 AND (title<>'' OR body<>'')))", [id], |r| r.get(0))?;
             if pending { publish(db, id, None)?; }
         }
         let tx = db.transaction()?;
