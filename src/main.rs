@@ -90,6 +90,7 @@ fn main() {
             launch::has_shell_files,
             launch::open_shell_files,
             archive::search_notes,
+            archive::next_search,
             archive::reference_note,
             archive::revisions,
             archive::revision_text,

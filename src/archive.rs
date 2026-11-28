@@ -2,6 +2,7 @@
 use crate::{commands::query, storage::Library};
 use rusqlite::{params, Connection};
 use serde::Serialize;
+use std::sync::{atomic::Ordering, Arc};
 use tauri::State;
 
 pub fn checkpoint(db: &Connection, id: i64, force: bool) -> rusqlite::Result<()> {
@@ -41,19 +42,42 @@ pub struct Hit {
 
 /// 按 Unicode 简单大小写折叠查找字面文本，使用原文偏移截取预览。
 #[tauri::command]
-pub async fn search_notes(term: String, state: State<'_, Library>) -> Result<Vec<Hit>, String> {
-    let pattern = regex::RegexBuilder::new(&regex::escape(&term))
-        .case_insensitive(true)
-        .build()
-        .map_err(|e| e.to_string())?;
-    query(&state, |db| {
+pub fn next_search(state: State<'_, Library>) -> u64 {
+    state.search_generation.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+#[tauri::command]
+pub async fn search_notes(
+    term: String,
+    generation: u64,
+    state: State<'_, Library>,
+) -> Result<Vec<Hit>, String> {
+    let path = state.search_path.clone();
+    let latest = Arc::clone(&state.search_generation);
+    tauri::async_runtime::spawn_blocking(move || -> crate::files::Result<Vec<Hit>> {
+        if latest.load(Ordering::Relaxed) != generation {
+            return Ok(Vec::new());
+        }
+        let pattern = regex::RegexBuilder::new(&regex::escape(&term))
+            .case_insensitive(true)
+            .build()?;
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let ids = db
+            .prepare("SELECT id FROM visible_catalog ORDER BY modified DESC,id DESC")?
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // 每篇单独持有读锁；在两篇之间取消过时的检索或让保存事务提交。
         let mut stmt = db.prepare(
             "SELECT id,label,modified,title,body FROM manuscript_text
-             WHERE id NOT IN (SELECT note FROM hidden_notes) ORDER BY modified DESC,id DESC",
+            WHERE id=?1 AND id NOT IN (SELECT note FROM hidden_notes)",
         )?;
-        let mut rows = stmt.query([])?;
         let mut hits = Vec::new();
-        while let Some(row) = rows.next()? {
+        for id in ids {
+            if latest.load(Ordering::Relaxed) != generation {
+                return Ok(Vec::new());
+            }
+            let mut rows = stmt.query([id])?;
+            let Some(row) = rows.next()? else { continue };
             let body = row.get_ref(4)?.as_str()?;
             let start = match pattern.find(body) {
                 Some(hit) => body[..hit.start()]
@@ -73,6 +97,9 @@ pub async fn search_notes(term: String, state: State<'_, Library>) -> Result<Vec
         }
         Ok(hits)
     })
+    .await
+    .expect("检索线程异常退出")
+    .map_err(|e| e.to_string())
 }
 
 /// 只读参考稿，不改变下次启动时的当前稿件。

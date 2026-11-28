@@ -12,6 +12,8 @@ use std::{
 
 pub struct Library {
     pub db: Mutex<Connection>,
+    pub search_path: std::path::PathBuf,
+    pub search_generation: Arc<std::sync::atomic::AtomicU64>,
     files: Arc<Mutex<Connection>>,
     // 锁随进程释放，异常退出后无需清理标记文件。
     _writer: File,
@@ -164,6 +166,8 @@ impl Library {
         tx.commit()?;
         Ok(Self {
             db: Mutex::new(db),
+            search_path: dir.join("notes.sqlite3"),
+            search_generation: Arc::default(),
             files: Arc::new(Mutex::new(open_connection()?)),
             _writer: writer,
         })

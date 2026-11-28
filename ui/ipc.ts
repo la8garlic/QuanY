@@ -33,7 +33,8 @@ const { invoke } = window.__TAURI__.core;
 /** 读写成功的应答只在数据库提交之后返回。 */
 export const library = {
   setDetails:(id:number, details:Details)=>invoke<Entry>("set_details",{id,details}),
-  search:(term:string)=>invoke<SearchHit[]>("search_notes",{term}),
+  nextSearch:()=>invoke<number>("next_search"),
+  search:(term:string,generation:number)=>invoke<SearchHit[]>("search_notes",{term,generation}),
   reference:(id:number)=>invoke<Written>("reference_note",{id}),
   revisions:(id:number)=>invoke<Revision[]>("revisions",{id}),
   version:(id:number,seq:number)=>invoke<Written>("revision_text",{id,seq}),

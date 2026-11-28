@@ -49,19 +49,20 @@ export function Sidebar({ entries, current, tags, search, filter, onSearch, onFi
   }
 
   useEffect(() => {
-    if (!term) return;
     let active = true;
-    const timer = window.setTimeout(async () => {
-      try {
-        const results = await library.search(term);
-        if (active) {
-          setHits(results);
-          setError("");
-        }
-      } catch (reason) {
-        if (active) setError(String(reason));
-      }
-    }, 140);
+    let timer: number;
+    const report = (reason: unknown) => { if (active) setError(String(reason)); };
+    void library.nextSearch().then(generation => {
+      if (!active || !term) return;
+      timer = window.setTimeout(() => {
+        void library.search(term, generation).then(results => {
+          if (active) {
+            setHits(results);
+            setError("");
+          }
+        }).catch(report);
+      }, 140);
+    }).catch(report);
     return () => {
       active = false;
       clearTimeout(timer);
