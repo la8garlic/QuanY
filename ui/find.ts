@@ -47,10 +47,11 @@ function replace(all: boolean) {
   if (!all && (writing.state.selection.main.to-writing.state.selection.main.from !== needle.value.length || nearest(writing.state.selection.main.from, false) !== writing.state.selection.main.from)) move(false);
   const {doc, selection} = writing.state;
   const {from, to} = selection.main;
-  const insert = all ? doc.toString().split(needle.value).join(replacement.value) : replacement.value;
+  const insert = replacement.value;
+  const changes = all ? index!.replacements(doc, insert) : {from, to, insert};
+  const anchor = all ? doc.length + count * (insert.length - needle.value.length) : from + insert.length;
   writing.focus();
-  writing.dispatch({changes: {from: all ? 0 : from, to: all ? doc.length : to, insert},
-    selection: {anchor: (all ? 0 : from) + insert.length}, userEvent: "input.replace"});
+  writing.dispatch({changes, selection: {anchor}, userEvent: "input.replace"});
   if (!all) move(false);
 }
 

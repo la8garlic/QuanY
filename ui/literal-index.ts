@@ -30,6 +30,50 @@ export class LiteralIndex {
 
   count(doc: Text) { return this.block(doc).count; }
 
+  replacements(doc: Text, value: string) {
+    const edits: {from: number; to: number; insert: string}[] = [];
+    let start = -1, end = 0;
+    // split/join 按字面插入替换值，包括 $& 和 $$。
+    const flush = () => {
+      if (start < 0) return;
+      const insert = end - start === this.query.length ? value
+        : doc.sliceString(start, end).split(this.query).join(value);
+      edits.push({from: start, to: end, insert});
+      start = -1;
+    };
+    const visit = (node: Text, offset: number) => {
+      const hits = this.count(node);
+      if (!hits) return;
+      // 密集块交给字符串引擎整块替换，稀疏块只提交命中区间。
+      // 分支最多一次展开约一百万个 UTF-16 单元，单行叶子自身不可再分。
+      if (hits >= 64 && node.length <= hits * 128 &&
+          (!node.children || (node !== doc && node.length <= 1024 * 1024))) {
+        flush();
+        edits.push({from: offset, to: offset + node.length, insert: node.toString().split(this.query).join(value)});
+        return;
+      }
+      if (node.children) {
+        for (const child of node.children) {
+          visit(child, offset);
+          offset += child.length + 1;
+        }
+        return;
+      }
+      const text = node.toString();
+      for (let pos = text.indexOf(this.query); pos >= 0; pos = text.indexOf(this.query, pos + this.query.length)) {
+        const at = offset + pos;
+        if (start < 0 || at - end > 256 || at - start >= 65536) {
+          flush();
+          start = at;
+        }
+        end = at + this.query.length;
+      }
+    };
+    if (value !== this.query) visit(doc, 0);
+    flush();
+    return edits;
+  }
+
   private seek(node: Text, edge: number, back: boolean): number {
     if ((back ? edge <= 0 : edge >= node.length) || !this.block(node).count) return -1;
     if (node.children) {
