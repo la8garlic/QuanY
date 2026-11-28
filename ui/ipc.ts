@@ -62,6 +62,8 @@ export const library = {
   open: () => invoke<Desk|null>("open_text"),
   chooseWorkspace: () => invoke<FolderView|null>("choose_workspace"),
   readWorkspace: () => invoke<FolderView|null>("read_workspace"),
+  waitWorkspaceChange: (folder: string, after: number | null) =>
+    invoke<number | null>("wait_workspace_change", {folder, after}),
   closeWorkspace: () => invoke<void>("close_workspace"),
   openWorkspaceFile: (file: FolderFile) => invoke<Desk>("open_workspace_file", {file}),
   workspaceFileId: (file: FolderFile) => invoke<number>("workspace_file_id", {file}),

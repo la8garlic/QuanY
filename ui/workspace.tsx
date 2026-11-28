@@ -17,7 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { createRoot } from "react-dom/client";
-import { useEffect, useMemo, useState } from "react";
+import { startTransition, useEffect, useMemo, useRef, useState } from "react";
 import { library, folderFilePath, type Entry, type FolderView } from "./ipc";
 import { QuickSwitcher, DetailsDialog } from "./catalog-tools";
 import { Sidebar } from "./sidebar";
@@ -182,6 +182,8 @@ function Workspace() {
   const [folder, setFolder] = useState<FolderView | null>(null);
   const [scanning, setScanning] = useState(true);
   const [folderError, setFolderError] = useState("");
+  const folderRevision = useRef(0);
+  const workspaceRoot = folder?.root;
   const [search, setSearch] = useState(""),
     [filter, setFilter] = useState("");
   const [dialog, setDialog] = useState<"details" | "switch" | null>(null);
@@ -194,8 +196,11 @@ function Workspace() {
           setSearch("");
           setFilter("");
         }
-      }, removed => setFolder(view => view && ({ ...view, files: view.files.filter(relative =>
-        folderFilePath({root: view.root, relative}).toLowerCase() !== removed.toLowerCase()) }))),
+      }, removed => {
+        folderRevision.current++;
+        setFolder(view => view && ({ ...view, files: view.files.filter(relative =>
+          folderFilePath({root: view.root, relative}).toLowerCase() !== removed.toLowerCase()) }));
+      }),
     );
   }, []);
   async function updateFolder(mode: "read" | "choose" | "close") {
@@ -204,10 +209,12 @@ function Workspace() {
     try {
       if (mode === "close") {
         await library.closeWorkspace();
+        folderRevision.current++;
         setFolder(null);
       } else {
         const view = await (mode === "choose" ? library.chooseWorkspace() : library.readWorkspace());
         if (mode === "choose" && !view) return;
+        folderRevision.current++;
         setFolder(view);
         if (mode === "choose" && document.body.classList.contains("focused")) document.getElementById("focus")!.click();
       }
@@ -220,6 +227,30 @@ function Workspace() {
     }
   }
   useEffect(() => { void updateFolder("read"); }, []);
+  useEffect(() => {
+    if (!workspaceRoot) return;
+    const root = workspaceRoot;
+    let active = true;
+    async function follow() {
+      let after: number | null = null;
+      while (active) {
+        after = await library.waitWorkspaceChange(root, after);
+        if (!active || after === null) return;
+        const revision = folderRevision.current;
+        const next = await library.readWorkspace();
+        if (!active || next?.root !== root) return;
+        // 手动刷新或移出稿件先完成时，丢弃扫描中的旧快照，再取一次当前目录。
+        if (folderRevision.current !== revision) { after = null; continue; }
+        startTransition(() => setFolder(current => {
+          if (current?.root !== root || folderRevision.current !== revision) return current;
+          const same = (a: string[], b: string[]) => a.length === b.length && a.every((s, i) => s === b[i]);
+          return same(current.files, next.files) && same(current.errors, next.errors) ? current : next;
+        }));
+      }
+    }
+    void follow().catch(error => { if (active) setFolderError(String(error)); });
+    return () => { active = false; };
+  }, [workspaceRoot]);
   const tags = useMemo(
     () =>
       Array.from(new Set(desk.entries.flatMap((n) => n.tags))).sort((a, b) =>

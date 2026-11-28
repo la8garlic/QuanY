@@ -75,6 +75,7 @@ fn main() {
                 Err(error) => startup_error(error.as_ref()),
             }
             app.manage(memos::MemoWindows::default());
+            app.manage(folders::WorkspaceWatch::default());
             if let Err(e) = standby::install(app) {
                 startup_error(e.as_ref());
             }
@@ -115,6 +116,7 @@ fn main() {
             commands::open_text,
             folders::choose_workspace,
             folders::read_workspace,
+            folders::wait_workspace_change,
             folders::close_workspace,
             folders::open_workspace_file,
             folders::workspace_file_id,

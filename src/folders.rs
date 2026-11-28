@@ -5,6 +5,7 @@ use crate::{
     language::tr,
     storage::{self, Desk, Library},
 };
+use notify::{event::ModifyKind, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,8 +13,132 @@ use std::{
     fs,
     os::windows::fs::MetadataExt,
     path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
 };
-use tauri::{State, Window};
+use tauri::{AppHandle, Manager, State, Window};
+use tokio::sync::watch;
+
+#[derive(Default)]
+pub struct WorkspaceWatch(Mutex<Option<Subscription>>);
+
+struct Subscription {
+    root: String,
+    changes: watch::Sender<u64>,
+    native: Option<RecommendedWatcher>,
+    reconnect: Arc<AtomicBool>,
+}
+
+impl Subscription {
+    fn connect(&mut self) -> notify::Result<()> {
+        let changes = self.changes.clone();
+        let reconnect = self.reconnect.clone();
+        let mut watcher =
+            notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+                let changed = match result {
+                    Ok(event) => {
+                        event.need_rescan()
+                            || matches!(
+                                event.kind,
+                                EventKind::Create(_)
+                                    | EventKind::Remove(_)
+                                    | EventKind::Modify(ModifyKind::Name(_))
+                                    | EventKind::Any
+                                    | EventKind::Other
+                            )
+                    }
+                    Err(_) => {
+                        reconnect.store(true, Ordering::Release);
+                        true
+                    }
+                };
+                // 只记录目录结构变化。批量复制无需为每条通知排队或唤醒 WebView。
+                if changed {
+                    changes.send_modify(|revision| *revision += 1);
+                }
+            })?;
+        watcher.watch(Path::new(&self.root), RecursiveMode::Recursive)?;
+        self.native = Some(watcher);
+        self.changes.send_modify(|revision| *revision += 1);
+        Ok(())
+    }
+}
+
+impl WorkspaceWatch {
+    fn retain(&self, root: Option<&str>) {
+        let mut active = self.0.lock().expect("工作区监听锁损坏");
+        if active.as_ref().map(|w| w.root.as_str()) != root {
+            active.take();
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn wait_workspace_change(
+    app: AppHandle,
+    folder: String,
+    after: Option<u64>,
+) -> Result<Option<u64>, String> {
+    // 建立网络盘监听可能阻塞，既不占用异步线程，也不在 SQLite 锁内等待。
+    let subscription = tauri::async_runtime::spawn_blocking(move || {
+        let monitor = app.state::<WorkspaceWatch>();
+        let mut active = monitor.0.lock().expect("工作区监听锁损坏");
+        if query(&app.state::<Library>(), |db| Ok(root(db)?))?.as_ref() != Some(&folder) {
+            return Ok::<_, String>(None);
+        }
+        if !active.as_ref().is_some_and(|w| w.root == folder) {
+            *active = Some(Subscription {
+                root: folder,
+                changes: watch::channel(0).0,
+                native: None,
+                reconnect: Arc::default(),
+            });
+        }
+        let watch = active.as_mut().expect("已建立工作区订阅");
+        if watch.reconnect.swap(false, Ordering::AcqRel) {
+            watch.native.take();
+        }
+        if watch.native.is_none() {
+            if let Err(error) = watch.connect() {
+                eprintln!(
+                    "Workspace notifications unavailable for {}: {error}",
+                    watch.root
+                );
+            }
+        }
+        let interval = Duration::from_secs(if watch.native.is_some() { 60 } else { 3 });
+        Ok(Some((
+            watch.changes.subscribe(),
+            interval,
+            watch.reconnect.clone(),
+        )))
+    })
+    .await
+    .expect("工作区监听线程异常退出")?;
+    let Some((mut changes, interval, reconnect)) = subscription else {
+        return Ok(None);
+    };
+    let revision = *changes.borrow_and_update();
+    if after == Some(revision) {
+        match tokio::time::timeout(interval, changes.changed()).await {
+            Ok(Err(_)) => return Ok(None),
+            Ok(Ok(())) => (),
+            // 部分共享盘会漏报，根目录也可能被移除再建；定期校准列表并重新挂接。
+            Err(_) => {
+                reconnect.store(true, Ordering::Release);
+                return Ok(Some(revision));
+            }
+        }
+    }
+    if after.is_some() {
+        tokio::time::sleep(Duration::from_millis(160)).await;
+    }
+    let revision = *changes.borrow();
+    Ok(Some(revision))
+}
 
 #[derive(Serialize)]
 pub struct Folder {
@@ -109,6 +234,7 @@ pub async fn read_workspace(state: State<'_, Library>) -> Result<Option<Folder>,
 pub async fn choose_workspace(
     window: Window,
     state: State<'_, Library>,
+    monitor: State<'_, WorkspaceWatch>,
 ) -> Result<Option<Folder>, String> {
     let initial = query(&state, |db| {
         Ok(match root(db)? {
@@ -128,15 +254,21 @@ pub async fn choose_workspace(
             [dir.path().to_string_lossy().as_ref()])?;
         Ok(())
     })?;
+    monitor.retain(Some(dir.path().to_string_lossy().as_ref()));
     read_workspace(state).await
 }
 
 #[tauri::command]
-pub async fn close_workspace(state: State<'_, Library>) -> Result<(), String> {
+pub async fn close_workspace(
+    state: State<'_, Library>,
+    monitor: State<'_, WorkspaceWatch>,
+) -> Result<(), String> {
     query(&state, |db| {
         db.execute("DELETE FROM workspace_folder WHERE slot=1", [])?;
         Ok(())
-    })
+    })?;
+    monitor.retain(None);
+    Ok(())
 }
 
 #[derive(Deserialize)]
