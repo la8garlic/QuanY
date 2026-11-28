@@ -136,6 +136,8 @@ impl Library {
              );
              CREATE TABLE IF NOT EXISTS outbox (note INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE);
              CREATE TABLE IF NOT EXISTS hidden_notes (note INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE);
+             CREATE TABLE IF NOT EXISTS delete_intents (note INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE,
+                 path TEXT NOT NULL);
              CREATE VIEW IF NOT EXISTS visible_catalog AS
                  SELECT * FROM catalog WHERE id NOT IN (SELECT note FROM hidden_notes);
              CREATE TABLE IF NOT EXISTS save_options (slot INTEGER PRIMARY KEY CHECK(slot=1), folder TEXT NOT NULL);

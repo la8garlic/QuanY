@@ -12,6 +12,39 @@ use tempfile::NamedTempFile;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
+/// 文件系统和 SQLite 无法一起提交。重启后保留恢复稿，不再次删除同一路径上的文件。
+pub fn recover_deletions(db: &mut Connection) -> Result<Option<String>> {
+    let tx = db.transaction()?;
+    let mut stmt = tx.prepare("SELECT note,path FROM delete_intents ORDER BY note")?;
+    let intents = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let mut messages = Vec::new();
+    for (note, path) in intents {
+        if let Err(err) = fs::symlink_metadata(&path) {
+            if err.kind() == io::ErrorKind::NotFound
+                && Path::new(&path).parent().is_some_and(Path::is_dir)
+            {
+                tx.execute(
+                    "DELETE FROM links WHERE note=?1 AND path=?2",
+                    params![note, path],
+                )?;
+            }
+        }
+        messages.push(format!(
+            "{} {path}",
+            tr(
+                "上次删除未完成，本地手稿已保留，请核对原文件：",
+                "Deletion was interrupted. The local draft was kept. Check the original file:"
+            )
+        ));
+        tx.execute("DELETE FROM delete_intents WHERE note=?1", [note])?;
+    }
+    tx.commit()?;
+    Ok((!messages.is_empty()).then(|| messages.join("\n")))
+}
+
 pub fn folder(db: &Connection) -> rusqlite::Result<String> {
     db.query_row("SELECT folder FROM save_options WHERE slot=1", [], |r| {
         r.get(0)

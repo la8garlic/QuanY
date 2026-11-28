@@ -80,7 +80,11 @@ pub async fn start(state: State<'_, Library>) -> Result<Desk, String> {
     state
         .with_files(|db| {
             let id = db.query_row("SELECT note FROM desk WHERE slot=1", [], |r| r.get(0))?;
-            let notice = files::refresh(db, id)?;
+            let recovered = files::recover_deletions(db)?;
+            let notice = match recovered {
+                Some(message) => Some(message),
+                None => files::refresh(db, id)?,
+            };
             let mut desk = storage::desk(db)?;
             desk.note.notice = notice;
             Ok(desk)
@@ -190,32 +194,42 @@ pub async fn remove_note(
                     SELECT 1 FROM manuscript_text WHERE id=?1 AND (title<>'' OR body<>'')))", [id], |r| r.get(0))?;
             if pending { publish(db, id, None)?; }
         }
+        let target = removal_target(db, id)?;
+        if let Removal::Delete { path } = &operation {
+            if target.path != *path {
+                return Err(tr("关联文件已改变，请重新确认。", "The linked file changed. Confirm again.").into());
+            }
+            if let Some(path) = path {
+                let disk = std::fs::read(path)?;
+                let same: bool = db.query_row("SELECT baseline=?1 FROM links WHERE note=?2",
+                    rusqlite::params![disk, id], |r| r.get(0))?;
+                if !same { return Err(tr("原文件已被外部修改，请重新打开核对后再删除。",
+                    "The file changed on disk. Reopen it and review the changes before deleting.").into()); }
+                // 独立提交意图。末尾删除 notes 时外键在同一事务清理它。
+                db.execute("INSERT OR REPLACE INTO delete_intents(note,path) VALUES(?1,?2)", rusqlite::params![id,path])?;
+            }
+        }
         let tx = db.transaction()?;
-        let target = removal_target(&tx, id)?;
         let switched = storage::move_off_note(&tx, id)?;
         let disk_path = match operation {
             Removal::Hide => {
                 tx.execute("INSERT INTO hidden_notes(note) VALUES(?1)", [id])?;
                 None
             }
-            Removal::Delete { path } => {
-                if target.path != path {
-                    return Err(tr("关联文件已改变，请重新确认。", "The linked file changed. Confirm again.").into());
-                }
-                if let Some(path) = &target.path {
-                    let disk = std::fs::read(path)?;
-                    let same: bool = tx.query_row("SELECT baseline=?1 FROM links WHERE note=?2",
-                        rusqlite::params![disk, id], |r| r.get(0))?;
-                    if !same { return Err(tr("原文件已被外部修改，请重新打开核对后再删除。",
-                        "The file changed on disk. Reopen it and review the changes before deleting.").into()); }
-                }
+            Removal::Delete { .. } => {
                 tx.execute("DELETE FROM notes WHERE id=?1", [id])?;
                 target.path
             }
         };
         let next = switched.then(|| storage::desk(&tx)).transpose()?;
         // 删除失败会回滚稿本事务；提交之前始终保留可恢复的本地正文。
-        if let Some(path) = disk_path { std::fs::remove_file(path)?; }
+        if let Some(path) = disk_path {
+            if let Err(error) = std::fs::remove_file(path) {
+                tx.rollback()?;
+                db.execute("DELETE FROM delete_intents WHERE note=?1", [id])?;
+                return Err(error.into());
+            }
+        }
         tx.commit()?;
         Ok(next)
     }).await
