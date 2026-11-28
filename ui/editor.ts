@@ -3,7 +3,7 @@ import { locale, onLanguageChange, t } from "./i18n";
 import { initResearch } from "./research.js";
 import { literalSearch } from "./search";
 import { initKeys, localAction } from "./shortcuts.js";
-import { desktop, standby, library, type DraftEdits, type Details, type Desk, type Entry, type Note, type Place, type Saved } from "./ipc.js";
+import { desktop, standby, library, folderFilePath, type FolderFile, type DraftEdits, type Details, type Desk, type Entry, type Note, type Place, type Saved } from "./ipc.js";
 import { initFind, openFind, resetFind } from "./find.js";
 import { writing, loadWriting, selectText, lockWriting, onTextChange } from "./writing";
 import { count, el, setGoal, setFocusMode, settings, setDirectory, saveDelay, status, title, untitled } from "./view.js";
@@ -12,6 +12,7 @@ let entries: Entry[] = [];
 let current: number;
 type Publish = (entries: Entry[], current: number, clearSearch: boolean) => void;
 let publish: Publish;
+let removedPath: (path: string) => void;
 let lastPlace: Place;
 let revision = 0, committed = 0;
 let pending: Promise<void> | undefined;
@@ -57,11 +58,11 @@ function open(note: Note, clearSearch = false) {
   publish(entries, current, clearSearch);
 }
 
-function show(desk: Desk) {
+function show(desk: Desk, clearSearch = true) {
   folder = desk.folder;
   setDirectory(folder);
   entries = desk.entries;
-  open(desk.note, true);
+  open(desk.note, clearSearch);
 }
 
 function stopTimers() {
@@ -271,6 +272,15 @@ export function openManuscript(id: number, term = "") {
   });
 }
 
+export function openFolderFile(file: FolderFile) {
+  return action(async () => {
+    if (folderFilePath(file).toLowerCase() !== path?.toLowerCase()) {
+      show(await library.openWorkspaceFile(file), false);
+    }
+    writing.focus();
+  });
+}
+
 export function editDetails(id:number, details:Details) {
   return action(async()=>{
     const entry=await library.setDetails(id,details);
@@ -338,12 +348,14 @@ function confirmRemoval(name: string, linkedPath: string | null, kind: "hide" | 
   if (final) word.focus();
   return answer;
 }
-export function removeManuscript(id: number, kind: "hide" | "delete") {
+export function removeManuscript(source: number | FolderFile, kind: "hide" | "delete") {
   return action(async () => {
-    const target = await library.removalTarget(id);
+    const target = typeof source === "number" ? await library.removalTarget(source)
+      : { title: source.relative.split("\\").pop()!, path: folderFilePath(source) };
     const name = target.title || untitled();
     if (!await confirmRemoval(name, target.path, kind)) return;
     if (kind === "delete" && !await confirmRemoval(name, target.path, kind, true)) return;
+    const id = typeof source === "number" ? source : await library.workspaceFileId(source);
     const next = await library.remove(id, kind === "hide" ? {kind} : {kind, path: target.path});
     if (next) show(next);
     else {
@@ -351,8 +363,9 @@ export function removeManuscript(id: number, kind: "hide" | "delete") {
       publish(entries, current, false);
       updateReference();
     }
+    if (target.path) removedPath(target.path);
     writing.focus();
-  }, id === current);
+  }, typeof source !== "number" || source === current);
 }
 el("remove").onclick = () => removeManuscript(current, "hide");
 
@@ -441,8 +454,10 @@ const updateReference=initResearch(()=>current,()=>entries,action,async version=
 },e=>errorMessage(e));
 settings(value => { folder = value; displayPath(); });
 initFind();
-export function startEditor(onLibraryChange: Publish) {
-  publish = onLibraryChange;
+export function startEditor(onLibraryChange: (entries: Entry[], current: number, clear: boolean, path: string | null) => void,
+  onRemove: (path: string) => void) {
+  publish = (entries, current, clear) => onLibraryChange(entries, current, clear, path);
+  removedPath = onRemove;
   onLanguageChange(() => {
     if (!ready) return;
     quickLayout(isQuick());

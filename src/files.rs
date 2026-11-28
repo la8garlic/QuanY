@@ -336,7 +336,7 @@ pub fn publish(
     Ok(target.to_string_lossy().into_owned())
 }
 
-pub fn import(db: &mut Connection, path: &Path) -> Result<()> {
+pub fn import(db: &mut Connection, path: &Path, activate: bool) -> Result<i64> {
     let data = fs::read(path)?;
     let text = Text::read(&data)?;
     let title = path
@@ -374,9 +374,11 @@ pub fn import(db: &mut Connection, path: &Path) -> Result<()> {
         params![id,path.to_string_lossy(),data])?;
     // 重新打开已移除的 TXT 时复用原稿的标签、位置和版本历史。
     tx.execute("DELETE FROM hidden_notes WHERE note=?1", [id])?;
-    tx.execute("UPDATE desk SET note=?1 WHERE slot=1", [id])?;
+    if activate {
+        tx.execute("UPDATE desk SET note=?1 WHERE slot=1", [id])?;
+    }
     tx.commit()?;
-    Ok(())
+    Ok(id)
 }
 
 /// 打开已关联的稿件时重读磁盘。移动盘离线或外部文件损坏时仍能打开恢复稿。

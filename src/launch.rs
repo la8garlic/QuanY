@@ -67,8 +67,8 @@ impl OpenQueue {
         let mut opened = false;
         let mut errors = Vec::new();
         for path in paths {
-            match files::import(db, &path) {
-                Ok(()) => opened = true,
+            match files::import(db, &path, true) {
+                Ok(_) => opened = true,
                 Err(e) => errors.push(format!(
                     "{} {}: {e}",
                     tr("无法打开", "Could not open"),

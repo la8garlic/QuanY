@@ -5,6 +5,7 @@ mod association;
 mod chunks;
 mod commands;
 mod files;
+mod folders;
 mod language;
 mod launch;
 mod memos;
@@ -112,6 +113,11 @@ fn main() {
             commands::remove_note,
             commands::save_as,
             commands::open_text,
+            folders::choose_workspace,
+            folders::read_workspace,
+            folders::close_workspace,
+            folders::open_workspace_file,
+            folders::workspace_file_id,
             commands::choose_folder,
             commands::set_folder,
             commands::open_location,

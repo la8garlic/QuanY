@@ -283,7 +283,7 @@ pub async fn open_text(window: Window, state: State<'_, Library>) -> Result<Opti
         Some(file) => {
             state
                 .with_files(move |db| {
-                    files::import(db, file.path())?;
+                    files::import(db, file.path(), true)?;
                     Ok(Some(storage::desk(db)?))
                 })
                 .await

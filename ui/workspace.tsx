@@ -18,7 +18,7 @@ import {
 } from "lucide-react";
 import { createRoot } from "react-dom/client";
 import { useEffect, useMemo, useState } from "react";
-import type { Entry } from "./ipc";
+import { library, folderFilePath, type Entry, type FolderView } from "./ipc";
 import { QuickSwitcher, DetailsDialog } from "./catalog-tools";
 import { Sidebar } from "./sidebar";
 import { Dialogs } from "./dialogs";
@@ -26,10 +26,14 @@ function WritingDesk({
   entry,
   openDetails,
   openSwitch,
+  openFolder,
+  scanning,
 }: {
   entry: Entry | undefined;
   openDetails: () => void;
   openSwitch: () => void;
+  openFolder: () => void;
+  scanning: boolean;
 }) {
   return (
     <main>
@@ -54,6 +58,9 @@ function WritingDesk({
               <FolderOpen />
               {t("打开 TXT…")}
               <kbd data-shortcut="open" />
+            </button>
+            <button id="open-folder" disabled={scanning} onClick={openFolder}>
+              <FolderOpen />{t("打开文件夹…")}
             </button>
             <button id="save-as">
               <FileOutput />
@@ -167,25 +174,52 @@ function WritingDesk({
 }
 function Workspace() {
   const language = useLanguage();
-  const [desk, setDesk] = useState<{ entries: Entry[]; current: number | null }>({
+  const [desk, setDesk] = useState<{ entries: Entry[]; current: number | null; path: string | null }>({
     entries: [],
     current: null,
+    path: null,
   });
+  const [folder, setFolder] = useState<FolderView | null>(null);
+  const [scanning, setScanning] = useState(true);
+  const [folderError, setFolderError] = useState("");
   const [search, setSearch] = useState(""),
     [filter, setFilter] = useState("");
   const [dialog, setDialog] = useState<"details" | "switch" | null>(null);
   // 先完成窗口挂载再绑定原生编辑器，切换导航不会重建正文或中断输入法。
   useEffect(() => {
     void import("./editor").then(({ startEditor }) =>
-      startEditor((entries, current, clear) => {
-        setDesk({ entries, current });
+      startEditor((entries, current, clear, path) => {
+        setDesk({ entries, current, path });
         if (clear) {
           setSearch("");
           setFilter("");
         }
-      }),
+      }, removed => setFolder(view => view && ({ ...view, files: view.files.filter(relative =>
+        folderFilePath({root: view.root, relative}).toLowerCase() !== removed.toLowerCase()) }))),
     );
   }, []);
+  async function updateFolder(mode: "read" | "choose" | "close") {
+    setScanning(true);
+    setFolderError("");
+    try {
+      if (mode === "close") {
+        await library.closeWorkspace();
+        setFolder(null);
+      } else {
+        const view = await (mode === "choose" ? library.chooseWorkspace() : library.readWorkspace());
+        if (mode === "choose" && !view) return;
+        setFolder(view);
+        if (mode === "choose" && document.body.classList.contains("focused")) document.getElementById("focus")!.click();
+      }
+      setSearch("");
+      setFilter("");
+    } catch (error) {
+      setFolderError(String(error));
+    } finally {
+      setScanning(false);
+    }
+  }
+  useEffect(() => { void updateFolder("read"); }, []);
   const tags = useMemo(
     () =>
       Array.from(new Set(desk.entries.flatMap((n) => n.tags))).sort((a, b) =>
@@ -204,11 +238,18 @@ function Workspace() {
         filter={activeFilter}
         onSearch={setSearch}
         onFilter={setFilter}
+        folder={folder}
+        scanning={scanning}
+        folderError={folderError}
+        refreshFolder={() => void updateFolder("read")}
+        closeFolder={() => void updateFolder("close")}
       />
       <WritingDesk
         entry={entry}
         openDetails={() => setDialog("details")}
         openSwitch={() => setDialog("switch")}
+        openFolder={() => void updateFolder("choose")}
+        scanning={scanning}
       />
       {dialog === "details" && entry && (
         <DetailsDialog key={entry.id} entry={entry} tags={tags} close={() => setDialog(null)} />

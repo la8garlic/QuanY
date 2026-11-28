@@ -143,6 +143,7 @@ impl Library {
              CREATE VIEW IF NOT EXISTS visible_catalog AS
                  SELECT * FROM catalog WHERE id NOT IN (SELECT note FROM hidden_notes);
              CREATE TABLE IF NOT EXISTS save_options (slot INTEGER PRIMARY KEY CHECK(slot=1), folder TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS workspace_folder (slot INTEGER PRIMARY KEY CHECK(slot=1), path TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS desk (
                  slot INTEGER PRIMARY KEY CHECK(slot=1), note INTEGER NOT NULL REFERENCES notes(id)
              );",
