@@ -1,4 +1,5 @@
 import { locale, t } from "./i18n";
+import { SidebarDivider } from "./sidebar-divider";
 import { ArchiveX, FileText, FolderOpen, Pin, Plus, RefreshCw, Search, Settings2, StickyNote, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { folderFilePath, library, type Entry, type FolderView, type SearchHit } from "./ipc";
@@ -114,7 +115,7 @@ export function Sidebar({ entries, current, tags, search, filter, onSearch, onFi
     [entries, term, snippets, filter, sort, collate],
   );
   return (
-    <aside aria-label={t("稿本")}>
+    <aside id="library-sidebar" aria-label={t("稿本")}>
       <header className="brand" data-tauri-drag-region>
         <img className="brand-stamp" alt="" draggable={false} src={new URL("../assets/quany-mark.png", import.meta.url).href} />
         <strong data-tauri-drag-region>{t("泉涌")}</strong>
@@ -255,6 +256,7 @@ export function Sidebar({ entries, current, tags, search, filter, onSearch, onFi
           <Settings2 aria-hidden="true" />
         </button>
       </div>
+      <SidebarDivider />
     </aside>
   );
 }

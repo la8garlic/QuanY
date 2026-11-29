@@ -70,7 +70,7 @@ body {
   height: 100dvh;
   overflow: hidden;
   display: grid;
-  grid-template-columns: clamp(190px, 22vw, 265px) minmax(0, 1fr);
+  grid-template-columns: var(--sidebar-width, clamp(190px, 22vw, 265px)) minmax(0, 1fr);
 }
 i {
   font: 16px "Segoe MDL2 Assets";
@@ -138,6 +138,7 @@ button i {
   vertical-align: -2px;
 }
 aside {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -146,6 +147,22 @@ aside {
   color: var(--side-ink);
   border-right: 1px solid var(--line);
 }
+.sidebar-divider {
+  position: absolute;
+  inset: 0 -5px 0 auto;
+  width: 10px;
+  z-index: 2;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+.sidebar-divider:is(:hover, :active, :focus-visible)::after {
+  content: "";
+  position: absolute;
+  inset: 0 4px;
+  background: var(--accent);
+}
+.sidebar-divider:focus-visible { outline-offset: -2px; }
 .brand {
   display: flex;
   align-items: center;
@@ -1439,7 +1456,7 @@ body.memo-window {
 }
 @media (max-width: 680px) {
   body {
-    grid-template-columns: 145px minmax(0, 1fr);
+    grid-template-columns: var(--sidebar-width, 145px) minmax(0, 1fr);
   }
   aside {
     padding-inline: 8px;

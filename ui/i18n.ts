@@ -1,6 +1,8 @@
 import { useSyncExternalStore } from "react";
 
 const english = {
+  "侧边栏宽度": "Sidebar width",
+  "拖动调整侧边栏，双击恢复默认宽度": "Drag to resize the sidebar. Double-click to restore its default width.",
   "打开文件夹…": "Open folder…",
   "刷新文件夹": "Refresh folder",
   "返回稿本": "Return to library",
