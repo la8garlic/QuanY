@@ -237,9 +237,11 @@ pub fn set_details(db: &mut Connection, id: i64, details: Details) -> crate::fil
     }
     let tx = db.transaction()?;
     // 旧稿本的 pinned 列有非空约束，写入中性值即可沿用现有表结构。
-    tx.execute("INSERT INTO details(note,pinned,tags,goal) VALUES(?1,0,?2,?3)
+    tx.execute(
+        "INSERT INTO details(note,pinned,tags,goal) VALUES(?1,0,?2,?3)
                 ON CONFLICT(note) DO UPDATE SET tags=excluded.tags,goal=excluded.goal",
-        params![id,tags.join("\n"),details.goal])?;
+        params![id, tags.join("\n"), details.goal],
+    )?;
     let result = read_entry(&tx, id)?;
     tx.commit()?;
     Ok(result)
