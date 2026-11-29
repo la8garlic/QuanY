@@ -14,7 +14,7 @@ pub struct Library {
     pub db: Mutex<Connection>,
     pub search_path: std::path::PathBuf,
     pub search_generation: Arc<std::sync::atomic::AtomicU64>,
-    files: Arc<Mutex<Connection>>,
+    files: Arc<Mutex<(Connection, crate::tracking::ActiveFile)>>,
     // 锁随进程释放，异常退出后无需清理标记文件。
     _writer: File,
 }
@@ -66,12 +66,17 @@ impl Library {
     /// TXT 读写串行；等待外部卷不占用便笺与检索的连接或异步执行线程。
     pub async fn with_files<T: Send + 'static>(
         &self,
-        action: impl FnOnce(&mut Connection) -> crate::files::Result<T> + Send + 'static,
+        action: impl FnOnce(&mut Connection, &mut crate::tracking::ActiveFile) -> crate::files::Result<T>
+            + Send
+            + 'static,
     ) -> Result<T, String> {
         let files = Arc::clone(&self.files);
         tauri::async_runtime::spawn_blocking(move || {
-            let mut db = files.lock().expect("文件操作锁损坏");
-            action(&mut db).map_err(|e| e.to_string())
+            let mut session = files.lock().expect("文件操作锁损坏");
+            let (db, active) = &mut *session;
+            let result = action(db, active).map_err(|e| e.to_string())?;
+            active.select(db).map_err(|e| e.to_string())?;
+            Ok(result)
         })
         .await
         .expect("文件操作线程异常退出")
@@ -169,7 +174,7 @@ impl Library {
             db: Mutex::new(db),
             search_path: dir.join("notes.sqlite3"),
             search_generation: Arc::default(),
-            files: Arc::new(Mutex::new(open_connection()?)),
+            files: Arc::new(Mutex::new((open_connection()?, Default::default()))),
             _writer: writer,
         })
     }

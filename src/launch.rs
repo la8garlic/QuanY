@@ -62,12 +62,16 @@ pub struct ShellBatch {
 }
 
 impl OpenQueue {
-    pub fn open_files(&self, db: &mut rusqlite::Connection) -> files::Result<ShellBatch> {
+    pub fn open_files(
+        &self,
+        db: &mut rusqlite::Connection,
+        active: &mut crate::tracking::ActiveFile,
+    ) -> files::Result<ShellBatch> {
         let paths = std::mem::take(&mut *self.0.lock().expect("open queue poisoned"));
         let mut opened = false;
         let mut errors = Vec::new();
         for path in paths {
-            match files::import(db, &path, true) {
+            match files::import(db, active, &path, true) {
                 Ok(_) => opened = true,
                 Err(e) => errors.push(format!(
                     "{} {}: {e}",
@@ -93,5 +97,7 @@ pub async fn open_shell_files(
     state: State<'_, Library>,
 ) -> Result<ShellBatch, String> {
     let queue = queue.inner().clone();
-    state.with_files(move |db| queue.open_files(db)).await
+    state
+        .with_files(move |db, active| queue.open_files(db, active))
+        .await
 }

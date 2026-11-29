@@ -12,6 +12,7 @@ mod memos;
 mod standby;
 mod storage;
 mod text;
+mod tracking;
 
 use launch::{Launch, OpenQueue};
 use std::{env, error::Error, path::Path, sync::Mutex};
@@ -109,6 +110,7 @@ fn main() {
             commands::create_note,
             commands::stage_note,
             commands::publish_note,
+            commands::follow_note_path,
             commands::bookmark,
             commands::note_removal_target,
             commands::remove_note,

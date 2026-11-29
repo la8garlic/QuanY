@@ -53,6 +53,7 @@ export const library = {
   create: (title: string, body: string) => invoke<Desk>("create_note", { title, body }),
   stage: (note: DraftEdits) => invoke<void>("stage_note", {note}),
   publish: (id: number) => invoke<Saved>("publish_note", {id}),
+  followPath: (id: number) => invoke<string | null>("follow_note_path", {id}),
   bookmark: (id: number, place: Place) => invoke<void>("bookmark", { id, place }),
   removalTarget: (id: number) => invoke<{title: string; path: string | null}>("note_removal_target", {id}),
   remove: (id: number, operation: {kind: "hide"} | {kind: "delete"; path: string | null}) =>

@@ -80,6 +80,17 @@ function displayPath() {
   label.title = (path ?? folder) + t("（点击打开所在目录）");
 }
 
+async function followPath() {
+  const id = current, previous = path;
+  if (!previous) return;
+  const located = await library.followPath(id);
+  if (!located || current !== id || path !== previous || located === previous) return;
+  path = located;
+  displayPath();
+  publish(entries, current, false);
+  if (revision !== committed && el("save").dataset.state === "error" && !composing && !busy && !pending) autoSave();
+}
+
 function saved(result: Saved) {
   setModified(result.entry.modified);
   path = result.path;
@@ -274,6 +285,7 @@ export function openManuscript(id: number, term = "") {
 
 export function openFolderFile(file: FolderFile) {
   return action(async () => {
+    await followPath();
     if (folderFilePath(file).toLowerCase() !== path?.toLowerCase()) {
       show(await library.openWorkspaceFile(file), false);
     }
@@ -379,7 +391,10 @@ function dispatch(intent:Intent) {
   // 所有隐藏和退出都走保存门槛，写盘失败时用户仍能看到错误并另存为。
   if(intent==="hide" || intent==="quit"){
     writing.contentDOM.blur();title.blur();
-    return action(async()=>{if(intent==="hide")await desktop.hide();else{await library.closeMemos();await desktop.destroy();}});
+    return action(async()=>{
+      await followPath();
+      if(intent==="hide")await desktop.hide();else{await library.closeMemos();await desktop.destroy();}
+    });
   }
   return action(async()=>{
     if(intent==="quick" && !confirm.open){
@@ -458,6 +473,15 @@ export function startEditor(onLibraryChange: (entries: Entry[], current: number,
   onRemove: (path: string) => void) {
   publish = (entries, current, clear) => onLibraryChange(entries, current, clear, path);
   removedPath = onRemove;
+  // 独立于工作区目录，移出侧边栏范围后仍跟踪；轮询不会重建编辑器或修改选区。
+  async function locate() {
+    try {
+      if (ready && path && !document.hidden) await followPath();
+    } finally {
+      window.setTimeout(locate, 1000);
+    }
+  }
+  void locate();
   onLanguageChange(() => {
     if (!ready) return;
     quickLayout(isQuick());

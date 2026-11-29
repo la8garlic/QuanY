@@ -324,7 +324,8 @@ pub async fn open_workspace_file(
     state: State<'_, Library>,
 ) -> Result<Desk, String> {
     state
-        .with_files(move |db| {
+        .with_files(move |db, active| {
+            active.before_open(db)?;
             let (path, id) = file.locate(db)?;
             let notice = match id {
                 Some(id) => {
@@ -334,7 +335,7 @@ pub async fn open_workspace_file(
                     notice
                 }
                 None => {
-                    files::import(db, &path, true)?;
+                    files::import(db, active, &path, true)?;
                     None
                 }
             };
@@ -348,11 +349,12 @@ pub async fn open_workspace_file(
 #[tauri::command]
 pub async fn workspace_file_id(file: FolderFile, state: State<'_, Library>) -> Result<i64, String> {
     state
-        .with_files(move |db| {
+        .with_files(move |db, active| {
+            active.before_open(db)?;
             let (path, id) = file.locate(db)?;
             match id {
                 Some(id) => Ok(id),
-                None => files::import(db, &path, false),
+                None => files::import(db, active, &path, false),
             }
         })
         .await

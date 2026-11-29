@@ -6,6 +6,8 @@ import { dirname, join } from "node:path";
 const target = "x86_64-pc-windows-msvc";
 const metadata = JSON.parse(execFileSync("cargo", ["metadata", "--locked", "--format-version", "1", "--filter-platform", target], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }));
 const supplements = {
+  ...Object.fromEntries(["windows-namespace-request-sys", "io-buffers", "win-authorization-sys",
+    "win-error-codes", "win-shared-os-owned-handle", "wtf-string"].map(name => [name, "windows-threadpool-sys.txt"])),
   "alloc-stdlib": "alloc-stdlib.txt",
   "selectors": "selectors-MPL-2.0.txt",
   "tauri-plugin": "tauri-plugin.txt",
