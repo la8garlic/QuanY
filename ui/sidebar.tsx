@@ -1,7 +1,7 @@
 import { locale, t } from "./i18n";
-import { ArchiveX, FileText, Pin, Plus, Search, Settings2, StickyNote, Trash2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { library, type Entry, type SearchHit } from "./ipc";
+import { ArchiveX, FileText, FolderOpen, Pin, Plus, RefreshCw, Search, Settings2, StickyNote, Trash2, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { folderFilePath, library, type Entry, type FolderView, type SearchHit } from "./ipc";
 
 function dateLabel(language: string) {
   const date = new Intl.DateTimeFormat(language, { month: "long", day: "numeric" });
@@ -21,15 +21,26 @@ interface SidebarProps {
   filter: string;
   onSearch: (s: string) => void;
   onFilter: (s: string) => void;
+  path: string | null;
+  folder: FolderView | null;
+  scanning: boolean;
+  folderError: string;
+  refreshFolder: () => void;
+  closeFolder: () => void;
 }
 
-export function Sidebar({ entries, current, tags, search, filter, onSearch, onFilter }: SidebarProps) {
+export function Sidebar({ entries, current, tags, search, filter, onSearch, onFilter,
+  path, folder, scanning, folderError, refreshFolder, closeFolder }: SidebarProps) {
   const modifiedLabel = useMemo(() => dateLabel(locale), [locale]);
   const collate = useMemo(() => new Intl.Collator(locale, { numeric: true }), [locale]);
   const [sort, setSort] = useState(() => localStorage.getItem("catalog-sort") || "recent");
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [error, setError] = useState("");
-  const term = search.trim();
+  const term = folder ? "" : search.trim();
+  const folderFiles = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    return folder?.files.filter(name => name.toLowerCase().includes(query)).sort(collate.compare) ?? [];
+  }, [folder, search, collate]);
   const menu = useRef<HTMLDivElement>(null);
   const menuTarget = useRef<HTMLButtonElement>(null);
   function showMenu(row: HTMLButtonElement, x: number, y: number) {
@@ -40,28 +51,41 @@ export function Sidebar({ entries, current, tags, search, filter, onSearch, onFi
     popup.style.top = Math.max(4, Math.min(y, innerHeight - popup.offsetHeight - 4)) + "px";
     popup.querySelector("button")!.focus();
   }
+  function contextMenu(event: MouseEvent<HTMLButtonElement>) {
+    event.preventDefault();
+    showMenu(event.currentTarget, event.clientX, event.clientY);
+  }
+  function menuKey(event: KeyboardEvent<HTMLButtonElement>) {
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+      event.preventDefault();
+      const rect = event.currentTarget.getBoundingClientRect();
+      showMenu(event.currentTarget, rect.left + 10, rect.bottom);
+    }
+  }
   async function choose(kind: "hide" | "delete") {
     // 在菜单关闭前固定右击的行；当前打开的手稿可能是另一篇。
-    const id = Number(menuTarget.current!.dataset.id);
+    const {root, relative, id} = menuTarget.current!.dataset;
+    const target = relative === undefined ? Number(id) : {root: root!, relative};
     menu.current!.hidePopover();
     const { removeManuscript } = await import("./editor");
-    await removeManuscript(id, kind);
+    await removeManuscript(target, kind);
   }
 
   useEffect(() => {
-    if (!term) return;
     let active = true;
-    const timer = window.setTimeout(async () => {
-      try {
-        const results = await library.search(term);
-        if (active) {
-          setHits(results);
-          setError("");
-        }
-      } catch (reason) {
-        if (active) setError(String(reason));
-      }
-    }, 140);
+    let timer: number;
+    const report = (reason: unknown) => { if (active) setError(String(reason)); };
+    void library.nextSearch().then(generation => {
+      if (!active || !term) return;
+      timer = window.setTimeout(() => {
+        void library.search(term, generation).then(results => {
+          if (active) {
+            setHits(results);
+            setError("");
+          }
+        }).catch(report);
+      }, 140);
+    }).catch(report);
     return () => {
       active = false;
       clearTimeout(timer);
@@ -105,11 +129,17 @@ export function Sidebar({ entries, current, tags, search, filter, onSearch, onFi
           type="search"
           value={search}
           onChange={(e) => onSearch(e.target.value)}
-          placeholder={t("搜索手稿")}
-          aria-label={t("搜索标题或正文")}
+          placeholder={t(folder ? "筛选文件名或路径" : "搜索手稿")}
+          aria-label={t(folder ? "筛选文件名或路径" : "搜索标题或正文")}
         />
       </label>
-      <div className="catalog-controls">
+      {folder ? <div className="folder-controls" aria-busy={scanning}>
+        <FolderOpen aria-hidden="true" />
+        <strong title={folder.root}>{folder.root.split(/[\\/]/).filter(Boolean).pop() || folder.root}</strong>
+        <span>{folderFiles.length}</span>
+        <button id="refresh-folder" disabled={scanning} onClick={refreshFolder} aria-label={t("刷新文件夹")} title={t("刷新文件夹")}><RefreshCw /></button>
+        <button id="close-folder" disabled={scanning} onClick={closeFolder} aria-label={t("返回稿本")} title={t("返回稿本")}><X /></button>
+      </div> : <div className="catalog-controls">
         <select
           aria-label={t("筛选稿本")}
           id="catalog-filter"
@@ -142,9 +172,23 @@ export function Sidebar({ entries, current, tags, search, filter, onSearch, onFi
           <option value="oldest">{t("最早编辑")}</option>
           <option value="title">{t("按标题")}</option>
         </select>
-      </div>
+      </div>}
+      {(folderError || !!folder?.errors.length) && <details className="folder-errors">
+        <summary>{t("文件夹读取提示")}</summary>
+        <p>{[folderError, ...(folder?.errors ?? [])].filter(Boolean).join("\n")}</p>
+      </details>}
       <nav id="notes" aria-label={t("手稿列表")}>
-        {term && error ? (
+        {folder ? folderFiles.map(relative => {
+          const file = {root: folder.root, relative};
+          const split = relative.lastIndexOf("\\");
+          return <button key={relative} className="folder-file" data-relative={relative} data-root={folder.root}
+            title={relative} aria-haspopup="menu" aria-current={path?.toLowerCase() === folderFilePath(file).toLowerCase() ? "page" : undefined}
+            onContextMenu={contextMenu} onKeyDown={menuKey} onClick={async () => (await import("./editor")).openFolderFile(file)}>
+            <FileText className="note-symbol" aria-hidden="true" />
+            <strong>{relative.slice(split + 1)}</strong>
+            {split >= 0 && <small>{relative.slice(0, split)}</small>}
+          </button>;
+        }) : term && error ? (
           <p role="alert">{error}</p>
         ) : (
           items.map((entry) => (
@@ -152,17 +196,8 @@ export function Sidebar({ entries, current, tags, search, filter, onSearch, onFi
               key={entry.id}
               data-id={entry.id}
               aria-haspopup="menu"
-              onContextMenu={e => {
-                e.preventDefault();
-                showMenu(e.currentTarget, e.clientX, e.clientY);
-              }}
-              onKeyDown={e => {
-                if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
-                  e.preventDefault();
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  showMenu(e.currentTarget, rect.left + 10, rect.bottom);
-                }
-              }}
+              onContextMenu={contextMenu}
+              onKeyDown={menuKey}
               onClick={async () => {
                 const { openManuscript } = await import("./editor");
                 await openManuscript(entry.id, term);
@@ -193,7 +228,8 @@ export function Sidebar({ entries, current, tags, search, filter, onSearch, onFi
             </button>
           ))
         )}
-        {!error && !items.length && <p>{filter === "pinned" ? t("暂无置顶手稿") : t("没有匹配的手稿")}</p>}
+        {folder ? !folderFiles.length && <p>{search.trim() ? t("没有匹配的文件") : t("文件夹中没有可显示的 TXT 文件")}</p>
+          : !error && !items.length && <p>{filter === "pinned" ? t("暂无置顶手稿") : t("没有匹配的手稿")}</p>}
       </nav>
       <div className="note-menu" ref={menu} popover="auto" role="menu" aria-label={t("手稿操作")}
         onKeyDown={e => {

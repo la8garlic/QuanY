@@ -426,6 +426,28 @@ button i {
 #total {
   font-variant-numeric: tabular-nums;
 }
+.folder-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 4px 9px;
+  color: var(--side-muted);
+  font-size: 12px;
+}
+.folder-controls strong {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--side-ink);
+}
+.folder-controls button { display: grid; place-items: center; padding: 5px; border-radius: 6px; }
+.folder-controls button:hover { background: var(--side-hover); }
+.folder-controls svg { width: 15px; height: 15px; margin: 0; }
+.folder-errors { margin: 0 4px 8px; font-size: 12px; color: var(--side-muted); }
+.folder-errors p { max-height: 6em; overflow: auto; overflow-wrap: anywhere; white-space: pre-line; }
+.folder-file { content-visibility: auto; contain-intrinsic-block-size: auto 40px; }
 #notes {
   min-height: 0;
   flex: 1;

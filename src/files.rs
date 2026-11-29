@@ -12,6 +12,39 @@ use tempfile::NamedTempFile;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
+/// 文件系统和 SQLite 无法一起提交。重启后保留恢复稿，不再次删除同一路径上的文件。
+pub fn recover_deletions(db: &mut Connection) -> Result<Option<String>> {
+    let tx = db.transaction()?;
+    let mut stmt = tx.prepare("SELECT note,path FROM delete_intents ORDER BY note")?;
+    let intents = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let mut messages = Vec::new();
+    for (note, path) in intents {
+        if let Err(err) = fs::symlink_metadata(&path) {
+            if err.kind() == io::ErrorKind::NotFound
+                && Path::new(&path).parent().is_some_and(Path::is_dir)
+            {
+                tx.execute(
+                    "DELETE FROM links WHERE note=?1 AND path=?2",
+                    params![note, path],
+                )?;
+            }
+        }
+        messages.push(format!(
+            "{} {path}",
+            tr(
+                "上次删除未完成，本地手稿已保留，请核对原文件：",
+                "Deletion was interrupted. The local draft was kept. Check the original file:"
+            )
+        ));
+        tx.execute("DELETE FROM delete_intents WHERE note=?1", [note])?;
+    }
+    tx.commit()?;
+    Ok((!messages.is_empty()).then(|| messages.join("\n")))
+}
+
 pub fn folder(db: &Connection) -> rusqlite::Result<String> {
     db.query_row("SELECT folder FROM save_options WHERE slot=1", [], |r| {
         r.get(0)
@@ -170,6 +203,7 @@ fn bind(db: &mut Connection, id: i64, path: &Path, bytes: &[u8], body: &str) -> 
 
 pub fn publish(
     db: &mut Connection,
+    active: &mut crate::tracking::ActiveFile,
     id: i64,
     title: &str,
     body: &str,
@@ -256,8 +290,9 @@ pub fn publish(
                     continue;
                 }
                 match temp.persist_noclobber(&path) {
-                    Ok(_) => {
+                    Ok(file) => {
                         bind(db, id, &path, &data, body)?;
+                        active.published(db, id, &path, file)?;
                         return Ok(path.to_string_lossy().into_owned());
                     }
                     Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => temp = e.file,
@@ -276,6 +311,12 @@ pub fn publish(
         .parent()
         .ok_or(tr("文件缺少上级目录", "The file has no parent folder"))?;
     let temp = staged(dir, &data)?;
+    // 长稿写临时文件期间，资源管理器可能已经把原稿移到同卷的另一个目录。
+    let target = if same_link.is_some() && destination.is_none() {
+        active.save_path(db, id)?.unwrap_or(target)
+    } else {
+        target
+    };
     if let Some((_, base)) = same_link {
         let disk = fs::read(&target).map_err(|e| {
             format!(
@@ -287,6 +328,12 @@ pub fn publish(
                 target.display()
             )
         })?;
+        if active
+            .save_path(db, id)?
+            .is_some_and(|actual| actual != target)
+        {
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
         if disk == data {
             bind(db, id, &target, &data, body)?;
             return Ok(target.to_string_lossy().into_owned());
@@ -298,13 +345,46 @@ pub fn publish(
             );
         }
     }
-    temp.persist(&target)?;
+    let file = if same_link.is_some() {
+        // ReplaceFile 只替换已有目标：若原稿此刻移走，交给上层重新定位，
+        // 不把暂存正文写回空出来的旧名字。发布后继续使用暂存文件本身的身份。
+        let (writer, name) = temp.keep()?;
+        let mut staged_path = tempfile::TempPath::try_from_path(name)?;
+        let handle = crate::tracking::metadata_handle(&staged_path)?;
+        drop(writer);
+        if active
+            .save_path(db, id)?
+            .is_some_and(|actual| actual != target)
+        {
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
+        winsafe::ReplaceFile(
+            &target.to_string_lossy(),
+            &staged_path.to_string_lossy(),
+            None,
+            Default::default(),
+        )?;
+        staged_path.disable_cleanup(true);
+        handle
+    } else {
+        temp.persist(&target)?
+    };
     bind(db, id, &target, &data, body)?;
+    active.published(db, id, &target, file)?;
     Ok(target.to_string_lossy().into_owned())
 }
 
-pub fn open(db: &mut Connection, path: &Path) -> Result<crate::storage::Desk> {
-    let data = fs::read(path)?;
+pub fn import(
+    db: &mut Connection,
+    active: &mut crate::tracking::ActiveFile,
+    path: &Path,
+    activate: bool,
+) -> Result<i64> {
+    use std::io::Read;
+    active.before_open(db)?;
+    let mut file = fs::File::open(path)?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
     let text = Text::read(&data)?;
     let title = path
         .file_stem()
@@ -341,10 +421,14 @@ pub fn open(db: &mut Connection, path: &Path) -> Result<crate::storage::Desk> {
         params![id,path.to_string_lossy(),data])?;
     // 重新打开已移除的 TXT 时复用原稿的标签、位置和版本历史。
     tx.execute("DELETE FROM hidden_notes WHERE note=?1", [id])?;
-    tx.execute("UPDATE desk SET note=?1 WHERE slot=1", [id])?;
-    let desk = crate::storage::desk(&tx)?;
+    if activate {
+        tx.execute("UPDATE desk SET note=?1 WHERE slot=1", [id])?;
+    }
     tx.commit()?;
-    Ok(desk)
+    if activate {
+        active.published(db, id, path, file)?;
+    }
+    Ok(id)
 }
 
 /// 打开已关联的稿件时重读磁盘。移动盘离线或外部文件损坏时仍能打开恢复稿。

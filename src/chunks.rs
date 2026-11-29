@@ -10,6 +10,34 @@ pub struct Edit {
     insert: String,
 }
 
+/// 每个基稿只读取一次，避免许多离散修改让 SQLite 为每段重复截取大 BLOB。
+pub fn read_body(db: &Connection, id: i64) -> Result<String> {
+    let mut source = db.prepare("SELECT body FROM manuscript_bodies WHERE note=?1")?;
+    let mut rows = source.query([id])?;
+    let base = rows
+        .next()?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?
+        .get_ref(0)?
+        .as_str()?;
+    let mut pieces = db.prepare(
+        "SELECT start_byte,keep_bytes,addition FROM draft_pieces WHERE note=?1 ORDER BY part",
+    )?;
+    let mut rows = pieces.query([id])?;
+    let mut piece = rows.next()?;
+    if piece.is_none() {
+        return Ok(base.to_owned());
+    }
+    let mut body = String::with_capacity(base.len());
+    while let Some(row) = piece {
+        let from: usize = row.get(0)?;
+        let keep: usize = row.get(1)?;
+        body.push_str(&base[from..from + keep]);
+        body.push_str(row.get_ref(2)?.as_str()?);
+        piece = rows.next()?;
+    }
+    Ok(body)
+}
+
 fn byte_offset(text: &str, units: usize) -> Result<usize> {
     let mut at = 0;
     for (byte, ch) in text.char_indices() {
@@ -27,18 +55,20 @@ fn byte_offset(text: &str, units: usize) -> Result<usize> {
     Err("Edit offset is outside the text or splits a surrogate pair".into())
 }
 
-/// 仅记录保留的原文区间和新增文本。完整原文一直保存在 notes.body 中。
+/// 仅记录保留的原文区间和新增文本，合并之前保留 manuscript_bodies 中的基稿。
 pub fn apply(db: &Connection, id: i64, expected: usize, edits: &[Edit]) -> Result<()> {
     if edits.is_empty() {
         return Ok(());
     }
     // 在上一次导出前又收到新批次时，先在同一个事务中合并旧批次。
-    db.execute(
-        "UPDATE notes SET body=(SELECT body FROM manuscript_text WHERE id=?1)
-        WHERE id=?1 AND EXISTS(SELECT 1 FROM draft_pieces WHERE note=?1)",
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM draft_pieces WHERE note=?1)",
         [id],
-    )?;
-    let mut source = db.prepare("SELECT body FROM notes WHERE id=?1")?;
+        |r| r.get(0),
+    )? {
+        consolidate(db, id, &read_body(db, id)?)?;
+    }
+    let mut source = db.prepare("SELECT body FROM manuscript_bodies WHERE note=?1")?;
     let mut rows = source.query([id])?;
     let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     let base = row.get_ref(0)?.as_str()?;
@@ -75,10 +105,10 @@ pub fn apply(db: &Connection, id: i64, expected: usize, edits: &[Edit]) -> Resul
     Ok(())
 }
 
-/// 合并时更新传统全文快照，触发器原子清除已消费的改动。
+/// 将重建的正文设为新基稿，触发器在同一事务中清除已合并的片段。
 pub fn consolidate(db: &Connection, id: i64, body: &str) -> rusqlite::Result<()> {
     db.execute(
-        "UPDATE notes SET body=?2 WHERE id=?1 AND EXISTS(SELECT 1 FROM draft_pieces WHERE note=?1)",
+        "UPDATE manuscript_bodies SET body=?2 WHERE note=?1 AND EXISTS(SELECT 1 FROM draft_pieces WHERE note=?1)",
         params![id, body],
     )?;
     Ok(())

@@ -4,7 +4,7 @@ use crate::{
     files,
     storage::{self, Desk, Entry, Library, Note, Place},
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tauri::{State, Window};
@@ -34,19 +34,48 @@ pub struct Saved {
     path: String,
 }
 
-fn publish(db: &mut Connection, id: i64, target: Option<&Path>) -> files::Result<Saved> {
-    let (title, body): (String, String) = db.query_row(
-        "SELECT title,body FROM manuscript_text WHERE id=?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+fn publish(
+    db: &mut Connection,
+    active: &mut crate::tracking::ActiveFile,
+    id: i64,
+    target: Option<&Path>,
+) -> files::Result<Saved> {
     let entry = storage::read_entry(db, id)?;
+    let started_at = if target.is_none() {
+        active.save_path(db, id)?
+    } else {
+        active.before_open(db)?;
+        None
+    };
+    if target.is_none() {
+        let saved_path = db
+            .query_row(
+                "SELECT path FROM links WHERE note=?1
+            AND NOT EXISTS(SELECT 1 FROM outbox WHERE note=?1)",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(path) = saved_path {
+            return Ok(Saved { entry, path });
+        }
+    }
+    let title: String = db.query_row("SELECT title FROM notes WHERE id=?1", [id], |r| r.get(0))?;
+    let body = crate::chunks::read_body(db, id)?;
     let name = if title.trim().is_empty() {
         body.trim_start().lines().next().unwrap_or("")
     } else {
         &title
     };
-    let path = match files::publish(db, id, name, &body, target) {
+    let mut written = files::publish(db, active, id, name, &body, target);
+    if written.is_err() && started_at.is_some() {
+        if let Some(path) = active.resolve(db, id)? {
+            if Some(&path) != started_at.as_ref() {
+                written = files::publish(db, active, id, name, &body, target);
+            }
+        }
+    }
+    let path = match written {
         Ok(path) => path,
         Err(error) => {
             // 原文件离线或冲突时仍保留完整恢复稿，待写标记留到重试成功。
@@ -64,16 +93,68 @@ fn publish(db: &mut Connection, id: i64, target: Option<&Path>) -> files::Result
     Ok(Saved { entry, path })
 }
 
-/// 恢复上次使用的稿件、目录和保存设置。
+/// 查询文件身份只涉及元数据，绝不读取正文或触发切稿。
 #[tauri::command]
-pub async fn start(state: State<'_, Library>) -> Result<Desk, String> {
+pub async fn follow_note_path(
+    id: i64,
+    state: State<'_, Library>,
+) -> Result<Option<String>, String> {
     state
-        .with_files(|db| {
+        .with_files(move |db, active| {
+            Ok(active
+                .resolve(db, id)?
+                .map(|p| p.to_string_lossy().into_owned()))
+        })
+        .await
+}
+
+/// 恢复上次使用的稿件、目录和保存设置。
+#[derive(Serialize)]
+pub struct Startup {
+    desk: Desk,
+    shell: bool,
+    errors: Vec<String>,
+}
+
+#[tauri::command]
+pub async fn start(
+    state: State<'_, Library>,
+    queue: State<'_, crate::launch::OpenQueue>,
+) -> Result<Startup, String> {
+    let queue = queue.inner().clone();
+    state
+        .with_files(move |db, active| {
             let id = db.query_row("SELECT note FROM desk WHERE slot=1", [], |r| r.get(0))?;
-            let notice = files::refresh(db, id)?;
+            let recovered = files::recover_deletions(db)?;
+            let pending: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE note=?1)",
+                [id],
+                |r| r.get(0),
+            )?;
+            let mut errors = Vec::new();
+            // 未写出的旧稿仍走编辑器保存门槛，不能被命令行参数跳过。
+            if !pending && recovered.is_none() {
+                let batch = queue.open_files(db, active)?;
+                errors = batch.errors;
+                if let Some(desk) = batch.desk {
+                    return Ok(Startup {
+                        desk,
+                        shell: true,
+                        errors,
+                    });
+                }
+            }
+            let notice = match recovered {
+                Some(message) => Some(message),
+                None => files::refresh(db, id)?,
+            };
             let mut desk = storage::desk(db)?;
             desk.note.notice = notice;
-            Ok(desk)
+            Ok(Startup {
+                desk,
+                shell: false,
+                errors,
+            })
         })
         .await
 }
@@ -92,7 +173,8 @@ pub async fn set_details(
 #[tauri::command]
 pub async fn select_note(id: i64, state: State<'_, Library>) -> Result<Note, String> {
     state
-        .with_files(move |db| {
+        .with_files(move |db, active| {
+            active.before_open(db)?;
             let notice = files::refresh(db, id)?;
             let mut note = storage::select(db, id)?;
             note.notice = notice;
@@ -109,26 +191,33 @@ pub async fn create_note(
     state: State<'_, Library>,
 ) -> Result<Desk, String> {
     state
-        .with_files(move |db| Ok(storage::create(db, &title, &body)?))
+        .with_files(move |db, active| {
+            active.before_open(db)?;
+            Ok(storage::create(db, &title, &body)?)
+        })
         .await
 }
 
 /// 保存到已关联的文件，或在默认目录中为新稿创建文件。
 #[tauri::command]
 pub async fn stage_note(note: DraftEdits, state: State<'_, Library>) -> Result<(), String> {
-    state.with_files(move |db| storage::stage(db, &note)).await
+    state
+        .with_files(move |db, _| storage::stage(db, &note))
+        .await
 }
 
 #[tauri::command]
 pub async fn publish_note(id: i64, state: State<'_, Library>) -> Result<Saved, String> {
-    state.with_files(move |db| publish(db, id, None)).await
+    state
+        .with_files(move |db, active| publish(db, active, id, None))
+        .await
 }
 
 /// 阅读位置独立写入，避免改变稿件修改时间。
 #[tauri::command]
 pub async fn bookmark(id: i64, place: Place, state: State<'_, Library>) -> Result<(), String> {
     state
-        .with_files(move |db| Ok(storage::bookmark(db, id, &place)?))
+        .with_files(move |db, _| Ok(storage::bookmark(db, id, &place)?))
         .await
 }
 
@@ -156,7 +245,12 @@ pub async fn note_removal_target(
     id: i64,
     state: State<'_, Library>,
 ) -> Result<RemovalTarget, String> {
-    query(&state, |db| Ok(removal_target(db, id)?))
+    state
+        .with_files(move |db, active| {
+            active.before_open(db)?;
+            Ok(removal_target(db, id)?)
+        })
+        .await
 }
 
 #[derive(Deserialize)]
@@ -172,40 +266,51 @@ pub async fn remove_note(
     operation: Removal,
     state: State<'_, Library>,
 ) -> Result<Option<Desk>, String> {
-    state.with_files(move |db| {
+    state.with_files(move |db, active| {
+        if matches!(operation, Removal::Delete { .. }) { active.save_path(db, id)?; }
         if matches!(operation, Removal::Hide) {
             // 老稿本可能只有本地正文。先完成待写 TXT，移除后仍可从文件打开。
             let pending: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE note=?1)
                 OR (NOT EXISTS(SELECT 1 FROM links WHERE note=?1) AND EXISTS(
-                    SELECT 1 FROM notes WHERE id=?1 AND (title<>'' OR body<>'')))", [id], |r| r.get(0))?;
-            if pending { publish(db, id, None)?; }
+                    SELECT 1 FROM manuscript_text WHERE id=?1 AND (title<>'' OR body<>'')))", [id], |r| r.get(0))?;
+            if pending { publish(db, active, id, None)?; }
+        }
+        let target = removal_target(db, id)?;
+        if let Removal::Delete { path } = &operation {
+            if target.path != *path {
+                return Err(tr("关联文件已改变，请重新确认。", "The linked file changed. Confirm again.").into());
+            }
+            if let Some(path) = path {
+                let disk = std::fs::read(path)?;
+                let same: bool = db.query_row("SELECT baseline=?1 FROM links WHERE note=?2",
+                    rusqlite::params![disk, id], |r| r.get(0))?;
+                if !same { return Err(tr("原文件已被外部修改，请重新打开核对后再删除。",
+                    "The file changed on disk. Reopen it and review the changes before deleting.").into()); }
+                // 独立提交意图。末尾删除 notes 时外键在同一事务清理它。
+                db.execute("INSERT OR REPLACE INTO delete_intents(note,path) VALUES(?1,?2)", rusqlite::params![id,path])?;
+            }
         }
         let tx = db.transaction()?;
-        let target = removal_target(&tx, id)?;
         let switched = storage::move_off_note(&tx, id)?;
         let disk_path = match operation {
             Removal::Hide => {
                 tx.execute("INSERT INTO hidden_notes(note) VALUES(?1)", [id])?;
                 None
             }
-            Removal::Delete { path } => {
-                if target.path != path {
-                    return Err(tr("关联文件已改变，请重新确认。", "The linked file changed. Confirm again.").into());
-                }
-                if let Some(path) = &target.path {
-                    let disk = std::fs::read(path)?;
-                    let same: bool = tx.query_row("SELECT baseline=?1 FROM links WHERE note=?2",
-                        rusqlite::params![disk, id], |r| r.get(0))?;
-                    if !same { return Err(tr("原文件已被外部修改，请重新打开核对后再删除。",
-                        "The file changed on disk. Reopen it and review the changes before deleting.").into()); }
-                }
+            Removal::Delete { .. } => {
                 tx.execute("DELETE FROM notes WHERE id=?1", [id])?;
                 target.path
             }
         };
         let next = switched.then(|| storage::desk(&tx)).transpose()?;
         // 删除失败会回滚稿本事务；提交之前始终保留可恢复的本地正文。
-        if let Some(path) = disk_path { std::fs::remove_file(path)?; }
+        if let Some(path) = disk_path {
+            if let Err(error) = std::fs::remove_file(path) {
+                tx.rollback()?;
+                db.execute("DELETE FROM delete_intents WHERE note=?1", [id])?;
+                return Err(error.into());
+            }
+        }
         tx.commit()?;
         Ok(next)
     }).await
@@ -225,7 +330,10 @@ pub async fn open_text(window: Window, state: State<'_, Library>) -> Result<Opti
     match file {
         Some(file) => {
             state
-                .with_files(move |db| files::open(db, file.path()).map(Some))
+                .with_files(move |db, active| {
+                    files::import(db, active, file.path(), true)?;
+                    Ok(Some(storage::desk(db)?))
+                })
                 .await
         }
         None => Ok(None),
@@ -255,7 +363,7 @@ pub async fn save_as(
     match file {
         Some(file) => {
             state
-                .with_files(move |db| publish(db, id, Some(file.path())).map(Some))
+                .with_files(move |db, active| publish(db, active, id, Some(file.path())).map(Some))
                 .await
         }
         None => Ok(None),
@@ -278,7 +386,7 @@ pub async fn choose_folder(
     match file {
         Some(dir) => {
             state
-                .with_files(move |db| files::change_folder(db, dir.path()).map(Some))
+                .with_files(move |db, _| files::change_folder(db, dir.path()).map(Some))
                 .await
         }
         None => Ok(None),
@@ -289,7 +397,7 @@ pub async fn choose_folder(
 #[tauri::command]
 pub async fn set_folder(path: String, state: State<'_, Library>) -> Result<String, String> {
     state
-        .with_files(move |db| files::change_folder(db, Path::new(&path)))
+        .with_files(move |db, _| files::change_folder(db, Path::new(&path)))
         .await
 }
 
@@ -298,7 +406,8 @@ pub async fn set_folder(path: String, state: State<'_, Library>) -> Result<Strin
 pub async fn open_location(id: i64, state: State<'_, Library>) -> Result<(), String> {
     use rusqlite::OptionalExtension;
     state
-        .with_files(move |db| {
+        .with_files(move |db, active| {
+            active.before_open(db)?;
             let file: Option<String> = db
                 .query_row("SELECT path FROM links WHERE note=?1", [id], |r| r.get(0))
                 .optional()?;

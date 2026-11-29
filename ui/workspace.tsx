@@ -17,8 +17,8 @@ import {
   X,
 } from "lucide-react";
 import { createRoot } from "react-dom/client";
-import { useEffect, useMemo, useState } from "react";
-import type { Entry } from "./ipc";
+import { startTransition, useEffect, useMemo, useRef, useState } from "react";
+import { library, folderFilePath, type Entry, type FolderView } from "./ipc";
 import { QuickSwitcher, DetailsDialog } from "./catalog-tools";
 import { Sidebar } from "./sidebar";
 import { Dialogs } from "./dialogs";
@@ -26,10 +26,14 @@ function WritingDesk({
   entry,
   openDetails,
   openSwitch,
+  openFolder,
+  scanning,
 }: {
   entry: Entry | undefined;
   openDetails: () => void;
   openSwitch: () => void;
+  openFolder: () => void;
+  scanning: boolean;
 }) {
   return (
     <main>
@@ -54,6 +58,9 @@ function WritingDesk({
               <FolderOpen />
               {t("打开 TXT…")}
               <kbd data-shortcut="open" />
+            </button>
+            <button id="open-folder" disabled={scanning} onClick={openFolder}>
+              <FolderOpen />{t("打开文件夹…")}
             </button>
             <button id="save-as">
               <FileOutput />
@@ -167,25 +174,83 @@ function WritingDesk({
 }
 function Workspace() {
   const language = useLanguage();
-  const [desk, setDesk] = useState<{ entries: Entry[]; current: number | null }>({
+  const [desk, setDesk] = useState<{ entries: Entry[]; current: number | null; path: string | null }>({
     entries: [],
     current: null,
+    path: null,
   });
+  const [folder, setFolder] = useState<FolderView | null>(null);
+  const [scanning, setScanning] = useState(true);
+  const [folderError, setFolderError] = useState("");
+  const folderRevision = useRef(0);
+  const workspaceRoot = folder?.root;
   const [search, setSearch] = useState(""),
     [filter, setFilter] = useState("");
   const [dialog, setDialog] = useState<"details" | "switch" | null>(null);
   // 先完成窗口挂载再绑定原生编辑器，切换导航不会重建正文或中断输入法。
   useEffect(() => {
     void import("./editor").then(({ startEditor }) =>
-      startEditor((entries, current, clear) => {
-        setDesk({ entries, current });
+      startEditor((entries, current, clear, path) => {
+        setDesk({ entries, current, path });
         if (clear) {
           setSearch("");
           setFilter("");
         }
+      }, removed => {
+        folderRevision.current++;
+        setFolder(view => view && ({ ...view, files: view.files.filter(relative =>
+          folderFilePath({root: view.root, relative}).toLowerCase() !== removed.toLowerCase()) }));
       }),
     );
   }, []);
+  async function updateFolder(mode: "read" | "choose" | "close") {
+    setScanning(true);
+    setFolderError("");
+    try {
+      if (mode === "close") {
+        await library.closeWorkspace();
+        folderRevision.current++;
+        setFolder(null);
+      } else {
+        const view = await (mode === "choose" ? library.chooseWorkspace() : library.readWorkspace());
+        if (mode === "choose" && !view) return;
+        folderRevision.current++;
+        setFolder(view);
+        if (mode === "choose" && document.body.classList.contains("focused")) document.getElementById("focus")!.click();
+      }
+      setSearch("");
+      setFilter("");
+    } catch (error) {
+      setFolderError(String(error));
+    } finally {
+      setScanning(false);
+    }
+  }
+  useEffect(() => { void updateFolder("read"); }, []);
+  useEffect(() => {
+    if (!workspaceRoot) return;
+    const root = workspaceRoot;
+    let active = true;
+    async function follow() {
+      let after: number | null = null;
+      while (active) {
+        after = await library.waitWorkspaceChange(root, after);
+        if (!active || after === null) return;
+        const revision = folderRevision.current;
+        const next = await library.readWorkspace();
+        if (!active || next?.root !== root) return;
+        // 手动刷新或移出稿件先完成时，丢弃扫描中的旧快照，再取一次当前目录。
+        if (folderRevision.current !== revision) { after = null; continue; }
+        startTransition(() => setFolder(current => {
+          if (current?.root !== root || folderRevision.current !== revision) return current;
+          const same = (a: string[], b: string[]) => a.length === b.length && a.every((s, i) => s === b[i]);
+          return same(current.files, next.files) && same(current.errors, next.errors) ? current : next;
+        }));
+      }
+    }
+    void follow().catch(error => { if (active) setFolderError(String(error)); });
+    return () => { active = false; };
+  }, [workspaceRoot]);
   const tags = useMemo(
     () =>
       Array.from(new Set(desk.entries.flatMap((n) => n.tags))).sort((a, b) =>
@@ -204,11 +269,18 @@ function Workspace() {
         filter={activeFilter}
         onSearch={setSearch}
         onFilter={setFilter}
+        folder={folder}
+        scanning={scanning}
+        folderError={folderError}
+        refreshFolder={() => void updateFolder("read")}
+        closeFolder={() => void updateFolder("close")}
       />
       <WritingDesk
         entry={entry}
         openDetails={() => setDialog("details")}
         openSwitch={() => setDialog("switch")}
+        openFolder={() => void updateFolder("choose")}
+        scanning={scanning}
       />
       {dialog === "details" && entry && (
         <DetailsDialog key={entry.id} entry={entry} tags={tags} close={() => setDialog(null)} />

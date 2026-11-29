@@ -3,7 +3,7 @@ import { locale, onLanguageChange, t } from "./i18n";
 import { initResearch } from "./research.js";
 import { literalSearch } from "./search";
 import { initKeys, localAction } from "./shortcuts.js";
-import { desktop, standby, library, type DraftEdits, type Details, type Desk, type Entry, type Note, type Place, type Saved } from "./ipc.js";
+import { desktop, standby, library, folderFilePath, type FolderFile, type DraftEdits, type Details, type Desk, type Entry, type Note, type Place, type Saved } from "./ipc.js";
 import { initFind, openFind, resetFind } from "./find.js";
 import { writing, loadWriting, selectText, lockWriting, onTextChange } from "./writing";
 import { count, el, setGoal, setFocusMode, settings, setDirectory, saveDelay, status, title, untitled } from "./view.js";
@@ -12,6 +12,7 @@ let entries: Entry[] = [];
 let current: number;
 type Publish = (entries: Entry[], current: number, clearSearch: boolean) => void;
 let publish: Publish;
+let removedPath: (path: string) => void;
 let lastPlace: Place;
 let revision = 0, committed = 0;
 let pending: Promise<void> | undefined;
@@ -29,7 +30,7 @@ function errorMessage(error: unknown, retry?: () => void) {
   el("error").hidden = false;
   el("retry").dataset.retry = String(!!retry);
   el("retry").textContent = t(retry ? "重试" : "知道了");
-  el("retry").onclick = () => { el("error").hidden = true; if (retry) retry(); else void drainShellFiles(); };
+  el("retry").onclick = () => { el("error").hidden = true; waitForStartupNotice = false; if (retry) retry(); else void drainShellFiles(); };
 }
 
 function open(note: Note, clearSearch = false) {
@@ -57,11 +58,11 @@ function open(note: Note, clearSearch = false) {
   publish(entries, current, clearSearch);
 }
 
-function show(desk: Desk) {
+function show(desk: Desk, clearSearch = true) {
   folder = desk.folder;
   setDirectory(folder);
   entries = desk.entries;
-  open(desk.note, true);
+  open(desk.note, clearSearch);
 }
 
 function stopTimers() {
@@ -77,6 +78,17 @@ function displayPath() {
   const label = el("filepath");
   label.textContent = path ?? folder;
   label.title = (path ?? folder) + t("（点击打开所在目录）");
+}
+
+async function followPath() {
+  const id = current, previous = path;
+  if (!previous) return;
+  const located = await library.followPath(id);
+  if (!located || current !== id || path !== previous || located === previous) return;
+  path = located;
+  displayPath();
+  publish(entries, current, false);
+  if (revision !== committed && el("save").dataset.state === "error" && !composing && !busy && !pending) autoSave();
 }
 
 function saved(result: Saved) {
@@ -223,17 +235,20 @@ async function action(task: () => Promise<void>, saveFirst = true) {
   }
 }
 
-let shellPending = false, draining = false, composing = false;
+let shellPending = false, draining = false, composing = false, waitForStartupNotice = false;
 // An Explorer launch may arrive during IME input, a modal dialog, or an in-flight save.
 async function drainShellFiles() {
   if (!shellPending || !ready || busy || draining || composing || document.querySelector("dialog[open]")) return;
+  if (waitForStartupNotice && !el("error").hidden) return;
+  waitForStartupNotice = false;
   draining = true;
   shellPending = false;
   const opened = await action(async () => {
     await standby.display(false);
     quickLayout(false);
-    let desk: Desk | null;
-    while ((desk = await library.openNextTxt()) !== null) show(desk);
+    const batch = await library.openShellFiles();
+    if (batch.desk) show(batch.desk);
+    if (batch.errors.length) errorMessage(batch.errors.join("\n"));
     writing.focus();
   });
   draining = false;
@@ -265,6 +280,16 @@ export function openManuscript(id: number, term = "") {
       const match = literalSearch(term).exec(writing.state.doc.toString());
       if (match) selectText(match.index, match.index + match[0].length);
     }
+  });
+}
+
+export function openFolderFile(file: FolderFile) {
+  return action(async () => {
+    await followPath();
+    if (folderFilePath(file).toLowerCase() !== path?.toLowerCase()) {
+      show(await library.openWorkspaceFile(file), false);
+    }
+    writing.focus();
   });
 }
 
@@ -335,12 +360,14 @@ function confirmRemoval(name: string, linkedPath: string | null, kind: "hide" | 
   if (final) word.focus();
   return answer;
 }
-export function removeManuscript(id: number, kind: "hide" | "delete") {
+export function removeManuscript(source: number | FolderFile, kind: "hide" | "delete") {
   return action(async () => {
-    const target = await library.removalTarget(id);
+    const target = typeof source === "number" ? await library.removalTarget(source)
+      : { title: source.relative.split("\\").pop()!, path: folderFilePath(source) };
     const name = target.title || untitled();
     if (!await confirmRemoval(name, target.path, kind)) return;
     if (kind === "delete" && !await confirmRemoval(name, target.path, kind, true)) return;
+    const id = typeof source === "number" ? source : await library.workspaceFileId(source);
     const next = await library.remove(id, kind === "hide" ? {kind} : {kind, path: target.path});
     if (next) show(next);
     else {
@@ -348,8 +375,9 @@ export function removeManuscript(id: number, kind: "hide" | "delete") {
       publish(entries, current, false);
       updateReference();
     }
+    if (target.path) removedPath(target.path);
     writing.focus();
-  }, id === current);
+  }, typeof source !== "number" || source === current);
 }
 el("remove").onclick = () => removeManuscript(current, "hide");
 
@@ -363,7 +391,10 @@ function dispatch(intent:Intent) {
   // 所有隐藏和退出都走保存门槛，写盘失败时用户仍能看到错误并另存为。
   if(intent==="hide" || intent==="quit"){
     writing.contentDOM.blur();title.blur();
-    return action(async()=>{if(intent==="hide")await desktop.hide();else{await library.closeMemos();await desktop.destroy();}});
+    return action(async()=>{
+      await followPath();
+      if(intent==="hide")await desktop.hide();else{await library.closeMemos();await desktop.destroy();}
+    });
   }
   return action(async()=>{
     if(intent==="quick" && !confirm.open){
@@ -400,11 +431,15 @@ document.addEventListener("keydown", e => {
 async function boot() {
   try {
     await standby.setLanguage(locale === "en");
-    show(await library.start());
+    const initial = await library.start();
+    show(initial.desk);
     const prefs=await standby.read();
     initKeys(prefs.bindings,prefs.autostart);
-    quickLayout(prefs.compact);
-    for(const b of Object.values(prefs.bindings))if(b.issue)errorMessage(b.issue);
+    if (initial.shell) await standby.display(false);
+    quickLayout(!initial.shell && prefs.compact);
+    const notices = [initial.desk.note.notice, ...initial.errors, ...Object.values(prefs.bindings).map(b => b.issue)].filter(Boolean);
+    waitForStartupNotice = !!initial.desk.note.notice;
+    if (notices.length) errorMessage(notices.join("\n"));
     await desktop.listen<Intent | "open-files">("standby-action", e => {
       if (e.payload === "open-files") requestShellOpen();
       else void dispatch(e.payload);
@@ -434,8 +469,19 @@ const updateReference=initResearch(()=>current,()=>entries,action,async version=
 },e=>errorMessage(e));
 settings(value => { folder = value; displayPath(); });
 initFind();
-export function startEditor(onLibraryChange: Publish) {
-  publish = onLibraryChange;
+export function startEditor(onLibraryChange: (entries: Entry[], current: number, clear: boolean, path: string | null) => void,
+  onRemove: (path: string) => void) {
+  publish = (entries, current, clear) => onLibraryChange(entries, current, clear, path);
+  removedPath = onRemove;
+  // 独立于工作区目录，移出侧边栏范围后仍跟踪；轮询不会重建编辑器或修改选区。
+  async function locate() {
+    try {
+      if (ready && path && !document.hidden) await followPath();
+    } finally {
+      window.setTimeout(locate, 1000);
+    }
+  }
+  void locate();
   onLanguageChange(() => {
     if (!ready) return;
     quickLayout(isQuick());

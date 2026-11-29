@@ -20,6 +20,11 @@ serde = { version = "1", features = ["derive"] }
 rfd = { version = "0.18", default-features = false }
 tempfile = "3"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case"] }
+notify = { version = "8", default-features = false }
+tokio = { version = "1.54.1", default-features = false, features = ["sync", "time"] }
+winsafe = { version = "0.0.29", features = ["kernel"] }
+windows-namespace-request-sys = "0.5.4"
+dunce = "1"
 
 [profile.release]
 opt-level = "s"

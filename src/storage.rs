@@ -12,7 +12,9 @@ use std::{
 
 pub struct Library {
     pub db: Mutex<Connection>,
-    files: Arc<Mutex<Connection>>,
+    pub search_path: std::path::PathBuf,
+    pub search_generation: Arc<std::sync::atomic::AtomicU64>,
+    files: Arc<Mutex<(Connection, crate::tracking::ActiveFile)>>,
     // 锁随进程释放，异常退出后无需清理标记文件。
     _writer: File,
 }
@@ -64,12 +66,17 @@ impl Library {
     /// TXT 读写串行；等待外部卷不占用便笺与检索的连接或异步执行线程。
     pub async fn with_files<T: Send + 'static>(
         &self,
-        action: impl FnOnce(&mut Connection) -> crate::files::Result<T> + Send + 'static,
+        action: impl FnOnce(&mut Connection, &mut crate::tracking::ActiveFile) -> crate::files::Result<T>
+            + Send
+            + 'static,
     ) -> Result<T, String> {
         let files = Arc::clone(&self.files);
         tauri::async_runtime::spawn_blocking(move || {
-            let mut db = files.lock().expect("文件操作锁损坏");
-            action(&mut db).map_err(|e| e.to_string())
+            let mut session = files.lock().expect("文件操作锁损坏");
+            let (db, active) = &mut *session;
+            let result = action(db, active).map_err(|e| e.to_string())?;
+            active.select(db).map_err(|e| e.to_string())?;
+            Ok(result)
         })
         .await
         .expect("文件操作线程异常退出")
@@ -114,8 +121,6 @@ impl Library {
              CREATE TABLE IF NOT EXISTS stage_receipts (
                  note INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE, token TEXT NOT NULL
              );
-             CREATE TRIGGER IF NOT EXISTS clear_draft_pieces AFTER UPDATE OF body ON notes
-             BEGIN DELETE FROM draft_pieces WHERE note=NEW.id; END;
              CREATE TABLE IF NOT EXISTS details (
                  note INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE,
                  pinned INTEGER NOT NULL, tags TEXT NOT NULL, goal INTEGER NOT NULL CHECK(goal>=0)
@@ -138,16 +143,23 @@ impl Library {
              );
              CREATE TABLE IF NOT EXISTS outbox (note INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE);
              CREATE TABLE IF NOT EXISTS hidden_notes (note INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE);
+             CREATE TABLE IF NOT EXISTS delete_intents (note INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE,
+                 path TEXT NOT NULL);
              CREATE VIEW IF NOT EXISTS visible_catalog AS
                  SELECT * FROM catalog WHERE id NOT IN (SELECT note FROM hidden_notes);
              CREATE TABLE IF NOT EXISTS save_options (slot INTEGER PRIMARY KEY CHECK(slot=1), folder TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS workspace_folder (slot INTEGER PRIMARY KEY CHECK(slot=1), path TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS desk (
                  slot INTEGER PRIMARY KEY CHECK(slot=1), note INTEGER NOT NULL REFERENCES notes(id)
              );",
         )?;
         let tx = db.transaction()?;
-        if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 0 {
+        let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+        if version == 0 {
             tx.execute_batch(include_str!("manuscript_view_v1.sql"))?;
+        }
+        if version < 2 {
+            tx.execute_batch(include_str!("manuscript_v2.sql"))?;
         }
         tx.execute(
             "INSERT OR IGNORE INTO save_options VALUES(1,?1)",
@@ -160,7 +172,9 @@ impl Library {
         tx.commit()?;
         Ok(Self {
             db: Mutex::new(db),
-            files: Arc::new(Mutex::new(open_connection()?)),
+            search_path: dir.join("notes.sqlite3"),
+            search_generation: Arc::default(),
+            files: Arc::new(Mutex::new((open_connection()?, Default::default()))),
             _writer: writer,
         })
     }
@@ -265,19 +279,28 @@ pub fn reload_body(db: &Connection, id: i64, body: &str) -> rusqlite::Result<()>
     crate::archive::checkpoint(db, id, false)?;
     let title: String = db.query_row("SELECT title FROM notes WHERE id=?1", [id], |r| r.get(0))?;
     db.execute(
-        "UPDATE notes SET body=?2,label=?3,modified=CAST(unixepoch('subsec')*1000 AS INTEGER)
+        "UPDATE manuscript_bodies SET body=?2 WHERE note=?1",
+        params![id, body],
+    )?;
+    db.execute(
+        "UPDATE notes SET label=?2,modified=CAST(unixepoch('subsec')*1000 AS INTEGER)
         WHERE id=?1",
-        params![id, body, label(&title, body)],
+        params![id, label(&title, body)],
     )?;
     Ok(())
 }
 
 pub fn insert(db: &Connection, title: &str, body: &str) -> rusqlite::Result<i64> {
     db.execute(
-        "INSERT INTO notes(title,body,label) VALUES(?1,?2,?3)",
-        params![title, body, label(title, body)],
+        "INSERT INTO notes(title,label) VALUES(?1,?2)",
+        params![title, label(title, body)],
     )?;
-    Ok(db.last_insert_rowid())
+    let id = db.last_insert_rowid();
+    db.execute(
+        "INSERT INTO manuscript_bodies(note,body) VALUES(?1,?2)",
+        params![id, body],
+    )?;
+    Ok(id)
 }
 
 pub fn select(db: &Connection, id: i64) -> rusqlite::Result<Note> {
@@ -319,7 +342,9 @@ pub fn stage(db: &mut Connection, note: &crate::commands::DraftEdits) -> crate::
     tx.execute("UPDATE notes SET title=?2,label=?3,modified=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE id=?1",
         params![id,note.title,note.label])?;
     bookmark(&tx, id, &note.place)?;
-    tx.execute("INSERT OR IGNORE INTO outbox VALUES(?1)", [id])?;
+    // 纯标题修改不需要写已有的 TXT；旧的待写标记必须留给重试。
+    tx.execute("INSERT OR IGNORE INTO outbox SELECT ?1 WHERE ?2 OR NOT EXISTS(SELECT 1 FROM links WHERE note=?1)",
+        params![id, !note.edits.is_empty()])?;
     tx.execute("INSERT INTO stage_receipts(note,token) VALUES(?1,?2) ON CONFLICT(note) DO UPDATE SET token=excluded.token",params![id,note.token])?;
     tx.commit()?;
     Ok(())

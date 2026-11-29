@@ -8,7 +8,7 @@ import { writing } from "./writing";
 import { el, title, untitled } from "./view.js";
 type Change = { kind: "add" | "del" | "same"; line: string };
 
-function changes(oldText: string, newText: string): Change[] {
+function* changes(oldText: string, newText: string): Generator<Change> {
   const a = oldText.split("\n"),
     b = newText.split("\n");
   let start = 0,
@@ -19,14 +19,12 @@ function changes(oldText: string, newText: string): Change[] {
     endA--;
     endB--;
   }
-  const n = endA - start,
-    m = endB - start,
-    out: Change[] = [];
-  if (!n && !m) return out;
-  if (start) out.push({ kind: "same", line: a[start - 1]! });
+  const n = endA - start, m = endB - start;
+  if (!n && !m) return;
+  if (start) yield { kind: "same", line: a[start - 1]! };
   if ((n + 1) * (m + 1) > 450000) {
-    for (let i = start; i < endA; i++) out.push({ kind: "del", line: a[i]! });
-    for (let j = start; j < endB; j++) out.push({ kind: "add", line: b[j]! });
+    for (let i = start; i < endA; i++) yield { kind: "del", line: a[i]! };
+    for (let j = start; j < endB; j++) yield { kind: "add", line: b[j]! };
   } else {
     const cols = m + 1,
       lcs = new Uint32Array((n + 1) * cols);
@@ -41,15 +39,25 @@ function changes(oldText: string, newText: string): Change[] {
     while (i < n || j < m) {
       const k = i * cols + j;
       if (i < n && j < m && a[start + i] === b[start + j]) {
-        out.push({ kind: "same", line: a[start + i++]! });
+        yield { kind: "same", line: a[start + i++]! };
         j++;
       } else if (i < n && (j === m || lcs[k + cols]! >= lcs[k + 1]!))
-        out.push({ kind: "del", line: a[start + i++]! });
-      else out.push({ kind: "add", line: b[start + j++]! });
+        yield { kind: "del", line: a[start + i++]! };
+      else yield { kind: "add", line: b[start + j++]! };
     }
   }
-  if (endA < a.length) out.push({ kind: "same", line: a[endA]! });
-  return out;
+  if (endA < a.length) yield { kind: "same", line: a[endA]! };
+}
+
+// 保留每组差异前后一行上下文，预览读取第 501 行后就会关闭迭代器。
+function* withContext(lines: Iterable<Change>) {
+  let previous: Change["kind"] | undefined, current: Change | undefined;
+  for (const next of lines) {
+    if (current && (current.kind !== "same" || previous !== "same" || next.kind !== "same")) yield current;
+    previous = current?.kind;
+    current = next;
+  }
+  if (current) yield current;
 }
 
 const history = el<HTMLDialogElement>("history"),
@@ -98,15 +106,15 @@ export function initResearch(
       append("del", t("− 标题：") + (version.title || untitled()));
       append("add", t("＋ 标题：") + (title.value || untitled()));
     }
-    const interesting = lines.filter(
-      (v, i) => v.kind !== "same" || lines[i - 1]?.kind !== "same" || lines[i + 1]?.kind !== "same",
-    );
-    for (const v of interesting.slice(0, 500))
+    let shown = 0;
+    for (const v of withContext(lines)) {
+      if (++shown > 500) break;
       append(v.kind, { add: "＋ ", del: "− ", same: "　 " }[v.kind] + v.line);
-    restoreButton.disabled = !lines.length && !titleChanged;
+    }
+    restoreButton.disabled = !shown && !titleChanged;
     el("version-state").textContent = restoreButton.disabled
       ? t("与当前稿一致")
-      : t("− 历史版　＋ 当前稿") + (interesting.length > 500 ? t("　仅预览前 500 行差异") : "");
+      : t("− 历史版　＋ 当前稿") + (shown > 500 ? t("　仅预览前 500 行差异") : "");
   }
   async function loadVersions() {
     const items = await library.revisions(noteId());

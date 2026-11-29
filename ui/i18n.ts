@@ -1,6 +1,13 @@
 import { useSyncExternalStore } from "react";
 
 const english = {
+  "打开文件夹…": "Open folder…",
+  "刷新文件夹": "Refresh folder",
+  "返回稿本": "Return to library",
+  "筛选文件名或路径": "Filter by name or path",
+  "文件夹读取提示": "Folder read issues",
+  "没有匹配的文件": "No matching files",
+  "文件夹中没有可显示的 TXT 文件": "No TXT files to show in this folder",
   "TXT 默认打开方式": "Default app for TXT files",
   "在 Windows 中设置…": "Choose in Windows…",
   "手稿详情": "Draft details",

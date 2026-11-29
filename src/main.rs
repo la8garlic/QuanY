@@ -5,12 +5,14 @@ mod association;
 mod chunks;
 mod commands;
 mod files;
+mod folders;
 mod language;
 mod launch;
 mod memos;
 mod standby;
 mod storage;
 mod text;
+mod tracking;
 
 use launch::{Launch, OpenQueue};
 use std::{env, error::Error, path::Path, sync::Mutex};
@@ -40,7 +42,7 @@ fn main() {
         .append_invoke_initialization_script(
             "\n;window.addEventListener('contextmenu', event => event.preventDefault(), true);",
         )
-        .manage(OpenQueue(Mutex::new(launch.files)));
+        .manage(OpenQueue(Mutex::new(launch.files).into()));
     if launch.workspace.is_none() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             // The sender already validated the arguments. Resolve relative paths against its cwd.
@@ -74,6 +76,7 @@ fn main() {
                 Err(error) => startup_error(error.as_ref()),
             }
             app.manage(memos::MemoWindows::default());
+            app.manage(folders::WorkspaceWatch::default());
             if let Err(e) = standby::install(app) {
                 startup_error(e.as_ref());
             }
@@ -88,8 +91,9 @@ fn main() {
             association::register_txt_handler,
             association::open_default_apps,
             launch::has_shell_files,
-            launch::open_next_txt,
+            launch::open_shell_files,
             archive::search_notes,
+            archive::next_search,
             archive::reference_note,
             archive::revisions,
             archive::revision_text,
@@ -106,11 +110,18 @@ fn main() {
             commands::create_note,
             commands::stage_note,
             commands::publish_note,
+            commands::follow_note_path,
             commands::bookmark,
             commands::note_removal_target,
             commands::remove_note,
             commands::save_as,
             commands::open_text,
+            folders::choose_workspace,
+            folders::read_workspace,
+            folders::wait_workspace_change,
+            folders::close_workspace,
+            folders::open_workspace_file,
+            folders::workspace_file_id,
             commands::choose_folder,
             commands::set_folder,
             commands::open_location,

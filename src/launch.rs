@@ -2,14 +2,14 @@
 use crate::{
     files,
     language::tr,
-    storage::{Desk, Library},
+    storage::{self, Desk, Library},
 };
 use std::{
     collections::VecDeque,
     ffi::OsString,
     io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 use tauri::State;
 
@@ -52,7 +52,39 @@ impl Launch {
     }
 }
 
-pub struct OpenQueue(pub Mutex<VecDeque<PathBuf>>);
+#[derive(Default, Clone)]
+pub struct OpenQueue(pub Arc<Mutex<VecDeque<PathBuf>>>);
+
+#[derive(serde::Serialize)]
+pub struct ShellBatch {
+    pub desk: Option<Desk>,
+    pub errors: Vec<String>,
+}
+
+impl OpenQueue {
+    pub fn open_files(
+        &self,
+        db: &mut rusqlite::Connection,
+        active: &mut crate::tracking::ActiveFile,
+    ) -> files::Result<ShellBatch> {
+        let paths = std::mem::take(&mut *self.0.lock().expect("open queue poisoned"));
+        let mut opened = false;
+        let mut errors = Vec::new();
+        for path in paths {
+            match files::import(db, active, &path, true) {
+                Ok(_) => opened = true,
+                Err(e) => errors.push(format!(
+                    "{} {}: {e}",
+                    tr("无法打开", "Could not open"),
+                    path.display()
+                )),
+            }
+        }
+        // 各文件独立导入。只在末尾读取最后成功稿件的正文并跨 IPC 发送一次。
+        let desk = opened.then(|| storage::desk(db)).transpose()?;
+        Ok(ShellBatch { desk, errors })
+    }
+}
 
 #[tauri::command]
 pub fn has_shell_files(queue: State<'_, OpenQueue>) -> bool {
@@ -60,22 +92,12 @@ pub fn has_shell_files(queue: State<'_, OpenQueue>) -> bool {
 }
 
 #[tauri::command]
-pub async fn open_next_txt(
+pub async fn open_shell_files(
     queue: State<'_, OpenQueue>,
     state: State<'_, Library>,
-) -> Result<Option<Desk>, String> {
-    let file = queue.0.lock().expect("open queue poisoned").pop_front();
-    let Some(path) = file else { return Ok(None) };
+) -> Result<ShellBatch, String> {
+    let queue = queue.inner().clone();
     state
-        .with_files(move |db| {
-            files::open(db, &path).map(Some).map_err(|e| {
-                format!(
-                    "{} {}: {e}",
-                    tr("无法打开", "Could not open"),
-                    path.display()
-                )
-                .into()
-            })
-        })
+        .with_files(move |db, active| queue.open_files(db, active))
         .await
 }
