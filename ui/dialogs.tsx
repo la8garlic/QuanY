@@ -32,6 +32,19 @@ function WritingChoice({ name, label, initial, options }: ChoiceProps) {
   );
 }
 
+function FontSizeControl({ heading = false }: { heading?: boolean }) {
+  const prefix = heading ? "title-" : "";
+  const label = t(heading ? "标题字号" : "正文字号");
+  return <div className="setting">
+    <span>{label}</span>
+    <div className="stepper" role="group" aria-label={label}>
+      <button id={prefix + "smaller"} aria-label={t(heading ? "减小标题字号" : "减小正文字号")}><Minus aria-hidden="true" /></button>
+      <output id={prefix + "size"} aria-label={label}></output>
+      <button id={prefix + "larger"} aria-label={t(heading ? "增大标题字号" : "增大正文字号")}><Plus aria-hidden="true" /></button>
+    </div>
+  </div>;
+}
+
 function Settings() {
   const licenses = useRef<HTMLDialogElement>(null);
   const [notices, setNotices] = useState("");
@@ -147,19 +160,9 @@ function Settings() {
               <option value="mono">{t("等宽")}</option>
             </select>
           </label>
-          <div className="setting">
-            <span>{t("字号")}</span>
-            <div className="stepper" role="group" aria-label={t("字号")}>
-              <button id="smaller" aria-label={t("减小字号")}>
-                <Minus aria-hidden="true" />
-              </button>
-              <output id="size"></output>
-              <button id="larger" aria-label={t("增大字号")}>
-                <Plus aria-hidden="true" />
-              </button>
-            </div>
-          </div>
           <WritingChoice name="leading" label={t("行距")} initial="1.75" options={[["1.5", t("紧凑")], ["1.75", t("标准")], ["1.95", t("宽松")]]} />
+          <FontSizeControl />
+          <FontSizeControl heading />
           <WritingChoice name="width" label={t("正文宽度")} initial="reading" options={[["reading", t("阅读宽度")], ["full", t("铺满窗口")]]} />
           <label className="setting wrap-row">
             {t("自动换行")}

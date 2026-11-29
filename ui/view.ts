@@ -79,8 +79,30 @@ export function settings(onDirectory: (value: string) => void) {
   }
   const wrap = el<HTMLInputElement>("wrap");
   wrap.checked = localStorage.getItem("wrap") !== "off";
-  let size = Number(localStorage.getItem("size") ?? "20");
-  if (!Number.isInteger(size) || size < 12 || size > 36) size = 20;
+  function bindSize(prefix: string, property: string, initial: number, min: number, max: number) {
+    const output = el(prefix + "size");
+    const smaller = el<HTMLButtonElement>(prefix + "smaller"), larger = el<HTMLButtonElement>(prefix + "larger");
+    const stored = Number(localStorage.getItem(output.id));
+    let size = Number.isInteger(stored) && stored >= min && stored <= max ? stored : initial;
+    function render() {
+      root.style.setProperty(property, size + "px");
+      output.textContent = String(size);
+      smaller.disabled = size === min;
+      larger.disabled = size === max;
+    }
+    function change(delta: number) {
+      size = Math.max(min, Math.min(max, size + delta));
+      render();
+      localStorage.setItem(output.id, String(size));
+      // 字号会改变可见行的高度，通知编辑器重新测量，保留原文档与撤销栈。
+      writing.requestMeasure();
+    }
+    smaller.onclick = () => change(-2);
+    larger.onclick = () => change(2);
+    render();
+  }
+  bindSize("", "--text-size", 20, 12, 36);
+  bindSize("title-", "--title-size", 26, 16, 40);
   function apply() {
     for (const control of controls) root.dataset[control.id] = control.value;
     for (const choice of choices) {
@@ -89,21 +111,14 @@ export function settings(onDirectory: (value: string) => void) {
         if (choice.name === "leading") root.style.setProperty("--leading", choice.value);
       }
     }
-    root.style.setProperty("--text-size", size + "px");
     wrapWriting(wrap.checked);
-    el("size").textContent = String(size);
-    el<HTMLButtonElement>("smaller").disabled = size <= 12;
-    el<HTMLButtonElement>("larger").disabled = size >= 36;
   }
   function remember() {
     apply();
     for (const control of controls) localStorage.setItem(control.id,control.value);
     for (const choice of choices) if (choice.checked) localStorage.setItem(choice.name, choice.value);
     localStorage.setItem("wrap",wrap.checked ? "soft" : "off");
-    localStorage.setItem("size",String(size));
   }
-  el("smaller").onclick = () => { size -= 2; remember(); };
-  el("larger").onclick = () => { size += 2; remember(); };
   for (const control of [...controls, ...choices, wrap]) control.onchange = remember;
   el("focus").onclick = () => setFocusMode(!document.body.classList.contains("focused"));
   apply();

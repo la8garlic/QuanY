@@ -20,6 +20,7 @@
   --control-shadow: 0 1px 2px #382c2010;
   --switch-off: #837d74;
   --text-size: 20px;
+  --title-size: 26px;
   --leading: 1.75;
   --writing: "Noto Serif SC", "SimSun", serif;
   font:
@@ -793,11 +794,11 @@ article {
 }
 #title {
   font:
-    650 clamp(30px, 3.9vw, 44px) / 1.55 "Noto Serif SC",
+    650 var(--title-size) / 1.4 "Noto Serif SC",
     "SimSun",
     serif;
   letter-spacing: 0.015em;
-  margin-bottom: 24px;
+  margin-bottom: 0.6em;
 }
 #title::placeholder {
   color: var(--ink);
@@ -1177,9 +1178,7 @@ dialog header button.control-close:hover,
 .settings-grid .stepper button { width: 32px; }
 .settings-grid .stepper button:hover { background: var(--control); }
 .settings-grid .wrap-row {
-  grid-column: 1 / -1;
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
+  align-self: end;
   min-height: 34px;
 }
 .paper-field, .choice-field { min-width: 0; padding: 0; margin: 0; border: 0; }
@@ -1332,7 +1331,7 @@ input[role="switch"]:disabled {
   border-radius: 5px;
   background: transparent;
 }
-.stepper #size {
+.stepper output {
   min-width: 32px;
   text-align: center;
   font-variant-numeric: tabular-nums;
@@ -1457,9 +1456,7 @@ body.quick .dateline {
   display: none;
 }
 body.quick #title {
-  font-size: 19px;
-}
-body.quick #title {
+  font-size: calc(var(--title-size) * 0.75);
   margin-bottom: 6px;
 }
 body.quick #body {
