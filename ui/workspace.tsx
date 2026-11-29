@@ -35,6 +35,7 @@ function WritingDesk({
   openFolder: () => void;
   scanning: boolean;
 }) {
+  const [followText, setFollowText] = useState(() => localStorage.getItem("reference-follow-text") !== "off");
   return (
     <main>
       <header className="bar" data-tauri-drag-region>
@@ -150,7 +151,7 @@ function WritingDesk({
 
           <div id="body"></div>
         </article>
-        <section id="reference" hidden aria-label={t("只读参考稿")}>
+        <section id="reference" hidden aria-label={t("只读参考稿")} data-follow-text={followText}>
           <header>
             <label id="ref-label" htmlFor="ref-choice">{t("参考稿")}</label>
             <button id="ref-close" aria-label={t("关闭参考稿")}>
@@ -158,6 +159,14 @@ function WritingDesk({
             </button>
           </header>
           <select id="ref-choice" aria-label={t("选择参考稿")}></select>
+          <label className="reference-size">
+            {t("跟随正文排版")}
+            <input type="checkbox" role="switch" checked={followText} onChange={event => {
+              const enabled = event.target.checked;
+              setFollowText(enabled);
+              localStorage.setItem("reference-follow-text", enabled ? "on" : "off");
+            }} />
+          </label>
           <div id="ref-body"></div>
         </section>
       </div>

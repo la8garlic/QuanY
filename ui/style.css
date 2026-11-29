@@ -1394,6 +1394,19 @@ input[role="switch"]:disabled {
   font: 16px/1.8 var(--writing);
 }
 #ref-body .cm-editor { height: 100%; }
+#reference[data-follow-text="true"] #ref-body {
+  font-size: var(--text-size);
+  line-height: var(--leading);
+}
+.reference-size {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
 #ref-body .cm-scroller { overflow: auto; font: inherit; }
 #ref-body .cm-content, #ref-body .cm-line { padding: 0; }
 #ref-body .cm-focused { outline: 1px solid var(--line); }

@@ -86,6 +86,7 @@ const english = {
   "等宽": "Monospace",
   "正文字号": "Body size",
   "排版预览": "Typography preview",
+  "跟随正文排版": "Match body typography",
   "减小正文字号": "Decrease body size",
   "增大正文字号": "Increase body size",
   "标题字号": "Title size",
