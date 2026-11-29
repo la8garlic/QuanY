@@ -442,7 +442,7 @@ document.addEventListener("keydown", e => {
     if(e.repeat)return;
     if(command==="find" || command==="replace") openFind(command==="replace");
     else {
-      const target={new:"new",open:"open-file",save:"save-file",saveAs:"save-as",settings:"options",focus:"focus",quick:"quick-toggle",switcher:"switch-open"}[command];
+      const target={new:"new",open:"open-file",save:"save-file",saveAs:"save-as",settings:"options",focus:"focus",quick:"quick-toggle",switcher:"switch-open",goLine:"line-open"}[command];
       el(target).click();
     }
   } else if(key==="escape" && isQuick()){e.preventDefault();void dispatch("hide");}

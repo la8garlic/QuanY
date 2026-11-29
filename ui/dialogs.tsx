@@ -186,6 +186,19 @@ function Settings() {
 export function Dialogs() {
   return (
     <>
+      <dialog id="line-dialog" aria-labelledby="line-heading">
+        <h2 id="line-heading">{t("转到行…")}</h2>
+        <form id="line-form" method="dialog">
+          <label>{t("行号")}
+            <input id="line-number" type="number" min="1" step="1" required aria-describedby="line-range" />
+          </label>
+          <p id="line-range"></p>
+          <div className="dialog-actions">
+            <button type="button" onClick={() => document.querySelector<HTMLDialogElement>("#line-dialog")!.close()}>{t("取消")}</button>
+            <button className="control-primary">{t("跳转")}</button>
+          </div>
+        </form>
+      </dialog>
       <dialog id="history" className="work-dialog">
         <header>
           <h2>{t("版本历史")}</h2>

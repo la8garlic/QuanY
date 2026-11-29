@@ -8,6 +8,7 @@ import {
   FilePenLine,
   FolderOpen,
   History,
+  ListOrdered,
   Maximize,
   PictureInPicture2,
   Save,
@@ -62,6 +63,9 @@ function WritingDesk({
             </button>
             <button id="open-folder" disabled={scanning} onClick={openFolder}>
               <FolderOpen />{t("打开文件夹…")}
+            </button>
+            <button id="line-open" disabled={!entry}>
+              <ListOrdered />{t("转到行…")}<kbd data-shortcut="goLine" />
             </button>
             <button id="save-as">
               <FileOutput />

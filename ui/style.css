@@ -1053,6 +1053,10 @@ dialog form {
 dialog form {
   justify-content: flex-end;
 }
+#line-form { display: grid; justify-content: stretch; }
+#line-form label { display: grid; gap: 5px; }
+#line-number { padding: 6px 9px; background: var(--control); border: 1px solid var(--control-border); }
+#line-range { margin: 0; font-variant-numeric: tabular-nums; }
 dialog button,
 #findbar button {
   display: inline-flex;

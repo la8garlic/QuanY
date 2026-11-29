@@ -1,4 +1,4 @@
-import { locale, onLanguageChange } from "./i18n";
+import { locale, onLanguageChange, t } from "./i18n";
 /** 直接查找纯文本偏移量，替换通过编辑控件完成，可使用 Ctrl+Z 撤销。 */
 import { writing, selectText, onTextChange } from "./writing";
 import { el } from "./view.js";
@@ -67,6 +67,23 @@ export function openFind(forReplace: boolean) {
   field.select();
 }
 export function initFind() {
+  const dialog = el<HTMLDialogElement>("line-dialog"), line = el<HTMLInputElement>("line-number");
+  el("line-open").onclick = () => {
+    const {doc, selection} = writing.state;
+    line.max = String(doc.lines);
+    line.value = String(doc.lineAt(selection.main.head).number);
+    el("line-range").textContent = t("共 {n} 行").replace("{n}", doc.lines.toLocaleString(locale));
+    dialog.showModal();
+    line.focus();
+    line.select();
+  };
+  el<HTMLFormElement>("line-form").onsubmit = event => {
+    event.preventDefault();
+    const pos = writing.state.doc.line(line.valueAsNumber).from;
+    dialog.close();
+    selectText(pos, pos);
+  };
+  dialog.onclose = () => writing.focus();
   el("find-open").onclick = () => openFind(false);
   el("find-close").onclick = () => { resetFind(); writing.focus(); };
   el("next").onclick = () => move(false);
