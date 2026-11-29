@@ -4,10 +4,12 @@ import {
   ArchiveX,
   BookOpen,
   ChevronDown,
+  ChevronRight,
   Columns2,
   FilePenLine,
   FolderOpen,
   History,
+  ListOrdered,
   Maximize,
   PictureInPicture2,
   Save,
@@ -35,6 +37,7 @@ function WritingDesk({
   openFolder: () => void;
   scanning: boolean;
 }) {
+  const [followText, setFollowText] = useState(() => localStorage.getItem("reference-follow-text") !== "off");
   return (
     <main>
       <header className="bar" data-tauri-drag-region>
@@ -61,6 +64,9 @@ function WritingDesk({
             </button>
             <button id="open-folder" disabled={scanning} onClick={openFolder}>
               <FolderOpen />{t("打开文件夹…")}
+            </button>
+            <button id="line-open" disabled={!entry}>
+              <ListOrdered />{t("转到行…")}<kbd data-shortcut="goLine" />
             </button>
             <button id="save-as">
               <FileOutput />
@@ -109,6 +115,9 @@ function WritingDesk({
       </header>
       <section id="findbar" aria-label={t("正文查找与替换")} hidden>
         <div>
+          <button id="find-toggle-replace" aria-controls="replace-row" aria-expanded="false" aria-label={t("替换")} title={t("替换")}>
+            <ChevronRight aria-hidden="true" />
+          </button>
           <input id="needle" aria-label={t("查找内容")} placeholder={t("查找正文")} />
           <output id="matches" aria-live="polite"></output>
           <button id="prev" title={t("上一个（Shift+Enter）")}>
@@ -121,7 +130,7 @@ function WritingDesk({
             <X aria-hidden="true" />
           </button>
         </div>
-        <div>
+        <div id="replace-row" hidden>
           <input id="replacement" aria-label={t("替换内容")} placeholder={t("替换为")} />
           <button id="replace-one">{t("替换")}</button>
           <button id="replace-all">{t("全部替换")}</button>
@@ -150,7 +159,7 @@ function WritingDesk({
 
           <div id="body"></div>
         </article>
-        <section id="reference" hidden aria-label={t("只读参考稿")}>
+        <section id="reference" hidden aria-label={t("只读参考稿")} data-follow-text={followText}>
           <header>
             <label id="ref-label" htmlFor="ref-choice">{t("参考稿")}</label>
             <button id="ref-close" aria-label={t("关闭参考稿")}>
@@ -158,6 +167,14 @@ function WritingDesk({
             </button>
           </header>
           <select id="ref-choice" aria-label={t("选择参考稿")}></select>
+          <label className="reference-size">
+            {t("跟随正文排版")}
+            <input type="checkbox" role="switch" checked={followText} onChange={event => {
+              const enabled = event.target.checked;
+              setFollowText(enabled);
+              localStorage.setItem("reference-follow-text", enabled ? "on" : "off");
+            }} />
+          </label>
           <div id="ref-body"></div>
         </section>
       </div>

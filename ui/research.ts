@@ -182,7 +182,8 @@ export function initResearch(
     choice.replaceChildren(...notes.map((e) => new Option(e.title || untitled(), String(e.id))));
     if (notes.some((n) => String(n.id) === id)) choice.value = id;
     choice.disabled = !notes.length;
-    void readRef().catch(report);
+    // 更新选项或切换语言时，仍在阅读同一份参考稿就保留视口与选区。
+    if (!referenceView || choice.value !== id) void readRef().catch(report);
   }
   function showReference(visible: boolean) {
     ref.hidden = !visible;

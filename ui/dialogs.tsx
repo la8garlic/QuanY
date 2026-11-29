@@ -32,6 +32,19 @@ function WritingChoice({ name, label, initial, options }: ChoiceProps) {
   );
 }
 
+function FontSizeControl({ heading = false }: { heading?: boolean }) {
+  const prefix = heading ? "title-" : "";
+  const label = t(heading ? "标题字号" : "正文字号");
+  return <div className="setting">
+    <span>{label}</span>
+    <div className="stepper" role="group" aria-label={label}>
+      <button id={prefix + "smaller"} aria-label={t(heading ? "减小标题字号" : "减小正文字号")}><Minus aria-hidden="true" /></button>
+      <output id={prefix + "size"} aria-label={label}></output>
+      <button id={prefix + "larger"} aria-label={t(heading ? "增大标题字号" : "增大正文字号")}><Plus aria-hidden="true" /></button>
+    </div>
+  </div>;
+}
+
 function Settings() {
   const licenses = useRef<HTMLDialogElement>(null);
   const [notices, setNotices] = useState("");
@@ -147,24 +160,18 @@ function Settings() {
               <option value="mono">{t("等宽")}</option>
             </select>
           </label>
-          <div className="setting">
-            <span>{t("字号")}</span>
-            <div className="stepper" role="group" aria-label={t("字号")}>
-              <button id="smaller" aria-label={t("减小字号")}>
-                <Minus aria-hidden="true" />
-              </button>
-              <output id="size"></output>
-              <button id="larger" aria-label={t("增大字号")}>
-                <Plus aria-hidden="true" />
-              </button>
-            </div>
-          </div>
           <WritingChoice name="leading" label={t("行距")} initial="1.75" options={[["1.5", t("紧凑")], ["1.75", t("标准")], ["1.95", t("宽松")]]} />
+          <FontSizeControl />
+          <FontSizeControl heading />
           <WritingChoice name="width" label={t("正文宽度")} initial="reading" options={[["reading", t("阅读宽度")], ["full", t("铺满窗口")]]} />
           <label className="setting wrap-row">
             {t("自动换行")}
             <input id="wrap" type="checkbox" role="switch" />
           </label>
+        </div>
+        <div className="writing-preview" role="group" aria-label={t("排版预览")}>
+          <strong id="preview-title"></strong>
+          <p id="preview-body"></p>
         </div>
       </section>
     </dialog>
@@ -179,6 +186,19 @@ function Settings() {
 export function Dialogs() {
   return (
     <>
+      <dialog id="line-dialog" aria-labelledby="line-heading">
+        <h2 id="line-heading">{t("转到行…")}</h2>
+        <form id="line-form" method="dialog">
+          <label>{t("行号")}
+            <input id="line-number" type="number" min="1" step="1" required aria-describedby="line-range" />
+          </label>
+          <p id="line-range"></p>
+          <div className="dialog-actions">
+            <button type="button" onClick={() => document.querySelector<HTMLDialogElement>("#line-dialog")!.close()}>{t("取消")}</button>
+            <button className="control-primary">{t("跳转")}</button>
+          </div>
+        </form>
+      </dialog>
       <dialog id="history" className="work-dialog">
         <header>
           <h2>{t("版本历史")}</h2>

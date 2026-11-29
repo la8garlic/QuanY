@@ -5,9 +5,10 @@ import { el } from "./view.js";
 const defaults = {
   new:"Ctrl+N", open:"Ctrl+O", save:"Ctrl+S", saveAs:"Ctrl+Shift+S",
   find:"Ctrl+F", replace:"Ctrl+H", focus:"F8", settings:"Ctrl+,", quick:"Ctrl+Shift+J", switcher:"Ctrl+K",
+  goLine:"Ctrl+G",
 };
-const labels = {new:"新建手稿",open:"打开文件",save:"保存",saveAs:"另存为",find:"查找",replace:"替换",focus:"专注模式",settings:"设置",quick:"切换速记窗",switcher:"快速切稿"} as const;
-const targets = {new:"new",open:"open-file",save:"save-file",saveAs:"save-as",find:"find-open",replace:"find-open",focus:"focus",settings:"options",quick:"quick-toggle",switcher:"switch-open"};
+const labels = {new:"新建手稿",open:"打开文件",save:"保存",saveAs:"另存为",find:"查找",replace:"替换",focus:"专注模式",settings:"设置",quick:"切换速记窗",switcher:"快速切稿",goLine:"转到行…"} as const;
+const targets = {new:"new",open:"open-file",save:"save-file",saveAs:"save-as",find:"find-open",replace:"find-open",focus:"focus",settings:"options",quick:"quick-toggle",switcher:"switch-open",goLine:"line-open"};
 type Action = keyof typeof defaults;
 const actions = Object.keys(defaults) as Action[];
 const bindings = {...defaults};
@@ -74,7 +75,7 @@ export function initKeys(keys:Bindings, startup:boolean) {
   for(const a of actions){
     const saved=localStorage.getItem("key-"+a);
     // 升级时优先保留已有键位；新命令仍可从工具栏打开并自行改键。
-    const taken=a==="switcher" && (actions.some(other=>other!==a && bindings[other]===defaults[a]) || Object.values(keys).some(b=>b.key===defaults[a]));
+    const taken=(a==="switcher" || a==="goLine") && (actions.some(other=>other!==a && bindings[other]===defaults[a]) || Object.values(keys).some(b=>b.key===defaults[a]));
     // 旧版本允许录入 Shift+A 等打字组合；升级后让这些命令等待重新分配。
     bindings[a]=saved && takesTyping(saved) ? "" : saved ?? (taken ? "" : defaults[a]);
     const row=document.createElement("div"), name=document.createElement("span"), button=document.createElement("button");
