@@ -272,8 +272,22 @@ button i {
   border-radius: 10px;
   box-shadow: 0 6px 22px #0002;
 }
-#file-options label { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; align-items: center; font-size: 12px; }
-#file-options label + label { margin-top: 7px; }
+#file-options > label { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; align-items: center; font-size: 12px; }
+#file-options > * + * { margin-top: 7px; }
+.sort-direction {
+  display: flex;
+  padding: 2px;
+  background: var(--control-tray);
+  border-radius: 7px;
+}
+.sort-direction label { position: relative; flex: 1; cursor: pointer; }
+.sort-direction input { position: absolute; opacity: 0; }
+.sort-direction span { display: block; text-align: center; font-size: 12px; padding: 4px 0; border-radius: 5px; color: var(--muted); }
+.sort-direction input:checked + span { color: var(--ink); background: var(--control); box-shadow: 0 0 0 1px var(--control-border); }
+.sort-direction input:focus-visible + span { outline: 2px solid var(--accent); }
+@media (forced-colors: active) {
+  .sort-direction input:checked + span { border: 1px solid Highlight; }
+}
 #file-options select { width: 100%; min-width: 0; font-size: 12px; }
 .batch-tools {
   flex-wrap: wrap;
@@ -490,6 +504,17 @@ button i {
   flex: 1;
   overflow: auto;
 }
+@media (forced-colors: none) {
+  #notes::-webkit-scrollbar { width: 9px; }
+  #notes::-webkit-scrollbar-track, #notes::-webkit-scrollbar-corner { background: transparent; }
+  #notes::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+  #notes::-webkit-scrollbar-thumb {
+    border: 2px solid transparent;
+    border-radius: 9px;
+    background: color-mix(in srgb, var(--side-muted) 45%, transparent) padding-box;
+  }
+  #notes::-webkit-scrollbar-thumb:hover { background-color: var(--side-muted); }
+}
 #notes button {
   position: relative;
   display: grid;
@@ -535,7 +560,6 @@ button i {
 }
 [aria-checked="true"] .row-check { background: var(--stamp); color: white; border-color: transparent; }
 .row-check svg { width: 12px; height: 12px; margin: 0; }
-#notes time b { color: var(--accent); font-weight: 500; }
 #notes strong,
 #notes small {
   display: block;

@@ -28,10 +28,9 @@ pub struct Entry {
     modified: i64,
 }
 
-/// 标签、置顶和目标随稿本保存，写出纯文本时只取正文。
+/// 标签和目标随稿本保存，写出纯文本时只取正文。
 #[derive(Serialize, Deserialize)]
 pub struct Details {
-    pinned: bool,
     tags: Vec<String>,
     goal: u32,
 }
@@ -198,7 +197,7 @@ pub fn desk(db: &Connection) -> rusqlite::Result<Desk> {
     let note = read_note(db, id)?;
     // 稿本列表只读索引信息，打开一本长稿不会把其他稿件的正文带入界面。
     let mut query = db.prepare(
-        "SELECT id,label,modified,pinned,tags,goal FROM visible_catalog ORDER BY modified DESC,id DESC",
+        "SELECT id,label,modified,tags,goal FROM visible_catalog ORDER BY modified DESC,id DESC",
     )?;
     let entries = query
         .query_map([], entry)?
@@ -212,7 +211,7 @@ pub fn desk(db: &Connection) -> rusqlite::Result<Desk> {
 
 pub fn read_entry(db: &Connection, id: i64) -> rusqlite::Result<Entry> {
     db.query_row(
-        "SELECT id,label,modified,pinned,tags,goal FROM catalog WHERE id=?1",
+        "SELECT id,label,modified,tags,goal FROM catalog WHERE id=?1",
         [id],
         entry,
     )
@@ -237,9 +236,10 @@ pub fn set_details(db: &mut Connection, id: i64, details: Details) -> crate::fil
         }
     }
     let tx = db.transaction()?;
-    tx.execute("INSERT INTO details(note,pinned,tags,goal) VALUES(?1,?2,?3,?4)
-                ON CONFLICT(note) DO UPDATE SET pinned=excluded.pinned,tags=excluded.tags,goal=excluded.goal",
-        params![id,details.pinned,tags.join("\n"),details.goal])?;
+    // 旧稿本的 pinned 列有非空约束，写入中性值即可沿用现有表结构。
+    tx.execute("INSERT INTO details(note,pinned,tags,goal) VALUES(?1,0,?2,?3)
+                ON CONFLICT(note) DO UPDATE SET tags=excluded.tags,goal=excluded.goal",
+        params![id,tags.join("\n"),details.goal])?;
     let result = read_entry(&tx, id)?;
     tx.commit()?;
     Ok(result)
@@ -248,9 +248,8 @@ pub fn set_details(db: &mut Connection, id: i64, details: Details) -> crate::fil
 fn entry(r: &Row<'_>) -> rusqlite::Result<Entry> {
     Ok(Entry {
         details: Details {
-            pinned: r.get(3)?,
-            tags: r.get::<_, String>(4)?.lines().map(str::to_owned).collect(),
-            goal: r.get(5)?,
+            tags: r.get::<_, String>(3)?.lines().map(str::to_owned).collect(),
+            goal: r.get(4)?,
         },
         id: r.get(0)?,
         title: r.get(1)?,

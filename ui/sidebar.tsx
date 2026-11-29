@@ -35,22 +35,36 @@ export function Sidebar({ entries, current, tags, search, filter, onSearch, onFi
   path, folder, scanning, folderError, refreshFolder, closeFolder }: SidebarProps) {
   const modifiedLabel = useMemo(() => dateLabel(locale), [locale]);
   const collate = useMemo(() => new Intl.Collator(locale, { numeric: true }), [locale]);
-  const [sort, setSort] = useState(() => localStorage.getItem("catalog-sort") || "recent");
+  // 早期版本把编辑时间和方向存在同一个键中。
+  const [sort, setSort] = useState(() => localStorage.getItem("catalog-sort") === "title" ? "title" : "modified");
+  const [catalogDirection, setCatalogDirection] = useState(() => {
+    const saved = localStorage.getItem("catalog-direction");
+    if (saved) return saved;
+    const previous = localStorage.getItem("catalog-sort");
+    return previous === "oldest" || previous === "title" ? "ascending" : "descending";
+  });
   const [result, setResult] = useState<{ term: string; hits: SearchHit[]; error: string }>({term: "", hits: [], error: ""});
   const term = folder ? "" : search.trim();
   const [size, setSize] = useState(() => {
     const stored = Number(localStorage.getItem("catalog-page-size"));
     return [8, 16, 32].includes(stored) ? stored : 8;
   });
-  const [folderSort, setFolderSort] = useState(() => localStorage.getItem("folder-sort") || "ascending");
+  const [folderDirection, setFolderDirection] = useState(() => localStorage.getItem("folder-sort") || "ascending");
+  const [folderField, setFolderField] = useState(() => localStorage.getItem("folder-sort-field") || "name");
+  const direction = folder ? folderDirection : catalogDirection;
+  function changeDirection(value: "ascending" | "descending") {
+    if (folder) setFolderDirection(value); else setCatalogDirection(value);
+    localStorage.setItem(folder ? "folder-sort" : "catalog-direction", value);
+  }
   const folderFiles = useMemo(() => {
     const query = search.trim().toLowerCase();
     const nameOf = (path: string) => path.slice(path.lastIndexOf("\\") + 1);
-    const byName = (a: string, b: string) => collate.compare(nameOf(a), nameOf(b)) || collate.compare(a, b);
+    const compare = (a: string, b: string) => (folderField === "name" ? collate.compare(nameOf(a), nameOf(b)) : 0)
+      || collate.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
     return folder?.files.filter(name => name.toLowerCase().includes(query) &&
       (!filter || (filter === "nested") === name.includes("\\")))
-      .sort((a, b) => folderSort === "descending" ? byName(b, a) : byName(a, b)) ?? [];
-  }, [folder, search, collate, filter, folderSort]);
+      .sort((a, b) => folderDirection === "descending" ? compare(b, a) : compare(a, b)) ?? [];
+  }, [folder, search, collate, filter, folderField, folderDirection]);
 
   useEffect(() => {
     let active = true;
@@ -80,23 +94,16 @@ export function Sidebar({ entries, current, tags, search, filter, onSearch, onFi
           if (term && !snippets.has(entry.id)) return false;
           switch (filter) {
             case "": return true;
-            case "pinned": return entry.pinned;
             case "tagged": return entry.tags.length > 0;
             case "untagged": return entry.tags.length === 0;
             default: return entry.tags.includes(filter.slice(4));
           }
         })
-        .sort(
-          (a, b) =>
-            Number(b.pinned) - Number(a.pinned) ||
-            (sort === "title"
-              ? collate.compare(a.title, b.title)
-              : sort === "oldest"
-                ? a.modified - b.modified
-                : b.modified - a.modified) ||
-            b.id - a.id,
-        ),
-    [entries, term, snippets, filter, sort, collate],
+        .sort((a, b) => {
+          const order = (sort === "title" ? collate.compare(a.title, b.title) : a.modified - b.modified) || a.id - b.id;
+          return catalogDirection === "ascending" ? order : -order;
+        }),
+    [entries, term, snippets, filter, sort, collate, catalogDirection],
   );
   const prefix = folder && folder.root.replace(/[\\/]$/, "").toLowerCase() + "\\";
   const activeFile = prefix && path?.toLowerCase().startsWith(prefix) ? path.slice(prefix.length).toLowerCase() : null;
@@ -134,7 +141,6 @@ export function Sidebar({ entries, current, tags, search, filter, onSearch, onFi
             <option value="nested">{t("仅子目录")}</option>
           </> : <>
             <option value="">{t("全部手稿")}</option>
-            <option value="pinned">{t("已置顶")}</option>
             <option value="tagged">{t("有标签")}</option>
             <option value="untagged">{t("无标签")}</option>
             {!!tags.length && <optgroup label={t("标签")}>
@@ -142,20 +148,30 @@ export function Sidebar({ entries, current, tags, search, filter, onSearch, onFi
             </optgroup>}
           </>}
         </select></label>
-        <label>{t("排序")}<select id="catalog-sort" value={folder ? folderSort : sort} onChange={e => {
+        <label>{t("排序")}<select id="catalog-sort" value={folder ? folderField : sort} onChange={e => {
           const value = e.target.value;
-          if (folder) setFolderSort(value); else setSort(value);
-          localStorage.setItem(folder ? "folder-sort" : "catalog-sort", value);
+          if (folder) setFolderField(value);
+          else {
+            setSort(value);
+            localStorage.setItem("catalog-direction", catalogDirection);
+          }
+          localStorage.setItem(folder ? "folder-sort-field" : "catalog-sort", value);
         }}>
           {folder ? <>
-            <option value="ascending">{t("名称升序")}</option>
-            <option value="descending">{t("名称降序")}</option>
+            <option value="name">{t("文件名")}</option>
+            <option value="path">{t("相对路径")}</option>
           </> : <>
-            <option value="recent">{t("最近编辑")}</option>
-            <option value="oldest">{t("最早编辑")}</option>
+            <option value="modified">{t("编辑时间")}</option>
             <option value="title">{t("按标题")}</option>
           </>}
         </select></label>
+        <div className="sort-direction" role="group" aria-label={t("排列方向")}>
+          {(["ascending", "descending"] as const).map(value => <label key={value}>
+            <input type="radio" name="sort-direction" value={value} checked={direction === value}
+              onChange={() => changeDirection(value)} />
+            <span>{t(value === "ascending" ? "正序" : "倒序")}</span>
+          </label>)}
+        </div>
         <label>{t("每页条数")}<select value={size} onChange={e => {
           setSize(Number(e.target.value)); localStorage.setItem("catalog-page-size", e.target.value);
         }}>{[8, 16, 32].map(value => <option key={value} value={value}>{value}</option>)}</select></label>
@@ -165,12 +181,12 @@ export function Sidebar({ entries, current, tags, search, filter, onSearch, onFi
         <p>{[folderError, ...(folder?.errors ?? [])].filter(Boolean).join("\n")}</p>
       </details>}
       {term && error && <p role="alert" className="folder-errors">{error}</p>}
-      <FileList view={JSON.stringify([folder?.root, search.trim(), filter, folder ? folderSort : sort, size])}
+      <FileList view={JSON.stringify([folder?.root, search.trim(), filter, folder ? folderField : sort, direction, size])}
         rows={folder ? folderFiles : items} root={folder?.root} size={size} filtered={!!filter}
         current={folder ? activeFile : current}
         term={term} snippets={snippets} dateLabel={modifiedLabel}
         empty={folder ? t(search.trim() || filter ? "没有匹配的文件" : "文件夹中没有可显示的 TXT 文件")
-          : t(filter === "pinned" ? "暂无置顶手稿" : "没有匹配的手稿")} />
+          : t("没有匹配的手稿")} />
       <div className="side-tools">
         <button id="memos">
           <StickyNote aria-hidden="true" />

@@ -17,7 +17,6 @@ export function DetailsDialog({
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [names, setNames] = useState(entry.tags.join(locale === "en" ? ", " : "，"));
-  const [pinned, setPinned] = useState(entry.pinned);
   const [target, setTarget] = useState(entry.goal ? String(entry.goal) : "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -63,7 +62,7 @@ export function DetailsDialog({
           setSaving(true);
           try {
             const { editDetails } = await import("./editor");
-            if (await editDetails(entry.id, { pinned, tags: parsed, goal: Number(target) }))
+            if (await editDetails(entry.id, { tags: parsed, goal: Number(target) }))
               ref.current?.close();
             else setError(t("尚未应用，请检查主窗保存状态。"));
           } finally {
@@ -71,16 +70,6 @@ export function DetailsDialog({
           }
         }}
       >
-        <label className="setting">
-          {t("置顶到稿本顶部")}
-          <input
-            id="detail-pin"
-            type="checkbox"
-            role="switch"
-            checked={pinned}
-            onChange={(e) => setPinned(e.target.checked)}
-          />
-        </label>
         <label htmlFor="detail-tags">{t("标签")}</label>
         <input
           id="detail-tags"

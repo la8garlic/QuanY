@@ -125,7 +125,7 @@ export function FileList({ view, rows, current, root, term, snippets, dateLabel,
           {selected && <span className="row-check" aria-hidden="true">{selected.has(key) && <Check />}</span>}
           <strong>{name}</strong>
           {file ? split >= 0 && <small>{row.slice(0, split)}</small> :
-            <time dateTime={new Date(row.modified).toISOString()}>{row.pinned && <b>{t("已置顶")} · </b>}{dateLabel(row.modified)}</time>}
+            <time dateTime={new Date(row.modified).toISOString()}>{dateLabel(row.modified)}</time>}
           {!file && (term ? <small>{snippets.get(row.id)}</small> : !!row.tags.length &&
             <span className="note-tags">{row.tags.slice(0, 2).map(tag => <em key={tag}>{tag}</em>)}</span>)}
         </button>;
