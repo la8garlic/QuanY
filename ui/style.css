@@ -886,6 +886,8 @@ footer {
 #findbar > div + div {
   margin-top: 4px;
 }
+#find-toggle-replace { padding-inline: 5px; }
+#find-toggle-replace[aria-expanded="true"] svg { transform: rotate(90deg); }
 input:not([type="checkbox"]),
 select {
   border-radius: 4px;

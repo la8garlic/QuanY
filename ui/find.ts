@@ -56,11 +56,16 @@ function replace(all: boolean) {
 }
 
 export function resetFind() { clearTimeout(timer); timer = undefined; bar.hidden = true; index = undefined; }
+function showReplace(visible: boolean) {
+  el("replace-row").hidden = !visible;
+  el("find-toggle-replace").setAttribute("aria-expanded", String(visible));
+}
 export function openFind(forReplace: boolean) {
   const { doc, selection } = writing.state;
   const { from, to } = selection.main;
   if (from < to && to <= doc.lineAt(from).to) needle.value = doc.sliceString(from, to);
   bar.hidden = false;
+  showReplace(forReplace);
   recount();
   const field = forReplace && needle.value ? replacement : needle;
   field.focus();
@@ -85,6 +90,11 @@ export function initFind() {
   };
   dialog.onclose = () => writing.focus();
   el("find-open").onclick = () => openFind(false);
+  el("find-toggle-replace").onclick = () => {
+    const expanding = el("replace-row").hidden;
+    showReplace(expanding);
+    (expanding && needle.value ? replacement : needle).focus();
+  };
   el("find-close").onclick = () => { resetFind(); writing.focus(); };
   el("next").onclick = () => move(false);
   el("prev").onclick = () => move(true);

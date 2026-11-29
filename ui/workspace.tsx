@@ -4,6 +4,7 @@ import {
   ArchiveX,
   BookOpen,
   ChevronDown,
+  ChevronRight,
   Columns2,
   FilePenLine,
   FolderOpen,
@@ -114,6 +115,9 @@ function WritingDesk({
       </header>
       <section id="findbar" aria-label={t("正文查找与替换")} hidden>
         <div>
+          <button id="find-toggle-replace" aria-controls="replace-row" aria-expanded="false" aria-label={t("替换")} title={t("替换")}>
+            <ChevronRight aria-hidden="true" />
+          </button>
           <input id="needle" aria-label={t("查找内容")} placeholder={t("查找正文")} />
           <output id="matches" aria-live="polite"></output>
           <button id="prev" title={t("上一个（Shift+Enter）")}>
@@ -126,7 +130,7 @@ function WritingDesk({
             <X aria-hidden="true" />
           </button>
         </div>
-        <div>
+        <div id="replace-row" hidden>
           <input id="replacement" aria-label={t("替换内容")} placeholder={t("替换为")} />
           <button id="replace-one">{t("替换")}</button>
           <button id="replace-all">{t("全部替换")}</button>
