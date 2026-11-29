@@ -33,7 +33,7 @@ Choose **Save and quit** from the tray menu to exit fully. If a global shortcut 
 
 Choose 0.65, 2 or 5 seconds of inactivity before autosave. The default folder controls where a new manuscript is first written. Existing manuscripts keep their linked paths. Use **Save as** for a separate copy. If another editor has changed the same file and QuanY reports a conflict, save your edits to a second file and compare both copies. For legacy encodings, keep the original and convert a copy to UTF-8 or BOM-marked UTF-16 before importing it.
 
-A TXT contains the body. The SQLite library holds titles, tags, pins, revisions and memos. For a backup, exit from the tray and copy both your manuscript folders and `%LOCALAPPDATA%\cn.jianji.writer`. This internal identifier predates the public name. Include files you have opened or saved outside the default folder.
+A TXT contains the body. The SQLite library holds titles, tags, revisions and memos. For a backup, exit from the tray and copy both your manuscript folders and `%LOCALAPPDATA%\cn.jianji.writer`. This internal identifier predates the public name. Include files you have opened or saved outside the default folder.
 
 Right-click a manuscript in the sidebar and choose **Remove from library…** to hide it. Reopening the same TXT restores its tags and revision history. **Permanently delete…** deletes the linked TXT, recovery copy and revision history. Check the path, choose **Continue to delete**, then type `DELETE` and confirm. Press Esc at either step to cancel.
 

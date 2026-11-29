@@ -138,7 +138,7 @@ function WritingDesk({
             <time id="modified"></time>
             <button
               id="details-open"
-              title={t("编辑置顶、标签和写作目标")}
+              title={t("编辑标签和写作目标")}
               onClick={openDetails}
               disabled={!entry}
             >
@@ -218,8 +218,10 @@ function Workspace() {
         setFolder(view);
         if (mode === "choose" && document.body.classList.contains("focused")) document.getElementById("focus")!.click();
       }
-      setSearch("");
-      setFilter("");
+      if (mode !== "read") {
+        setSearch("");
+        setFilter("");
+      }
     } catch (error) {
       setFolderError(String(error));
     } finally {

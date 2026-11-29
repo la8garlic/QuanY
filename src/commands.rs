@@ -159,7 +159,7 @@ pub async fn start(
         .await
 }
 
-/// 整理属性独立于正文修改时间，置顶或改标签不会打乱最近编辑顺序。
+/// 整理属性独立于正文修改时间，改标签或目标不会打乱最近编辑顺序。
 #[tauri::command]
 pub async fn set_details(
     id: i64,

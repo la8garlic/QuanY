@@ -70,7 +70,7 @@ body {
   height: 100dvh;
   overflow: hidden;
   display: grid;
-  grid-template-columns: clamp(190px, 22vw, 265px) minmax(0, 1fr);
+  grid-template-columns: var(--sidebar-width, clamp(190px, 22vw, 265px)) minmax(0, 1fr);
 }
 i {
   font: 16px "Segoe MDL2 Assets";
@@ -138,14 +138,32 @@ button i {
   vertical-align: -2px;
 }
 aside {
+  --side-inset: 14px;
+  position: relative;
   display: flex;
   flex-direction: column;
   min-height: 0;
-  padding: 24px 14px 12px;
+  padding: 24px var(--side-inset) 12px;
   background: var(--side);
   color: var(--side-ink);
   border-right: 1px solid var(--line);
 }
+.sidebar-divider {
+  position: absolute;
+  inset: 0 -5px 0 auto;
+  width: 10px;
+  z-index: 2;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+.sidebar-divider:is(:hover, :active, :focus-visible)::after {
+  content: "";
+  position: absolute;
+  inset: 0 4px;
+  background: var(--accent);
+}
+.sidebar-divider:focus-visible { outline-offset: -2px; }
 .brand {
   display: flex;
   align-items: center;
@@ -221,29 +239,73 @@ button i {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
 }
-.catalog-controls {
+/* 筛选面板浮在列表上方，侧栏收窄时仍能完整显示选项。 */
+.file-tools, .file-pages, .batch-tools, .batch-tools > div {
   display: flex;
   align-items: center;
-  gap: 3px;
-  color: var(--side-muted);
-  margin: 0 2px 9px;
-  font-size: 12px;
+  gap: 4px;
 }
-.catalog-controls select {
-  min-width: 0;
-  max-width: 48%;
-  border: 0;
+.file-tools { margin: 0 0 6px; color: var(--side-muted); }
+.file-tools strong { margin-right: auto; font-size: 13px; font-weight: 600; }
+.file-tools strong span { font-weight: 400; font-variant-numeric: tabular-nums; }
+.file-tools button, .batch-tools button, .file-pages button {
+  padding: 4px 6px;
+  min-height: 27px;
   border-radius: 6px;
-  padding: 5px 4px;
-  background: transparent;
-  color: inherit;
   font-size: 12px;
 }
-#catalog-sort {
-  margin-left: auto;
+.file-tools button:hover, .file-pages button:enabled:hover, .batch-tools button:enabled:hover { background: var(--side-hover); }
+.file-tools button[aria-pressed="true"], .file-options-trigger[data-filtered] { color: var(--accent); background: var(--active); }
+.file-options-trigger { display: grid; place-items: center; anchor-name: --file-options-button; }
+.file-tools svg, .file-pages svg { width: 15px; height: 15px; margin: 0; }
+#file-options {
+  position: fixed;
+  position-anchor: --file-options-button;
+  inset: auto;
+  top: anchor(bottom);
+  left: max(6px, calc(anchor(right) - 195px));
+  width: 195px;
+  margin: 5px 0;
+  padding: 10px;
+  background: var(--control);
+  color: var(--ink);
+  border: 1px solid var(--control-border);
+  border-radius: 10px;
+  box-shadow: 0 6px 22px #0002;
 }
+#file-options > label { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; align-items: center; font-size: 12px; }
+#file-options > * + * { margin-top: 7px; }
+.sort-direction {
+  display: flex;
+  padding: 2px;
+  background: var(--control-tray);
+  border-radius: 7px;
+}
+.sort-direction label { position: relative; flex: 1; cursor: pointer; }
+.sort-direction input { position: absolute; opacity: 0; }
+.sort-direction span { display: block; text-align: center; font-size: 12px; padding: 4px 0; border-radius: 5px; color: var(--muted); }
+.sort-direction input:checked + span { color: var(--ink); background: var(--control); box-shadow: 0 0 0 1px var(--control-border); }
+.sort-direction input:focus-visible + span { outline: 2px solid var(--accent); }
+@media (forced-colors: active) {
+  .sort-direction input:checked + span { border: 1px solid Highlight; }
+}
+#file-options select { width: 100%; min-width: 0; font-size: 12px; }
+.batch-tools {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  padding: 5px 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--side-muted);
+  font-size: 12px;
+}
+.batch-tools > div { width: 100%; flex-wrap: wrap; }
+.file-pages { justify-content: center; gap: 8px; padding: 5px 0; color: var(--side-muted); font: inherit; font-size: 12px; }
+.file-pages span { font-variant-numeric: tabular-nums; }
+.file-pages button { display: grid; place-items: center; }
+.file-pages button:disabled, .batch-tools button:disabled { opacity: .4; cursor: default; }
 .note-tags {
-  grid-column: 2;
   display: flex;
   gap: 4px;
   min-width: 0;
@@ -410,21 +472,12 @@ button i {
   font-size: 12px;
 }
 @media (max-width: 700px) {
-  .catalog-controls {
-    flex-wrap: wrap;
-  }
-  .catalog-controls select {
-    max-width: 78%;
-  }
   .switch-launch svg {
     display: none;
   }
   .stats-grid dd {
     font-size: 18px;
   }
-}
-#total {
-  font-variant-numeric: tabular-nums;
 }
 .folder-controls {
   display: flex;
@@ -447,22 +500,42 @@ button i {
 .folder-controls svg { width: 15px; height: 15px; margin: 0; }
 .folder-errors { margin: 0 4px 8px; font-size: 12px; color: var(--side-muted); }
 .folder-errors p { max-height: 6em; overflow: auto; overflow-wrap: anywhere; white-space: pre-line; }
-.folder-file { content-visibility: auto; contain-intrinsic-block-size: auto 40px; }
 #notes {
   min-height: 0;
   flex: 1;
   overflow: auto;
 }
+@media (forced-colors: none) {
+  /* 滚动区固定留槽，使短列表、长列表及翻页后的选中行共用两侧边距。 */
+  #notes {
+    scrollbar-gutter: stable;
+    margin-inline-end: calc(5px - var(--side-inset));
+    padding-inline: calc(20px - var(--side-inset)) 5px;
+    --thumb: color-mix(in srgb, var(--side-muted) 48%, transparent);
+  }
+  @media (hover: hover) {
+    #notes:not(:hover, :focus-within, :active) { --thumb: transparent; }
+  }
+  #notes::-webkit-scrollbar { width: 10px; }
+  #notes::-webkit-scrollbar-track, #notes::-webkit-scrollbar-corner { background: transparent; }
+  #notes::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+  #notes::-webkit-scrollbar-thumb {
+    border: 3px solid transparent;
+    border-radius: 9px;
+    background: var(--thumb) padding-box;
+  }
+  #notes::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(--side-muted) 72%, transparent); }
+}
 #notes button {
   position: relative;
   display: grid;
-  grid-template-columns: 18px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   column-gap: 9px;
   row-gap: 3px;
   align-items: center;
   width: 100%;
   text-align: left;
-  padding: 11px 10px;
+  padding: 8px 10px;
   margin: 0 0 3px;
   border-radius: 8px;
   color: var(--side-ink);
@@ -472,16 +545,33 @@ button i {
   background: var(--side-hover);
 }
 #notes button[aria-current="page"] {
-  background: var(--active);
+  background: color-mix(in srgb, var(--active) 72%, var(--side));
 }
-.note-symbol {
-  width: 16px;
+#notes button[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
   height: 16px;
-  color: var(--side-muted);
+  width: 3px;
+  border-radius: 2px;
+  background: var(--accent);
 }
-#notes button[aria-current="page"] .note-symbol {
-  color: var(--accent);
+#notes button[role="checkbox"] { grid-template-columns: 15px minmax(0, 1fr); }
+#notes button[role="checkbox"] > :not(.row-check) { grid-column: 2; }
+.row-check {
+  grid-column: 1;
+  grid-row: 1;
+  width: 15px;
+  height: 15px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--control-border);
+  border-radius: 4px;
 }
+[aria-checked="true"] .row-check { background: var(--stamp); color: white; border-color: transparent; }
+.row-check svg { width: 12px; height: 12px; margin: 0; }
 #notes strong,
 #notes small {
   display: block;
@@ -498,7 +588,6 @@ button i {
 #notes p {
   color: var(--side-muted);
   font-size: 12px;
-  grid-column: 2;
 }
 .side-tools {
   display: flex;
@@ -614,7 +703,7 @@ main {
 }
 .note-menu button { width: 100%; display: flex; align-items: center; justify-content: flex-start; gap: 9px; padding: 6px 10px; }
 .note-menu svg { width: 16px; height: 16px; }
-#confirm-path { overflow-wrap: anywhere; user-select: text; color: var(--muted); }
+#confirm-path { max-height: 28vh; overflow: auto; white-space: pre-line; overflow-wrap: anywhere; user-select: text; color: var(--muted); }
 #confirm-path:empty { display: none; }
 #confirm-proof:not([hidden]) { display: grid; gap: 5px; margin-block: 12px; }
 #file-menu button {
@@ -833,10 +922,6 @@ select:focus-visible,
 .details-form input:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-}
-.catalog-controls select {
-  box-shadow: none;
-  min-height: 28px;
 }
 @supports (appearance: base-select) {
   select,
@@ -1439,10 +1524,10 @@ body.memo-window {
 }
 @media (max-width: 680px) {
   body {
-    grid-template-columns: 145px minmax(0, 1fr);
+    grid-template-columns: var(--sidebar-width, 145px) minmax(0, 1fr);
   }
   aside {
-    padding-inline: 8px;
+    --side-inset: 8px;
   }
   .bar {
     flex-wrap: wrap;

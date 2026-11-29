@@ -1,5 +1,5 @@
 /** 所有跨进程交互集中在这里，编辑界面只依赖稿件和稿本的类型。 */
-export interface Details { pinned: boolean; tags: string[]; goal: number }
+export interface Details { tags: string[]; goal: number }
 export interface Entry extends Details { id: number; title: string; modified: number }
 export interface Place { start: number; end: number; top: number }
 export interface Snapshot {id:number;title:string;body:string;place:Place}

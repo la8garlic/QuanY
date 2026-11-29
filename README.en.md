@@ -4,7 +4,7 @@
 
 QuanY is a plain-text notepad for Windows with English and Simplified Chinese interfaces. Press **Ctrl+Alt+J** to capture a thought in a small window at the bottom right of your screen. Press **Ctrl+Alt+M** to bring back the writing desk. Your manuscripts are TXT files. The local library keeps the catalogue, editing positions and revision history.
 
-![QuanY’s writing desk in Simplified Chinese, with pinned and tagged drafts on the left and an open manuscript on the right](docs/images/main-window.png)
+![QuanY’s writing desk in Simplified Chinese, with tagged drafts on the left and an open manuscript on the right](docs/images/main-window.png)
 
 ## Getting started
 
@@ -20,7 +20,7 @@ The portable build targets Windows x64 and uses the Microsoft Edge WebView2 Ever
 | Task | Controls |
 | --- | --- |
 | Long-form writing | Adjust the typeface, size, line spacing, paper colour and text width. Press F8 for focus mode. |
-| Finding a draft | Search titles and bodies, use Ctrl+K to switch, or filter by tags and pins. |
+| Finding a draft | Search titles and bodies, use Ctrl+K to switch, filter by tag, or sort by title or edit time in either direction. |
 | Editing an existing TXT | Open UTF-8 or BOM-marked UTF-16. Saving preserves the original encoding and newline convention. |
 | Working with references | Open a read-only reference alongside the manuscript or create an independent, always-on-top memo. |
 | Recovering an edit | Compare revisions, create a checkpoint or restore a prior revision. Each manuscript retains up to 40 revisions. |

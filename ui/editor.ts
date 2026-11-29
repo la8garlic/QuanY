@@ -338,14 +338,23 @@ el("save-as").onclick = () => action(async () => {
   }
   writing.focus();
 }, false);
-function confirmRemoval(name: string, linkedPath: string | null, kind: "hide" | "delete", final = false) {
-  const deleting = kind === "delete";
-  el("confirm-heading").textContent = t(final ? "确认永久删除？" : deleting ? "删除这篇手稿？" : "从稿本移除这篇手稿？");
-  const message = deleting
-    ? linkedPath ? "将永久删除“{title}”的 TXT 文件、恢复稿及版本历史。" : "“{title}”没有关联 TXT，将永久删除本地手稿和版本历史。"
-    : linkedPath ? "“{title}” 将从稿本移除。已保存的 TXT 文件会保留。" : "移除“{title}”？有内容的本地稿会先保存为 TXT。";
-  el("confirm-text").textContent = t(message).replace("{title}", () => name) + (final ? " " + t("此操作无法撤销，请核对手稿和路径。") : "");
-  el("confirm-path").textContent = linkedPath;
+type Source = number | FolderFile;
+type RemovalKind = "hide" | "delete";
+type RemovalTarget = { source: Source; title: string; path: string | null };
+
+function confirmRemoval(targets: RemovalTarget[], kind: RemovalKind, final = false) {
+  const deleting = kind === "delete", batch = targets.length > 1;
+  const first = targets[0]!;
+  const heading = batch ? deleting ? "删除选中的 {n} 项？" : "移出选中的 {n} 项？"
+    : deleting ? "删除这篇手稿？" : "从稿本移除这篇手稿？";
+  el("confirm-heading").textContent = t(final ? "确认永久删除？" : heading).replace("{n}", String(targets.length));
+  const message = batch
+    ? deleting ? "将永久删除下列手稿、关联的 TXT 和版本历史。" : "已保存的 TXT 会保留，有内容的本地稿会先保存为 TXT。"
+    : deleting
+      ? first.path ? "将永久删除“{title}”的 TXT 文件、恢复稿及版本历史。" : "“{title}”没有关联 TXT，将永久删除本地手稿和版本历史。"
+      : first.path ? "“{title}” 将从稿本移除。已保存的 TXT 文件会保留。" : "移除“{title}”？有内容的本地稿会先保存为 TXT。";
+  el("confirm-text").textContent = t(message).replace("{title}", () => first.title) + (final ? " " + t("此操作无法撤销，请核对手稿和路径。") : "");
+  el("confirm-path").textContent = batch ? targets.map(item => item.path ?? item.title).join("\n") : first.path;
   el("confirm-proof").hidden = !final;
   const word = el<HTMLInputElement>("confirm-word"), accept = el<HTMLButtonElement>("confirm-accept");
   word.value = "";
@@ -360,26 +369,38 @@ function confirmRemoval(name: string, linkedPath: string | null, kind: "hide" | 
   if (final) word.focus();
   return answer;
 }
-export function removeManuscript(source: number | FolderFile, kind: "hide" | "delete") {
-  return action(async () => {
-    const target = typeof source === "number" ? await library.removalTarget(source)
-      : { title: source.relative.split("\\").pop()!, path: folderFilePath(source) };
-    const name = target.title || untitled();
-    if (!await confirmRemoval(name, target.path, kind)) return;
-    if (kind === "delete" && !await confirmRemoval(name, target.path, kind, true)) return;
-    const id = typeof source === "number" ? source : await library.workspaceFileId(source);
-    const next = await library.remove(id, kind === "hide" ? {kind} : {kind, path: target.path});
-    if (next) show(next);
-    else {
-      entries = entries.filter(entry => entry.id !== id);
-      publish(entries, current, false);
-      updateReference();
+export async function removeManuscripts(sources: Source[], kind: RemovalKind) {
+  let completed = false;
+  await action(async () => {
+    const targets: RemovalTarget[] = [];
+    for (const source of sources) {
+      const target = typeof source === "number" ? await library.removalTarget(source)
+        : { title: source.relative.split("\\").pop()!, path: folderFilePath(source) };
+      targets.push({...target, source, title: target.title || untitled()});
     }
-    if (target.path) removedPath(target.path);
+    if (!await confirmRemoval(targets, kind)) return;
+    if (kind === "delete" && !await confirmRemoval(targets, kind, true)) return;
+    // 最后处理当前稿，整批只切换一次正文；每次成功都同步侧栏，失败时可以继续处理剩余项。
+    const isCurrent = (target: RemovalTarget) => typeof target.source === "number" ? target.source === current
+      : target.path!.toLowerCase() === path?.toLowerCase();
+    targets.sort((a, b) => Number(isCurrent(a)) - Number(isCurrent(b)));
+    for (const target of targets) {
+      const id = typeof target.source === "number" ? target.source : await library.workspaceFileId(target.source);
+      const next = await library.remove(id, kind === "hide" ? {kind} : {kind, path: target.path});
+      if (next) show(next, false);
+      else {
+        entries = entries.filter(entry => entry.id !== id);
+        publish(entries, current, false);
+        updateReference();
+      }
+      if (target.path) removedPath(target.path);
+    }
+    completed = true;
     writing.focus();
-  }, typeof source !== "number" || source === current);
+  }, sources.some(source => typeof source !== "number" || source === current));
+  return completed;
 }
-el("remove").onclick = () => removeManuscript(current, "hide");
+el("remove").onclick = () => removeManuscripts([current], "hide");
 
 function isQuick() { return document.body.classList.contains("quick"); }
 function quickLayout(on:boolean) {
@@ -432,7 +453,7 @@ async function boot() {
   try {
     await standby.setLanguage(locale === "en");
     const initial = await library.start();
-    show(initial.desk);
+    show(initial.desk, false);
     const prefs=await standby.read();
     initKeys(prefs.bindings,prefs.autostart);
     if (initial.shell) await standby.display(false);
