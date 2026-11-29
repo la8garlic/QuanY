@@ -5,6 +5,8 @@ import { FolderOpen, Plus, RefreshCw, Search, Settings2, StickyNote, X } from "l
 import { useEffect, useMemo, useState } from "react";
 import { library, type Entry, type FolderView, type SearchHit } from "./ipc";
 
+const pageSizes = [6, 8, 10, 16];
+
 function dateLabel(language: string) {
   const date = new Intl.DateTimeFormat(language, { month: "long", day: "numeric" });
   const time = new Intl.DateTimeFormat(language, { hour: "2-digit", minute: "2-digit", hour12: false });
@@ -47,8 +49,11 @@ export function Sidebar({ entries, current, tags, search, filter, onSearch, onFi
   const term = folder ? "" : search.trim();
   const [size, setSize] = useState(() => {
     const stored = Number(localStorage.getItem("catalog-page-size"));
-    return [8, 16, 32].includes(stored) ? stored : 8;
+    // 旧版的 32 条映射到新的最大档。
+    if (stored === 32) return 16;
+    return pageSizes.includes(stored) ? stored : 8;
   });
+  useEffect(() => { localStorage.setItem("catalog-page-size", String(size)); }, [size]);
   const [folderDirection, setFolderDirection] = useState(() => localStorage.getItem("folder-sort") || "ascending");
   const [folderField, setFolderField] = useState(() => localStorage.getItem("folder-sort-field") || "name");
   const direction = folder ? folderDirection : catalogDirection;
@@ -172,9 +177,9 @@ export function Sidebar({ entries, current, tags, search, filter, onSearch, onFi
             <span>{t(value === "ascending" ? "正序" : "倒序")}</span>
           </label>)}
         </div>
-        <label>{t("每页条数")}<select value={size} onChange={e => {
-          setSize(Number(e.target.value)); localStorage.setItem("catalog-page-size", e.target.value);
-        }}>{[8, 16, 32].map(value => <option key={value} value={value}>{value}</option>)}</select></label>
+        <label>{t("每页条数")}<select value={size} onChange={e => setSize(Number(e.target.value))}>
+          {pageSizes.map(value => <option key={value} value={value}>{value}</option>)}
+        </select></label>
       </div>
       {(folderError || !!folder?.errors.length) && <details className="folder-errors">
         <summary>{t("文件夹读取提示")}</summary>
