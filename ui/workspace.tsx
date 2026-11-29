@@ -218,8 +218,10 @@ function Workspace() {
         setFolder(view);
         if (mode === "choose" && document.body.classList.contains("focused")) document.getElementById("focus")!.click();
       }
-      setSearch("");
-      setFilter("");
+      if (mode !== "read") {
+        setSearch("");
+        setFilter("");
+      }
     } catch (error) {
       setFolderError(String(error));
     } finally {
