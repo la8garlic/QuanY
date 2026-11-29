@@ -138,11 +138,12 @@ button i {
   vertical-align: -2px;
 }
 aside {
+  --side-inset: 14px;
   position: relative;
   display: flex;
   flex-direction: column;
   min-height: 0;
-  padding: 24px 14px 12px;
+  padding: 24px var(--side-inset) 12px;
   background: var(--side);
   color: var(--side-ink);
   border-right: 1px solid var(--line);
@@ -505,15 +506,25 @@ button i {
   overflow: auto;
 }
 @media (forced-colors: none) {
-  #notes::-webkit-scrollbar { width: 9px; }
+  /* 滚动区固定留槽，使短列表、长列表及翻页后的选中行共用两侧边距。 */
+  #notes {
+    scrollbar-gutter: stable;
+    margin-inline-end: calc(5px - var(--side-inset));
+    padding-inline: calc(20px - var(--side-inset)) 5px;
+    --thumb: color-mix(in srgb, var(--side-muted) 48%, transparent);
+  }
+  @media (hover: hover) {
+    #notes:not(:hover, :focus-within, :active) { --thumb: transparent; }
+  }
+  #notes::-webkit-scrollbar { width: 10px; }
   #notes::-webkit-scrollbar-track, #notes::-webkit-scrollbar-corner { background: transparent; }
   #notes::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
   #notes::-webkit-scrollbar-thumb {
-    border: 2px solid transparent;
+    border: 3px solid transparent;
     border-radius: 9px;
-    background: color-mix(in srgb, var(--side-muted) 45%, transparent) padding-box;
+    background: var(--thumb) padding-box;
   }
-  #notes::-webkit-scrollbar-thumb:hover { background-color: var(--side-muted); }
+  #notes::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(--side-muted) 72%, transparent); }
 }
 #notes button {
   position: relative;
@@ -534,15 +545,16 @@ button i {
   background: var(--side-hover);
 }
 #notes button[aria-current="page"] {
-  background: var(--active);
+  background: color-mix(in srgb, var(--active) 72%, var(--side));
 }
 #notes button[aria-current="page"]::before {
   content: "";
   position: absolute;
   left: 0;
-  top: 9px;
-  bottom: 9px;
-  width: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  height: 16px;
+  width: 3px;
   border-radius: 2px;
   background: var(--accent);
 }
@@ -1515,7 +1527,7 @@ body.memo-window {
     grid-template-columns: var(--sidebar-width, 145px) minmax(0, 1fr);
   }
   aside {
-    padding-inline: 8px;
+    --side-inset: 8px;
   }
   .bar {
     flex-wrap: wrap;
