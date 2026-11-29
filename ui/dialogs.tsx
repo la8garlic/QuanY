@@ -169,6 +169,10 @@ function Settings() {
             <input id="wrap" type="checkbox" role="switch" />
           </label>
         </div>
+        <div className="writing-preview" role="group" aria-label={t("排版预览")}>
+          <strong id="preview-title"></strong>
+          <p id="preview-body"></p>
+        </div>
       </section>
     </dialog>
     <dialog ref={licenses} id="licenses" aria-labelledby="licenses-title">

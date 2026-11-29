@@ -85,6 +85,7 @@ const english = {
   "微软雅黑": "Sans serif",
   "等宽": "Monospace",
   "正文字号": "Body size",
+  "排版预览": "Typography preview",
   "减小正文字号": "Decrease body size",
   "增大正文字号": "Increase body size",
   "标题字号": "Title size",

@@ -42,7 +42,13 @@ export function settings(onDirectory: (value: string) => void) {
   const panel = el<HTMLDialogElement>("panel");
   const input = el<HTMLInputElement>("folder"), hint = el("folder-info");
   const note = () => t("新稿首次保存时在此创建 TXT；已有文件继续保存到原位置。");
+  function preview() {
+    // 只读取开头的小段文本，打开设置时不展开长稿。
+    el("preview-title").textContent = title.value.slice(0, 80) || t("手稿标题");
+    el("preview-body").textContent = writing.state.doc.sliceString(0, 180).trim() || t("在这里写下正文…");
+  }
   const refresh = () => {
+    if (panel.open) preview();
     hint.textContent = note();
     el("save").textContent = t(saveMessage);
     el("focus-label").textContent = t(document.body.classList.contains("focused") ? "退出专注" : "专注");
@@ -51,6 +57,7 @@ export function settings(onDirectory: (value: string) => void) {
   refresh();
   onLanguageChange(refresh);
   el("options").onclick = () => {
+    preview();
     input.value = directory;
     hint.textContent = note();
     panel.showModal();

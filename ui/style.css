@@ -792,12 +792,14 @@ article {
   padding: 0;
   color: inherit;
 }
-#title {
+#title, #preview-title {
   font:
     650 var(--title-size) / 1.4 "Noto Serif SC",
     "SimSun",
     serif;
   letter-spacing: 0.015em;
+}
+#title {
   margin-bottom: 0.6em;
 }
 #title::placeholder {
@@ -1180,6 +1182,25 @@ dialog header button.control-close:hover,
 .settings-grid .wrap-row {
   align-self: end;
   min-height: 34px;
+}
+.writing-preview {
+  margin-top: 16px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+}
+#preview-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#preview-body {
+  margin: 0.4em 0 0;
+  color: var(--ink);
+  font: var(--text-size) / var(--leading) var(--writing);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 .paper-field, .choice-field { min-width: 0; padding: 0; margin: 0; border: 0; }
 .paper-field { margin-bottom: 20px; }
