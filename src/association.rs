@@ -33,11 +33,12 @@ fn register() -> io::Result<()> {
     let app = prog.create_subkey("Application")?.0;
     let caps = user.create_subkey(CAPABILITIES)?.0;
     let icon = format!("\"{}\",0", exe.display());
+    let txt_icon = format!("\"{}\",-32513", exe.display());
     let command = format!("\"{}\" \"%1\"", exe.display());
     let mut changed = false;
     for (key, name, value) in [
         (&prog, "", "QuanY TXT"),
-        (&prog.create_subkey("DefaultIcon")?.0, "", icon.as_str()),
+        (&prog.create_subkey("DefaultIcon")?.0, "", txt_icon.as_str()),
         (
             &prog.create_subkey(r"shell\open\command")?.0,
             "",
