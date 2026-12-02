@@ -36,7 +36,7 @@ jobs:
       - run: npm run build
       - run: cargo clippy --release --locked -- -D warnings
       - run: cargo build --release --locked
-      - name: Assemble portable distribution
+      - name: Assemble installer and portable distribution
         run: ./scripts/distribution.ps1
       - name: Keep the trusted main build for release
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
@@ -44,6 +44,7 @@ jobs:
         with:
           name: QuanY-windows-x64
           path: |
+            release/distribution/QuanY-Setup.exe
             release/distribution/QuanY.exe
             release/distribution/SHA256SUMS.txt
           if-no-files-found: error

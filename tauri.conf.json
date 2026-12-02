@@ -27,5 +27,23 @@
       }]
     }
   },
-  "bundle": { "active": false, "icon": ["assets/icon.ico"] }
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["assets/icon.ico"],
+    "license": "Apache-2.0",
+    "publisher": "la8garlic",
+    "copyright": "Copyright 2026 la8garlic and QuanY contributors",
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper" },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false,
+        "compression": "lzma",
+        "installerIcon": "assets/icon.ico",
+        "installerHooks": "scripts/nsis-hooks.nsh"
+      }
+    }
+  }
 }

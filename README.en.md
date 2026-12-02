@@ -1,6 +1,6 @@
 # QuanY (泉涌)
 
-[简体中文](README.md) · [Download for Windows x64](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe) · [User guide](docs/guide.en.md)
+[简体中文](README.md) · [Download Windows x64 installer](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) · [Portable](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe) · [User guide](docs/guide.en.md)
 
 QuanY is a plain-text notepad for Windows with English and Simplified Chinese interfaces. Press **Ctrl+Alt+J** to capture a thought in a small window at the bottom right of your screen. Press **Ctrl+Alt+M** to bring back the writing desk. Your manuscripts are TXT files. The local library keeps the catalogue, editing positions and revision history.
 
@@ -8,8 +8,8 @@ QuanY is a plain-text notepad for Windows with English and Simplified Chinese in
 
 ## Getting started
 
-1. Download `QuanY.exe` above and put it in the directory where you want to keep the application.
-2. Open `QuanY.exe`, enter a title and some text, and wait for **Saved**. Click the path in the status bar to open the containing folder.
+1. Download `QuanY-Setup.exe` above to install QuanY for your Windows user account (no administrator rights required). Future updates overwrite the same installation in place. A single-file portable `QuanY.exe` is also available if you prefer managing the file manually.
+2. Open QuanY, enter a title and some text, and wait for **Saved**. Click the path in the status bar to open the containing folder.
 3. Under **Settings → Files & saving**, choose a folder for new manuscripts and an autosave interval. The initial folder is **泉涌** inside your Windows Documents folder.
 4. Under **Tray & shortcuts**, choose whether closing the window keeps the app in the tray, whether it starts at sign-in, and which shortcuts summon each window. The language selector is on the same page.
 
@@ -34,7 +34,7 @@ npm ci
 npm run release
 ```
 
-The executable is written to `release/QuanY.exe`. Open Settings to read the embedded licenses and third-party notices. An optional SHA-256 checksum is available on the release page.
+The portable executable is written to `release/QuanY.exe`. Run `npm run distribute` to assemble `QuanY-Setup.exe`, `QuanY.exe`, and `SHA256SUMS.txt` under `release/distribution/`. Open Settings to read the embedded licenses and third-party notices. An optional SHA-256 checksum is available on the release page.
 
 - [User guide and backups](docs/guide.en.md)
 - [Contributing](CONTRIBUTING.en.md) · [Code of conduct](CODE_OF_CONDUCT.en.md)

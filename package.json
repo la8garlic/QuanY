@@ -6,9 +6,11 @@
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit && vite build",
-    "release": "npm run build && cargo build --release --locked && node scripts/package.mjs"
+    "release": "npm run build && cargo build --release --locked && node scripts/package.mjs",
+    "distribute": "npm run build && cargo build --release --locked && powershell -NoProfile -ExecutionPolicy Bypass -File scripts/distribution.ps1"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "2.13.0",
     "@types/react": "19.3.1",
     "@types/react-dom": "19.3.0",
     "typescript": "5.9.3",
