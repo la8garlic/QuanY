@@ -4,12 +4,12 @@
 
 ## Download and language
 
-Download [QuanY.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe) and open it. QuanY starts in Chinese on Chinese-language systems and in English elsewhere. Choose **Settings → Tray & shortcuts → Language** to change or remember your preference.
+Download [QuanY-Setup.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) (recommended per-user installer, no administrator rights required) or the portable [QuanY.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe). The installer keeps a single copy under `%LOCALAPPDATA%\泉涌`, so deleting the downloaded setup file does not affect shortcuts or file associations. QuanY starts in Chinese on Chinese-language systems and in English elsewhere. Choose **Settings → Tray & shortcuts → Language** to change or remember your preference.
 
-To check that your download matches the release, compare the output below with `SHA256SUMS.txt` from the same release. The check is optional. The executable currently has no Windows code signature.
+To check that your download matches the release, compare the output below with `SHA256SUMS.txt` from the same release. The check is optional. Neither the installer nor the portable executable currently has a Windows code signature.
 
 ```powershell
-Get-FileHash .\QuanY.exe -Algorithm SHA256
+Get-FileHash .\QuanY-Setup.exe -Algorithm SHA256
 ```
 
 ## Open TXT files from Explorer
@@ -39,4 +39,4 @@ Right-click a manuscript in the sidebar and choose **Remove from library…** to
 
 ## Updating and troubleshooting
 
-Exit normally and replace your executable with the new QuanY.exe. If you move the executable while sign-in startup is enabled, disable startup first, launch from the new location and enable it again. When reporting a problem, include the app and Windows versions, reproduction steps and what happens with a blank sample. Redact filenames, account paths and manuscript contents from screenshots.
+For the installed edition, choose **Save and quit** from the tray menu and run the new `QuanY-Setup.exe` to upgrade in place while preserving your library, preferences and shortcuts; uninstall from Windows **Settings → Apps** (your local library is kept by default). For the portable edition, exit normally and replace your executable with the new `QuanY.exe`; if you move it while sign-in startup is enabled, disable startup first, launch from the new location and enable it again. When reporting a problem, include the app and Windows versions, reproduction steps and what happens with a blank sample. Redact filenames, account paths and manuscript contents from screenshots.

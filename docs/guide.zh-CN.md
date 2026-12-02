@@ -4,12 +4,12 @@
 
 ## 下载与语言
 
-下载 [QuanY.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe)，双击打开。首次启动按系统语言选择中文或英文。在「设置 → 待命与快捷键 → 界面语言」可随时切换，应用会记住选择。
+下载 [QuanY-Setup.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe)（推荐，用户级安装，无需管理员权限）或便携版 [QuanY.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe)。安装版默认落盘在 `%LOCALAPPDATA%\泉涌`，删除下载目录中的安装包不影响正常使用。首次启动按系统语言选择中文或英文。在「设置 → 待命与快捷键 → 界面语言」可随时切换，应用会记住选择。
 
-若要确认下载的文件与发行页一致，可运行下面的命令，与同一版本 `SHA256SUMS.txt` 中的摘要比较。此步骤可选。当前 EXE 尚无 Windows 代码签名。
+若要确认下载的文件与发行页一致，可运行下面的命令，与同一版本 `SHA256SUMS.txt` 中的摘要比较。此步骤可选。当前安装包与 EXE 尚无 Windows 代码签名。
 
 ```powershell
-Get-FileHash .\QuanY.exe -Algorithm SHA256
+Get-FileHash .\QuanY-Setup.exe -Algorithm SHA256
 ```
 
 ## 双击 TXT 打开泉涌
@@ -39,4 +39,4 @@ TXT 只包含正文。标题、标签、修订、独立便笺等数据由 SQLite
 
 ## 升级与排错
 
-正常退出后，用新下载的 QuanY.exe 替换原程序。更换 EXE 所在位置时，先关闭登录启动，移动后再从新位置启动并启用。报告故障请附应用版本、Windows 版本、复现步骤和空白稿件上的表现。截图中的文件名、账户目录和正文应先遮盖。
+安装版升级时，先从托盘菜单选择「保存并退出」，再运行新版 `QuanY-Setup.exe` 即可原地覆盖同一份程序，原有稿本、设置与快捷方式都会保留；需要移除程序时可在 Windows「设置 → 应用」中卸载（默认保留本地稿本）。便携版正常退出后用新版 `QuanY.exe` 替换原程序；更换便携版路径时，先关闭登录启动，移动后再从新位置启动并启用。报告故障请附应用版本、Windows 版本、复现步骤和空白稿件上的表现。截图中的文件名、账户目录和正文应先遮盖。

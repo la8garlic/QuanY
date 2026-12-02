@@ -1,6 +1,6 @@
 # 泉涌 QuanY
 
-[English](README.en.md) · [下载 Windows x64 可执行文件](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe) · [使用指南](docs/guide.zh-CN.md)
+[English](README.en.md) · [下载 Windows x64 安装包](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) · [便携版](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe) · [使用指南](docs/guide.zh-CN.md)
 
 泉涌是一款支持简体中文和英文的 Windows 纯文本记事本。按 **Ctrl+Alt+J** 可以在当前屏幕右下角记下一句话，按 **Ctrl+Alt+M** 回到主窗口继续写作。正文以 TXT 保存，稿本目录、光标和版本历史保存在本机。
 
@@ -8,8 +8,8 @@
 
 ## 开始使用
 
-1. 下载上方的 `QuanY.exe`，放到准备长期使用的目录。
-2. 双击 `QuanY.exe`，输入标题和正文，等待状态栏显示“已保存”。点击底部路径可打开文件所在目录。
+1. 下载上方的 `QuanY-Setup.exe` 安装到当前用户目录（无需管理员权限），后续升级直接覆盖同一份程序，避免多个版本散落在下载目录；如需绿色免安装，也可选用便携版 `QuanY.exe`。
+2. 打开泉涌，输入标题和正文，等待状态栏显示“已保存”。点击底部路径可打开文件所在目录。
 3. 在“设置 → 文件与保存”选择新稿目录和自动保存等待时间。首次使用时，新稿放在 Windows“文档”下的“泉涌”文件夹。
 4. 在“设置 → 待命与快捷键”选择关闭后是否驻留托盘、是否登录启动，或更换与其他软件冲突的快捷键。界面语言也在这一页切换。
 
@@ -34,7 +34,7 @@ npm ci
 npm run release
 ```
 
-可执行文件位于 `release/QuanY.exe`。设置内可查看项目许可证和第三方声明。发行页的 SHA-256 文件供按需核验。
+可执行文件位于 `release/QuanY.exe`。运行 `npm run distribute` 可在 `release/distribution/` 同时组装 `QuanY-Setup.exe`、`QuanY.exe` 和 `SHA256SUMS.txt`。设置内可查看项目许可证和第三方声明。发行页的 SHA-256 文件供按需核验。
 
 - [使用指南与数据备份](docs/guide.zh-CN.md)
 - [参与开发](CONTRIBUTING.md) · [社区行为准则](CODE_OF_CONDUCT.md)
