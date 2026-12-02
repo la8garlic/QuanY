@@ -1,7 +1,7 @@
 import { locale, setLanguage, t, type Language } from "./i18n";
 import { Check, Folder, Keyboard, Minus, Paintbrush, Plus, X } from "lucide-react";
-import { standby } from "./ipc";
-import { useRef, useState } from "react";
+import { standby, updater, type UpdateCheck, type UpdaterInfo } from "./ipc";
+import { useEffect, useRef, useState } from "react";
 const sections = [
   ["system", "待命与快捷键", Keyboard],
   ["files", "文件与保存", Folder],
@@ -52,6 +52,51 @@ function Settings() {
   const [languageError, setLanguageError] = useState("");
   const [associationError, setAssociationError] = useState("");
   const [page, setPage] = useState<string>("system");
+  const [updateInfo, setUpdateInfo] = useState<UpdaterInfo | null>(null);
+  const [updateResult, setUpdateResult] = useState<UpdateCheck | null>(null);
+  const [updateBusy, setUpdateBusy] = useState<"idle" | "checking" | "downloading" | "installing">("idle");
+  const [updateError, setUpdateError] = useState("");
+  useEffect(() => {
+    void updater.info().then(setUpdateInfo).catch(() => {});
+  }, []);
+  async function checkUpdates() {
+    setUpdateBusy("checking");
+    setUpdateError("");
+    try {
+      setUpdateResult(await updater.check());
+    } catch (error) {
+      setUpdateResult(null);
+      setUpdateError(String(error));
+    } finally {
+      setUpdateBusy("idle");
+    }
+  }
+  async function applyUpdate() {
+    setUpdateBusy("downloading");
+    setUpdateError("");
+    try {
+      await updater.download();
+      setUpdateBusy("installing");
+      const { installPreparedUpdate } = await import("./editor");
+      const saved = await installPreparedUpdate(() => updater.install());
+      if (!saved) setUpdateError(t("稿件尚未保存，已取消安装更新。"));
+    } catch (error) {
+      setUpdateError(String(error));
+    } finally {
+      setUpdateBusy("idle");
+    }
+  }
+  const versionLabel = updateInfo
+    ? t(updateInfo.installed ? "当前版本 {version}" : "当前版本 {version}（便携版）").replace("{version}", "v" + updateInfo.version)
+    : t("软件更新");
+  const updateStatusText =
+    updateBusy === "checking" ? t("正在检查更新…")
+    : updateBusy === "downloading" ? t("正在下载并校验签名…")
+    : updateBusy === "installing" ? t("正在保存稿件并启动安装…")
+    : updateResult?.status === "up-to-date" ? t("当前已是最新版本（v{version}）。").replace("{version}", updateResult.version)
+    : updateResult?.status === "available"
+      ? t(updateResult.installed ? "发现新版本 v{version}。" : "发现新版本 v{version}。当前为便携版，请前往发行页下载更新。").replace("{version}", updateResult.version)
+    : t("仅在点击检查时访问 GitHub Releases 获取新版本。");
   return (
     <><dialog id="panel" aria-labelledby="settings-title">
       <header>
@@ -111,6 +156,35 @@ function Settings() {
           <div id="bindings"></div>
           <button id="reset-keys">{t("恢复编辑器默认键位")}</button>
         </details>
+        <h3>{t("软件更新")}</h3>
+        <div className="setting">
+          <span>{versionLabel}</span>
+          <button id="check-update" disabled={updateBusy !== "idle"} onClick={() => void checkUpdates()}>
+            {t("检查更新")}
+          </button>
+        </div>
+        <p className="update-status" role="status">{updateStatusText}</p>
+        {updateResult?.status === "available" && updateResult.notes && (
+          <pre className="update-notes">{updateResult.notes}</pre>
+        )}
+        {updateResult?.status === "available" && (
+          <div className="update-actions">
+            {updateResult.installed ? (
+              <button className="control-primary" disabled={updateBusy !== "idle"} onClick={() => void applyUpdate()}>
+                {t("下载并更新")}
+              </button>
+            ) : (
+              <button
+                className="control-primary"
+                disabled={updateBusy !== "idle"}
+                onClick={() => void updater.openReleases().catch(error => setUpdateError(String(error)))}
+              >
+                {t("打开发行页")}
+              </button>
+            )}
+          </div>
+        )}
+        {updateError && <p role="alert">{updateError}</p>}
         <button id="show-licenses" onClick={async () => {
           if (!notices) {
             const response = await fetch("./licenses.txt");

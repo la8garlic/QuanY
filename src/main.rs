@@ -13,6 +13,7 @@ mod standby;
 mod storage;
 mod text;
 mod tracking;
+mod updater;
 
 use launch::{Launch, OpenQueue};
 use std::{env, error::Error, path::Path, sync::Mutex};
@@ -68,6 +69,7 @@ fn main() {
     }
     let result = builder
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             match open_library(app, launch.workspace.as_deref()) {
                 Ok(library) => {
@@ -77,6 +79,7 @@ fn main() {
             }
             app.manage(memos::MemoWindows::default());
             app.manage(folders::WorkspaceWatch::default());
+            app.manage(updater::PendingUpdate::default());
             if let Err(e) = standby::install(app) {
                 startup_error(e.as_ref());
             }
@@ -129,7 +132,12 @@ fn main() {
             standby::set_language,
             standby::set_autostart,
             standby::bind_summon,
-            standby::display_editor
+            standby::display_editor,
+            updater::updater_info,
+            updater::check_update,
+            updater::download_update,
+            updater::install_update,
+            updater::open_releases
         ])
         .build(tauri::generate_context!());
     match result {

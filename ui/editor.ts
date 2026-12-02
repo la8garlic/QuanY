@@ -407,6 +407,17 @@ function quickLayout(on:boolean) {
   document.body.classList.toggle("quick",on);
   el("quick-label").textContent=t(on ? "展开主窗口" : "速记窗");
 }
+export function installPreparedUpdate(runInstall: () => Promise<void>) {
+  // 安装更新前走与退出相同的保存门槛，确保当前手稿与便笺落盘后再交由 NSIS 覆盖重启。
+  writing.contentDOM.blur();
+  title.blur();
+  return action(async () => {
+    await followPath();
+    await library.closeMemos();
+    await runInstall();
+  });
+}
+
 type Intent="quick"|"full"|"quit"|"hide";
 function dispatch(intent:Intent) {
   // 所有隐藏和退出都走保存门槛，写盘失败时用户仍能看到错误并另存为。
