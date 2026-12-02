@@ -27,8 +27,13 @@ gh run download RUN_ID --repo la8garlic/QuanY --name QuanY-windows-x64 --dir rel
 Get-FileHash .\release-download\QuanY-Setup.exe, .\release-download\QuanY.exe -Algorithm SHA256
 ```
 
-3. Compare checksums for both artifacts, inspect versions, architecture and embedded notices, then smoke-check startup and saving with a disposable library. A maintainer creates and pushes an annotated `vVERSION` tag at the verified SHA.
-4. Create a draft using `gh release create vVERSION --verify-tag --draft`. Attach `QuanY-Setup.exe`, `QuanY.exe` and `SHA256SUMS.txt`, bilingual release notes and the build run URL before publishing. Immutable releases are enabled. Ship binary or attachment corrections in a new version.
+3. Compare checksums for both artifacts, inspect versions, architecture and embedded notices, then smoke-check startup and saving with a disposable library. Sign `QuanY-Setup.exe` offline with the maintainer's Ed25519 private key to generate a version-bound `latest.json`, then create and push an annotated `vVERSION` tag at the verified SHA:
+
+```powershell
+.\scripts\sign-release.ps1 -KeyPath "<offline-key-dir>\quany-updater.key" -SetupPath .\release-download\QuanY-Setup.exe
+```
+
+4. Create a draft using `gh release create vVERSION --verify-tag --draft`. Attach `QuanY-Setup.exe`, `QuanY.exe`, `SHA256SUMS.txt` and `latest.json`, bilingual release notes and the build run URL before publishing. Immutable releases are enabled. Ship binary or attachment corrections in a new version.
 5. Download all public assets again, compare their hashes and inspect the tag, assets and publication state using `gh release view vVERSION`. GitHub provides automatic source archives for the tag.
 
 [GitHub rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) · [Actions security](https://docs.github.com/en/actions/reference/security/secure-use) · [Managing releases](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)
