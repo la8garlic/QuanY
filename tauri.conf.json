@@ -1,11 +1,12 @@
 {
   "productName": "泉涌",
   "version": "1.10.0",
-  "identifier": "cn.jianji.writer",
-  "build": { "frontendDist": "dist", "beforeBuildCommand": "npm run build" },
+  "identifier": "cn.quany.writer",
+  "build": { "frontendDist": "dist", "beforeBuildCommand": "npm run build:ui" },
   "app": {
     "withGlobalTauri": true,
     "windows": [{
+      "create": false,
       "title": "泉涌",
       "visible": false,
       "decorations": false,

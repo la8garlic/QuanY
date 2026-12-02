@@ -1,12 +1,13 @@
 import { locale, setLanguage, t, type Language } from "./i18n";
 import { Check, Folder, Keyboard, Minus, Paintbrush, Plus, X } from "lucide-react";
-import { standby, updater, type UpdateCheck, type UpdaterInfo } from "./ipc";
+import { runtimeInfo, standby, updater, type RuntimeInfo, type UpdateCheck } from "./ipc";
 import { useEffect, useRef, useState } from "react";
 const sections = [
   ["system", "待命与快捷键", Keyboard],
   ["files", "文件与保存", Folder],
   ["writing", "写作外观", Paintbrush],
 ] as const;
+const edition = { dev: "开发版", portable: "便携版", installed: "安装版", workspace: "独立稿本" } as const;
 type ChoiceProps = {
   name: "theme" | "leading" | "width";
   label: string;
@@ -52,12 +53,13 @@ function Settings() {
   const [languageError, setLanguageError] = useState("");
   const [associationError, setAssociationError] = useState("");
   const [page, setPage] = useState<string>("system");
-  const [updateInfo, setUpdateInfo] = useState<UpdaterInfo | null>(null);
+  const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
+  const [runtimeError, setRuntimeError] = useState("");
   const [updateResult, setUpdateResult] = useState<UpdateCheck | null>(null);
   const [updateBusy, setUpdateBusy] = useState<"idle" | "checking" | "downloading" | "installing">("idle");
   const [updateError, setUpdateError] = useState("");
   useEffect(() => {
-    void updater.info().then(setUpdateInfo).catch(() => {});
+    void runtimeInfo().then(setRuntime).catch(error => setRuntimeError(String(error)));
   }, []);
   async function checkUpdates() {
     setUpdateBusy("checking");
@@ -86,16 +88,14 @@ function Settings() {
       setUpdateBusy("idle");
     }
   }
-  const versionLabel = updateInfo
-    ? t(updateInfo.installed ? "当前版本 {version}" : "当前版本 {version}（便携版）").replace("{version}", "v" + updateInfo.version)
-    : t("软件更新");
+  const capabilities = runtime?.capabilities;
   const updateStatusText =
     updateBusy === "checking" ? t("正在检查更新…")
     : updateBusy === "downloading" ? t("正在下载并校验签名…")
     : updateBusy === "installing" ? t("正在保存稿件并启动安装…")
     : updateResult?.status === "up-to-date" ? t("当前已是最新版本（v{version}）。").replace("{version}", updateResult.version)
     : updateResult?.status === "available"
-      ? t(updateResult.installed ? "发现新版本 v{version}。" : "发现新版本 v{version}。当前为便携版，请前往发行页下载更新。").replace("{version}", updateResult.version)
+      ? t(capabilities?.in_app_update ? "发现新版本 v{version}。" : "发现新版本 v{version}。请前往发行页下载更新。").replace("{version}", updateResult.version)
     : t("仅在点击检查时访问 GitHub Releases 获取新版本。");
   return (
     <><dialog id="panel" aria-labelledby="settings-title">
@@ -140,8 +140,10 @@ function Settings() {
         </label>
         <label className="setting">
           {t("登录 Windows 后在托盘启动")}
-          <input id="autostart" type="checkbox" role="switch" />
+          <input id="autostart" type="checkbox" role="switch" disabled={!capabilities?.autostart}
+            aria-describedby={capabilities?.autostart === false ? "autostart-edition" : undefined} />
         </label>
+        {capabilities?.autostart === false && <p id="autostart-edition">{t("仅安装版支持登录启动。")}</p>}
         <div className="setting">
           <span>{t("全局打开主窗口")}</span>
           <button id="main-key" className="keycap"></button>
@@ -158,18 +160,20 @@ function Settings() {
         </details>
         <h3>{t("软件更新")}</h3>
         <div className="setting">
-          <span>{versionLabel}</span>
-          <button id="check-update" disabled={updateBusy !== "idle"} onClick={() => void checkUpdates()}>
+          <span>{runtime ? `v${runtime.version} · ${t(edition[runtime.mode])}` : t("软件更新")}</span>
+          <button id="check-update" disabled={!runtime || updateBusy !== "idle"} onClick={() => void checkUpdates()}>
             {t("检查更新")}
           </button>
         </div>
+        {runtime && <p style={{ overflowWrap: "anywhere" }}>{t("数据目录")}{" "}<bdi dir="auto">{runtime.data_dir}</bdi></p>}
+        {runtimeError && <p role="alert">{runtimeError}</p>}
         <p className="update-status" role="status">{updateStatusText}</p>
         {updateResult?.status === "available" && updateResult.notes && (
           <pre className="update-notes">{updateResult.notes}</pre>
         )}
         {updateResult?.status === "available" && (
           <div className="update-actions">
-            {updateResult.installed ? (
+            {capabilities?.in_app_update ? (
               <button className="control-primary" disabled={updateBusy !== "idle"} onClick={() => void applyUpdate()}>
                 {t("下载并更新")}
               </button>
@@ -198,12 +202,15 @@ function Settings() {
         <h3>{t("文件与保存")}</h3>
         <div className="setting">
           <span>{t("TXT 默认打开方式")}</span>
-          <button onClick={async () => {
+          <button disabled={!capabilities?.file_association}
+            aria-describedby={capabilities?.file_association === false ? "association-edition" : undefined}
+            onClick={async () => {
             setAssociationError("");
             try { await standby.openDefaultApps(); }
             catch (error) { setAssociationError(String(error)); }
           }}>{t("在 Windows 中设置…")}</button>
         </div>
+        {capabilities?.file_association === false && <p id="association-edition">{t("仅安装版支持设置 TXT 默认打开方式。")}</p>}
         {associationError && <p role="alert">{associationError}</p>}
         <label htmlFor="folder">{t("新稿默认保存目录")}</label>
         <div className="folder-row">

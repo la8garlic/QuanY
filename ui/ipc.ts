@@ -90,12 +90,20 @@ export const standby = {
   display: (compact:boolean) => invoke<void>("display_editor",{compact}),
 };
 
-export interface UpdaterInfo { version: string; installed: boolean }
+export type RuntimeMode = "dev" | "portable" | "installed" | "workspace";
+export interface RuntimeInfo {
+  mode: RuntimeMode;
+  version: string;
+  data_dir: string;
+  default_folder: string;
+  capabilities: { autostart: boolean; file_association: boolean; in_app_update: boolean };
+}
+export const runtimeInfo = () => invoke<RuntimeInfo>("runtime_info");
+
 export type UpdateCheck =
   | { status: "up-to-date"; version: string }
-  | { status: "available"; version: string; notes: string | null; installed: boolean };
+  | { status: "available"; version: string; notes: string | null };
 export const updater = {
-  info: () => invoke<UpdaterInfo>("updater_info"),
   check: () => invoke<UpdateCheck>("check_update"),
   download: () => invoke<void>("download_update"),
   install: () => invoke<void>("install_update"),

@@ -1,0 +1,8 @@
+{
+  "identifier": "cn.quany.writer.dev",
+  "productName": "泉涌 Dev",
+  "build": {
+    "beforeDevCommand": "npm run dev:ui",
+    "devUrl": "http://127.0.0.1:5173"
+  }
+}

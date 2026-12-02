@@ -16,6 +16,14 @@ The Windows workflow runs on PRs and the default branch. Its token can read repo
 
 Dependabot alerts, secret scanning, push protection and private vulnerability reporting are enabled. Revoke or rotate an exposed credential first, then assess history cleanup. Removing a credential from the latest commit does not invalidate it.
 
+## Runtime editions and builds
+
+- `npm run dev` uses Vite at `127.0.0.1:5173` and the separate `cn.quany.writer.dev` identifier. Data lives under `.quany-dev\data`, or in `QuanY-DevData` beside the executable outside a checkout. Global shortcuts start unassigned.
+- `npm run build:portable` writes `release/portable/QuanY.exe`. Each executable directory has its own instance lock and a sibling `QuanY-Data` containing SQLite, `webview` and the default `drafts` folder.
+- `npm run build:installer` writes `release/installer/QuanY-Setup.exe`. The installed edition uses `%LOCALAPPDATA%\cn.quany.writer` and migrates the legacy directory before creating the main window. A full NSIS uninstall cleans up the installed edition's sign-in startup and TXT registrations.
+- `--workspace <directory>` takes precedence. It keeps SQLite and `webview` in the supplied directory and uses its `文本` folder for new manuscripts.
+- `npm run distribute` writes `release/distribution/QuanY-Setup.exe`, `QuanY.exe` and `SHA256SUMS.txt`. NSIS marks the executable in a staging directory. CI uploads the same artifact names for offline signing.
+
 ## Cutting a release
 
 1. In a PR, align versions in Cargo, npm, their lockfiles and Tauri configuration, then update release notes in both languages. Review distribution notices. Update the WebView2 SDK license and NOTICE when its bundled loader changes.

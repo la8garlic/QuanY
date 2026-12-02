@@ -17,13 +17,13 @@ rustup toolchain install 1.100.0 --profile minimal --component rustfmt --compone
 $env:RUSTUP_TOOLCHAIN = "1.100.0"
 npm ci
 cargo fmt --check
-npm run build
-cargo clippy --release --locked -- -D warnings
-cargo build --release --locked
-.\target\release\quany.exe --workspace "$env:TEMP\quany-contributor"
+npm run build:ui
+cargo clippy --release --locked --features custom-protocol -- -D warnings
+npm run build:portable
+.\release\portable\QuanY.exe --workspace "$env:TEMP\quany-contributor"
 ```
 
-`--workspace` 指定独立 SQLite 稿本和文本目录。登录启动写入当前用户注册表，全局热键也属于当前桌面会话；验证这类功能时应使用专门的 Windows 账户或虚拟机。前端偏好存放在 WebView2 数据目录。
+`npm run dev` 启动 Vite 和开发版，SQLite、WebView2 偏好和新稿都放在 `.quany-dev\data`。`--workspace` 指定独立 SQLite 稿本、文本和 WebView2 目录。安装版登录启动写入当前用户注册表，全局热键属于当前桌面会话，验证这些功能时使用专门的 Windows 账户或虚拟机。
 
 ## 代码与评审
 
