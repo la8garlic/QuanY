@@ -17,13 +17,13 @@ rustup toolchain install 1.100.0 --profile minimal --component rustfmt --compone
 $env:RUSTUP_TOOLCHAIN = "1.100.0"
 npm ci
 cargo fmt --check
-npm run build
-cargo clippy --release --locked -- -D warnings
-cargo build --release --locked
-.\target\release\quany.exe --workspace "$env:TEMP\quany-contributor"
+npm run build:ui
+cargo clippy --release --locked --features custom-protocol -- -D warnings
+npm run build:portable
+.\release\portable\QuanY.exe --workspace "$env:TEMP\quany-contributor"
 ```
 
-`--workspace` gives the application a separate SQLite library and text directory. Sign-in startup writes to the Windows user's registry, and global hotkeys belong to the desktop session. Use a dedicated Windows account or VM to exercise those features. Frontend preferences live in WebView2's data directory.
+`npm run dev` starts Vite and the development edition. SQLite, WebView2 preferences and new manuscripts live under `.quany-dev\data`. `--workspace` gives the application separate SQLite, text and WebView2 directories. Sign-in startup in the installed edition writes to the Windows user's registry, and global hotkeys belong to the desktop session. Use a dedicated Windows account or VM to exercise these features.
 
 ## Code and review
 

@@ -1,13 +1,16 @@
 import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 function licenseText() {
   return execFileSync(process.execPath, ["scripts/notices.mjs"], { maxBuffer: 32 * 1024 * 1024 });
 }
 
 export default defineConfig({
-  root: "ui",
+  root: fileURLToPath(new URL("./ui", import.meta.url)),
   base: "./",
-  plugins: [{
+  server: { host: "127.0.0.1", port: 5173, strictPort: true },
+  plugins: [react(), {
     name: "quany-licenses",
     generateBundle() {
       // Tauri embeds this asset. The editor loads it only when the notices are opened.
@@ -23,6 +26,8 @@ export default defineConfig({
   build: {
     outDir: "../dist",
     emptyOutDir: true,
-    rollupOptions: { input: ["ui/index.html", "ui/memo.html"] },
+    rollupOptions: {
+      input: ["index.html", "memo.html"].map(page => fileURLToPath(new URL(`./ui/${page}`, import.meta.url))),
+    },
   },
 });

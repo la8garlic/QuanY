@@ -1,6 +1,6 @@
 //! 每张便笺独占一个窗口和一条记录。退出应用时，等待便笺完成保存并真正关闭。
 use crate::language::tr;
-use crate::{commands::query, storage::Library};
+use crate::{commands::query, runtime::RuntimeProfile, storage::Library};
 use serde::Serialize;
 use std::{
     collections::HashSet,
@@ -42,6 +42,7 @@ pub async fn memo_list(state: State<'_, Library>) -> Result<Vec<MemoItem>, Strin
 pub async fn open_memo(
     app: AppHandle,
     state: State<'_, Library>,
+    profile: State<'_, RuntimeProfile>,
     id: Option<i64>,
 ) -> Result<(), String> {
     let id = query(&state, |db| match id {
@@ -61,7 +62,8 @@ pub async fn open_memo(
             .map_err(|e| e.to_string());
     }
     let w = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("memo.html".into()))
-        .title(tr("泉涌 · 独立便笺", "QuanY · Sticky note"))
+        .title(profile.title(tr("泉涌 · 独立便笺", "QuanY · Sticky note")))
+        .data_directory(profile.webview_dir.clone())
         .decorations(false)
         .inner_size(320., 240.)
         .min_inner_size(240., 165.)

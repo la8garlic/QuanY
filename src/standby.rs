@@ -1,5 +1,6 @@
 //! 托盘和系统热键只发出意图；窗口隐藏和退出须经编辑器已有的保存流程。
 use crate::language::tr;
+use crate::runtime::{RuntimeMode, RuntimeProfile};
 use crate::storage::Library;
 use serde::{Deserialize, Serialize};
 use std::{env, error::Error, io, sync::Mutex};
@@ -73,40 +74,23 @@ fn register(app: &AppHandle, target: Target, shortcut: Shortcut) -> Result<()> {
     Ok(())
 }
 
-fn launch_command() -> io::Result<String> {
-    let mut args = vec![
-        format!("\"{}\"", env::current_exe()?.display()),
-        "--background".into(),
-    ];
-    if let Some(path) = env::args_os().skip_while(|arg| arg != "--workspace").nth(1) {
-        // 绝对化并消去结尾的反斜杠，避免 Windows 参数引号被转义。
-        let path = std::path::absolute(path)?;
-        args.push("--workspace".into());
-        args.push(format!("\"{}\"", path.join(".").display()));
-    }
-    Ok(args.join(" "))
+fn launch_command(exe: &std::path::Path) -> String {
+    format!("\"{}\" --background", exe.display())
 }
 
 /// 正式版接管同目录旧程序的启动命令，独立稿本和用户自定义命令不参与升级。
-fn upgrade_startup_command() -> io::Result<()> {
-    let exe = env::current_exe()?;
-    if env::args_os().any(|arg| arg == "--workspace")
-        || !exe
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case("QuanY.exe"))
-    {
+fn upgrade_startup_command(profile: &RuntimeProfile) -> io::Result<()> {
+    if !profile.capabilities.autostart {
         return Ok(());
     }
+    let exe = env::current_exe()?;
     let run = match RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN, KEY_READ) {
         Ok(run) => run,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let previous = format!(
-        "\"{}\" --background",
-        exe.with_file_name("笺记.exe").display()
-    );
-    let current = launch_command()?;
+    let previous = launch_command(&exe.with_file_name("笺记.exe"));
+    let current = launch_command(&exe);
     match run.get_value::<String, _>(LEGACY_VALUE) {
         Ok(command) if command == previous || command == current => {}
         Ok(_) => return Ok(()),
@@ -138,11 +122,14 @@ fn upgrade_startup_command() -> io::Result<()> {
     run.delete_value(LEGACY_VALUE)
 }
 
-fn startup_enabled() -> io::Result<bool> {
+fn startup_enabled(profile: &RuntimeProfile) -> io::Result<bool> {
+    if !profile.capabilities.autostart {
+        return Ok(false);
+    }
     let run = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN, KEY_READ);
     let value = run.and_then(|key| key.get_value::<String, _>(VALUE));
     match value {
-        Ok(cmd) => Ok(cmd == launch_command()?),
+        Ok(cmd) => Ok(cmd == launch_command(&env::current_exe()?)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
@@ -150,19 +137,30 @@ fn startup_enabled() -> io::Result<bool> {
 
 /// 设置当前用户登录后的后台启动项，仅管理泉涌自己的注册表值。
 #[tauri::command]
-pub fn set_autostart(enabled: bool) -> std::result::Result<bool, String> {
+pub fn set_autostart(
+    window: tauri::WebviewWindow,
+    profile: State<'_, RuntimeProfile>,
+    enabled: bool,
+) -> std::result::Result<bool, String> {
+    if window.label() != "main" || !profile.capabilities.autostart {
+        return Err(tr(
+            "仅安装版主窗口支持设置登录启动。",
+            "Set sign-in startup from the installed edition's main window.",
+        )
+        .into());
+    }
     (|| -> io::Result<bool> {
-        if startup_enabled()? == enabled {
+        if startup_enabled(&profile)? == enabled {
             return Ok(enabled);
         }
         let (run, _) =
             RegKey::predef(HKEY_CURRENT_USER).create_subkey_with_flags(RUN, KEY_SET_VALUE)?;
         if enabled {
-            run.set_value(VALUE, &launch_command()?)?;
+            run.set_value(VALUE, &launch_command(&env::current_exe()?))?;
         } else {
             run.delete_value(VALUE)?;
         }
-        startup_enabled()
+        startup_enabled(&profile)
     })()
     .map_err(|e| {
         format!(
@@ -185,10 +183,11 @@ pub struct Preferences {
 #[tauri::command]
 pub async fn standby_settings(
     state: State<'_, Standby>,
+    profile: State<'_, RuntimeProfile>,
 ) -> std::result::Result<Preferences, String> {
     Ok(Preferences {
         bindings: state.bindings.lock().expect("快捷键锁损坏").clone(),
-        autostart: startup_enabled().map_err(|e| e.to_string())?,
+        autostart: startup_enabled(&profile).map_err(|e| e.to_string())?,
         compact: state.full.lock().expect("窗口状态锁损坏").is_some(),
     })
 }
@@ -255,7 +254,7 @@ pub async fn bind_summon(
         })?;
         return Err(e.to_string());
     }
-    if old.issue.is_none() {
+    if !old.key.is_empty() && old.issue.is_none() {
         manager
             .unregister(old.key.as_str())
             .map_err(|e| e.to_string())?;
@@ -290,8 +289,23 @@ struct TrayItems {
     quit: MenuItem<tauri::Wry>,
 }
 
+fn tray_tooltip(profile: &RuntimeProfile) -> String {
+    format!(
+        "{} · {}",
+        profile.title(tr("泉涌", "QuanY")),
+        tr(
+            "单击速记，右击菜单",
+            "Click to capture, right-click for menu"
+        )
+    )
+}
+
 #[tauri::command]
-pub async fn set_language(app: AppHandle, english: bool) -> std::result::Result<(), String> {
+pub async fn set_language(
+    app: AppHandle,
+    profile: State<'_, RuntimeProfile>,
+    english: bool,
+) -> std::result::Result<(), String> {
     crate::language::set(english);
     let items = app.state::<TrayItems>();
     (|| -> tauri::Result<()> {
@@ -300,10 +314,7 @@ pub async fn set_language(app: AppHandle, english: bool) -> std::result::Result<
         items.quit.set_text(tr("保存并退出", "Save and quit"))?;
         app.tray_by_id("quany")
             .expect("tray installed")
-            .set_tooltip(Some(tr(
-                "泉涌 · 单击速记，右击菜单",
-                "QuanY · Click to capture, right-click for menu",
-            )))?;
+            .set_tooltip(Some(tray_tooltip(&profile)))?;
         let compact = app.state::<Standby>();
         let full = compact.full.lock().expect("window state poisoned");
         for (label, window) in app.webview_windows() {
@@ -314,7 +325,7 @@ pub async fn set_language(app: AppHandle, english: bool) -> std::result::Result<
             } else {
                 tr("泉涌", "QuanY")
             };
-            window.set_title(title)?;
+            window.set_title(&profile.title(title))?;
         }
         Ok(())
     })()
@@ -322,23 +333,39 @@ pub async fn set_language(app: AppHandle, english: bool) -> std::result::Result<
 }
 
 pub fn install(app: &tauri::App) -> Result<()> {
-    upgrade_startup_command()?;
+    let profile = app.state::<RuntimeProfile>();
+    upgrade_startup_command(&profile)?;
+    let (quick_default, main_default) = if profile.mode == RuntimeMode::Dev {
+        ("", "")
+    } else {
+        ("Ctrl+Alt+J", "Ctrl+Alt+M")
+    };
     let library = app.state::<Library>();
     let db = library.db.lock().expect("稿本锁损坏");
     db.execute_batch("CREATE TABLE IF NOT EXISTS standby(slot INTEGER PRIMARY KEY CHECK(slot=1),hotkey TEXT NOT NULL);
-                    INSERT OR IGNORE INTO standby VALUES(1,'Ctrl+Alt+J');")?;
+        CREATE TABLE IF NOT EXISTS main_shortcut(slot INTEGER PRIMARY KEY CHECK(slot=1),hotkey TEXT NOT NULL);")?;
+    db.execute(
+        "INSERT OR IGNORE INTO standby VALUES(1,?1)",
+        [quick_default],
+    )?;
     let key: String = db.query_row("SELECT hotkey FROM standby WHERE slot=1", [], |r| r.get(0))?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS main_shortcut(slot INTEGER PRIMARY KEY CHECK(slot=1),hotkey TEXT NOT NULL);
-        INSERT OR IGNORE INTO main_shortcut VALUES(1,'Ctrl+Alt+M');")?;
+    db.execute(
+        "INSERT OR IGNORE INTO main_shortcut VALUES(1,?1)",
+        [main_default],
+    )?;
     let main_key: String =
         db.query_row("SELECT hotkey FROM main_shortcut WHERE slot=1", [], |r| {
             r.get(0)
         })?;
     drop(db);
     let install_key = |key: String, target| -> Result<Binding> {
-        let issue = register(app.handle(), target, key.parse()?)
-            .err()
-            .map(|e| format!("{key}: {e}"));
+        let issue = if key.is_empty() {
+            None
+        } else {
+            register(app.handle(), target, key.parse()?)
+                .err()
+                .map(|e| format!("{key}: {e}"))
+        };
         Ok(Binding { key, issue })
     };
     app.manage(Standby {
@@ -355,7 +382,7 @@ pub fn install(app: &tauri::App) -> Result<()> {
     app.manage(TrayItems { quick, full, quit });
     TrayIconBuilder::with_id("quany")
         .icon(app.default_window_icon().ok_or("缺少泉涌图标")?.clone())
-        .tooltip("泉涌 · 单击速记，右击菜单")
+        .tooltip(tray_tooltip(&profile))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| signal(app, e.id.as_ref()))
@@ -380,6 +407,7 @@ pub fn install(app: &tauri::App) -> Result<()> {
 pub async fn display_editor(
     window: tauri::WebviewWindow,
     state: State<'_, Standby>,
+    profile: State<'_, RuntimeProfile>,
     compact: bool,
 ) -> std::result::Result<(), String> {
     (|| -> Result<()> {
@@ -420,7 +448,7 @@ pub async fn display_editor(
                 area.position.y + (area.size.height as i32 - outer.height as i32 - pad).max(0),
             ))?;
             window.set_always_on_top(true)?;
-            window.set_title(tr("泉涌 · 速记", "QuanY · Quick capture"))?;
+            window.set_title(&profile.title(tr("泉涌 · 速记", "QuanY · Quick capture")))?;
         } else if let Some(g) = full.as_ref() {
             if window.is_maximized()? {
                 window.unmaximize()?;
@@ -432,7 +460,7 @@ pub async fn display_editor(
             if g.maximized {
                 window.maximize()?;
             }
-            window.set_title(tr("泉涌", "QuanY"))?;
+            window.set_title(&profile.title(tr("泉涌", "QuanY")))?;
             *full = None;
         }
         window.show()?;

@@ -1,5 +1,7 @@
-//! Register the portable EXE as a candidate. Windows owns the user's default choice.
+//! Register the installed EXE as a candidate. Windows owns the user's default choice.
+use crate::{language::tr, runtime::RuntimeProfile};
 use std::{env, io, os::windows::process::CommandExt, path::PathBuf, process::Command};
+use tauri::{State, WebviewWindow};
 use winreg::{
     enums::{HKEY_CURRENT_USER, REG_NONE},
     types::ToRegValue,
@@ -95,15 +97,28 @@ fn register() -> io::Result<()> {
 }
 
 #[tauri::command]
-pub async fn register_txt_handler() -> Result<(), String> {
-    if env::args_os().any(|arg| arg == "--workspace") {
+pub async fn register_txt_handler(
+    window: WebviewWindow,
+    profile: State<'_, RuntimeProfile>,
+) -> Result<(), String> {
+    if window.label() != "main" || !profile.capabilities.file_association {
         return Ok(());
     }
     register().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn open_default_apps() -> Result<(), String> {
+pub async fn open_default_apps(
+    window: WebviewWindow,
+    profile: State<'_, RuntimeProfile>,
+) -> Result<(), String> {
+    if window.label() != "main" || !profile.capabilities.file_association {
+        return Err(tr(
+            "仅安装版主窗口支持设置 TXT 默认打开方式。",
+            "Set the default TXT app from the installed edition's main window.",
+        )
+        .into());
+    }
     let mut settings = tauri::Url::parse("ms-settings:defaultapps").expect("valid settings URI");
     settings.set_query(Some(&format!("registeredAppUser={APP_NAME}")));
     register()

@@ -179,6 +179,84 @@ impl Library {
     }
 }
 
+/// Rebase paths carried inside QuanY-Data atomically when the portable library moves.
+pub fn relocate_portable_paths(db: &mut Connection, dir: &Path) -> rusqlite::Result<()> {
+    let tx = db.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS portable_location (slot INTEGER PRIMARY KEY CHECK(slot=1), path TEXT NOT NULL);",
+    )?;
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT path FROM portable_location WHERE slot=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let current = dir.to_string_lossy();
+    if previous.as_deref() == Some(current.as_ref()) {
+        return tx.commit();
+    }
+    if let Some(previous) = previous {
+        for (table, column) in [
+            ("save_options", "folder"),
+            ("links", "path"),
+            ("delete_intents", "path"),
+            ("workspace_folder", "path"),
+        ] {
+            let mut select = tx.prepare(&format!("SELECT rowid,{column} FROM {table}"))?;
+            let paths = select
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut update =
+                tx.prepare(&format!("UPDATE {table} SET {column}=?1 WHERE rowid=?2"))?;
+            for (id, path) in paths {
+                if let Some(relative) =
+                    portable_relative_path(Path::new(&path), Path::new(&previous))
+                {
+                    let relocated = if relative.as_os_str().is_empty() {
+                        dir.to_path_buf()
+                    } else {
+                        dir.join(relative)
+                    };
+                    update.execute(params![relocated.to_string_lossy().as_ref(), id])?;
+                }
+            }
+        }
+    }
+    tx.execute(
+        "INSERT INTO portable_location VALUES(1,?1) ON CONFLICT(slot) DO UPDATE SET path=excluded.path",
+        [current.as_ref()],
+    )?;
+    tx.commit()
+}
+
+fn portable_relative_path<'a>(path: &'a Path, previous: &Path) -> Option<&'a Path> {
+    let mut remaining = path.components();
+    for expected in previous.components() {
+        let actual = remaining.next()?;
+        let actual = actual.as_os_str().to_str().expect("SQLite paths are UTF-8");
+        let expected = expected
+            .as_os_str()
+            .to_str()
+            .expect("SQLite paths are UTF-8");
+        if actual.eq_ignore_ascii_case(expected) {
+            continue;
+        }
+        let mut expected = expected.chars();
+        if !actual.chars().all(|value| {
+            expected
+                .next()
+                .is_some_and(|expected| value.to_uppercase().eq(expected.to_uppercase()))
+        }) || expected.next().is_some()
+        {
+            return None;
+        }
+    }
+    Some(remaining.as_path())
+}
+
 fn read_note(db: &Connection, id: i64) -> rusqlite::Result<Note> {
     db.query_row("SELECT n.id,n.title,n.body,n.modified,coalesce(p.start,0),coalesce(p.end,0),coalesce(p.top,0),
                          l.path, EXISTS(SELECT 1 FROM outbox WHERE note=n.id)
@@ -371,4 +449,47 @@ pub fn move_off_note(tx: &Connection, id: i64) -> rusqlite::Result<bool> {
     // 切换到相邻稿件和删除必须一起成功，恢复窗口时始终有一篇有效稿件。
     tx.execute("UPDATE desk SET note=?1 WHERE slot=1", [next])?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_move_rebases_case_variants_and_keeps_external_paths() -> Result<(), Box<dyn Error>>
+    {
+        let root = tempfile::tempdir()?;
+        let previous = Path::new(r"C:\Écriture\QuanY-Data");
+        let old_drafts = r"c:\écriture\quany-data\Drafts";
+        let external = r"c:\écriture\quany-data-extra\note.txt";
+        let library = Library::open(root.path(), Path::new(old_drafts))?;
+        let mut db = library.db.lock().expect("library lock poisoned");
+        relocate_portable_paths(&mut db, previous)?;
+        db.execute("INSERT INTO workspace_folder VALUES(1,?1)", [external])?;
+        db.execute(
+            "INSERT INTO links SELECT note,?1,X'' FROM desk",
+            [format!(r"{old_drafts}\note.txt")],
+        )?;
+        db.execute(
+            "INSERT INTO delete_intents SELECT note,?1 FROM desk",
+            [previous.to_string_lossy().as_ref()],
+        )?;
+
+        relocate_portable_paths(&mut db, root.path())?;
+        let path = |sql| db.query_row(sql, [], |row| row.get::<_, String>(0));
+        assert_eq!(
+            path("SELECT folder FROM save_options")?,
+            root.path().join("Drafts").to_string_lossy()
+        );
+        assert_eq!(
+            path("SELECT path FROM links")?,
+            root.path().join(r"Drafts\note.txt").to_string_lossy()
+        );
+        assert_eq!(
+            path("SELECT path FROM delete_intents")?,
+            root.path().to_string_lossy()
+        );
+        assert_eq!(path("SELECT path FROM workspace_folder")?, external);
+        Ok(())
+    }
 }

@@ -16,6 +16,14 @@ Windows 工作流在 PR 和主分支运行，默认令牌只有读取源码权�
 
 启用 Dependabot 安全提醒、密钥扫描、推送保护和私密漏洞报告。发现凭据泄露时先撤销或轮换凭据，再评估清理历史；删除最新提交中的文本无法撤销已经暴露的凭据。
 
+## 运行形态与构建
+
+- `npm run dev` 使用 `127.0.0.1:5173` 的 Vite 服务和独立标识 `cn.quany.writer.dev`，数据在 `.quany-dev\data`，仓库外回退到程序同级的 `QuanY-DevData`。开发版默认不注册全局热键。
+- `npm run build:portable` 将便携版输出到 `release/portable/QuanY.exe`。每个运行目录有独立的单实例锁和同级 `QuanY-Data`，其中存放 SQLite、`webview` 和默认 `drafts`。
+- `npm run build:installer` 输出 `release/installer/QuanY-Setup.exe`。安装版使用 `%LOCALAPPDATA%\cn.quany.writer`，主窗口创建前迁移旧标识目录。NSIS 完全卸载时清理安装版的登录启动和 TXT 注册项。
+- `--workspace <目录>` 优先选择独立稿本，显式隔离 SQLite 和 `webview`，并使用其中的 `文本` 作为默认新稿目录。
+- `npm run distribute` 生成 `release/distribution/QuanY-Setup.exe`、`QuanY.exe` 和 `SHA256SUMS.txt`。NSIS 在独立暂存目录写入安装版标记，CI 继续上传同名产物供离线签名。
+
 ## 发布步骤
 
 1. 在 PR 中统一 Cargo、npm、锁文件和 Tauri 版本号，更新中英文发行说明。检查 MIT、Apache、MPL 等第三方声明；WebView2 SDK 更新时同步其许可证和 NOTICE。

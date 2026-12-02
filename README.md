@@ -31,10 +31,10 @@
 
 ```powershell
 npm ci
-npm run release
+npm run build:portable
 ```
 
-可执行文件位于 `release/QuanY.exe`。运行 `npm run distribute` 可在 `release/distribution/` 同时组装 `QuanY-Setup.exe`、`QuanY.exe` 和 `SHA256SUMS.txt`。设置内可查看项目许可证和第三方声明。发行页的 SHA-256 文件供按需核验。
+可执行文件位于 `release/portable/QuanY.exe`。运行 `npm run distribute` 可在 `release/distribution/` 同时组装 `QuanY-Setup.exe`、`QuanY.exe` 和 `SHA256SUMS.txt`。设置内可查看项目许可证和第三方声明。发行页的 SHA-256 文件供按需核验。
 
 - [使用指南与数据备份](docs/guide.zh-CN.md)
 - [参与开发](CONTRIBUTING.md) · [社区行为准则](CODE_OF_CONDUCT.md)

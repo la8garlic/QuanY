@@ -31,10 +31,10 @@ Install Node.js, Rust with the MSVC toolchain, Visual Studio C++ Build Tools and
 
 ```powershell
 npm ci
-npm run release
+npm run build:portable
 ```
 
-The portable executable is written to `release/QuanY.exe`. Run `npm run distribute` to assemble `QuanY-Setup.exe`, `QuanY.exe`, and `SHA256SUMS.txt` under `release/distribution/`. Open Settings to read the embedded licenses and third-party notices. An optional SHA-256 checksum is available on the release page.
+The portable executable is written to `release/portable/QuanY.exe`. Run `npm run distribute` to assemble `QuanY-Setup.exe`, `QuanY.exe`, and `SHA256SUMS.txt` under `release/distribution/`. Open Settings to read the embedded licenses and third-party notices. An optional SHA-256 checksum is available on the release page.
 
 - [User guide and backups](docs/guide.en.md)
 - [Contributing](CONTRIBUTING.en.md) · [Code of conduct](CODE_OF_CONDUCT.en.md)

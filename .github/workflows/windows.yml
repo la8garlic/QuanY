@@ -33,9 +33,10 @@ jobs:
         run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
       - run: npm ci
       - run: cargo fmt --check
-      - run: npm run build
-      - run: cargo clippy --release --locked -- -D warnings
-      - run: cargo build --release --locked
+      - run: npm run build:ui
+      - run: cargo clippy --release --locked --features custom-protocol -- -D warnings
+      - run: cargo test --locked --features custom-protocol
+      - run: cargo build --release --locked --features custom-protocol
       - name: Assemble installer and portable distribution
         run: ./scripts/distribution.ps1
       - name: Keep the trusted main build for release

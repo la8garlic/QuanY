@@ -10,8 +10,11 @@ build = "build.rs"
 [build-dependencies]
 tauri-build = "2"
 
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
-tauri = { version = "2", features = ["custom-protocol", "tray-icon"] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "system-proxy"] }
@@ -27,6 +30,8 @@ tokio = { version = "1.54.1", default-features = false, features = ["sync", "tim
 winsafe = { version = "0.0.29", features = ["kernel"] }
 windows-namespace-request-sys = "0.5.4"
 dunce = "1"
+dirs = "7"
+sha2 = "0.11"
 
 [profile.release]
 opt-level = "s"

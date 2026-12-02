@@ -1,5 +1,6 @@
 //! 手动检查更新与离线验签安装；仅主窗口可调用，且只在用户点击时访问发行源。
 use crate::language::tr;
+use crate::runtime::RuntimeProfile;
 use serde::Serialize;
 use std::{env, io, path::PathBuf, process::Command, sync::Mutex, time::Duration};
 use tauri::{AppHandle, State, WebviewWindow};
@@ -16,12 +17,6 @@ struct StagedUpdate {
 pub struct PendingUpdate(Mutex<Option<StagedUpdate>>);
 
 #[derive(Serialize)]
-pub struct UpdaterInfo {
-    version: String,
-    installed: bool,
-}
-
-#[derive(Serialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum UpdateCheck {
     UpToDate {
@@ -30,7 +25,6 @@ pub enum UpdateCheck {
     Available {
         version: String,
         notes: Option<String>,
-        installed: bool,
     },
 }
 
@@ -46,12 +40,16 @@ fn require_main(window: &WebviewWindow) -> Result<(), String> {
     }
 }
 
-fn can_install_in_place() -> bool {
-    !env::args_os().any(|arg| arg == "--workspace")
-        && matches!(
-            tauri::utils::platform::bundle_type(),
-            Some(tauri::utils::config::BundleType::Nsis)
+fn require_in_app_update(profile: &RuntimeProfile) -> Result<(), String> {
+    if profile.capabilities.in_app_update {
+        Ok(())
+    } else {
+        Err(tr(
+            "请从发行页下载更新。",
+            "Download the update from the release page.",
         )
+        .into())
+    }
 }
 
 fn windows_dir() -> io::Result<PathBuf> {
@@ -61,19 +59,11 @@ fn windows_dir() -> io::Result<PathBuf> {
 }
 
 #[tauri::command]
-pub fn updater_info(window: WebviewWindow, app: AppHandle) -> Result<UpdaterInfo, String> {
-    require_main(&window)?;
-    Ok(UpdaterInfo {
-        version: app.package_info().version.to_string(),
-        installed: can_install_in_place(),
-    })
-}
-
-#[tauri::command]
 pub async fn check_update(
     window: WebviewWindow,
     app: AppHandle,
     state: State<'_, PendingUpdate>,
+    profile: State<'_, RuntimeProfile>,
 ) -> Result<UpdateCheck, String> {
     require_main(&window)?;
     *state.0.lock().expect("更新状态锁损坏") = None;
@@ -103,15 +93,13 @@ pub async fn check_update(
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
                 .map(str::to_owned);
-            *state.0.lock().expect("更新状态锁损坏") = Some(StagedUpdate {
-                update,
-                bytes: None,
-            });
-            Ok(UpdateCheck::Available {
-                version,
-                notes,
-                installed: can_install_in_place(),
-            })
+            if profile.capabilities.in_app_update {
+                *state.0.lock().expect("更新状态锁损坏") = Some(StagedUpdate {
+                    update,
+                    bytes: None,
+                });
+            }
+            Ok(UpdateCheck::Available { version, notes })
         }
         None => Ok(UpdateCheck::UpToDate { version: current }),
     }
@@ -122,15 +110,10 @@ pub async fn check_update(
 pub async fn download_update(
     window: WebviewWindow,
     state: State<'_, PendingUpdate>,
+    profile: State<'_, RuntimeProfile>,
 ) -> Result<(), String> {
     require_main(&window)?;
-    if !can_install_in_place() {
-        return Err(tr(
-            "当前为便携版或独立稿本会话，请从发行页下载更新。",
-            "Portable and workspace sessions update from the release page.",
-        )
-        .into());
-    }
+    require_in_app_update(&profile)?;
     let staged = state
         .0
         .lock()
@@ -167,15 +150,10 @@ pub async fn download_update(
 pub async fn install_update(
     window: WebviewWindow,
     state: State<'_, PendingUpdate>,
+    profile: State<'_, RuntimeProfile>,
 ) -> Result<(), String> {
     require_main(&window)?;
-    if !can_install_in_place() {
-        return Err(tr(
-            "当前为便携版或独立稿本会话，请从发行页下载更新。",
-            "Portable and workspace sessions update from the release page.",
-        )
-        .into());
-    }
+    require_in_app_update(&profile)?;
     let staged = state
         .0
         .lock()
