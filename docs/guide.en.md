@@ -49,7 +49,9 @@ QuanY detects UTF-8, UTF-8 BOM, BOM-marked UTF-16 LE/BE and GB18030, including G
 | Development | `.quany-dev\data` in the checkout or `QuanY-DevData` beside the executable elsewhere | `drafts` inside the data folder |
 | Workspace | The folder passed to `--workspace <directory>` | `文本` inside the workspace |
 
-The v2 library uses `quany.sqlite3` in the data folder. Continue working on older manuscripts by opening their TXT files. Before backing up, choose **Save and exit** from the tray. Copy the data folder and any TXT files saved elsewhere. Move `QuanY.exe` with the entire `QuanY-Data` folder to relocate the portable edition.
+Before upgrading from v1, save temporary drafts as TXT files in the old app and copy any sticky notes you want to keep into TXT files. Choose **Save and exit** from the tray, then back up the old data folder and any TXT files saved elsewhere. v2 uses a separate `quany.sqlite3` library. Use the previous version to view the old library's settings, sessions, drafts and sticky notes. Saved TXT files open directly in v2.
+
+To back up v2, choose **Save and exit** from the tray, then copy the data folder and any TXT files saved elsewhere. Move `QuanY.exe` with the entire `QuanY-Data` folder to relocate the portable edition.
 
 ## Settings, tray and updates
 
