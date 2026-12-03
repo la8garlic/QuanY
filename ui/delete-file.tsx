@@ -1,4 +1,5 @@
 
+import { X } from "lucide-react";
 import { useState } from "react";
 import { errorText, t } from "./i18n";
 import { Overlay } from "./overlay";
@@ -27,13 +28,17 @@ export function DeleteFile({ target, confirm, close }: {
         setError("");
         void confirm().then(close).catch(error => setError(errorText(error))).finally(() => setBusy(false));
       }}>
-        <h2>{title}</h2>
-        <p>{t("请核对路径，删除后该文件、恢复稿和版本快照都无法找回。", "Verify the path. This permanently removes the file, recovery text, and snapshots.")}</p>
-        <code>{target.path}</code>
-        {checked && <label>{t("输入 DELETE 确认", "Type DELETE to confirm")}
-          <input value={text} onChange={event => setText(event.target.value)} autoFocus autoComplete="off" spellCheck={false} disabled={busy} />
-        </label>}
-        {error && <p className="overlay-error" role="alert">{error}</p>}
+        <header><h2>{title}</h2>
+          <button className="icon-button" type="button" aria-label={t("关闭", "Close")} onClick={cancel} disabled={busy}><X /></button>
+        </header>
+        <div className="delete-file-body">
+          <p>{t("请核对路径，删除后该文件、恢复稿和版本快照都无法找回。", "Verify the path. This permanently removes the file, recovery text, and snapshots.")}</p>
+          <code>{target.path}</code>
+          {checked && <label>{t("输入 DELETE 确认", "Type DELETE to confirm")}
+            <input value={text} onChange={event => setText(event.target.value)} autoFocus autoComplete="off" spellCheck={false} disabled={busy} />
+          </label>}
+          {error && <p className="overlay-error" role="alert">{error}</p>}
+        </div>
         <footer>
           <button className="panel-button" type="button" onClick={cancel} disabled={busy}>{t("取消", "Cancel")}</button>
           <button className={"panel-button " + (checked ? "danger-button" : "accent")} disabled={busy || (checked && text !== "DELETE")}>

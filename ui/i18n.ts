@@ -8,7 +8,8 @@ export let locale: "zh-CN" | "en-US" = "zh-CN";
 export function setLanguage(language: Language) {
   locale = language === "en" ? "en-US" : "zh-CN";
   document.documentElement.lang = locale;
-  document.title = language === "en" ? "QuanY" : "泉涌";
+  document.title = window.location.hash === "#settings"
+    ? t("泉涌 · 设置", "QuanY · Settings") : t("泉涌", "QuanY");
 }
 
 export function t(chinese: string, english: string) {

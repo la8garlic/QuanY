@@ -9,7 +9,7 @@ import { useFloatingPosition } from "./floating-position";
 import { defaultExtension, parentPath, type OutlineItem } from "./formats";
 import { encodingName, errorText, locale, t } from "./i18n";
 import { desktop, ipc, listen, type DocumentSummary, type SearchHit, type TabDropTarget, type WindowSession } from "./ipc";
-import { applyPreferences, defaultPrefs, updatePreference, type Preferences } from "./preferences";
+import { defaultPrefs, loadPreferences, usePreferences, type Preferences } from "./preferences";
 import { manuscriptStats } from "./statistics";
 import { TabPool } from "./tabs";
 import { Titlebar, type TabLabel } from "./titlebar";
@@ -22,7 +22,7 @@ import { DeleteFile, type DeleteFileTarget } from "./delete-file";
 import { shortcutAction, shortcutLabel, type ShortcutAction } from "./shortcuts";
 import "./style.css";
 
-type Control = "commands" | "settings" | "folder-search" | "snapshots";
+type Control = "commands" | "folder-search" | "snapshots";
 interface MenuItem { label: string; run(): void; shortcut?: string; disabled?: boolean }
 interface Menu { x: number; y: number; items: (MenuItem | null)[]; kind?: "more" }
 interface Failure { message: string; docId: number | null }
@@ -60,8 +60,8 @@ function App() {
   const [layout, setLayout] = useState<WindowSession | null>(null);
   const [windows, setWindows] = useState<WindowSession[]>([]);
   const [documents, setDocuments] = useState<ReadonlyMap<number, DocumentSummary>>(new Map());
-  const [prefs, setPrefs] = useState(defaultPrefs);
-  const currentPrefs = useRef(defaultPrefs);
+  const applyEditorPrefs = useCallback((next: Preferences) => pool.current!.setPreferences(next), []);
+  const { prefs, currentPrefs, receivePrefs, syncPref, changePreference } = usePreferences(applyEditorPrefs);
   const [drawer, setDrawer] = useState(false);
   const [renaming, setRenaming] = useState<number | null>(null);
   const [find, setFind] = useState<FindRequest | null>(null);
@@ -79,8 +79,6 @@ function App() {
   const zoomTimer = useRef<number | undefined>(undefined);
   const focusTarget = useRef<number | null>(null);
   const jumpTarget = useRef<{ id: number; line: number } | null>(null);
-  const preferenceWrites = useRef(Promise.resolve());
-  const pendingPreferences = useRef(new Map<keyof Preferences, { value: Preferences[keyof Preferences] }>());
   const inventoryTimer = useRef<number | undefined>(undefined);
   const inventoryGeneration = useRef(0);
   const latestMeta = useRef(new Map<number, number>());
@@ -156,13 +154,6 @@ function App() {
     else if (changed && document.hasFocus()) void ipc.recordRecent(snapshot.active_doc).catch(report);
   }, [report]);
 
-  const receivePrefs = useCallback((next: Preferences) => {
-    currentPrefs.current = next;
-    applyPreferences(next);
-    pool.current!.setPreferences(next);
-    setPrefs(next);
-  }, []);
-
   useEffect(() => {
     let disposed = false;
     const mounted = new TabPool(host.current!, currentPrefs.current, () => {
@@ -195,12 +186,7 @@ function App() {
           return next;
         });
       }),
-      listen("prefs-changed", ({ key, value }) => {
-        const pending = pendingPreferences.current.get(key as keyof Preferences);
-        if (!pending || JSON.stringify(value) === JSON.stringify(pending.value)) {
-          receivePrefs(updatePreference(currentPrefs.current, key, value));
-        }
-      }),
+      listen("prefs-changed", syncPref),
       listen("tab-merge-preview", ({ active }) => setMergePreview(active)),
       listen("window-flush-request", request => { void mounted.prepareExit(request).catch(report); }),
       listen("window-flush-finished", id => mounted.finishExit(id)),
@@ -213,9 +199,9 @@ function App() {
     ];
     void (async () => {
       await Promise.all(listening);
-      const stored = await ipc.listPrefs();
+      const stored = await loadPreferences();
       if (disposed) return;
-      receivePrefs(Object.entries(stored).reduce((result, [key, value]) => updatePreference(result, key, value), defaultPrefs));
+      receivePrefs(stored);
       const clock = layoutClock.current;
       const snapshot = await ipc.windowReady();
       if (disposed) return;
@@ -243,26 +229,7 @@ function App() {
       mounted.dispose();
       pool.current = null;
     };
-  }, [metadata, receiveLayout, receivePrefs, refreshInventory, report]);
-
-
-  async function changePreference<K extends keyof Preferences>(key: K, value: Preferences[K]) {
-    const pending = { value };
-    pendingPreferences.current.set(key, pending);
-    receivePrefs({ ...currentPrefs.current, [key]: value });
-    const write = preferenceWrites.current.then(() => ipc.setPref(key, value));
-    preferenceWrites.current = write.then(() => {}, () => {});
-    try { await write; }
-    catch (error) {
-      if (pendingPreferences.current.get(key) === pending) {
-        const stored = await ipc.listPrefs();
-        receivePrefs(updatePreference(currentPrefs.current, key, stored[key] ?? defaultPrefs[key]));
-      }
-      throw error;
-    } finally {
-      if (pendingPreferences.current.get(key) === pending) pendingPreferences.current.delete(key);
-    }
-  }
+  }, [currentPrefs, metadata, receiveLayout, receivePrefs, refreshInventory, report, syncPref]);
 
   const zoom = useRef<(delta: number | "reset") => void>(() => {});
   zoom.current = delta => {
@@ -535,7 +502,7 @@ function App() {
   const canMerge = windows.some(window => window.id !== desktop.label && window.kind === "editor");
   const actions: Record<ShortcutAction, () => void> = {
     palette: () => openControl("commands"),
-    settings: () => openControl("settings"),
+    settings: () => run(ipc.openSettings),
     folderSearch: () => openControl("folder-search"),
     scratch: create, window: newWindow, close: () => activeId === null ? run(ipc.closeWindow) : closeTab(activeId),
     reopen, drawer: () => setDrawer(value => !value), open: () => run(chooseFile),
@@ -597,6 +564,10 @@ function App() {
     const location = event.currentTarget.getBoundingClientRect();
     if (menu?.kind === "more") { setMenu(null); return; }
     setMenu({ x: location.right, y: location.bottom, kind: "more", items: [
+      { label: shortcutLabel("palette"), shortcut: prefs.shortcuts.palette, run: actions.palette },
+      { label: layout!.pinned ? t("取消置顶", "Unpin window") : t("窗口置顶", "Pin window"),
+        run: () => run(() => ipc.pin(!layout!.pinned)) },
+      null,
       { label: shortcutLabel("find"), shortcut: prefs.shortcuts.find, disabled: activeId === null, run: actions.find },
       { label: shortcutLabel("replace"), shortcut: prefs.shortcuts.replace, disabled: activeId === null, run: actions.replace },
       { label: activeTab?.read_only ? t("恢复编辑", "Resume editing") : t("只读阅读", "Read-only reading"),
@@ -674,7 +645,7 @@ function App() {
     <main className={"shell" + (externalDrag ? " os-drop" : "") + (layout?.kind === "quick" ? " quick" : "")}
       onPointerDown={event => { if (menu && !(event.target as Element).closest(".popup,.title-actions")) setMenu(null); }}>
       {layout ? <Titlebar tabs={tabs} active={layout.active_doc} pinned={layout.pinned}
-        drawerOpen={drawer} shortcuts={prefs.shortcuts} uiScale={prefs.ui_scale} frozen={editor!.frozen} mergePreview={mergePreview} renaming={renaming}
+        drawerOpen={drawer} shortcuts={prefs.shortcuts} frozen={editor!.frozen} mergePreview={mergePreview} renaming={renaming}
         activate={activate} closeTab={closeTab} create={create} toggleDrawer={() => setDrawer(value => !value)}
         palette={actions.palette} togglePinned={() => run(() => ipc.pin(!layout.pinned))}
         more={more} tabMenu={tabMenu} beginRename={id => setRenaming(id)} cancelRename={() => setRenaming(null)}
@@ -746,7 +717,6 @@ function App() {
         recent={prefs.recent_documents} body={active?.editorState.doc ?? null}
         commands={paletteCommands()} close={closeControl} goto={goto}
         open={file => run(() => openFromDrawer(file, false), file.document?.id ?? null)} />}
-      {control === "settings" && <Settings prefs={prefs} change={changePreference} close={closeControl} />}
       {layout && control === "folder-search" && <FolderSearch folder={layout.folder} choose={() => chooseFolder(false)} open={openHit} close={closeControl} />}
       {deleteTarget && <DeleteFile target={deleteTarget}
         close={() => { setDeleteTarget(null); requestAnimationFrame(() => pool.current?.view.focus()); }}
@@ -755,4 +725,4 @@ function App() {
   );
 }
 
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(document.getElementById("root")!).render(window.location.hash === "#settings" ? <Settings /> : <App />);

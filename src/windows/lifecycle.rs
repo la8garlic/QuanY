@@ -1,4 +1,4 @@
-use super::{is_editor_window, on_main, session, WindowManager, WindowSession};
+use super::{is_editor_window, on_main, session, WindowManager, WindowSession, SETTINGS};
 use crate::{
     commands, files,
     files::Result,
@@ -135,14 +135,10 @@ async fn flush(
         let coordinator = app.state::<Coordinator>();
         coordinator.ensure_idle()?;
         let manager = app.state::<WindowManager>();
-        let windows: Vec<_> = manager
-            .ready
-            .lock()
-            .expect("ready window lock poisoned")
-            .iter()
-            .filter(|id| only.as_ref().is_none_or(|only| only == *id))
-            .cloned()
-            .collect();
+        let windows = flush_targets(
+            &manager.ready.lock().expect("ready window lock poisoned"),
+            only.as_deref(),
+        );
         let id = coordinator.next_request.fetch_add(1, Ordering::Relaxed) + 1;
         let (send, receive) = mpsc::unbounded_channel();
         *coordinator
@@ -183,6 +179,14 @@ async fn flush(
     .await
     .map_err(|_| "Timed out waiting for editor windows to flush".to_owned())??;
     Ok(guard)
+}
+
+fn flush_targets(ready: &HashSet<String>, only: Option<&str>) -> Vec<String> {
+    ready
+        .iter()
+        .filter(|id| is_editor_window(id) && only.is_none_or(|only| only == id.as_str()))
+        .cloned()
+        .collect()
 }
 
 async fn publish_pending(app: &AppHandle, only: Option<String>) -> std::result::Result<(), String> {
@@ -270,11 +274,17 @@ async fn prepare(app: &AppHandle, reason: FlushReason) -> std::result::Result<Fl
 
 pub async fn exit(app: AppHandle) -> std::result::Result<(), String> {
     let _guard = prepare(&app, FlushReason::Exit).await?;
-    app.state::<Coordinator>()
-        .exit_allowed
-        .store(true, Ordering::Release);
-    app.exit(0);
-    Ok(())
+    on_main(&app, |app| {
+        if let Some(window) = app.get_webview_window(SETTINGS) {
+            window.destroy()?;
+        }
+        app.state::<Coordinator>()
+            .exit_allowed
+            .store(true, Ordering::Release);
+        app.exit(0);
+        Ok(())
+    })
+    .await
 }
 
 pub async fn install_update(
@@ -329,6 +339,16 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_does_not_participate_in_editor_close_or_flush() {
+        let ready = HashSet::from(["editor-1".into(), "quick".into(), SETTINGS.into()]);
+        let mut targets = flush_targets(&ready, None);
+        targets.sort_unstable();
+        assert_eq!(targets, ["editor-1", "quick"]);
+        assert!(flush_targets(&ready, Some(SETTINGS)).is_empty());
+        assert!(!is_editor_window(SETTINGS));
+    }
 
     #[test]
     fn accepts_only_one_matching_ack_per_window_and_freezes_acknowledged_editors() -> Result<()> {

@@ -112,10 +112,11 @@ pub async fn open_default_apps(
     window: WebviewWindow,
     profile: State<'_, RuntimeProfile>,
 ) -> Result<(), String> {
-    if !crate::windows::is_editor_window(window.label()) || !profile.capabilities.file_association {
+    crate::windows::require_app_window(&window)?;
+    if !profile.capabilities.file_association {
         return Err(tr(
-            "仅安装版编辑窗口支持设置 TXT 默认打开方式。",
-            "Set the default TXT app from the installed edition's editor windows.",
+            "仅安装版支持设置 TXT 默认打开方式。",
+            "Only the installed edition can set the default TXT app.",
         )
         .into());
     }

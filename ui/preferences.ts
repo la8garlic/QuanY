@@ -1,9 +1,10 @@
 
+import { useCallback, useRef, useState } from "react";
 import { setLanguage, type Language } from "./i18n";
-import type { Json } from "./ipc";
+import { ipc, type Json } from "./ipc";
 import { defaultShortcuts, readShortcuts, type Shortcuts } from "./shortcuts";
 
-export const uiScaleFactors = { compact: 0.9, standard: 1, comfortable: 1.15, large: 1.3 } as const;
+const uiScaleFactors = { compact: 0.9, standard: 1, comfortable: 1.15, large: 1.3 } as const;
 export type UiScale = keyof typeof uiScaleFactors;
 
 export interface Preferences {
@@ -77,4 +78,50 @@ export function applyPreferences(prefs: Preferences) {
   root.style.setProperty("--text-size", prefs.text_size + "px");
   root.style.setProperty("--leading", String(prefs.leading));
   setLanguage(prefs.language);
+}
+
+export async function loadPreferences() {
+  const stored = await ipc.listPrefs();
+  return Object.entries(stored).reduce((prefs, [key, value]) => updatePreference(prefs, key, value), defaultPrefs);
+}
+
+export function usePreferences(onReceive?: (next: Preferences) => void) {
+  const [prefs, setPrefs] = useState(defaultPrefs);
+  const currentPrefs = useRef(defaultPrefs);
+  const writes = useRef(Promise.resolve());
+  const pending = useRef(new Map<string, { value: Json }>());
+
+  const receivePrefs = useCallback((next: Preferences) => {
+    currentPrefs.current = next;
+    applyPreferences(next);
+    onReceive?.(next);
+    setPrefs(next);
+  }, [onReceive]);
+
+  const syncPref = useCallback(({ key, value }: { key: string; value: Json }) => {
+    const write = pending.current.get(key);
+    if (!write || JSON.stringify(value) === JSON.stringify(write.value)) {
+      receivePrefs(updatePreference(currentPrefs.current, key, value));
+    }
+  }, [receivePrefs]);
+
+  async function changePreference<K extends keyof Preferences>(key: K, value: Preferences[K]) {
+    const write = { value };
+    pending.current.set(key, write);
+    receivePrefs({ ...currentPrefs.current, [key]: value });
+    const request = writes.current.then(() => ipc.setPref(key, value));
+    writes.current = request.then(() => {}, () => {});
+    try { await request; }
+    catch (error) {
+      if (pending.current.get(key) === write) {
+        const stored = await loadPreferences();
+        if (pending.current.get(key) === write) receivePrefs({ ...currentPrefs.current, [key]: stored[key] });
+      }
+      throw error;
+    } finally {
+      if (pending.current.get(key) === write) pending.current.delete(key);
+    }
+  }
+
+  return { prefs, currentPrefs, receivePrefs, syncPref, changePreference };
 }

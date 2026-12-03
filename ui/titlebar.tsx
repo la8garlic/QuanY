@@ -5,7 +5,6 @@ import { useFloatingPosition } from "./floating-position";
 import { stripExtension } from "./formats";
 import { t } from "./i18n";
 import { ipc, type TabDropTarget } from "./ipc";
-import { uiScaleFactors, type UiScale } from "./preferences";
 import type { Shortcuts } from "./shortcuts";
 import { WindowControls } from "./window-controls";
 
@@ -24,7 +23,6 @@ interface Props {
   pinned: boolean;
   drawerOpen: boolean;
   shortcuts: Shortcuts;
-  uiScale: UiScale;
   mergePreview: boolean;
   frozen: boolean;
   renaming: number | null;
@@ -118,8 +116,13 @@ export function Titlebar(props: Props) {
 
   useLayoutEffect(() => {
     if (props.active === null) return;
-    ribbon.current!.querySelector('[data-doc="' + props.active + '"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [props.active, props.uiScale]);
+    const list = ribbon.current!;
+    const reveal = () => list.querySelector('[data-doc="' + props.active + '"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [props.active]);
 
   function start(event: ReactPointerEvent<HTMLDivElement>, tab: TabLabel) {
     if (event.button !== 0 || props.frozen || finishing.current || gesture.current || (event.target as Element).closest("input,.tab-close")) return;
@@ -135,7 +138,8 @@ export function Titlebar(props: Props) {
     if (!drag || drag.pointer !== event.pointerId) return;
     if ((event.buttons & 1) === 0) { end(event, true); return; }
     const { clientX: x, clientY: y } = event;
-    const scale = uiScaleFactors[props.uiScale];
+    const bounds = bar.current!.getBoundingClientRect();
+    const scale = bounds.height / 44;
     if (!drag.dragging && Math.hypot(x - drag.startX, y - drag.startY) <= 9 * scale) return;
     drag.dragging = true;
     // WebView2 can release capture when a native gesture takes over a pointer event.
@@ -143,7 +147,6 @@ export function Titlebar(props: Props) {
     if (drag.owner.isConnected && !drag.owner.hasPointerCapture(drag.pointer)) {
       drag.owner.setPointerCapture(drag.pointer);
     }
-    const bounds = bar.current!.getBoundingClientRect();
     const inside = x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
     const rect = ribbon.current!.getBoundingClientRect();
     const tabs = [...ribbon.current!.querySelectorAll<HTMLElement>("[data-doc]")]
@@ -241,7 +244,7 @@ export function Titlebar(props: Props) {
           aria-label={t("新建草稿", "New draft")} onClick={props.create}><Plus /></button>
       </div>
       <div className="title-actions">
-        <button className="icon-button" type="button" title={t("总控面板", "Command palette") + " (" + props.shortcuts.palette + ")"}
+        <button className="icon-button palette-button" type="button" title={t("总控面板", "Command palette") + " (" + props.shortcuts.palette + ")"}
           aria-label={t("总控面板", "Command palette")} onClick={props.palette}><Search /></button>
         <button className={"icon-button pin-button" + (props.pinned ? " selected" : "")} type="button"
           title={props.pinned ? t("取消置顶", "Unpin window") : t("窗口置顶", "Pin window")}

@@ -88,16 +88,21 @@ export function FolderSearch({ folder, choose, open, close }: {
           </section>)}
           {working && !hits.length && <p className="overlay-empty">{t("正在搜索…", "Searching…")}</p>}
           {result && !result.hits.length && <p className="overlay-empty">{t("没有匹配的正文", "No matching text")}</p>}
+          {result && <footer className="spotlight-footer search-footer">
+            <span>{result.truncated ? t("仅显示前 200 条", "Showing the first 200 matching lines") : t("匹配行", "Matching lines") + " · " + result.hits.length}</span>
+            {result.skipped_large > 0 && <span>{t("跳过超过 20 MB 的文件", "Files over 20 MB skipped")} · {result.skipped_large}</span>}
+            {result.errors.length > 0 && <span title={result.errors.join("\n")}>{t("部分文件无法读取", "Some files could not be read")} · {result.errors.length}</span>}
+          </footer>}
         </div>
-        {result && <footer className="spotlight-footer search-footer">
-          <span>{result.truncated ? t("仅显示前 200 条", "Showing the first 200 matching lines") : t("匹配行", "Matching lines") + " · " + result.hits.length}</span>
-          {result.skipped_large > 0 && <span>{t("跳过超过 20 MB 的文件", "Files over 20 MB skipped")} · {result.skipped_large}</span>}
-          {result.errors.length > 0 && <span title={result.errors.join("\n")}>{t("部分文件无法读取", "Some files could not be read")} · {result.errors.length}</span>}
-        </footer>}
-      </> : <div className="search-no-folder">
-        <p>{t("当前为单文件窗口，请先打开文件夹以进行跨文件搜索。", "Open a folder to search across files from this window.")}</p>
-        <button type="button" className="panel-button" onClick={() => run(choose)}><FolderOpen />{t("打开文件夹", "Open folder")}</button>
-      </div>}
+      </> : <>
+        <div className="spotlight-input"><strong>{title}</strong>
+          <button type="button" className="icon-button" aria-label={t("关闭", "Close")} onClick={close}><X /></button>
+        </div>
+        <div className="search-no-folder">
+          <p>{t("当前为单文件窗口，请先打开文件夹以进行跨文件搜索。", "Open a folder to search across files from this window.")}</p>
+          <button type="button" className="panel-button" onClick={() => run(choose)}><FolderOpen />{t("打开文件夹", "Open folder")}</button>
+        </div>
+      </>}
       {error && <p className="overlay-error" role="alert">{error}</p>}
     </Overlay>
   );

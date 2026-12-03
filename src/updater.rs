@@ -1,4 +1,4 @@
-//! 手动检查更新与离线验签安装；仅编辑窗口可调用，且只在用户点击时访问发行源。
+//! 手动检查更新与离线验签安装，只在用户点击时访问发行源。
 use crate::language::tr;
 use crate::runtime::RuntimeProfile;
 use serde::{Deserialize, Serialize};
@@ -28,18 +28,6 @@ pub enum UpdateCheck {
     },
 }
 
-fn require_editor(window: &WebviewWindow) -> Result<(), String> {
-    if crate::windows::is_editor_window(window.label()) {
-        Ok(())
-    } else {
-        Err(tr(
-            "仅可从编辑窗口检查更新。",
-            "Updates can only be checked from editor windows.",
-        )
-        .into())
-    }
-}
-
 fn require_in_app_update(profile: &RuntimeProfile) -> Result<(), String> {
     if profile.capabilities.in_app_update {
         Ok(())
@@ -65,7 +53,7 @@ pub async fn check_update(
     state: State<'_, PendingUpdate>,
     profile: State<'_, RuntimeProfile>,
 ) -> Result<UpdateCheck, String> {
-    require_editor(&window)?;
+    crate::windows::require_app_window(&window)?;
     *state.0.lock().expect("更新状态锁损坏") = None;
     let current = app.package_info().version.to_string();
     let updater = app
@@ -112,7 +100,7 @@ pub async fn download_update(
     state: State<'_, PendingUpdate>,
     profile: State<'_, RuntimeProfile>,
 ) -> Result<(), String> {
-    require_editor(&window)?;
+    crate::windows::require_app_window(&window)?;
     require_in_app_update(&profile)?;
     let staged = state
         .0
@@ -153,7 +141,7 @@ pub async fn install_update(
     state: State<'_, PendingUpdate>,
     profile: State<'_, RuntimeProfile>,
 ) -> Result<(), String> {
-    require_editor(&window)?;
+    crate::windows::require_app_window(&window)?;
     require_in_app_update(&profile)?;
     {
         let pending = state.0.lock().expect("更新状态锁损坏");
@@ -209,7 +197,7 @@ fn install_staged(state: &PendingUpdate) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn open_releases(window: WebviewWindow) -> Result<(), String> {
-    require_editor(&window)?;
+    crate::windows::require_app_window(&window)?;
     Command::new(
         windows_dir()
             .map_err(|e| e.to_string())?

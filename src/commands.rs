@@ -127,7 +127,8 @@ pub async fn window_ready(app: AppHandle, window: WebviewWindow) -> Ipc<WindowSe
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn list_windows(app: AppHandle) -> Ipc<Vec<WindowSession>> {
+pub async fn list_windows(app: AppHandle, window: WebviewWindow) -> Ipc<Vec<WindowSession>> {
+    windows::require_editor(&window)?;
     with_library(app, |app, _, Session { db, .. }| {
         Ok(session::list(db)?
             .into_iter()
@@ -138,7 +139,8 @@ pub async fn list_windows(app: AppHandle) -> Ipc<Vec<WindowSession>> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn list_documents(app: AppHandle) -> Ipc<Vec<DocumentSummary>> {
+pub async fn list_documents(app: AppHandle, window: WebviewWindow) -> Ipc<Vec<DocumentSummary>> {
+    windows::require_editor(&window)?;
     with_library(app, |_, _, Session { db, .. }| {
         Ok(storage::list_documents(db)?)
     })
@@ -146,7 +148,8 @@ pub async fn list_documents(app: AppHandle) -> Ipc<Vec<DocumentSummary>> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn read_document(app: AppHandle, doc_id: i64) -> Ipc<Document> {
+pub async fn read_document(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<Document> {
+    windows::require_editor(&window)?;
     with_library(app, move |_, library, Session { db, .. }| {
         library.document(db, doc_id)
     })
@@ -271,7 +274,13 @@ pub async fn stage_document(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn bookmark_document(app: AppHandle, doc_id: i64, place: Place) -> Ipc<()> {
+pub async fn bookmark_document(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    place: Place,
+) -> Ipc<()> {
+    windows::require_editor(&window)?;
     with_library(app, move |_, _, Session { db, .. }| {
         Ok(storage::bookmark(db, doc_id, &place)?)
     })
@@ -281,9 +290,11 @@ pub async fn bookmark_document(app: AppHandle, doc_id: i64, place: Place) -> Ipc
 #[tauri::command(rename_all = "snake_case")]
 pub async fn publish_document(
     app: AppHandle,
+    window: WebviewWindow,
     doc_id: i64,
     destination: Option<PathBuf>,
 ) -> Ipc<DocumentSummary> {
+    windows::require_editor(&window)?;
     with_library(app, move |app, _, Session { db, tracked }| {
         let summary = files::publish(db, tracked, doc_id, destination.as_deref())?;
         emit_metadata(app, db, &summary)?;
@@ -295,9 +306,11 @@ pub async fn publish_document(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn rename_document_file(
     app: AppHandle,
+    window: WebviewWindow,
     doc_id: i64,
     new_name: String,
 ) -> Ipc<DocumentSummary> {
+    windows::require_editor(&window)?;
     with_library(app, move |app, _, Session { db, tracked }| {
         let summary = files::rename_linked(db, tracked, doc_id, &new_name)?;
         emit_metadata(app, db, &summary)?;
@@ -307,7 +320,12 @@ pub async fn rename_document_file(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn convert_document_utf8(app: AppHandle, doc_id: i64) -> Ipc<DocumentSummary> {
+pub async fn convert_document_utf8(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+) -> Ipc<DocumentSummary> {
+    windows::require_editor(&window)?;
     with_library(app, move |app, _, Session { db, tracked }| {
         let summary = files::convert_to_utf8(db, tracked, doc_id)?;
         emit_metadata(app, db, &summary)?;
@@ -317,7 +335,12 @@ pub async fn convert_document_utf8(app: AppHandle, doc_id: i64) -> Ipc<DocumentS
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn follow_document_path(app: AppHandle, doc_id: i64) -> Ipc<Option<PathBuf>> {
+pub async fn follow_document_path(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+) -> Ipc<Option<PathBuf>> {
+    windows::require_editor(&window)?;
     with_library(app, move |app, _, Session { db, tracked }| {
         let before = storage::document_summary(db, doc_id)?;
         let after = tracked.resolve(db, doc_id)?;
@@ -333,9 +356,11 @@ pub async fn follow_document_path(app: AppHandle, doc_id: i64) -> Ipc<Option<Pat
 #[tauri::command(rename_all = "snake_case")]
 pub async fn delete_document_permanently(
     app: AppHandle,
+    window: WebviewWindow,
     doc_id: i64,
     expected_path: PathBuf,
 ) -> Ipc<()> {
+    windows::require_editor(&window)?;
     with_library(app, move |app, library, Session { db, tracked }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         let affected = session::recipients(db, doc_id)?;
@@ -678,13 +703,21 @@ pub async fn set_window_pinned(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn summon_quick(app: AppHandle) -> Ipc<()> {
+pub async fn summon_quick(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+    windows::require_editor(&window)?;
     windows::on_main(&app, windows::summon_quick).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn summon_main(app: AppHandle) -> Ipc<()> {
+pub async fn summon_main(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+    windows::require_editor(&window)?;
     windows::on_main(&app, windows::summon_main).await
+}
+
+#[tauri::command]
+pub async fn open_settings(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+    windows::require_app_window(&window)?;
+    windows::on_main(&app, move |app| windows::open_settings(app, &window)).await
 }
 
 fn source(window: &WebviewWindow, label: &str) -> Ipc<()> {
@@ -789,7 +822,8 @@ pub fn acknowledge_window_flush(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn request_app_exit(app: AppHandle) -> Ipc<()> {
+pub async fn request_app_exit(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+    windows::require_editor(&window)?;
     lifecycle::exit(app).await
 }
 
@@ -815,12 +849,14 @@ pub async fn record_recent_document(app: AppHandle, window: WebviewWindow, doc_i
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn list_prefs(app: AppHandle) -> Ipc<BTreeMap<String, Value>> {
+pub async fn list_prefs(app: AppHandle, window: WebviewWindow) -> Ipc<BTreeMap<String, Value>> {
+    windows::require_app_window(&window)?;
     with_library(app, |_, _, Session { db, .. }| storage::prefs(db)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn set_pref(app: AppHandle, key: String, value: Value) -> Ipc<()> {
+pub async fn set_pref(app: AppHandle, window: WebviewWindow, key: String, value: Value) -> Ipc<()> {
+    windows::require_app_window(&window)?;
     match key.as_str() {
         "portable_location" | "quick_geometry" | "recent_documents" => {
             return Err("This preference is managed by the runtime".to_owned())
@@ -868,7 +904,12 @@ pub async fn set_pref(app: AppHandle, key: String, value: Value) -> Ipc<()> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn list_revisions(app: AppHandle, doc_id: i64) -> Ipc<Vec<archive::Revision>> {
+pub async fn list_revisions(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+) -> Ipc<Vec<archive::Revision>> {
+    windows::require_editor(&window)?;
     with_library(app, move |_, _, Session { db, .. }| {
         Ok(archive::list(db, doc_id)?)
     })
@@ -876,7 +917,13 @@ pub async fn list_revisions(app: AppHandle, doc_id: i64) -> Ipc<Vec<archive::Rev
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn read_revision(app: AppHandle, doc_id: i64, seq: i64) -> Ipc<String> {
+pub async fn read_revision(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    seq: i64,
+) -> Ipc<String> {
+    windows::require_editor(&window)?;
     with_library(app, move |_, _, Session { db, .. }| {
         Ok(archive::read(db, doc_id, seq)?)
     })
@@ -884,7 +931,8 @@ pub async fn read_revision(app: AppHandle, doc_id: i64, seq: i64) -> Ipc<String>
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn create_revision(app: AppHandle, doc_id: i64) -> Ipc<()> {
+pub async fn create_revision(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<()> {
+    windows::require_editor(&window)?;
     with_library(app, move |_, _, Session { db, .. }| {
         let tx = db.transaction()?;
         archive::checkpoint(&tx, doc_id, true)?;
@@ -895,8 +943,12 @@ pub async fn create_revision(app: AppHandle, doc_id: i64) -> Ipc<()> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn choose_folder(directory: Option<PathBuf>) -> Ipc<Option<PathBuf>> {
-    let mut dialog = rfd::AsyncFileDialog::new();
+pub async fn choose_folder(
+    window: WebviewWindow,
+    directory: Option<PathBuf>,
+) -> Ipc<Option<PathBuf>> {
+    windows::require_app_window(&window)?;
+    let mut dialog = rfd::AsyncFileDialog::new().set_parent(&window);
     if let Some(directory) = directory {
         dialog = dialog.set_directory(directory);
     }
@@ -909,9 +961,11 @@ pub async fn choose_folder(directory: Option<PathBuf>) -> Ipc<Option<PathBuf>> {
 #[tauri::command(rename_all = "snake_case")]
 pub async fn choose_document_path(
     app: AppHandle,
+    window: WebviewWindow,
     save: bool,
     name: Option<String>,
 ) -> Ipc<Option<PathBuf>> {
+    windows::require_editor(&window)?;
     let dir: PathBuf = with_library(app, |_, _, Session { db, .. }| {
         storage::pref(db, "default_folder")
     })
@@ -946,12 +1000,17 @@ fn explorer(path: &Path, select: bool) -> Result<()> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn open_data_dir(profile: tauri::State<'_, crate::runtime::RuntimeProfile>) -> Ipc<()> {
+pub fn open_data_dir(
+    window: WebviewWindow,
+    profile: tauri::State<'_, crate::runtime::RuntimeProfile>,
+) -> Ipc<()> {
+    windows::require_app_window(&window)?;
     explorer(&profile.data_dir, false).map_err(|error| error.to_string())
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn open_document_location(app: AppHandle, doc_id: i64) -> Ipc<()> {
+pub async fn open_document_location(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<()> {
+    windows::require_editor(&window)?;
     with_library(app, move |_, _, Session { db, tracked }| {
         let path = tracked
             .save_path(db, doc_id)?

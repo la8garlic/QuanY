@@ -93,6 +93,7 @@ type DropEvent = { type: "enter" | "drop"; paths: string[]; position: Point } |
   { type: "over"; position: Point } | { type: "leave" };
 interface DesktopWindow {
   label: string;
+  close(): Promise<void>;
   minimize(): Promise<void>;
   toggleMaximize(): Promise<void>;
   isMaximized(): Promise<boolean>;
@@ -143,6 +144,7 @@ export const ipc = {
   mergeWindows: () => invoke<WindowSession>("merge_all_windows", { target_window: desktop.label }),
   reopenClosed: () => invoke<WindowSession | null>("reopen_last_closed"),
   summonQuick: () => invoke<void>("summon_quick"),
+  openSettings: () => invoke<void>("open_settings"),
   flushDone: (result: FlushResult) => invoke<void>("acknowledge_window_flush", { result }),
   exit: () => invoke<void>("request_app_exit"),
   listDocuments: () => invoke<DocumentSummary[]>("list_documents"),

@@ -20,11 +20,12 @@ use std::{
     },
 };
 use tauri::{
-    AppHandle, Emitter, EventTarget, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
-    WebviewWindowBuilder,
+    AppHandle, Emitter, EventTarget, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
+    WebviewWindow, WebviewWindowBuilder,
 };
 
 pub const QUICK: &str = "quick";
+pub const SETTINGS: &str = "settings";
 const HISTORY_LIMIT: usize = 40;
 
 #[derive(Default)]
@@ -109,6 +110,18 @@ pub fn is_editor_window(label: &str) -> bool {
         })
 }
 
+pub fn is_app_window(label: &str) -> bool {
+    is_editor_window(label) || label == SETTINGS
+}
+
+pub fn require_app_window(window: &WebviewWindow) -> std::result::Result<(), String> {
+    if is_app_window(window.label()) {
+        Ok(())
+    } else {
+        Err("This command requires a QuanY application window".to_owned())
+    }
+}
+
 pub fn require_editor(window: &WebviewWindow) -> std::result::Result<(), String> {
     if is_editor_window(window.label()) {
         Ok(())
@@ -137,10 +150,16 @@ fn window_title(profile: &RuntimeProfile, kind: WindowKind) -> String {
     })
 }
 
+fn settings_title() -> &'static str {
+    tr("泉涌 · 设置", "QuanY · Settings")
+}
+
 pub fn update_titles(app: &AppHandle) -> Result<()> {
     let profile = app.state::<RuntimeProfile>();
     for (id, window) in app.webview_windows() {
-        if is_editor_window(&id) {
+        if id == SETTINGS {
+            window.set_title(settings_title())?;
+        } else if is_editor_window(&id) {
             let kind = if id == QUICK {
                 WindowKind::Quick
             } else {
@@ -148,6 +167,53 @@ pub fn update_titles(app: &AppHandle) -> Result<()> {
             };
             window.set_title(&window_title(&profile, kind))?;
         }
+    }
+    Ok(())
+}
+
+pub fn open_settings(app: &AppHandle, source: &WebviewWindow) -> Result<()> {
+    app.state::<lifecycle::Coordinator>().ensure_idle()?;
+    if let Some(window) = app.get_webview_window(SETTINGS) {
+        return focus(&window);
+    }
+
+    let monitor = source
+        .current_monitor()?
+        .ok_or("Application window has no display")?;
+    let area = monitor.work_area();
+    let profile = app.state::<RuntimeProfile>();
+    let mut config = app.config().app.windows[0].clone();
+    let size = LogicalSize::new(760.0, 540.0);
+    config.label = SETTINGS.into();
+    config.title = settings_title().into();
+    config.visible = false;
+    config.center = false;
+    config.width = size.width;
+    config.height = size.height;
+    config.min_width = Some(560.0);
+    config.min_height = Some(420.0);
+    config.drag_drop_enabled = false;
+    #[cfg(feature = "custom-protocol")]
+    let entry = concat!(env!("QUANY_FRONTEND_ENTRY"), "#settings");
+    #[cfg(not(feature = "custom-protocol"))]
+    let entry = "index.html#settings";
+    config.url = tauri::WebviewUrl::App(entry.into());
+    let window = WebviewWindowBuilder::from_config(app, &config)?
+        .data_directory(profile.webview_dir.clone())
+        .build()?;
+    let show = || -> Result<()> {
+        window.set_position(area.position)?;
+        window.set_size(size)?;
+        let outer = window.outer_size()?;
+        window.set_position(PhysicalPosition::new(
+            area.position.x + (area.size.width.saturating_sub(outer.width) / 2) as i32,
+            area.position.y + (area.size.height.saturating_sub(outer.height) / 2) as i32,
+        ))?;
+        focus(&window)
+    };
+    if let Err(error) = show() {
+        window.destroy()?;
+        return Err(error);
     }
     Ok(())
 }
@@ -884,8 +950,15 @@ struct TabMergePreview<'a> {
     active: bool,
 }
 
-fn tab_drop_height(ui_scale: storage::UiScale, dpi_scale: f64) -> i32 {
-    (56.0 * ui_scale.factor() * dpi_scale).round() as i32
+fn tab_drop_height(ui_scale: storage::UiScale, dpi_scale: f64, viewport: LogicalSize<f64>) -> i32 {
+    // Small viewports cap the titlebar at 1×. Keep the standard hit band there,
+    // including the invisible resize border around the client area.
+    let factor = if viewport.width <= 380.0 || viewport.height <= 280.0 {
+        1.0
+    } else {
+        ui_scale.factor()
+    };
+    (56.0 * factor * dpi_scale).round() as i32
 }
 
 pub fn probe_tab_drop(app: &AppHandle, source_id: &str) -> Result<TabDropTarget> {
@@ -905,7 +978,8 @@ pub fn probe_tab_drop(app: &AppHandle, source_id: &str) -> Result<TabDropTarget>
         }
         let position = window.outer_position()?;
         let size = window.outer_size()?;
-        let bar = tab_drop_height(ui_scale, window.scale_factor()?);
+        let dpi = window.scale_factor()?;
+        let bar = tab_drop_height(ui_scale, dpi, window.inner_size()?.to_logical(dpi));
         if point.x >= position.x
             && point.x < position.x + size.width as i32
             && point.y >= position.y
@@ -940,11 +1014,34 @@ mod tests {
 
     #[test]
     fn tab_drop_height_scales_with_interface_size_and_window_dpi() {
-        assert_eq!(tab_drop_height(UiScale::Compact, 1.0), 50);
-        assert_eq!(tab_drop_height(UiScale::Standard, 1.0), 56);
-        assert_eq!(tab_drop_height(UiScale::Comfortable, 1.0), 64);
-        assert_eq!(tab_drop_height(UiScale::Large, 1.0), 73);
-        assert_eq!(tab_drop_height(UiScale::Large, 1.5), 109);
+        let regular = LogicalSize::new(540.0, 420.0);
+        assert_eq!(tab_drop_height(UiScale::Compact, 1.0, regular), 50);
+        assert_eq!(tab_drop_height(UiScale::Standard, 1.0, regular), 56);
+        assert_eq!(tab_drop_height(UiScale::Comfortable, 1.0, regular), 64);
+        assert_eq!(tab_drop_height(UiScale::Large, 1.0, regular), 73);
+        assert_eq!(tab_drop_height(UiScale::Large, 1.5, regular), 109);
+        assert_eq!(
+            tab_drop_height(UiScale::Large, 1.5, LogicalSize::new(280.0, 180.0)),
+            84
+        );
+        assert_eq!(
+            tab_drop_height(UiScale::Compact, 1.0, LogicalSize::new(416.0, 280.0)),
+            56
+        );
+    }
+
+    #[test]
+    fn settings_has_app_access_without_editor_access() {
+        for label in ["editor-1", "editor-42", QUICK] {
+            assert!(is_app_window(label));
+            assert!(is_editor_window(label));
+        }
+        assert!(is_app_window(SETTINGS));
+        assert!(!is_editor_window(SETTINGS));
+        for label in ["other", "editor-", "editor-test", "settings-2"] {
+            assert!(!is_app_window(label));
+            assert!(!is_editor_window(label));
+        }
     }
 }
 

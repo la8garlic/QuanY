@@ -1,6 +1,6 @@
 
 import type { Text } from "@codemirror/state";
-import { ArrowRight, FileText, List, Search, Terminal } from "lucide-react";
+import { ArrowRight, FileText, List, Search, Terminal, X } from "lucide-react";
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import type { DrawerFile } from "./drawer";
 import { fileName, joinPath, parseOutline, pathKey, stripExtension } from "./formats";
@@ -174,7 +174,7 @@ export function Palette({ layout, windows, documents, recent, body, commands, op
               execute(items[index]!);
             }
           }} />
-        <kbd>Esc</kbd>
+        <button type="button" className="icon-button" aria-label={t("关闭", "Close")} title="Esc" onClick={close}><X /></button>
       </div>
       <div className="spotlight-results" role="listbox" id="palette-results" ref={results}>
         {items.map((item, at) => {

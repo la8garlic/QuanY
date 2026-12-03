@@ -96,10 +96,11 @@ pub fn set_autostart(
     profile: State<'_, RuntimeProfile>,
     enabled: bool,
 ) -> std::result::Result<bool, String> {
-    if !windows::is_editor_window(window.label()) || !profile.capabilities.autostart {
+    windows::require_app_window(&window)?;
+    if !profile.capabilities.autostart {
         return Err(tr(
-            "仅安装版编辑窗口支持设置登录启动。",
-            "Set sign-in startup from the installed edition's editor windows.",
+            "仅安装版支持设置登录启动。",
+            "Only the installed edition can configure sign-in startup.",
         )
         .into());
     }
@@ -138,9 +139,11 @@ pub struct Preferences {
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn standby_settings(
+    window: tauri::WebviewWindow,
     state: State<'_, Standby>,
     profile: State<'_, RuntimeProfile>,
 ) -> std::result::Result<Preferences, String> {
+    windows::require_app_window(&window)?;
     Ok(Preferences {
         bindings: state.0.lock().expect("hotkey lock poisoned").clone(),
         autostart: startup_enabled(&profile).map_err(|error| error.to_string())?,

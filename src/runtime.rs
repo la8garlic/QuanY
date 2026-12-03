@@ -197,13 +197,7 @@ pub fn runtime_info(
     profile: State<'_, RuntimeProfile>,
     library: State<'_, crate::storage::Library>,
 ) -> Result<RuntimeInfo, String> {
-    if !crate::windows::is_editor_window(window.label()) {
-        return Err(tr(
-            "仅可从编辑窗口查看运行形态。",
-            "Runtime information is only available in editor windows.",
-        )
-        .into());
-    }
+    crate::windows::require_app_window(&window)?;
     let default_folder = library
         .access(|session| crate::storage::pref(&session.db, "default_folder"))
         .map_err(|error| error.to_string())?;

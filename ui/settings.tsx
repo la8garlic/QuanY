@@ -2,16 +2,14 @@
 import { FolderOpen, Info, Keyboard, Palette, PanelTop, X } from "lucide-react";
 import { useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
 import { errorText, interfaceSizeName, runtimeName, t } from "./i18n";
-import { ipc, listen, type RuntimeInfo, type StandbySettings, type UpdateCheck } from "./ipc";
-import { Overlay } from "./overlay";
-import { defaultPrefs, type Preferences, type UiScale } from "./preferences";
+import { desktop, ipc, listen, type RuntimeInfo, type StandbySettings, type UpdateCheck } from "./ipc";
+import { defaultPrefs, loadPreferences, usePreferences, type Preferences, type UiScale } from "./preferences";
 import { defaultShortcuts, isAssignable, physicalChord, shortcutActions, shortcutLabel, type ShortcutAction } from "./shortcuts";
 
 type Section = "appearance" | "windows" | "shortcuts" | "about";
 const interfaceSizes: readonly UiScale[] = ["compact", "standard", "comfortable", "large"];
 type GlobalKey = "hotkey_main" | "hotkey_quick";
 type RecordKey = ShortcutAction | GlobalKey;
-type Change = <K extends keyof Preferences>(key: K, value: Preferences[K]) => Promise<void>;
 type ReleaseState = { phase: "available" | "verified"; release: Extract<UpdateCheck, { status: "available" }> } |
   { phase: "current"; version: string } | null;
 
@@ -84,7 +82,13 @@ function LicenseText({ lines }: { lines: string[] }) {
   </div>;
 }
 
-export function Settings({ prefs, change, close }: { prefs: Preferences; change: Change; close(): void }) {
+function closeSettings(report: (message: string) => void) {
+  void desktop.close().catch(error => report(errorText(error)));
+}
+
+export function Settings() {
+  const { prefs, changePreference: change, receivePrefs, syncPref } = usePreferences();
+  const [loaded, setLoaded] = useState(false);
   const [section, setSection] = useState<Section>("appearance");
   const [info, setInfo] = useState<RuntimeInfo | null>(null);
   const [standby, setStandby] = useState<StandbySettings | null>(null);
@@ -103,12 +107,32 @@ export function Settings({ prefs, change, close }: { prefs: Preferences; change:
     const refresh = () => { void ipc.standbySettings().then(value => { if (active) setStandby(value); }).catch(report); };
     const watches = [
       listen("standby-changed", refresh),
-      listen("prefs-changed", ({ key }) => { if (key === "hotkey_main" || key === "hotkey_quick") refresh(); }),
+      listen("prefs-changed", change => {
+        syncPref(change);
+        if (change.key === "hotkey_main" || change.key === "hotkey_quick") refresh();
+      }),
     ];
-    void Promise.all(watches).then(refresh).catch(report);
+    void Promise.all(watches).then(async () => {
+      const stored = await loadPreferences();
+      if (!active) return;
+      receivePrefs(stored);
+      setLoaded(true);
+      refresh();
+    }).catch(report);
     void ipc.runtimeInfo().then(value => { if (active) setInfo(value); }).catch(report);
     return () => { active = false; for (const watch of watches) void watch.then(unlisten => unlisten(), () => {}); };
-  }, []);
+  }, [receivePrefs, syncPref]);
+
+  useEffect(() => {
+    const escape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
+      event.preventDefault();
+      if (recording === null) closeSettings(setError);
+      else if (!busy) record(null);
+    };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [recording, busy]);
 
   function run(action: () => Promise<unknown>, block = true) {
     setError("");
@@ -326,10 +350,13 @@ export function Settings({ prefs, change, close }: { prefs: Preferences; change:
   }
 
   return (
-    <Overlay label={settingsTitle} variant="settings" close={close}>
-      <div className="settings-card" onKeyDown={shortcutKey}>
+    <main className="settings-window" aria-label={settingsTitle} onKeyDown={shortcutKey}>
+      <header className="settings-titlebar" data-tauri-drag-region>
+        <h1 data-tauri-drag-region>{settingsTitle}</h1>
+        <button type="button" className="icon-button" onClick={() => closeSettings(setError)} aria-label={t("关闭窗口", "Close window")}><X /></button>
+      </header>
+      <div className="settings-card">
         <nav aria-label={settingsTitle}>
-          <strong>{settingsTitle}</strong>
           {(Object.keys(sections) as Section[]).map(key => {
             const { label, icon: Icon } = sections[key];
             return <button key={key} type="button" aria-current={key === section}
@@ -337,11 +364,13 @@ export function Settings({ prefs, change, close }: { prefs: Preferences; change:
           })}
         </nav>
         <section className="settings-content">
-          <header><h2>{sections[section].label}</h2><button type="button" className="icon-button" onClick={close} aria-label={t("关闭", "Close")}><X /></button></header>
-          <div className="settings-body" key={section}>{contents}</div>
+          <header><h2>{sections[section].label}</h2></header>
+          <div className="settings-body" key={section} aria-busy={!loaded}>
+            {loaded ? contents : <p className="settings-help">{t("正在读取设置…", "Loading settings…")}</p>}
+          </div>
           {error && <p className="overlay-error" role="alert">{error}</p>}
         </section>
       </div>
-    </Overlay>
+    </main>
   );
 }
