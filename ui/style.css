@@ -109,7 +109,7 @@ svg { flex: none; width: 1rem; height: 1rem; stroke-width: 1.7; }
   display: block; height: 100%; text-align: left; font-size: .84375rem; min-width: 0;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1;
 }
-.tab.scratch .tab-name { font-style: italic; }
+.tab.scratch .tab-name { font-style: italic; padding-inline-end: .375em; }
 .tab-dot, .status-dot { display: inline-block; width: .3125rem; height: .3125rem; flex: none; border-radius: 50%; }
 .draft { background: var(--draft); }
 .dirty { background: var(--accent); }
