@@ -1,4 +1,5 @@
 import type { Encoding, RuntimeInfo } from "./ipc";
+import type { UiScale } from "./preferences";
 
 
 export type Language = "zh" | "en";
@@ -18,6 +19,12 @@ export function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
+export function interfaceSizeName(size: UiScale) {
+  return {
+    compact: t("紧凑", "Compact"), standard: t("标准", "Standard"),
+    comfortable: t("舒适", "Comfortable"), large: t("偏大", "Large"),
+  }[size];
+}
 
 export function runtimeName(mode: RuntimeInfo["mode"]) {
   return {

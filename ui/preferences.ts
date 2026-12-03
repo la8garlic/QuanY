@@ -3,9 +3,13 @@ import { setLanguage, type Language } from "./i18n";
 import type { Json } from "./ipc";
 import { defaultShortcuts, readShortcuts, type Shortcuts } from "./shortcuts";
 
+export const uiScaleFactors = { compact: 0.9, standard: 1, comfortable: 1.15, large: 1.3 } as const;
+export type UiScale = keyof typeof uiScaleFactors;
+
 export interface Preferences {
   theme: "night" | "paper";
   font: "sans" | "serif" | "mono";
+  ui_scale: UiScale;
   text_size: number;
   leading: number;
   paragraph_spacing: "compact" | "comfortable" | "loose";
@@ -23,7 +27,7 @@ export interface Preferences {
 }
 
 export const defaultPrefs: Preferences = {
-  theme: "night", font: "sans", text_size: 16, leading: 1.88,
+  theme: "night", font: "sans", ui_scale: "standard", text_size: 16, leading: 1.88,
   paragraph_spacing: "comfortable", width: "reading", wrap: true,
   autosave_ms: 650, inherit_folder: true, language: "zh",
   restore_session: true, close_to_tray: true, silent_empty_draft: true,
@@ -35,6 +39,9 @@ export function updatePreference(prefs: Preferences, key: string, value: Json): 
     case "theme": return value === "night" || value === "paper" ? { ...prefs, theme: value } : prefs;
     case "font": return value === "sans" || value === "serif" || value === "mono" ? { ...prefs, font: value } : prefs;
     case "width": return value === "reading" || value === "full" ? { ...prefs, width: value } : prefs;
+    case "ui_scale":
+      return value === "compact" || value === "standard" || value === "comfortable" || value === "large"
+        ? { ...prefs, ui_scale: value } : prefs;
     case "paragraph_spacing":
       return value === "compact" || value === "comfortable" || value === "loose" ? { ...prefs, paragraph_spacing: value } : prefs;
     case "text_size":
@@ -66,6 +73,7 @@ export function applyPreferences(prefs: Preferences) {
   root.dataset.font = prefs.font;
   root.dataset.width = prefs.width;
   root.dataset.paragraphs = prefs.paragraph_spacing;
+  root.style.setProperty("--ui-scale", String(uiScaleFactors[prefs.ui_scale]));
   root.style.setProperty("--text-size", prefs.text_size + "px");
   root.style.setProperty("--leading", String(prefs.leading));
   setLanguage(prefs.language);

@@ -114,13 +114,15 @@ export class TabPool {
   setPreferences(prefs: Preferences) {
     const relabel = prefs.language !== this.prefs.language;
     const delayChanged = prefs.autosave_ms !== this.prefs.autosave_ms;
-    const sizeChanged = prefs !== this.prefs;
+    const layoutChanged = prefs.ui_scale !== this.prefs.ui_scale || prefs.text_size !== this.prefs.text_size ||
+      prefs.font !== this.prefs.font || prefs.leading !== this.prefs.leading || prefs.width !== this.prefs.width ||
+      prefs.paragraph_spacing !== this.prefs.paragraph_spacing || prefs.wrap !== this.prefs.wrap;
     this.prefs = prefs;
     for (const session of this.sessions.values()) {
       this.configure(session, relabel);
       if (delayChanged && session.timer !== undefined) this.schedule(session);
     }
-    if (sizeChanged) this.view.requestMeasure();
+    if (layoutChanged || relabel) this.view.requestMeasure();
   }
 
   setLayout(layout: WindowSession) {

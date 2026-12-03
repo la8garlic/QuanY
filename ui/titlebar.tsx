@@ -1,9 +1,11 @@
 
 import { Ellipsis, PanelLeft, Pin, Plus, Search, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useFloatingPosition } from "./floating-position";
 import { stripExtension } from "./formats";
 import { t } from "./i18n";
 import { ipc, type TabDropTarget } from "./ipc";
+import { uiScaleFactors, type UiScale } from "./preferences";
 import type { Shortcuts } from "./shortcuts";
 import { WindowControls } from "./window-controls";
 
@@ -22,6 +24,7 @@ interface Props {
   pinned: boolean;
   drawerOpen: boolean;
   shortcuts: Shortcuts;
+  uiScale: UiScale;
   mergePreview: boolean;
   frozen: boolean;
   renaming: number | null;
@@ -56,6 +59,11 @@ interface Drag {
   lastProbe: number;
 }
 interface Ghost { x: number; y: number; name: string; hint: string; before: number | null; end: boolean }
+
+function TabGhost({ x, y, name, hint }: Ghost) {
+  const card = useFloatingPosition(x, y, "drag");
+  return <div className="tab-ghost" ref={card}><span>{stripExtension(name)}</span><small>{hint}</small></div>;
+}
 
 function RenameField({ tab, commit, cancel, report }: {
   tab: TabLabel; commit(name: string): Promise<void>; cancel(): void; report(error: unknown): void;
@@ -111,7 +119,7 @@ export function Titlebar(props: Props) {
   useLayoutEffect(() => {
     if (props.active === null) return;
     ribbon.current!.querySelector('[data-doc="' + props.active + '"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [props.active]);
+  }, [props.active, props.uiScale]);
 
   function start(event: ReactPointerEvent<HTMLDivElement>, tab: TabLabel) {
     if (event.button !== 0 || props.frozen || finishing.current || gesture.current || (event.target as Element).closest("input,.tab-close")) return;
@@ -127,7 +135,8 @@ export function Titlebar(props: Props) {
     if (!drag || drag.pointer !== event.pointerId) return;
     if ((event.buttons & 1) === 0) { end(event, true); return; }
     const { clientX: x, clientY: y } = event;
-    if (!drag.dragging && Math.hypot(x - drag.startX, y - drag.startY) <= 9) return;
+    const scale = uiScaleFactors[props.uiScale];
+    if (!drag.dragging && Math.hypot(x - drag.startX, y - drag.startY) <= 9 * scale) return;
     drag.dragging = true;
     // WebView2 can release capture when a native gesture takes over a pointer event.
     // Window-level listeners still see the gesture, and reacquire capture at its next move.
@@ -146,8 +155,8 @@ export function Titlebar(props: Props) {
         drag.target = null;
         if (!drag.probe) void ipc.cancelTabDrop().catch(props.report);
       }
-      if (x < rect.left + 20) ribbon.current!.scrollLeft -= 16;
-      else if (x > rect.right - 20) ribbon.current!.scrollLeft += 16;
+      if (x < rect.left + 20 * scale) ribbon.current!.scrollLeft -= 16 * scale;
+      else if (x > rect.right - 20 * scale) ribbon.current!.scrollLeft += 16 * scale;
       const position = tabs.findIndex(tab => {
         const bounds = tab.getBoundingClientRect();
         return x < bounds.left + bounds.width / 2;
@@ -160,11 +169,7 @@ export function Titlebar(props: Props) {
         : props.tabs.length > 1 ? t("松手独立成窗", "Release to detach") : hint;
     }
     drag.inside = inside;
-    setGhost({
-      x: Math.max(6, Math.min(x + 14, window.innerWidth - 176)),
-      y: Math.max(3, Math.min(y + 14, window.innerHeight - 38)),
-      name: drag.tab.name, before, hint, end: inside && before === null,
-    });
+    setGhost({ x, y, name: drag.tab.name, before, hint, end: inside && before === null });
     if (!inside && !drag.probe && performance.now() - drag.lastProbe >= 65) {
       drag.lastProbe = performance.now();
       drag.probe = ipc.probeTabDrop().then(async target => {
@@ -246,7 +251,7 @@ export function Titlebar(props: Props) {
           aria-label={t("更多操作", "More actions")} aria-haspopup="menu" onClick={props.more}><Ellipsis /></button>
       </div>
       <WindowControls close={props.closeWindow} report={props.report} />
-      {ghost && <div className="tab-ghost" style={{ left: ghost.x, top: ghost.y }}><span>{stripExtension(ghost.name)}</span><small>{ghost.hint}</small></div>}
+      {ghost && <TabGhost {...ghost} />}
     </header>
   );
 }

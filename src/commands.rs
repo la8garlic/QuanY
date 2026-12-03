@@ -841,6 +841,10 @@ pub async fn set_pref(app: AppHandle, key: String, value: Value) -> Ipc<()> {
             let language = serde_json::from_value(value).map_err(|error| error.to_string())?;
             return windows::on_main(&app, move |app| standby::set_language(app, language)).await;
         }
+        "ui_scale" => {
+            serde_json::from_value::<storage::UiScale>(value.clone())
+                .map_err(|error| error.to_string())?;
+        }
         _ => (),
     }
     with_library(app, move |app, _, Session { db, .. }| {

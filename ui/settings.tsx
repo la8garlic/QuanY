@@ -1,13 +1,14 @@
 
 import { FolderOpen, Info, Keyboard, Palette, PanelTop, X } from "lucide-react";
 import { useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
-import { errorText, runtimeName, t } from "./i18n";
+import { errorText, interfaceSizeName, runtimeName, t } from "./i18n";
 import { ipc, listen, type RuntimeInfo, type StandbySettings, type UpdateCheck } from "./ipc";
 import { Overlay } from "./overlay";
-import { defaultPrefs, type Preferences } from "./preferences";
+import { defaultPrefs, type Preferences, type UiScale } from "./preferences";
 import { defaultShortcuts, isAssignable, physicalChord, shortcutActions, shortcutLabel, type ShortcutAction } from "./shortcuts";
 
 type Section = "appearance" | "windows" | "shortcuts" | "about";
+const interfaceSizes: readonly UiScale[] = ["compact", "standard", "comfortable", "large"];
 type GlobalKey = "hotkey_main" | "hotkey_quick";
 type RecordKey = ShortcutAction | GlobalKey;
 type Change = <K extends keyof Preferences>(key: K, value: Preferences[K]) => Promise<void>;
@@ -181,6 +182,7 @@ export function Settings({ prefs, change, close }: { prefs: Preferences; change:
   };
   const skin = t("纸张主题", "Paper theme"), font = t("正文字体", "Typeface");
   const size = t("正文字号", "Text size"), wrap = t("自动换行", "Wrap lines"), width = t("正文宽度", "Text width");
+  const interfaceSize = t("界面尺寸", "Interface size");
   const leading = t("行距", "Line spacing"), paragraphs = t("视觉段间距", "Paragraph spacing");
   const tight = t("紧凑", "Compact"), loose = t("宽松", "Loose");
   const restore = t("启动时恢复窗口会话", "Restore window sessions at startup");
@@ -203,6 +205,8 @@ export function Settings({ prefs, change, close }: { prefs: Preferences; change:
           choices={[["night", t("深夜黑", "Midnight")], ["paper", t("宣纸白", "Rice paper")]]} select={value => changeTo("theme", value)} /></Row>
         <Row label={font}><Options label={font} value={prefs.font}
           choices={[["sans", t("无衬线", "Sans")], ["serif", t("宋体", "Serif")], ["mono", t("等宽", "Mono")]]} select={value => changeTo("font", value)} /></Row>
+        <Row label={interfaceSize}><Options label={interfaceSize} value={prefs.ui_scale}
+          choices={interfaceSizes.map(value => [value, interfaceSizeName(value)])} select={value => changeTo("ui_scale", value)} /></Row>
         <Row label={size}><div className="size-control">
           <input type="range" min={12} max={36} step={1} value={prefs.text_size} aria-label={size}
             onChange={event => changeTo("text_size", event.currentTarget.valueAsNumber)} />

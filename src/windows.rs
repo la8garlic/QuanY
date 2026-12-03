@@ -884,9 +884,16 @@ struct TabMergePreview<'a> {
     active: bool,
 }
 
+fn tab_drop_height(ui_scale: storage::UiScale, dpi_scale: f64) -> i32 {
+    (56.0 * ui_scale.factor() * dpi_scale).round() as i32
+}
+
 pub fn probe_tab_drop(app: &AppHandle, source_id: &str) -> Result<TabDropTarget> {
     live(app, source_id)?;
     let point = winsafe::GetCursorPos()?;
+    let ui_scale = app
+        .state::<Library>()
+        .access(|Session { db, .. }| storage::pref(db, "ui_scale"))?;
     let mut hits = HashMap::new();
     for (id, window) in app.webview_windows() {
         if !is_editor_window(&id)
@@ -898,7 +905,7 @@ pub fn probe_tab_drop(app: &AppHandle, source_id: &str) -> Result<TabDropTarget>
         }
         let position = window.outer_position()?;
         let size = window.outer_size()?;
-        let bar = (56.0 * window.scale_factor()?).round() as i32;
+        let bar = tab_drop_height(ui_scale, window.scale_factor()?);
         if point.x >= position.x
             && point.x < position.x + size.width as i32
             && point.y >= position.y
@@ -924,6 +931,21 @@ pub fn probe_tab_drop(app: &AppHandle, source_id: &str) -> Result<TabDropTarget>
             y: point.y,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use storage::UiScale;
+
+    #[test]
+    fn tab_drop_height_scales_with_interface_size_and_window_dpi() {
+        assert_eq!(tab_drop_height(UiScale::Compact, 1.0), 50);
+        assert_eq!(tab_drop_height(UiScale::Standard, 1.0), 56);
+        assert_eq!(tab_drop_height(UiScale::Comfortable, 1.0), 64);
+        assert_eq!(tab_drop_height(UiScale::Large, 1.0), 73);
+        assert_eq!(tab_drop_height(UiScale::Large, 1.5), 109);
+    }
 }
 
 pub fn clear_preview(app: &AppHandle, source: &str, target: Option<&str>) -> Result<()> {

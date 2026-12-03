@@ -5,6 +5,7 @@ import { createRoot } from "react-dom/client";
 import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import { Drawer, type DrawerFile } from "./drawer";
 import { FindBar, type FindRequest } from "./find-bar";
+import { useFloatingPosition } from "./floating-position";
 import { defaultExtension, parentPath, type OutlineItem } from "./formats";
 import { encodingName, errorText, locale, t } from "./i18n";
 import { desktop, ipc, listen, type DocumentSummary, type SearchHit, type TabDropTarget, type WindowSession } from "./ipc";
@@ -27,15 +28,13 @@ interface Menu { x: number; y: number; items: (MenuItem | null)[]; kind?: "more"
 interface Failure { message: string; docId: number | null }
 
 function Popup({ menu, close }: { menu: Menu; close(): void }) {
-  const node = useRef<HTMLDivElement>(null);
+  const node = useFloatingPosition(menu.x, menu.y, menu.kind === "more" ? "right-aligned" : "pointer");
   useEffect(() => {
     const first = node.current!.querySelector<HTMLButtonElement>("button:not(:disabled)");
     first?.focus({ preventScroll: true });
   }, [menu]);
   return (
     <div className="popup" ref={node} role="menu" aria-label={t("操作", "Actions")}
-      style={{ left: Math.max(8, Math.min(menu.x, window.innerWidth - 246)),
-        top: Math.max(8, Math.min(menu.y, window.innerHeight - Math.min(330, 30 * menu.items.length + 18))) }}
       onKeyDown={event => {
         if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
         if ((event.target as Element).matches("input,select")) return;
@@ -597,7 +596,7 @@ function App() {
   function more(event: MouseEvent<HTMLButtonElement>) {
     const location = event.currentTarget.getBoundingClientRect();
     if (menu?.kind === "more") { setMenu(null); return; }
-    setMenu({ x: location.right - 228, y: location.bottom + 6, kind: "more", items: [
+    setMenu({ x: location.right, y: location.bottom, kind: "more", items: [
       { label: shortcutLabel("find"), shortcut: prefs.shortcuts.find, disabled: activeId === null, run: actions.find },
       { label: shortcutLabel("replace"), shortcut: prefs.shortcuts.replace, disabled: activeId === null, run: actions.replace },
       { label: activeTab?.read_only ? t("恢复编辑", "Resume editing") : t("只读阅读", "Read-only reading"),
@@ -675,7 +674,7 @@ function App() {
     <main className={"shell" + (externalDrag ? " os-drop" : "") + (layout?.kind === "quick" ? " quick" : "")}
       onPointerDown={event => { if (menu && !(event.target as Element).closest(".popup,.title-actions")) setMenu(null); }}>
       {layout ? <Titlebar tabs={tabs} active={layout.active_doc} pinned={layout.pinned}
-        drawerOpen={drawer} shortcuts={prefs.shortcuts} frozen={editor!.frozen} mergePreview={mergePreview} renaming={renaming}
+        drawerOpen={drawer} shortcuts={prefs.shortcuts} uiScale={prefs.ui_scale} frozen={editor!.frozen} mergePreview={mergePreview} renaming={renaming}
         activate={activate} closeTab={closeTab} create={create} toggleDrawer={() => setDrawer(value => !value)}
         palette={actions.palette} togglePinned={() => run(() => ipc.pin(!layout.pinned))}
         more={more} tabMenu={tabMenu} beginRename={id => setRenaming(id)} cancelRename={() => setRenaming(null)}

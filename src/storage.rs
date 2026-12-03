@@ -25,6 +25,27 @@ pub struct Session {
     pub tracked: TrackedFiles,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiScale {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+    Large,
+}
+
+impl UiScale {
+    pub fn factor(self) -> f64 {
+        match self {
+            Self::Compact => 0.9,
+            Self::Standard => 1.0,
+            Self::Comfortable => 1.15,
+            Self::Large => 1.3,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DocumentSummary {
     pub id: i64,
@@ -255,6 +276,7 @@ fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
     for (key, value) in [
         ("default_folder", serde_json::to_value(default_folder)?),
         ("language", serde_json::json!("zh")),
+        ("ui_scale", serde_json::to_value(UiScale::default())?),
         ("quick_geometry", serde_json::Value::Null),
         ("restore_session", serde_json::json!(true)),
         ("close_to_tray", serde_json::json!(true)),
@@ -472,6 +494,33 @@ mod tests {
     use super::*;
     use crate::windows::session::{self, Geometry, WindowKind, WindowSession, WindowTab};
     use std::path::PathBuf;
+
+    #[test]
+    fn ui_scale_validates_wire_values_and_seeds_existing_libraries() -> Result<()> {
+        for (name, scale) in [
+            ("compact", UiScale::Compact),
+            ("standard", UiScale::Standard),
+            ("comfortable", UiScale::Comfortable),
+            ("large", UiScale::Large),
+        ] {
+            let value = serde_json::json!(name);
+            assert_eq!(serde_json::from_value::<UiScale>(value.clone())?, scale);
+            assert_eq!(serde_json::to_value(scale)?, value);
+        }
+        for invalid in [serde_json::json!(1.3), serde_json::json!("larger")] {
+            assert!(serde_json::from_value::<UiScale>(invalid).is_err());
+        }
+        let dir = tempfile::tempdir()?;
+        let mut db = Connection::open_in_memory()?;
+        initialize(&mut db, dir.path())?;
+        db.execute("DELETE FROM prefs WHERE key='ui_scale'", [])?;
+        initialize(&mut db, dir.path())?;
+        assert_eq!(pref::<UiScale>(&db, "ui_scale")?, UiScale::Standard);
+        set_pref(&db, "ui_scale", &UiScale::Large)?;
+        initialize(&mut db, dir.path())?;
+        assert_eq!(pref::<UiScale>(&db, "ui_scale")?, UiScale::Large);
+        Ok(())
+    }
 
     #[test]
     fn creates_isolated_v2_library_and_locks_writer() -> Result<()> {
