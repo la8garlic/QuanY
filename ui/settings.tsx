@@ -1,7 +1,7 @@
 
 import { FolderOpen, Info, Keyboard, Palette, PanelTop, X } from "lucide-react";
 import { useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
-import { errorText, interfaceSizeName, runtimeName, t } from "./i18n";
+import { errorText, interfaceSizeName, runtimeName, t, trayActionName } from "./i18n";
 import { desktop, ipc, listen, type RuntimeInfo, type StandbySettings, type UpdateCheck } from "./ipc";
 import { defaultPrefs, loadPreferences, usePreferences, type Preferences, type UiScale } from "./preferences";
 import { defaultShortcuts, isAssignable, physicalChord, shortcutActions, shortcutLabel, type ShortcutAction } from "./shortcuts";
@@ -279,11 +279,17 @@ export function Settings() {
       break;
     case "shortcuts": {
       const autostart = t("登录 Windows 后在托盘启动", "Start in the tray at Windows sign-in");
+      const trayClick = t("单击托盘图标", "Tray icon click");
       const globalKeys = [
         ["hotkey_main", t("全局唤起主窗口", "Summon main window"), standby?.bindings.main],
         ["hotkey_quick", t("全局唤起置顶速记窗", "Summon quick capture"), standby?.bindings.quick],
       ] as const;
       contents = <>
+        <Row label={trayClick}>
+          <Options label={trayClick} value={prefs.tray_click_action}
+            choices={[["main", trayActionName("main")], ["quick", trayActionName("quick")]]}
+            select={value => changeTo("tray_click_action", value)} />
+        </Row>
         <Row label={autostart} help={info && !info.capabilities.autostart ? needsInstall : undefined}>
           <Switch label={autostart} checked={standby?.autostart ?? false} disabled={!info?.capabilities.autostart || !standby || busy}
             select={value => run(async () => {

@@ -714,6 +714,14 @@ pub async fn summon_main(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
     windows::on_main(&app, windows::summon_main).await
 }
 
+#[tauri::command(rename_all = "snake_case")]
+pub async fn promote_quick_tab(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<()> {
+    if window.label() != windows::QUICK {
+        return Err("Only the quick capture window can promote its active tab".to_owned());
+    }
+    lifecycle::promote_quick_tab(app, doc_id).await
+}
+
 #[tauri::command]
 pub async fn open_settings(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
     windows::require_app_window(&window)?;
@@ -876,6 +884,11 @@ pub async fn set_pref(app: AppHandle, window: WebviewWindow, key: String, value:
         "language" => {
             let language = serde_json::from_value(value).map_err(|error| error.to_string())?;
             return windows::on_main(&app, move |app| standby::set_language(app, language)).await;
+        }
+        "tray_click_action" => {
+            let click = serde_json::from_value(value).map_err(|error| error.to_string())?;
+            return windows::on_main(&app, move |app| standby::set_tray_click_action(app, click))
+                .await;
         }
         "ui_scale" => {
             serde_json::from_value::<storage::UiScale>(value.clone())

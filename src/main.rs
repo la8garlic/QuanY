@@ -152,6 +152,7 @@ fn main() {
             commands::set_window_pinned,
             commands::summon_quick,
             commands::summon_main,
+            commands::promote_quick_tab,
             commands::open_settings,
             commands::probe_tab_drop,
             commands::cancel_tab_drop,

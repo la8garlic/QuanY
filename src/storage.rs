@@ -46,6 +46,14 @@ impl UiScale {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrayClickAction {
+    #[default]
+    Main,
+    Quick,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DocumentSummary {
     pub id: i64,
@@ -277,6 +285,10 @@ fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
         ("default_folder", serde_json::to_value(default_folder)?),
         ("language", serde_json::json!("zh")),
         ("ui_scale", serde_json::to_value(UiScale::default())?),
+        (
+            "tray_click_action",
+            serde_json::to_value(TrayClickAction::default())?,
+        ),
         ("quick_geometry", serde_json::Value::Null),
         ("restore_session", serde_json::json!(true)),
         ("close_to_tray", serde_json::json!(true)),
@@ -494,6 +506,29 @@ mod tests {
     use super::*;
     use crate::windows::session::{self, Geometry, WindowKind, WindowSession, WindowTab};
     use std::path::PathBuf;
+
+    #[test]
+    fn tray_click_defaults_to_main_and_preserves_a_quick_capture_preference() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Connection::open_in_memory()?;
+        initialize(&mut db, dir.path())?;
+        db.execute("DELETE FROM prefs WHERE key='tray_click_action'", [])?;
+        initialize(&mut db, dir.path())?;
+        assert_eq!(
+            pref::<TrayClickAction>(&db, "tray_click_action")?,
+            TrayClickAction::Main
+        );
+        assert_eq!(pref::<String>(&db, "tray_click_action")?, "main");
+        set_pref(&db, "tray_click_action", &TrayClickAction::Quick)?;
+        initialize(&mut db, dir.path())?;
+        assert_eq!(
+            pref::<TrayClickAction>(&db, "tray_click_action")?,
+            TrayClickAction::Quick
+        );
+        assert_eq!(pref::<String>(&db, "tray_click_action")?, "quick");
+        assert!(serde_json::from_value::<TrayClickAction>(serde_json::json!("full")).is_err());
+        Ok(())
+    }
 
     #[test]
     fn ui_scale_validates_wire_values_and_seeds_existing_libraries() -> Result<()> {

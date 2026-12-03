@@ -7,7 +7,7 @@ import { Drawer, type DrawerFile } from "./drawer";
 import { FindBar, type FindRequest } from "./find-bar";
 import { useFloatingPosition } from "./floating-position";
 import { defaultExtension, parentPath, type OutlineItem } from "./formats";
-import { encodingName, errorText, locale, t } from "./i18n";
+import { encodingName, errorText, locale, promoteQuickTabName, t, trayActionName } from "./i18n";
 import { desktop, ipc, listen, type DocumentSummary, type SearchHit, type TabDropTarget, type WindowSession } from "./ipc";
 import { defaultPrefs, loadPreferences, usePreferences, type Preferences } from "./preferences";
 import { manuscriptStats } from "./statistics";
@@ -500,6 +500,11 @@ function App() {
   const activeSummary = activeId === null ? undefined : documents.get(activeId);
   const activeTab = layout?.tabs.find(tab => tab.doc_id === activeId);
   const canMerge = windows.some(window => window.id !== desktop.label && window.kind === "editor");
+  const quickMainCommands: (PaletteCommand & { disabled?: boolean })[] = layout?.kind === "quick" ? [
+    { id: "main-window", title: trayActionName("main"), quick: true, run: () => run(ipc.summonMain) },
+    { id: "promote-quick-tab", title: promoteQuickTabName(), quick: true, disabled: activeId === null,
+      run: () => run(() => ipc.promoteQuickTab(activeId!), activeId) },
+  ] : [];
   const actions: Record<ShortcutAction, () => void> = {
     palette: () => openControl("commands"),
     settings: () => run(ipc.openSettings),
@@ -518,6 +523,7 @@ function App() {
 
   function paletteCommands() {
     const commands: PaletteCommand[] = [
+      ...quickMainCommands.filter(command => !command.disabled),
       shortcutCommand("scratch", true), shortcutCommand("open", true),
       shortcutCommand("window"), shortcutCommand("reopen"), shortcutCommand("drawer"),
       shortcutCommand("folderSearch", true), shortcutCommand("settings", true),
@@ -564,6 +570,8 @@ function App() {
     const location = event.currentTarget.getBoundingClientRect();
     if (menu?.kind === "more") { setMenu(null); return; }
     setMenu({ x: location.right, y: location.bottom, kind: "more", items: [
+      ...quickMainCommands.map(({ title, run, disabled }) => ({ label: title, run, disabled })),
+      ...(quickMainCommands.length ? [null] : []),
       { label: shortcutLabel("palette"), shortcut: prefs.shortcuts.palette, run: actions.palette },
       { label: layout!.pinned ? t("取消置顶", "Unpin window") : t("窗口置顶", "Pin window"),
         run: () => run(() => ipc.pin(!layout!.pinned)) },

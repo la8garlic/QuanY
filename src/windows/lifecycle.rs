@@ -1,4 +1,4 @@
-use super::{is_editor_window, on_main, session, WindowManager, WindowSession, SETTINGS};
+use super::{is_editor_window, on_main, session, WindowManager, WindowSession, QUICK, SETTINGS};
 use crate::{
     commands, files,
     files::Result,
@@ -30,17 +30,19 @@ struct Round {
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(tag = "reason", rename_all = "kebab-case")]
 pub enum FlushReason {
     CloseWindow,
     MergeWindows,
     Exit,
     Update,
+    PromoteQuickTab { doc_id: i64 },
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 struct FlushRequest {
     request_id: u64,
+    #[serde(flatten)]
     reason: FlushReason,
 }
 
@@ -139,6 +141,19 @@ async fn flush(
             &manager.ready.lock().expect("ready window lock poisoned"),
             only.as_deref(),
         );
+        if let FlushReason::PromoteQuickTab { doc_id } = reason {
+            if windows.is_empty() {
+                return Err("The quick capture window is not ready".into());
+            }
+            app.state::<Library>().access(|Session { db, .. }| {
+                if session::require(db, QUICK)?.active_doc != Some(doc_id) {
+                    return Err(
+                        "Only the active quick capture tab can be moved to the main window".into(),
+                    );
+                }
+                Ok(())
+            })?;
+        }
         let id = coordinator.next_request.fetch_add(1, Ordering::Relaxed) + 1;
         let (send, receive) = mpsc::unbounded_channel();
         *coordinator
@@ -189,16 +204,20 @@ fn flush_targets(ready: &HashSet<String>, only: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-async fn publish_pending(app: &AppHandle, only: Option<String>) -> std::result::Result<(), String> {
+async fn publish_pending(
+    app: &AppHandle,
+    only: Option<String>,
+    doc_id: Option<i64>,
+) -> std::result::Result<(), String> {
     commands::with_library(app.clone(), move |app, _, Session { db, tracked }| {
         let ids = {
             let mut query = db.prepare(
                 "SELECT DISTINCT d.id FROM documents d
                 JOIN window_tabs t ON d.id=t.doc_id WHERE d.pending=1 AND d.path IS NOT NULL
-                AND (?1 IS NULL OR t.window_id=?1) ORDER BY d.id",
+                AND (?1 IS NULL OR t.window_id=?1) AND (?2 IS NULL OR d.id=?2) ORDER BY d.id",
             )?;
             let ids = query
-                .query_map([only], |row| row.get::<_, i64>(0))?
+                .query_map(rusqlite::params![only, doc_id], |row| row.get::<_, i64>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             ids
         };
@@ -246,7 +265,7 @@ pub async fn close(app: AppHandle, id: String) -> std::result::Result<(), String
         return exit(app).await;
     }
     let _guard = flush(&app, FlushReason::CloseWindow, Some(id.clone())).await?;
-    publish_pending(&app, Some(id.clone())).await?;
+    publish_pending(&app, Some(id.clone()), None).await?;
     on_main(&app, move |app| match action {
         CloseAction::Hide => {
             super::save_layouts(app)?;
@@ -261,13 +280,25 @@ pub async fn close(app: AppHandle, id: String) -> std::result::Result<(), String
 
 pub async fn merge(app: AppHandle, id: String) -> std::result::Result<WindowSession, String> {
     let _guard = flush(&app, FlushReason::MergeWindows, None).await?;
-    publish_pending(&app, None).await?;
+    publish_pending(&app, None, None).await?;
     on_main(&app, move |app| super::merge_all_windows(app, &id)).await
+}
+
+pub async fn promote_quick_tab(app: AppHandle, doc_id: i64) -> std::result::Result<(), String> {
+    let source = Some(QUICK.to_owned());
+    let _guard = flush(
+        &app,
+        FlushReason::PromoteQuickTab { doc_id },
+        source.clone(),
+    )
+    .await?;
+    publish_pending(&app, source, Some(doc_id)).await?;
+    on_main(&app, move |app| super::promote_quick_tab(app, doc_id)).await
 }
 
 async fn prepare(app: &AppHandle, reason: FlushReason) -> std::result::Result<FlushGuard, String> {
     let guard = flush(app, reason, None).await?;
-    publish_pending(app, None).await?;
+    publish_pending(app, None, None).await?;
     on_main(app, super::save_layouts).await?;
     Ok(guard)
 }
@@ -339,6 +370,29 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_promotion_flush_targets_one_document_in_the_source_window() -> Result<()> {
+        let ready = HashSet::from(["editor-1".into(), QUICK.into()]);
+        assert_eq!(flush_targets(&ready, Some(QUICK)), [QUICK]);
+        let request = FlushRequest {
+            request_id: 8,
+            reason: FlushReason::PromoteQuickTab { doc_id: 42 },
+        };
+        assert_eq!(
+            serde_json::to_value(request)?,
+            serde_json::json!({"request_id": 8,"reason":"promote-quick-tab","doc_id":42})
+        );
+        let exit = FlushRequest {
+            request_id: 9,
+            reason: FlushReason::Exit,
+        };
+        assert_eq!(
+            serde_json::to_value(exit)?,
+            serde_json::json!({"request_id":9,"reason":"exit"})
+        );
+        Ok(())
+    }
 
     #[test]
     fn settings_does_not_participate_in_editor_close_or_flush() {

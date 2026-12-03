@@ -61,7 +61,10 @@ export interface SearchHit { relative: string; line: number; snippet: string; ma
 export interface SearchResult { hits: SearchHit[]; truncated: boolean; skipped_large: number; errors: string[]; cancelled: boolean }
 export interface Revision { seq: number; written: number; created: number }
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-export interface FlushRequest { request_id: number; reason: "close-window" | "merge-windows" | "exit" | "update" }
+export type FlushRequest = { request_id: number } & (
+  { reason: "close-window" | "merge-windows" | "exit" | "update" } |
+  { reason: "promote-quick-tab"; doc_id: number }
+);
 export interface FlushResult { request_id: number; error: string | null }
 export interface RuntimeInfo {
   mode: "dev" | "portable" | "installed" | "workspace";
@@ -144,6 +147,8 @@ export const ipc = {
   mergeWindows: () => invoke<WindowSession>("merge_all_windows", { target_window: desktop.label }),
   reopenClosed: () => invoke<WindowSession | null>("reopen_last_closed"),
   summonQuick: () => invoke<void>("summon_quick"),
+  summonMain: () => invoke<void>("summon_main"),
+  promoteQuickTab: (doc_id: number) => invoke<void>("promote_quick_tab", { doc_id }),
   openSettings: () => invoke<void>("open_settings"),
   flushDone: (result: FlushResult) => invoke<void>("acknowledge_window_flush", { result }),
   exit: () => invoke<void>("request_app_exit"),

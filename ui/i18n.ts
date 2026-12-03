@@ -1,5 +1,5 @@
 import type { Encoding, RuntimeInfo } from "./ipc";
-import type { UiScale } from "./preferences";
+import type { TrayClickAction, UiScale } from "./preferences";
 
 
 export type Language = "zh" | "en";
@@ -25,6 +25,14 @@ export function interfaceSizeName(size: UiScale) {
     compact: t("紧凑", "Compact"), standard: t("标准", "Standard"),
     comfortable: t("舒适", "Comfortable"), large: t("偏大", "Large"),
   }[size];
+}
+
+export function trayActionName(action: TrayClickAction) {
+  return action === "main" ? t("打开主窗口", "Open main window") : t("呼出速记窗", "Open quick capture");
+}
+
+export function promoteQuickTabName() {
+  return t("移入主窗口继续写", "Move to main window and keep writing");
 }
 
 export function runtimeName(mode: RuntimeInfo["mode"]) {

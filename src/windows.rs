@@ -457,14 +457,20 @@ pub fn focus_document(app: &AppHandle, id: &str, doc_id: i64) -> Result<()> {
     focus(&window)
 }
 
+fn recent_main(
+    db: &rusqlite::Connection,
+    is_live: impl Fn(&str) -> bool,
+) -> Result<Option<WindowSession>> {
+    Ok(session::list(db)?
+        .into_iter()
+        .rev()
+        .find(|layout| layout.kind == WindowKind::Editor && is_live(&layout.id)))
+}
+
 pub fn summon_main(app: &AppHandle) -> Result<()> {
     app.state::<lifecycle::Coordinator>().ensure_idle()?;
     app.state::<Library>().access(|Session { db, .. }| {
-        if let Some(layout) = session::list(db)?
-            .into_iter()
-            .rev()
-            .find(|layout| layout.kind == WindowKind::Editor)
-        {
+        if let Some(layout) = recent_main(db, |id| app.get_webview_window(id).is_some())? {
             focus(&live(app, &layout.id)?)?;
         } else {
             new_editor(app, db, None, None, true)?;
@@ -866,21 +872,41 @@ pub fn detach_tab(
             remember_quick(&tx, &source)?;
         }
         let window = commit_window(app, tx, &target)?;
-        finish_transfer(app, &source, close_source)?;
-        clear_preview(app, source_id, None)?;
-        emit_session(app, &target)?;
-        focus(&window)?;
+        finish_transfer(app, &source, &target, &window, close_source)?;
         Ok(target)
     })
 }
 
-fn finish_transfer(app: &AppHandle, source: &WindowSession, close_source: bool) -> Result<()> {
+fn finish_transfer(
+    app: &AppHandle,
+    source: &WindowSession,
+    target: &WindowSession,
+    window: &WebviewWindow,
+    close_source: bool,
+) -> Result<()> {
     if close_source {
         destroy(app, source)?;
     } else {
         emit_session(app, source)?;
     }
-    Ok(())
+    clear_preview(app, &source.id, None)?;
+    emit_session(app, target)?;
+    focus(window)
+}
+
+fn move_tab_between_windows(
+    app: &AppHandle,
+    db: &rusqlite::Connection,
+    source: &mut WindowSession,
+    target: &mut WindowSession,
+    doc_id: i64,
+    position: usize,
+) -> Result<bool> {
+    if source.tabs.len() == 1 && source.kind == WindowKind::Quick {
+        capture_geometry(app, source)?;
+        remember_quick(db, source)?;
+    }
+    session::move_tab(db, source, target, doc_id, position)
 }
 
 pub fn transfer_tab(
@@ -899,17 +925,34 @@ pub fn transfer_tab(
         let tx = db.transaction()?;
         let mut source = session::require(&tx, source_id)?;
         let mut target = session::require(&tx, target_id)?;
-        if source.tabs.len() == 1 && source.kind == WindowKind::Quick {
-            capture_geometry(app, &mut source)?;
-            remember_quick(&tx, &source)?;
-        }
-        let close_source = session::move_tab(&tx, &mut source, &mut target, doc_id, position)?;
+        let close_source =
+            move_tab_between_windows(app, &tx, &mut source, &mut target, doc_id, position)?;
         tx.commit()?;
-        finish_transfer(app, &source, close_source)?;
-        clear_preview(app, source_id, None)?;
-        emit_session(app, &target)?;
-        focus(&window)?;
+        finish_transfer(app, &source, &target, &window, close_source)?;
         Ok(target)
+    })
+}
+
+fn promote_quick_tab(app: &AppHandle, doc_id: i64) -> Result<()> {
+    app.state::<Library>().access(|Session { db, .. }| {
+        let tx = db.transaction()?;
+        let mut source = session::require(&tx, QUICK)?;
+        let existing = recent_main(&tx, |id| app.get_webview_window(id).is_some())?;
+        let create = existing.is_none();
+        let mut target = existing.unwrap_or_else(|| {
+            WindowSession::new(app.state::<WindowManager>().next_id(), WindowKind::Editor)
+        });
+        let position = target.tabs.len();
+        let close_source =
+            move_tab_between_windows(app, &tx, &mut source, &mut target, doc_id, position)?;
+        let window = if create {
+            commit_window(app, tx, &target)?
+        } else {
+            let window = live(app, &target.id)?;
+            tx.commit()?;
+            window
+        };
+        finish_transfer(app, &source, &target, &window, close_source)
     })
 }
 
@@ -1011,6 +1054,33 @@ pub fn probe_tab_drop(app: &AppHandle, source_id: &str) -> Result<TabDropTarget>
 mod tests {
     use super::*;
     use storage::UiScale;
+
+    #[test]
+    fn main_window_routing_uses_recent_live_editors_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        library.access(|Session { db, .. }| {
+            for (id, kind) in [
+                ("editor-1", WindowKind::Editor),
+                ("editor-2", WindowKind::Editor),
+                (QUICK, WindowKind::Quick),
+            ] {
+                session::save(db, &WindowSession::new(id.into(), kind))?;
+            }
+            session::raise(db, "editor-1")?;
+            session::raise(db, QUICK)?;
+            assert_eq!(
+                recent_main(db, |_| true)?.map(|layout| layout.id),
+                Some("editor-1".into())
+            );
+            assert_eq!(
+                recent_main(db, |id| id != "editor-1")?.map(|layout| layout.id),
+                Some("editor-2".into())
+            );
+            assert!(recent_main(db, |id| id == QUICK)?.is_none());
+            Ok(())
+        })
+    }
 
     #[test]
     fn tab_drop_height_scales_with_interface_size_and_window_dpi() {

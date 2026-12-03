@@ -432,9 +432,13 @@ export class TabPool {
   async prepareExit(request: FlushRequest) {
     this.freezeRequest = request.request_id;
     clearTimeout(this.bookmarkTimer);
-    for (const session of this.sessions.values()) this.configure(session);
+    for (const session of this.sessions.values()) {
+      clearTimeout(session.timer);
+      session.timer = undefined;
+      this.configure(session);
+    }
     this.changed();
-    const targets = [...this.sessions.values()];
+    const targets = [...this.sessions.values()].filter(session => request.reason !== "promote-quick-tab" || session.docId === request.doc_id);
     const results = await Promise.allSettled(targets.map(session => this.save(session.docId)));
     const failed = results.findIndex(result => result.status === "rejected");
     const result = results[failed];
@@ -448,7 +452,7 @@ export class TabPool {
     this.freezeRequest = null;
     for (const session of this.sessions.values()) {
       this.configure(session);
-      if (!session.pendingChanges.empty) this.schedule(session);
+      if (!session.pendingChanges.empty || (session.summary.path && session.summary.pending)) this.schedule(session);
     }
     this.changed();
   }

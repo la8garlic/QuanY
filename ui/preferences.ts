@@ -6,6 +6,7 @@ import { defaultShortcuts, readShortcuts, type Shortcuts } from "./shortcuts";
 
 const uiScaleFactors = { compact: 0.9, standard: 1, comfortable: 1.15, large: 1.3 } as const;
 export type UiScale = keyof typeof uiScaleFactors;
+export type TrayClickAction = "main" | "quick";
 
 export interface Preferences {
   theme: "night" | "paper";
@@ -21,6 +22,7 @@ export interface Preferences {
   language: Language;
   restore_session: boolean;
   close_to_tray: boolean;
+  tray_click_action: TrayClickAction;
   silent_empty_draft: boolean;
   default_folder: string | null;
   recent_documents: number[];
@@ -31,7 +33,7 @@ export const defaultPrefs: Preferences = {
   theme: "night", font: "sans", ui_scale: "standard", text_size: 16, leading: 1.88,
   paragraph_spacing: "comfortable", width: "reading", wrap: true,
   autosave_ms: 650, inherit_folder: true, language: "zh",
-  restore_session: true, close_to_tray: true, silent_empty_draft: true,
+  restore_session: true, close_to_tray: true, tray_click_action: "main", silent_empty_draft: true,
   default_folder: null, recent_documents: [], shortcuts: defaultShortcuts,
 };
 
@@ -54,6 +56,7 @@ export function updatePreference(prefs: Preferences, key: string, value: Json): 
     case "wrap": return typeof value === "boolean" ? { ...prefs, wrap: value } : prefs;
     case "inherit_folder": return typeof value === "boolean" ? { ...prefs, inherit_folder: value } : prefs;
     case "language": return value === "zh" || value === "en" ? { ...prefs, language: value } : prefs;
+    case "tray_click_action": return value === "main" || value === "quick" ? { ...prefs, tray_click_action: value } : prefs;
     case "restore_session":
     case "close_to_tray":
     case "silent_empty_draft":
