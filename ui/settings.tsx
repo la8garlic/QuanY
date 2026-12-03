@@ -47,7 +47,8 @@ function Keycaps({ chord, recording, select, label, disabled }: {
 }) {
   return <button type="button" className={"keycaps" + (recording ? " recording" : "")}
     aria-label={label} disabled={disabled} onClick={select}>
-    {recording ? t("按下组合键…", "Press shortcut…") : chord.split("+").map(key => <kbd key={key}>{key}</kbd>)}
+    {recording ? t("按下组合键…", "Press shortcut…") :
+      chord ? chord.split("+").map(key => <kbd key={key}>{key}</kbd>) : t("未分配", "Unassigned")}
   </button>;
 }
 

@@ -306,13 +306,13 @@ function App() {
     if (path) focus(await ipc.openDocument(path));
   }
 
-  async function chooseFolder() {
+  async function chooseFolder(showDrawer = true) {
     const folder = await ipc.chooseFolder(windowState.current!.folder);
     if (folder) {
       if (windowState.current!.kind === "quick") await ipc.newWindow({ kind: "path", path: folder });
       else {
         await ipc.setFolder(folder);
-        setDrawer(true);
+        if (showDrawer) setDrawer(true);
       }
     }
   }
@@ -471,7 +471,7 @@ function App() {
     const id = tab.id;
     setMenu({ x: event.clientX, y: event.clientY, items: [
       { label: t("重命名", "Rename"), shortcut: prefs.shortcuts.rename, run: () => setRenaming(id) },
-      { label: t("独立成窗", "Detach to window"), run: () => run(() => detach(id), id) },
+      { label: t("独立成窗", "Detach to window"), disabled: layout!.tabs.length < 2, run: () => run(() => detach(id), id) },
       { label: t("在新窗口同步打开", "Open a synced copy"), run: () => openElsewhere(id, tab.readOnly) },
       { label: tab.readOnly ? t("恢复编辑", "Resume editing") : t("只读阅读", "Read-only reading"), run: () => readOnly(id, !tab.readOnly) },
       { label: t("在资源管理器中显示", "Show in Explorer"), disabled: !tab.path, run: () => run(() => ipc.reveal(id), id) },
@@ -609,7 +609,8 @@ function App() {
       { label: shortcutLabel("folderSearch"), shortcut: prefs.shortcuts.folderSearch, run: actions.folderSearch },
       { label: shortcutLabel("saveAs"), shortcut: prefs.shortcuts.saveAs, disabled: activeId === null, run: actions.saveAs },
       null,
-      { label: t("当前标签独立成窗", "Detach current tab"), disabled: activeId === null, run: () => run(() => detach(activeId!), activeId) },
+      { label: t("当前标签独立成窗", "Detach current tab"), disabled: activeId === null || layout!.tabs.length < 2,
+        run: () => run(() => detach(activeId!), activeId) },
       { label: t("合并全部编辑窗口", "Merge editor windows"), disabled: !canMerge, run: () => run(ipc.mergeWindows) },
       { label: shortcutLabel("window"), shortcut: prefs.shortcuts.window, run: actions.window },
       null,
@@ -747,7 +748,7 @@ function App() {
         commands={paletteCommands()} close={closeControl} goto={goto}
         open={file => run(() => openFromDrawer(file, false), file.document?.id ?? null)} />}
       {control === "settings" && <Settings prefs={prefs} change={changePreference} close={closeControl} />}
-      {layout && control === "folder-search" && <FolderSearch folder={layout.folder} choose={chooseFolder} open={openHit} close={closeControl} />}
+      {layout && control === "folder-search" && <FolderSearch folder={layout.folder} choose={() => chooseFolder(false)} open={openHit} close={closeControl} />}
       {deleteTarget && <DeleteFile target={deleteTarget}
         close={() => { setDeleteTarget(null); requestAnimationFrame(() => pool.current?.view.focus()); }}
         confirm={() => ipc.deleteDocument(deleteTarget.id, deleteTarget.path)} />}

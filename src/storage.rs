@@ -254,8 +254,6 @@ fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
     }
     for (key, value) in [
         ("default_folder", serde_json::to_value(default_folder)?),
-        ("hotkey_quick", serde_json::json!("Ctrl+Alt+J")),
-        ("hotkey_main", serde_json::json!("Ctrl+Alt+M")),
         ("language", serde_json::json!("zh")),
         ("quick_geometry", serde_json::Value::Null),
         ("restore_session", serde_json::json!(true)),
@@ -272,6 +270,36 @@ fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn initialize_hotkeys(db: &mut Connection, dev: bool) -> Result<()> {
+    let tx = db.transaction()?;
+    // Reset the defaults written by earlier v2 Dev builds once, preserving custom bindings.
+    let reset_defaults = dev
+        && tx.execute(
+            "INSERT OR IGNORE INTO prefs VALUES('dev_hotkey_defaults_reset','true')",
+            [],
+        )? == 1;
+    let unassigned = serde_json::to_string("")?;
+    for (key, default) in [
+        ("hotkey_quick", "Ctrl+Alt+J"),
+        ("hotkey_main", "Ctrl+Alt+M"),
+    ] {
+        let default = serde_json::to_string(default)?;
+        if reset_defaults {
+            tx.execute(
+                "UPDATE prefs SET value=?1 WHERE key=?2 AND value=?3",
+                params![unassigned, key, default],
+            )?;
+        }
+        let value = if dev { &unassigned } else { &default };
+        tx.execute(
+            "INSERT OR IGNORE INTO prefs VALUES(?1,?2)",
+            params![key, value],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn pref<T: serde::de::DeserializeOwned>(db: &Connection, key: &str) -> Result<T> {
     let stored: String = db.query_row("SELECT value FROM prefs WHERE key=?1", [key], |row| {
         row.get(0)
@@ -281,7 +309,8 @@ pub fn pref<T: serde::de::DeserializeOwned>(db: &Connection, key: &str) -> Resul
 
 pub fn prefs(db: &Connection) -> Result<BTreeMap<String, serde_json::Value>> {
     let mut statement = db.prepare(
-        "SELECT key,value FROM prefs WHERE key NOT IN ('portable_location','quick_geometry')",
+        "SELECT key,value FROM prefs
+         WHERE key NOT IN ('portable_location','quick_geometry','dev_hotkey_defaults_reset')",
     )?;
     let mut rows = statement.query([])?;
     let mut result = BTreeMap::new();

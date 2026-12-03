@@ -169,7 +169,7 @@ pub fn bind(app: &AppHandle, key: String, target: Target) -> Result<Binding> {
         )
         .into());
     }
-    let previous = if old.issue.is_none() {
+    let previous = if !old.key.is_empty() && old.issue.is_none() {
         Some(old.key.parse::<Shortcut>()?)
     } else {
         None
@@ -261,6 +261,7 @@ pub fn install(app: &tauri::App) -> Result<()> {
     let profile = app.state::<RuntimeProfile>();
     let prefs = app.state::<Library>();
     let (quick, main, english) = prefs.access(|Session { db, .. }| {
+        storage::initialize_hotkeys(db, profile.mode == RuntimeMode::Dev)?;
         Ok((
             storage::pref::<String>(db, "hotkey_quick")?,
             storage::pref::<String>(db, "hotkey_main")?,
@@ -269,6 +270,9 @@ pub fn install(app: &tauri::App) -> Result<()> {
     })?;
     language::set(english);
     let install_key = |key: String, target: Target| {
+        if key.is_empty() {
+            return Binding { key, issue: None };
+        }
         let registration = key
             .parse::<Shortcut>()
             .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })
