@@ -1,361 +1,442 @@
-//! 文件夹视图只枚举文件名。点击文件或选择稿件操作时才读取 TXT。
-use crate::{
-    commands::query,
-    files,
-    language::tr,
-    storage::{self, Desk, Library},
-};
-use notify::{event::ModifyKind, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use rusqlite::{Connection, OptionalExtension};
+use crate::{files::Result, format, text::Text};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     fs,
+    io::Read,
     os::windows::fs::MetadataExt,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
 };
-use tauri::{AppHandle, Manager, State, Window};
 use tokio::sync::watch;
 
+const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_HITS: usize = 200;
+
 #[derive(Default)]
-pub struct WorkspaceWatch(Mutex<Option<Subscription>>);
+pub struct WorkspaceWatch(Mutex<HashMap<String, Subscription>>);
 
 struct Subscription {
-    root: String,
+    ref_count: usize,
     changes: watch::Sender<u64>,
     native: Option<RecommendedWatcher>,
     reconnect: Arc<AtomicBool>,
 }
 
 impl Subscription {
-    fn connect(&mut self) -> notify::Result<()> {
+    fn connect(&mut self, root: &Path) -> notify::Result<()> {
         let changes = self.changes.clone();
         let reconnect = self.reconnect.clone();
         let mut watcher =
             notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-                let changed = match result {
-                    Ok(event) => {
-                        event.need_rescan()
-                            || matches!(
-                                event.kind,
-                                EventKind::Create(_)
-                                    | EventKind::Remove(_)
-                                    | EventKind::Modify(ModifyKind::Name(_))
-                                    | EventKind::Any
-                                    | EventKind::Other
-                            )
-                    }
-                    Err(_) => {
-                        reconnect.store(true, Ordering::Release);
-                        true
-                    }
-                };
-                // 只记录目录结构变化。批量复制无需为每条通知排队或唤醒 WebView。
-                if changed {
-                    changes.send_modify(|revision| *revision += 1);
+                if result.is_err() {
+                    reconnect.store(true, Ordering::Release);
                 }
+                changes.send_modify(|revision| *revision += 1);
             })?;
-        watcher.watch(Path::new(&self.root), RecursiveMode::Recursive)?;
+        watcher.watch(root, RecursiveMode::Recursive)?;
         self.native = Some(watcher);
         self.changes.send_modify(|revision| *revision += 1);
         Ok(())
     }
 }
 
-impl WorkspaceWatch {
-    fn retain(&self, root: Option<&str>) {
-        let mut active = self.0.lock().expect("工作区监听锁损坏");
-        if active.as_ref().map(|w| w.root.as_str()) != root {
-            active.take();
-        }
-    }
+pub fn root_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
 }
 
-#[tauri::command]
-pub async fn wait_workspace_change(
-    app: AppHandle,
-    folder: String,
-    after: Option<u64>,
-) -> Result<Option<u64>, String> {
-    // 建立网络盘监听可能阻塞，既不占用异步线程，也不在 SQLite 锁内等待。
-    let subscription = tauri::async_runtime::spawn_blocking(move || {
-        let monitor = app.state::<WorkspaceWatch>();
-        let mut active = monitor.0.lock().expect("工作区监听锁损坏");
-        if query(&app.state::<Library>(), |db| Ok(root(db)?))?.as_ref() != Some(&folder) {
-            return Ok::<_, String>(None);
-        }
-        if !active.as_ref().is_some_and(|w| w.root == folder) {
-            *active = Some(Subscription {
-                root: folder,
+impl WorkspaceWatch {
+    pub fn acquire(&self, root: &Path) {
+        let mut subscriptions = self.0.lock().expect("folder watches lock poisoned");
+        let subscription = subscriptions
+            .entry(root_key(root))
+            .or_insert_with(|| Subscription {
+                ref_count: 0,
                 changes: watch::channel(0).0,
                 native: None,
                 reconnect: Arc::default(),
             });
-        }
-        let watch = active.as_mut().expect("已建立工作区订阅");
-        if watch.reconnect.swap(false, Ordering::AcqRel) {
-            watch.native.take();
-        }
-        if watch.native.is_none() {
-            if let Err(error) = watch.connect() {
+        if subscription.ref_count == 0 {
+            if let Err(error) = subscription.connect(root) {
                 eprintln!(
-                    "Workspace notifications unavailable for {}: {error}",
-                    watch.root
+                    "Folder notifications unavailable for {}: {error}",
+                    root.display()
                 );
             }
         }
-        let interval = Duration::from_secs(if watch.native.is_some() { 60 } else { 3 });
-        Ok(Some((
-            watch.changes.subscribe(),
-            interval,
-            watch.reconnect.clone(),
-        )))
-    })
-    .await
-    .expect("工作区监听线程异常退出")?;
-    let Some((mut changes, interval, reconnect)) = subscription else {
-        return Ok(None);
-    };
-    let revision = *changes.borrow_and_update();
-    if after == Some(revision) {
-        match tokio::time::timeout(interval, changes.changed()).await {
-            Ok(Err(_)) => return Ok(None),
-            Ok(Ok(())) => (),
-            // 部分共享盘会漏报，根目录也可能被移除再建；定期校准列表并重新挂接。
-            Err(_) => {
-                reconnect.store(true, Ordering::Release);
-                return Ok(Some(revision));
+        subscription.ref_count += 1;
+    }
+
+    pub fn release(&self, root: &Path) {
+        let mut subscriptions = self.0.lock().expect("folder watches lock poisoned");
+        let key = root_key(root);
+        let subscription = subscriptions
+            .get_mut(&key)
+            .expect("active folder subscription");
+        subscription.ref_count -= 1;
+        if subscription.ref_count == 0 {
+            subscriptions.remove(&key);
+        }
+    }
+
+    pub async fn wait_folder_change(&self, root: &Path, after: Option<u64>) -> Option<u64> {
+        let (mut changes, interval, reconnect) = {
+            let mut subscriptions = self.0.lock().expect("folder watches lock poisoned");
+            let subscription = subscriptions.get_mut(&root_key(root))?;
+            if subscription.reconnect.swap(false, Ordering::AcqRel) {
+                subscription.native.take();
+            }
+            if subscription.native.is_none() {
+                if let Err(error) = subscription.connect(root) {
+                    eprintln!(
+                        "Folder notifications unavailable for {}: {error}",
+                        root.display()
+                    );
+                }
+            }
+            let interval = Duration::from_secs(if subscription.native.is_some() { 60 } else { 3 });
+            (
+                subscription.changes.subscribe(),
+                interval,
+                subscription.reconnect.clone(),
+            )
+        };
+        let revision = *changes.borrow_and_update();
+        if after == Some(revision) {
+            match tokio::time::timeout(interval, changes.changed()).await {
+                Ok(Ok(())) => tokio::time::sleep(Duration::from_millis(160)).await,
+                Ok(Err(_)) => return None,
+                Err(_) => reconnect.store(true, Ordering::Release),
+            }
+        }
+        let revision = *changes.borrow();
+        Some(revision)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Folder {
+    pub root: PathBuf,
+    pub directories: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
+    pub errors: Vec<String>,
+}
+
+struct Walk<'a> {
+    root: &'a Path,
+    directories: Vec<PathBuf>,
+    entries: Option<fs::ReadDir>,
+}
+
+enum Entry {
+    Directory(PathBuf),
+    File(PathBuf),
+    Error(String),
+}
+
+impl<'a> Walk<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            directories: vec![root.to_owned()],
+            entries: None,
+        }
+    }
+}
+
+impl Iterator for Walk<'_> {
+    type Item = Entry;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(entry) = self.entries.as_mut().and_then(Iterator::next) {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        return Some(Entry::Error(format!("{}: {error}", self.root.display())))
+                    }
+                };
+                let path = entry.path();
+                let metadata = match entry.metadata() {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        return Some(Entry::Error(format!("{}: {error}", path.display())))
+                    }
+                };
+                // Skip all reparse points, including NTFS directory junctions.
+                if metadata.file_attributes() & 0x400 != 0 {
+                    continue;
+                }
+                let relative = path.strip_prefix(self.root).expect("workspace descendant");
+                if metadata.is_dir() {
+                    let relative = relative.to_owned();
+                    self.directories.push(path);
+                    return Some(Entry::Directory(relative));
+                }
+                if metadata.is_file() && format::is_supported_path(&path) {
+                    return Some(Entry::File(relative.to_owned()));
+                }
+            } else {
+                let directory = self.directories.pop()?;
+                match fs::read_dir(&directory) {
+                    Ok(children) => self.entries = Some(children),
+                    Err(error) => {
+                        return Some(Entry::Error(format!("{}: {error}", directory.display())))
+                    }
+                }
             }
         }
     }
-    if after.is_some() {
-        tokio::time::sleep(Duration::from_millis(160)).await;
-    }
-    let revision = *changes.borrow();
-    Ok(Some(revision))
 }
 
-#[derive(Serialize)]
-pub struct Folder {
-    root: String,
-    files: Vec<String>,
-    errors: Vec<String>,
-}
-
-fn root(db: &Connection) -> rusqlite::Result<Option<String>> {
-    db.query_row("SELECT path FROM workspace_folder WHERE slot=1", [], |r| {
-        r.get(0)
-    })
-    .optional()
-}
-
-fn is_txt(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
-}
-
-fn scan(root: String, hidden: HashSet<String>) -> Folder {
+pub fn scan_folder(root: &Path) -> Folder {
     let mut folder = Folder {
-        root,
+        root: root.to_owned(),
+        directories: Vec::new(),
         files: Vec::new(),
         errors: Vec::new(),
     };
-    let mut pending = vec![PathBuf::from(&folder.root)];
-    while let Some(dir) = pending.pop() {
-        let children = match fs::read_dir(&dir) {
-            Ok(children) => children,
-            Err(e) => {
-                folder.errors.push(format!("{}: {e}", dir.display()));
-                continue;
-            }
-        };
-        for child in children {
-            let entry = match child {
-                Ok(entry) => entry,
-                Err(e) => {
-                    folder.errors.push(format!("{}: {e}", dir.display()));
-                    continue;
-                }
-            };
-            let path = entry.path();
-            let meta = match entry.metadata() {
-                Ok(meta) => meta,
-                Err(e) => {
-                    folder.errors.push(format!("{}: {e}", path.display()));
-                    continue;
-                }
-            };
-            // 跳过目录联接与符号链接，避免沿链接离开工作区或重复遍历。
-            if meta.is_dir() && meta.file_attributes() & 0x400 == 0 {
-                pending.push(path);
-            } else if meta.is_file()
-                && is_txt(&path)
-                && !hidden.contains(&path.to_string_lossy().to_ascii_lowercase())
-            {
-                let relative = path
-                    .strip_prefix(&folder.root)
-                    .expect("child of workspace root");
-                folder.files.push(relative.to_string_lossy().into_owned());
-            }
+    for entry in Walk::new(root) {
+        match entry {
+            Entry::Directory(path) => folder.directories.push(path),
+            Entry::File(path) => folder.files.push(path),
+            Entry::Error(error) => folder.errors.push(error),
         }
     }
+    folder.directories.sort_unstable();
+    folder.files.sort_unstable();
     folder
 }
 
-#[tauri::command]
-pub async fn read_workspace(state: State<'_, Library>) -> Result<Option<Folder>, String> {
-    let listing = query(&state, |db| {
-        let Some(root) = root(db)? else {
-            return Ok(None);
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SearchHit {
+    pub relative: PathBuf,
+    pub line: usize,
+    pub snippet: String,
+    pub matches: usize,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct SearchResult {
+    pub hits: Vec<SearchHit>,
+    pub truncated: bool,
+    pub skipped_large: usize,
+    pub errors: Vec<String>,
+    pub cancelled: bool,
+}
+
+pub fn search_folder_contents(
+    root: &Path,
+    term: &str,
+    generation: u64,
+    current_gen: &AtomicU64,
+    mut hit_found: impl FnMut(&SearchHit) -> Result<()>,
+) -> Result<SearchResult> {
+    let mut result = SearchResult::default();
+    if term.is_empty() {
+        return Ok(result);
+    }
+    let regex = regex::RegexBuilder::new(&regex::escape(term))
+        .case_insensitive(true)
+        .build()?;
+    let active = || generation == current_gen.load(Ordering::Acquire);
+    for entry in Walk::new(root) {
+        if !active() {
+            break;
+        }
+        let relative = match entry {
+            Entry::File(relative) => relative,
+            Entry::Directory(_) => continue,
+            Entry::Error(error) => {
+                result.errors.push(error);
+                continue;
+            }
         };
-        let mut stmt = db.prepare("SELECT path FROM links JOIN hidden_notes USING(note)")?;
-        let hidden = stmt
-            .query_map([], |r| Ok(r.get::<_, String>(0)?.to_ascii_lowercase()))?
-            .collect::<rusqlite::Result<HashSet<_>>>()?;
-        Ok(Some((root, hidden)))
-    })?;
-    // 扫描慢盘时不持有数据库锁，自动保存仍可继续。
-    match listing {
-        Some((root, hidden)) => Ok(Some(
-            tauri::async_runtime::spawn_blocking(move || scan(root, hidden))
-                .await
-                .expect("workspace scan panicked"),
-        )),
-        None => Ok(None),
-    }
-}
-
-#[tauri::command]
-pub async fn choose_workspace(
-    window: Window,
-    state: State<'_, Library>,
-    monitor: State<'_, WorkspaceWatch>,
-) -> Result<Option<Folder>, String> {
-    let initial = query(&state, |db| {
-        Ok(match root(db)? {
-            Some(p) => p,
-            None => files::folder(db)?,
-        })
-    })?;
-    let selected = rfd::AsyncFileDialog::new()
-        .set_parent(&window)
-        .set_directory(initial)
-        .set_title(tr("打开文件夹", "Open folder"))
-        .pick_folder()
-        .await;
-    let Some(dir) = selected else { return Ok(None) };
-    query(&state, |db| {
-        db.execute("INSERT INTO workspace_folder VALUES(1,?1) ON CONFLICT(slot) DO UPDATE SET path=excluded.path",
-            [dir.path().to_string_lossy().as_ref()])?;
-        Ok(())
-    })?;
-    monitor.retain(Some(dir.path().to_string_lossy().as_ref()));
-    read_workspace(state).await
-}
-
-#[tauri::command]
-pub async fn close_workspace(
-    state: State<'_, Library>,
-    monitor: State<'_, WorkspaceWatch>,
-) -> Result<(), String> {
-    query(&state, |db| {
-        db.execute("DELETE FROM workspace_folder WHERE slot=1", [])?;
-        Ok(())
-    })?;
-    monitor.retain(None);
-    Ok(())
-}
-
-#[derive(Deserialize)]
-pub struct FolderFile {
-    root: String,
-    relative: PathBuf,
-}
-
-impl FolderFile {
-    fn locate(&self, db: &Connection) -> files::Result<(PathBuf, Option<i64>)> {
-        if root(db)?.as_deref() != Some(&self.root)
-            || !is_txt(&self.relative)
-            || !self
-                .relative
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)))
-        {
-            return Err(tr(
-                "文件不属于当前工作区。",
-                "The file is outside the current workspace.",
-            )
-            .into());
-        }
-        let path = Path::new(&self.root).join(&self.relative);
-        let id = db
-            .query_row(
-                "SELECT note FROM links WHERE path=?1",
-                [path.to_string_lossy().as_ref()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        // 目录枚举后，路径可能变为联接；重新解析后再交给普通 TXT 打开流程。
-        match fs::canonicalize(&path) {
-            Ok(real) if !real.starts_with(fs::canonicalize(&self.root)?) => {
-                return Err(tr(
-                    "文件位于工作区之外。",
-                    "The file resolves outside the workspace.",
-                )
-                .into())
+        let path = root.join(&relative);
+        let read = || -> Result<Option<Text>> {
+            let file = fs::File::open(&path)?;
+            if file.metadata()?.len() > MAX_FILE_BYTES {
+                return Ok(None);
             }
-            Err(e) if id.is_none() || e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e.into())
+            // Bound the read even when an external writer grows the file after metadata.
+            let mut bytes = Vec::new();
+            file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_FILE_BYTES {
+                return Ok(None);
             }
-            _ => {}
-        }
-        Ok((path, id))
-    }
-}
-
-#[tauri::command]
-pub async fn open_workspace_file(
-    file: FolderFile,
-    state: State<'_, Library>,
-) -> Result<Desk, String> {
-    state
-        .with_files(move |db, active| {
-            active.before_open(db)?;
-            let (path, id) = file.locate(db)?;
-            let notice = match id {
-                Some(id) => {
-                    let notice = files::refresh(db, id)?;
-                    db.execute("DELETE FROM hidden_notes WHERE note=?1", [id])?;
-                    db.execute("UPDATE desk SET note=?1 WHERE slot=1", [id])?;
-                    notice
-                }
-                None => {
-                    files::import(db, active, &path, true)?;
-                    None
-                }
+            Ok(Some(Text::read(&bytes)?))
+        };
+        let text = match read() {
+            Ok(Some(text)) => text,
+            Ok(None) => {
+                result.skipped_large += 1;
+                continue;
+            }
+            Err(error) => {
+                result.errors.push(format!("{}: {error}", path.display()));
+                continue;
+            }
+        };
+        for (index, line) in text.body.split('\n').enumerate() {
+            if !active() {
+                break;
+            }
+            let mut matches = regex.find_iter(line);
+            let Some(first) = matches.next() else {
+                continue;
             };
-            let mut desk = storage::desk(db)?;
-            desk.note.notice = notice;
-            Ok(desk)
-        })
-        .await
+            if result.hits.len() == MAX_HITS {
+                result.truncated = true;
+                return Ok(result);
+            }
+            let before = line[..first.start()]
+                .char_indices()
+                .rev()
+                .nth(59)
+                .map_or(0, |(at, _)| at);
+            let after = line[first.end()..]
+                .char_indices()
+                .nth(100)
+                .map_or(line.len(), |(at, _)| first.end() + at);
+            let hit = SearchHit {
+                relative: relative.clone(),
+                line: index + 1,
+                snippet: line[before..after].chars().take(240).collect(),
+                matches: 1 + matches.count(),
+            };
+            hit_found(&hit)?;
+            result.hits.push(hit);
+        }
+    }
+    result.cancelled = !active();
+    Ok(result)
 }
 
-#[tauri::command]
-pub async fn workspace_file_id(file: FolderFile, state: State<'_, Library>) -> Result<i64, String> {
-    state
-        .with_files(move |db, active| {
-            active.before_open(db)?;
-            let (path, id) = file.locate(db)?;
-            match id {
-                Some(id) => Ok(id),
-                None => files::import(db, active, &path, false),
-            }
-        })
-        .await
+fn path_in_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err("Expected a relative path inside the workspace folder".into());
+    }
+    let path = dunce::canonicalize(root.join(relative))?;
+    if !path.starts_with(dunce::canonicalize(root)?) {
+        return Err("Path is outside the workspace folder".into());
+    }
+    Ok(path)
+}
+
+pub fn document_in_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
+    let path = path_in_folder(root, relative)?;
+    format::ensure_supported_extension(&path)?;
+    Ok(path)
+}
+
+pub fn directory_in_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
+    let path = path_in_folder(root, relative)?;
+    if !path.is_dir() {
+        return Err("Expected a workspace directory".into());
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shares_one_subscription_per_root_until_last_release() -> Result<()> {
+        let first = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        let watches = WorkspaceWatch::default();
+        watches.acquire(first.path());
+        watches.acquire(first.path());
+        watches.acquire(second.path());
+        {
+            let roots = watches.0.lock().expect("subscriptions");
+            assert_eq!(roots.len(), 2);
+            assert_eq!(roots[&root_key(first.path())].ref_count, 2);
+            assert!(roots[&root_key(first.path())].native.is_some());
+        }
+        watches.release(first.path());
+        assert_eq!(watches.0.lock().expect("subscriptions").len(), 2);
+        watches.release(first.path());
+        assert_eq!(watches.0.lock().expect("subscriptions").len(), 1);
+        watches.release(second.path());
+        assert!(watches.0.lock().expect("subscriptions").is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn scans_nested_folders_and_streams_matches_from_multiple_encodings() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("子目录"))?;
+        fs::write(
+            root.path().join("子目录").join("utf8.TXT"),
+            "第一行\n中文中文",
+        )?;
+        fs::write(root.path().join("gb.txt"), b"\xd6\xd0\xce\xc4\r\n")?;
+        fs::write(root.path().join("utf16.txt"), b"\xff\xfe\x2d\x4e\x87\x65")?;
+        fs::write(root.path().join("skip.md"), "中文")?;
+        fs::File::create(root.path().join("large.txt"))?.set_len(MAX_FILE_BYTES + 1)?;
+        let folder = scan_folder(root.path());
+        assert_eq!(folder.directories, [Path::new("子目录")]);
+        assert_eq!(folder.files.len(), 4);
+        assert!(folder.errors.is_empty());
+        let generation = AtomicU64::new(1);
+        let mut streamed = Vec::new();
+        let result = search_folder_contents(root.path(), "中文", 1, &generation, |hit| {
+            streamed.push(hit.relative.clone());
+            Ok(())
+        })?;
+        assert_eq!(result.skipped_large, 1);
+        assert_eq!(result.hits.len(), 3);
+        assert_eq!(streamed.len(), 3);
+        let hit = result
+            .hits
+            .iter()
+            .find(|hit| hit.relative.ends_with("utf8.TXT"))
+            .expect("UTF-8 hit");
+        assert_eq!((hit.line, hit.matches), (2, 2));
+        for file in ["gb.txt", "utf16.txt"] {
+            let hit = result
+                .hits
+                .iter()
+                .find(|hit| hit.relative.ends_with(file))
+                .expect("matching encoded text");
+            assert_eq!((hit.line, hit.matches), (1, 1));
+        }
+        assert!(!result.truncated);
+        let result = search_folder_contents(root.path(), "中文", 1, &generation, |_| {
+            generation.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        })?;
+        assert!(result.cancelled);
+        assert_eq!(result.hits.len(), 1);
+        let result =
+            search_folder_contents(root.path(), "中文", 1, &generation, |_| unreachable!())?;
+        assert!(result.cancelled);
+        assert!(result.hits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn truncates_on_hit_after_limit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let generation = AtomicU64::new(1);
+        let path = root.path().join("matches.txt");
+        for (count, truncated) in [(MAX_HITS, false), (MAX_HITS + 1, true)] {
+            fs::write(&path, "Match\n".repeat(count))?;
+            let result = search_folder_contents(root.path(), "match", 1, &generation, |_| Ok(()))?;
+            assert_eq!(result.truncated, truncated);
+            assert_eq!(result.hits.len(), MAX_HITS);
+        }
+        Ok(())
+    }
 }

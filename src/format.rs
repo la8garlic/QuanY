@@ -1,0 +1,128 @@
+use crate::{files::Result, language::tr};
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DocumentFormat {
+    PlainText,
+}
+
+impl DocumentFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::PlainText => "txt",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::PlainText => tr("纯文本", "Plain text"),
+        }
+    }
+}
+
+const ENABLED: [DocumentFormat; 1] = [DocumentFormat::PlainText];
+
+pub fn from_path(path: &Path) -> Option<DocumentFormat> {
+    let extension = path.extension()?;
+    ENABLED
+        .into_iter()
+        .find(|format| extension.eq_ignore_ascii_case(format.extension()))
+}
+
+pub fn is_supported_path(path: &Path) -> bool {
+    from_path(path).is_some()
+}
+
+pub fn default_extension() -> &'static str {
+    DocumentFormat::PlainText.extension()
+}
+
+pub fn dialog_filters() -> impl Iterator<Item = (&'static str, [&'static str; 1])> {
+    ENABLED
+        .into_iter()
+        .map(|format| (format.label(), [format.extension()]))
+}
+
+pub fn ensure_supported_extension(path: &Path) -> Result<()> {
+    if !is_supported_path(path) {
+        return Err(format!(
+            "{} {}",
+            tr("不支持此文件格式：", "Unsupported document format:"),
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub fn validate_filename(input: &str, fallback_ext: &str) -> Result<String> {
+    let valid = |name: &str| {
+        !name.is_empty()
+            && !name.ends_with(['.', ' '])
+            && !name
+                .chars()
+                .any(|ch| ch.is_control() || r#"<>:"/\|?*"#.contains(ch))
+            && name.encode_utf16().count() <= 64
+    };
+    let device = input
+        .split('.')
+        .next()
+        .expect("split always yields one part")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let reserved = matches!(
+        device.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].into_iter().any(|prefix| {
+        device.strip_prefix(prefix).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    });
+    let path = Path::new(input);
+    let name = if path.extension().is_none() {
+        format!("{input}.{fallback_ext}")
+    } else {
+        input.to_owned()
+    };
+    if reserved || !valid(input) || !valid(&name) {
+        return Err(tr(
+            "文件名无效或超过 64 个 UTF-16 码元。",
+            "Invalid filename or longer than 64 UTF-16 code units.",
+        )
+        .into());
+    }
+    ensure_supported_extension(Path::new(&name))?;
+    Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extensions_and_windows_names() {
+        assert_eq!(
+            from_path(Path::new("卷一.TxT")),
+            Some(DocumentFormat::PlainText)
+        );
+        assert!(!is_supported_path(Path::new("卷一.md")));
+        assert_eq!(
+            validate_filename("卷一", default_extension()).expect("name"),
+            "卷一.txt"
+        );
+        for name in [
+            "", ".", "a.", "a ", "a/b", "a\\b", "a:b", "a\u{7f}", "a?.txt", "con.txt", "PRN",
+            "aux", "NUL", "COM1", "LPT9", "COM¹", "con .txt", "a.md",
+        ] {
+            assert!(
+                validate_filename(name, default_extension()).is_err(),
+                "{name}"
+            );
+        }
+        assert!(validate_filename(&"a".repeat(60), default_extension()).is_ok());
+        assert!(validate_filename(&"a".repeat(61), default_extension()).is_err());
+    }
+}

@@ -27,7 +27,13 @@ export default defineConfig({
     outDir: "../dist",
     emptyOutDir: true,
     rollupOptions: {
-      input: ["index.html", "memo.html"].map(page => fileURLToPath(new URL(`./ui/${page}`, import.meta.url))),
+      input: fileURLToPath(new URL("./ui/index.html", import.meta.url)),
+      output: {
+        manualChunks: {
+          editor: ["@codemirror/state", "@codemirror/view", "@codemirror/commands"],
+          react: ["react", "react-dom/client"],
+        },
+      },
     },
   },
 });

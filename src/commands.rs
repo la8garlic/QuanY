@@ -1,438 +1,1034 @@
-//! 文件对话框授权具体路径；恢复稿先提交，文件错误与成功应答分别交给界面。
-use crate::language::tr;
+//! QuanY v2 IPC. Arguments and payload fields use snake_case. Text edits are UTF-16
+//! ranges relative to base_version, ordered by offset. Filesystem paths are absolute
+//! unless named relative. Geometry and drop coordinates use physical screen pixels.
+//!
+//! Before window_ready, subscribe to window-session-changed, doc-patched,
+//! doc-reloaded, doc-meta-changed, prefs-changed, tab-merge-preview and the two
+//! window-flush events. Freeze editing on window-flush-request, await outstanding
+//! stage_document calls, then acknowledge_window_flush. Resume on the matching
+//! window-flush-finished (whose payload is the request ID). On doc-reloaded, read
+//! the current document and reconcile any edits still local to the WebView.
+//! Await staging before closing, detaching or transferring a tab.
 use crate::{
-    files,
-    storage::{self, Desk, Entry, Library, Note, Place},
+    archive,
+    chunks::Edit,
+    files::{self, OpenedFile, Result},
+    folders::{self, Folder, SearchHit, SearchResult, WorkspaceWatch},
+    format, standby,
+    storage::{self, Document, DocumentSummary, Library, Place, Session, StageDocument},
+    windows::{
+        self, lifecycle,
+        session::{self, WindowSession},
+        TabDropTarget, WindowManager,
+    },
 };
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-use tauri::{State, Window};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::Ordering,
+};
+use tauri::{ipc::Channel, AppHandle, Emitter, EventTarget, Manager, WebviewWindow};
 
-pub(crate) fn query<T>(
-    state: &Library,
-    action: impl FnOnce(&mut Connection) -> files::Result<T>,
-) -> Result<T, String> {
-    let mut db = state.db.lock().expect("稿本数据库锁已损坏");
-    action(&mut db).map_err(|e| e.to_string())
+type Ipc<T> = std::result::Result<T, String>;
+
+pub async fn with_library<T: Send + 'static>(
+    app: AppHandle,
+    operation: impl FnOnce(&AppHandle, &Library, &mut Session) -> Result<T> + Send + 'static,
+) -> Ipc<T> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let library = app.state::<Library>();
+        library
+            .access(|state| operation(&app, &library, state))
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .expect("library worker aborted")
 }
 
-#[derive(Deserialize)]
-pub struct DraftEdits {
-    pub id: i64,
-    pub title: String,
-    pub label: String,
-    pub place: Place,
-    pub token: String,
-    pub length: usize,
-    pub edits: Vec<crate::chunks::Edit>,
-}
-
-#[derive(Serialize)]
-pub struct Saved {
-    entry: Entry,
-    path: String,
-}
-
-fn publish(
-    db: &mut Connection,
-    active: &mut crate::tracking::ActiveFile,
-    id: i64,
-    target: Option<&Path>,
-) -> files::Result<Saved> {
-    let entry = storage::read_entry(db, id)?;
-    let started_at = if target.is_none() {
-        active.save_path(db, id)?
-    } else {
-        active.before_open(db)?;
-        None
-    };
-    if target.is_none() {
-        let saved_path = db
-            .query_row(
-                "SELECT path FROM links WHERE note=?1
-            AND NOT EXISTS(SELECT 1 FROM outbox WHERE note=?1)",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(path) = saved_path {
-            return Ok(Saved { entry, path });
+fn emit_document<T: Clone + Serialize>(
+    app: &AppHandle,
+    db: &Connection,
+    doc_id: i64,
+    except: Option<&str>,
+    event: &str,
+    payload: T,
+) -> Result<()> {
+    for id in session::recipients(db, doc_id)? {
+        if except != Some(id.as_str()) {
+            app.emit_to(EventTarget::webview_window(id), event, payload.clone())?;
         }
     }
-    let title: String = db.query_row("SELECT title FROM notes WHERE id=?1", [id], |r| r.get(0))?;
-    let body = crate::chunks::read_body(db, id)?;
-    let name = if title.trim().is_empty() {
-        body.trim_start().lines().next().unwrap_or("")
-    } else {
-        &title
-    };
-    let mut written = files::publish(db, active, id, name, &body, target);
-    if written.is_err() && started_at.is_some() {
-        if let Some(path) = active.resolve(db, id)? {
-            if Some(&path) != started_at.as_ref() {
-                written = files::publish(db, active, id, name, &body, target);
-            }
-        }
-    }
-    let path = match written {
-        Ok(path) => path,
-        Err(error) => {
-            // 原文件离线或冲突时仍保留完整恢复稿，待写标记留到重试成功。
-            crate::chunks::consolidate(db, id, &body)?;
-            return Err(format!(
-                "{} {error}",
-                tr(
-                    "恢复稿已保存，TXT 尚未写入：",
-                    "Recovery copy saved. Could not write the TXT file:"
-                )
-            )
-            .into());
-        }
-    };
-    Ok(Saved { entry, path })
+    Ok(())
 }
 
-/// 查询文件身份只涉及元数据，绝不读取正文或触发切稿。
-#[tauri::command]
-pub async fn follow_note_path(
-    id: i64,
-    state: State<'_, Library>,
-) -> Result<Option<String>, String> {
-    state
-        .with_files(move |db, active| {
-            Ok(active
-                .resolve(db, id)?
-                .map(|p| p.to_string_lossy().into_owned()))
+pub fn emit_metadata(app: &AppHandle, db: &Connection, summary: &DocumentSummary) -> Result<()> {
+    emit_document(app, db, summary.id, None, "doc-meta-changed", summary)
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct DocReloaded {
+    doc_id: i64,
+    doc_version: u64,
+    summary: DocumentSummary,
+}
+
+pub fn emit_reload(
+    app: &AppHandle,
+    library: &Library,
+    db: &Connection,
+    file: &OpenedFile,
+) -> Result<()> {
+    if file.refreshed {
+        let payload = DocReloaded {
+            doc_id: file.id,
+            doc_version: library.advance_version(file.id),
+            summary: storage::document_summary(db, file.id)?,
+        };
+        emit_document(app, db, file.id, None, "doc-reloaded", payload)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct DocPatched {
+    doc_id: i64,
+    doc_version: u64,
+    edits: Vec<Edit>,
+    pending: bool,
+    modified: i64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct StagedDocument {
+    doc_version: u64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct PrefChanged {
+    key: String,
+    value: Value,
+}
+
+pub fn emit_pref(app: &AppHandle, key: String, value: Value) -> Result<()> {
+    app.emit("prefs-changed", PrefChanged { key, value })?;
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn window_ready(app: AppHandle, window: WebviewWindow) -> Ipc<WindowSession> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    windows::on_main(&app, move |app| windows::ready(app, &id)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_windows(app: AppHandle, window: WebviewWindow) -> Ipc<Vec<WindowSession>> {
+    windows::require_editor(&window)?;
+    with_library(app, |app, _, Session { db, .. }| {
+        Ok(session::list(db)?
+            .into_iter()
+            .filter(|layout| app.get_webview_window(&layout.id).is_some())
+            .collect())
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_documents(app: AppHandle, window: WebviewWindow) -> Ipc<Vec<DocumentSummary>> {
+    windows::require_editor(&window)?;
+    with_library(app, |_, _, Session { db, .. }| {
+        Ok(storage::list_documents(db)?)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn read_document(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<Document> {
+    windows::require_editor(&window)?;
+    with_library(app, move |_, library, Session { db, .. }| {
+        library.document(db, doc_id)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn create_scratch(app: AppHandle, window: WebviewWindow) -> Ipc<i64> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    windows::on_main(&app, move |app| {
+        let layout = windows::update_layout(app, &id, |db, layout| {
+            layout.add_scratch(db)?;
+            Ok(())
+        })?;
+        Ok(layout.active_doc.expect("new scratch is active"))
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn activate_tab(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+) -> Ipc<WindowSession> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    windows::on_main(&app, move |app| {
+        windows::update_layout(app, &id, |_, layout| {
+            layout.tab_position(doc_id)?;
+            layout.active_doc = Some(doc_id);
+            Ok(())
         })
-        .await
+    })
+    .await
 }
 
-/// 恢复上次使用的稿件、目录和保存设置。
-#[derive(Serialize)]
-pub struct Startup {
-    desk: Desk,
-    shell: bool,
-    errors: Vec<String>,
+#[tauri::command(rename_all = "snake_case")]
+pub async fn move_tab(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    position: usize,
+) -> Ipc<WindowSession> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    windows::on_main(&app, move |app| {
+        windows::update_layout(app, &id, |_, layout| {
+            let from = layout.tab_position(doc_id)?;
+            let tab = layout.tabs.remove(from);
+            layout.tabs.insert(position.min(layout.tabs.len()), tab);
+            Ok(())
+        })
+    })
+    .await
 }
 
-#[tauri::command]
-pub async fn start(
-    state: State<'_, Library>,
-    queue: State<'_, crate::launch::OpenQueue>,
-) -> Result<Startup, String> {
-    let queue = queue.inner().clone();
-    state
-        .with_files(move |db, active| {
-            let id = db.query_row("SELECT note FROM desk WHERE slot=1", [], |r| r.get(0))?;
-            let recovered = files::recover_deletions(db)?;
-            let pending: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM outbox WHERE note=?1)",
-                [id],
-                |r| r.get(0),
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_tab_read_only(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    read_only: bool,
+) -> Ipc<WindowSession> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    windows::on_main(&app, move |app| {
+        windows::update_layout(app, &id, |_, layout| {
+            let position = layout.tab_position(doc_id)?;
+            layout.tabs[position].read_only = read_only;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn stage_document(
+    app: AppHandle,
+    window: WebviewWindow,
+    patch: StageDocument,
+) -> Ipc<StagedDocument> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    with_library(app, move |app, library, Session { db, .. }| {
+        app.state::<lifecycle::Coordinator>().ensure_editable(&id)?;
+        if !app.state::<WindowManager>().is_ready(&id) {
+            return Err("Subscribe to editor events and invoke window_ready before editing".into());
+        }
+        let read_only: bool = db.query_row(
+            "SELECT read_only FROM window_tabs WHERE window_id=?1 AND doc_id=?2",
+            rusqlite::params![id, patch.doc_id],
+            |row| row.get(0),
+        )?;
+        if read_only && !patch.edits.is_empty() {
+            return Err("Cannot edit a read-only tab".into());
+        }
+        let result = library.stage(db, &patch)?;
+        if result.changed {
+            let summary = storage::document_summary(db, patch.doc_id)?;
+            emit_document(
+                app,
+                db,
+                patch.doc_id,
+                Some(&id),
+                "doc-patched",
+                DocPatched {
+                    doc_id: patch.doc_id,
+                    doc_version: result.doc_version,
+                    edits: patch.edits,
+                    pending: summary.pending,
+                    modified: summary.modified,
+                },
             )?;
-            let mut errors = Vec::new();
-            // 未写出的旧稿仍走编辑器保存门槛，不能被命令行参数跳过。
-            if !pending && recovered.is_none() {
-                let batch = queue.open_files(db, active)?;
-                errors = batch.errors;
-                if let Some(desk) = batch.desk {
-                    return Ok(Startup {
-                        desk,
-                        shell: true,
-                        errors,
-                    });
+        }
+        Ok(StagedDocument {
+            doc_version: result.doc_version,
+        })
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn bookmark_document(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    place: Place,
+) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    with_library(app, move |_, _, Session { db, .. }| {
+        Ok(storage::bookmark(db, doc_id, &place)?)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn publish_document(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    destination: Option<PathBuf>,
+) -> Ipc<DocumentSummary> {
+    windows::require_editor(&window)?;
+    with_library(app, move |app, _, Session { db, tracked }| {
+        let summary = files::publish(db, tracked, doc_id, destination.as_deref())?;
+        emit_metadata(app, db, &summary)?;
+        Ok(summary)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn rename_document_file(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    new_name: String,
+) -> Ipc<DocumentSummary> {
+    windows::require_editor(&window)?;
+    with_library(app, move |app, _, Session { db, tracked }| {
+        let summary = files::rename_linked(db, tracked, doc_id, &new_name)?;
+        emit_metadata(app, db, &summary)?;
+        Ok(summary)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn convert_document_utf8(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+) -> Ipc<DocumentSummary> {
+    windows::require_editor(&window)?;
+    with_library(app, move |app, _, Session { db, tracked }| {
+        let summary = files::convert_to_utf8(db, tracked, doc_id)?;
+        emit_metadata(app, db, &summary)?;
+        Ok(summary)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn follow_document_path(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+) -> Ipc<Option<PathBuf>> {
+    windows::require_editor(&window)?;
+    with_library(app, move |app, _, Session { db, tracked }| {
+        let before = storage::document_summary(db, doc_id)?;
+        let after = tracked.resolve(db, doc_id)?;
+        let current = storage::document_summary(db, doc_id)?;
+        if before.path != current.path {
+            emit_metadata(app, db, &current)?;
+        }
+        Ok(after)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn delete_document_permanently(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    expected_path: PathBuf,
+) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    with_library(app, move |app, library, Session { db, tracked }| {
+        app.state::<lifecycle::Coordinator>().ensure_idle()?;
+        let affected = session::recipients(db, doc_id)?;
+        files::delete_document_permanently(db, tracked, doc_id, &expected_path)?;
+        library.forget_version(doc_id);
+        app.state::<WindowManager>().forget_document(doc_id);
+        app.emit("document-deleted", doc_id)?;
+        for id in affected {
+            windows::emit_session(app, &session::require(db, &id)?)?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+fn edit_window(
+    app: &AppHandle,
+    library: &Library,
+    state: &mut Session,
+    id: &str,
+    path: &Path,
+    read_only: bool,
+) -> Result<i64> {
+    app.state::<lifecycle::Coordinator>().ensure_idle()?;
+    session::require(&state.db, id)?;
+    let file = files::open_disk_file(&mut state.db, &mut state.tracked, path)?;
+    emit_reload(app, library, &state.db, &file)?;
+    windows::attach_document(app, &mut state.db, id, file.id, read_only)?;
+    Ok(file.id)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn open_document(
+    app: AppHandle,
+    window: WebviewWindow,
+    path: PathBuf,
+    read_only: bool,
+) -> Ipc<i64> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    with_library(app, move |app, library, state| {
+        edit_window(app, library, state, &id, &path, read_only)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn open_existing_document(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    read_only: bool,
+) -> Ipc<WindowSession> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    with_library(app, move |app, _, Session { db, tracked }| {
+        app.state::<lifecycle::Coordinator>().ensure_idle()?;
+        tracked.track(db, doc_id)?;
+        windows::attach_document(app, db, &id, doc_id, read_only)
+    })
+    .await
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum NewWindow {
+    Empty,
+    Document { doc_id: i64, read_only: bool },
+    Path { path: PathBuf },
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn new_standalone_window(
+    app: AppHandle,
+    window: WebviewWindow,
+    target: NewWindow,
+) -> Ipc<WindowSession> {
+    windows::require_editor(&window)?;
+    let (folder, tab) = with_library(app.clone(), move |app, library, Session { db, tracked }| {
+        app.state::<lifecycle::Coordinator>().ensure_idle()?;
+        match target {
+            NewWindow::Empty => Ok((None, None)),
+            NewWindow::Document { doc_id, read_only } => {
+                tracked.track(db, doc_id)?;
+                Ok((None, Some(session::WindowTab { doc_id, read_only })))
+            }
+            NewWindow::Path { path } => {
+                let path = dunce::canonicalize(path)?;
+                if path.is_dir() {
+                    Ok((Some(path), None))
+                } else {
+                    let file = files::open_disk_file(db, tracked, &path)?;
+                    emit_reload(app, library, db, &file)?;
+                    Ok((
+                        None,
+                        Some(session::WindowTab {
+                            doc_id: file.id,
+                            read_only: false,
+                        }),
+                    ))
                 }
             }
-            let notice = match recovered {
-                Some(message) => Some(message),
-                None => files::refresh(db, id)?,
-            };
-            let mut desk = storage::desk(db)?;
-            desk.note.notice = notice;
-            Ok(Startup {
-                desk,
-                shell: false,
-                errors,
+        }
+    })
+    .await?;
+    windows::on_main(&app, move |app| windows::open_new_editor(app, folder, tab)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn focus_window_document(
+    app: AppHandle,
+    window: WebviewWindow,
+    window_id: String,
+    doc_id: i64,
+) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    windows::on_main(&app, move |app| {
+        windows::focus_document(app, &window_id, doc_id)
+    })
+    .await
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DroppedPathKind {
+    Directory,
+    Document,
+    Unsupported,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct DroppedPath {
+    path: PathBuf,
+    kind: DroppedPathKind,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn classify_dropped_paths(
+    window: WebviewWindow,
+    paths: Vec<PathBuf>,
+) -> Ipc<Vec<DroppedPath>> {
+    windows::require_editor(&window)?;
+    Ok(tauri::async_runtime::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|path| {
+                let kind = if path.is_dir() {
+                    DroppedPathKind::Directory
+                } else if path.is_file() && format::is_supported_path(&path) {
+                    DroppedPathKind::Document
+                } else {
+                    DroppedPathKind::Unsupported
+                };
+                DroppedPath { path, kind }
             })
-        })
-        .await
+            .collect()
+    })
+    .await
+    .expect("drop classification aborted"))
 }
 
-/// 整理属性独立于正文修改时间，改标签或目标不会打乱最近编辑顺序。
-#[tauri::command]
-pub async fn set_details(
-    id: i64,
-    details: storage::Details,
-    state: State<'_, Library>,
-) -> Result<Entry, String> {
-    query(&state, |db| storage::set_details(db, id, details))
+#[tauri::command(rename_all = "snake_case")]
+pub async fn publish_named_draft(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    name: String,
+) -> Ipc<DocumentSummary> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    with_library(app, move |app, _, Session { db, tracked }| {
+        let layout = session::require(db, &id)?;
+        layout.tab_position(doc_id)?;
+        if !storage::document_summary(db, doc_id)?.is_draft {
+            return Err("Document has already been saved to disk".into());
+        }
+        let name = format::validate_filename(&name, format::default_extension())?;
+        let folder = match layout.folder {
+            Some(folder) => folder,
+            None => {
+                let folder: PathBuf = storage::pref(db, "default_folder")?;
+                std::fs::create_dir_all(&folder)?;
+                folder
+            }
+        };
+        let summary = files::publish(db, tracked, doc_id, Some(&folder.join(name)))?;
+        emit_metadata(app, db, &summary)?;
+        Ok(summary)
+    })
+    .await
 }
 
-/// 从本地稿本恢复当前文章与阅读位置。
-#[tauri::command]
-pub async fn select_note(id: i64, state: State<'_, Library>) -> Result<Note, String> {
-    state
-        .with_files(move |db, active| {
-            active.before_open(db)?;
-            let notice = files::refresh(db, id)?;
-            let mut note = storage::select(db, id)?;
-            note.notice = notice;
-            Ok(note)
-        })
-        .await
+#[tauri::command(rename_all = "snake_case")]
+pub async fn open_paths(
+    app: AppHandle,
+    window: WebviewWindow,
+    paths: Vec<PathBuf>,
+) -> Ipc<Vec<String>> {
+    windows::require_editor(&window)?;
+    windows::open_paths(&app, paths).await
 }
 
-/// 空白稿件在第一次写入时才占用一个 TXT 文件名。
-#[tauri::command]
-pub async fn create_note(
-    title: String,
-    body: String,
-    state: State<'_, Library>,
-) -> Result<Desk, String> {
-    state
-        .with_files(move |db, active| {
-            active.before_open(db)?;
-            Ok(storage::create(db, &title, &body)?)
-        })
-        .await
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_workspace_folder(
+    app: AppHandle,
+    window: WebviewWindow,
+    folder: Option<PathBuf>,
+) -> Ipc<WindowSession> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    windows::on_main(&app, move |app| windows::bind_folder(app, &id, folder)).await
 }
 
-/// 保存到已关联的文件，或在默认目录中为新稿创建文件。
-#[tauri::command]
-pub async fn stage_note(note: DraftEdits, state: State<'_, Library>) -> Result<(), String> {
-    state
-        .with_files(move |db, _| storage::stage(db, &note))
-        .await
+fn workspace(db: &Connection, id: &str) -> Result<PathBuf> {
+    session::require(db, id)?
+        .folder
+        .ok_or("Bind a workspace folder first".into())
 }
 
-#[tauri::command]
-pub async fn publish_note(id: i64, state: State<'_, Library>) -> Result<Saved, String> {
-    state
-        .with_files(move |db, active| publish(db, active, id, None))
-        .await
+#[tauri::command(rename_all = "snake_case")]
+pub async fn create_file_in_folder(
+    app: AppHandle,
+    window: WebviewWindow,
+    name: String,
+    relative_dir: Option<PathBuf>,
+) -> Ipc<i64> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    with_library(app, move |app, _, Session { db, tracked }| {
+        app.state::<lifecycle::Coordinator>().ensure_idle()?;
+        let root = workspace(db, &id)?;
+        let folder = match relative_dir {
+            Some(relative) => folders::directory_in_folder(&root, &relative)?,
+            None => root,
+        };
+        let doc_id = files::create_file_in_folder(db, tracked, &folder, &name)?;
+        windows::attach_document(app, db, &id, doc_id, false)?;
+        Ok(doc_id)
+    })
+    .await
 }
 
-/// 阅读位置独立写入，避免改变稿件修改时间。
-#[tauri::command]
-pub async fn bookmark(id: i64, place: Place, state: State<'_, Library>) -> Result<(), String> {
-    state
-        .with_files(move |db, _| Ok(storage::bookmark(db, id, &place)?))
-        .await
+#[tauri::command(rename_all = "snake_case")]
+pub async fn open_workspace_document(
+    app: AppHandle,
+    window: WebviewWindow,
+    relative: PathBuf,
+    read_only: bool,
+) -> Ipc<i64> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    with_library(app, move |app, library, state| {
+        let path = folders::document_in_folder(&workspace(&state.db, &id)?, &relative)?;
+        edit_window(app, library, state, &id, &path, read_only)
+    })
+    .await
 }
 
-#[derive(Serialize)]
-pub struct RemovalTarget {
-    title: String,
-    path: Option<String>,
-}
-
-fn removal_target(db: &Connection, id: i64) -> rusqlite::Result<RemovalTarget> {
-    db.query_row(
-        "SELECT label,path FROM visible_catalog LEFT JOIN links ON note=id WHERE id=?1",
-        [id],
-        |r| {
-            Ok(RemovalTarget {
-                title: r.get(0)?,
-                path: r.get(1)?,
-            })
-        },
+#[tauri::command(rename_all = "snake_case")]
+pub async fn scan_folder(app: AppHandle, window: WebviewWindow) -> Ipc<Folder> {
+    windows::require_editor(&window)?;
+    let folder = current_folder(app, window.label().to_owned()).await?;
+    Ok(
+        tauri::async_runtime::spawn_blocking(move || folders::scan_folder(&folder))
+            .await
+            .expect("folder scanner aborted"),
     )
 }
 
-#[tauri::command]
-pub async fn note_removal_target(
-    id: i64,
-    state: State<'_, Library>,
-) -> Result<RemovalTarget, String> {
-    state
-        .with_files(move |db, active| {
-            active.before_open(db)?;
-            Ok(removal_target(db, id)?)
-        })
-        .await
+async fn current_folder(app: AppHandle, id: String) -> Ipc<PathBuf> {
+    with_library(app, move |_, _, Session { db, .. }| workspace(db, &id)).await
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum Removal {
-    Hide,
-    Delete { path: Option<String> },
+#[tauri::command(rename_all = "snake_case")]
+pub async fn wait_folder_change(
+    app: AppHandle,
+    window: WebviewWindow,
+    after: Option<u64>,
+) -> Ipc<Option<u64>> {
+    windows::require_editor(&window)?;
+    let folder = current_folder(app.clone(), window.label().to_owned()).await?;
+    Ok(app
+        .state::<WorkspaceWatch>()
+        .wait_folder_change(&folder, after)
+        .await)
 }
 
-#[tauri::command]
-pub async fn remove_note(
-    id: i64,
-    operation: Removal,
-    state: State<'_, Library>,
-) -> Result<Option<Desk>, String> {
-    state.with_files(move |db, active| {
-        if matches!(operation, Removal::Delete { .. }) { active.save_path(db, id)?; }
-        if matches!(operation, Removal::Hide) {
-            // 老稿本可能只有本地正文。先完成待写 TXT，移除后仍可从文件打开。
-            let pending: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE note=?1)
-                OR (NOT EXISTS(SELECT 1 FROM links WHERE note=?1) AND EXISTS(
-                    SELECT 1 FROM manuscript_text WHERE id=?1 AND (title<>'' OR body<>'')))", [id], |r| r.get(0))?;
-            if pending { publish(db, active, id, None)?; }
-        }
-        let target = removal_target(db, id)?;
-        if let Removal::Delete { path } = &operation {
-            if target.path != *path {
-                return Err(tr("关联文件已改变，请重新确认。", "The linked file changed. Confirm again.").into());
-            }
-            if let Some(path) = path {
-                let disk = std::fs::read(path)?;
-                let same: bool = db.query_row("SELECT baseline=?1 FROM links WHERE note=?2",
-                    rusqlite::params![disk, id], |r| r.get(0))?;
-                if !same { return Err(tr("原文件已被外部修改，请重新打开核对后再删除。",
-                    "The file changed on disk. Reopen it and review the changes before deleting.").into()); }
-                // 独立提交意图。末尾删除 notes 时外键在同一事务清理它。
-                db.execute("INSERT OR REPLACE INTO delete_intents(note,path) VALUES(?1,?2)", rusqlite::params![id,path])?;
-            }
-        }
-        let tx = db.transaction()?;
-        let switched = storage::move_off_note(&tx, id)?;
-        let disk_path = match operation {
-            Removal::Hide => {
-                tx.execute("INSERT INTO hidden_notes(note) VALUES(?1)", [id])?;
-                None
-            }
-            Removal::Delete { .. } => {
-                tx.execute("DELETE FROM notes WHERE id=?1", [id])?;
-                target.path
-            }
-        };
-        let next = switched.then(|| storage::desk(&tx)).transpose()?;
-        // 删除失败会回滚稿本事务；提交之前始终保留可恢复的本地正文。
-        if let Some(path) = disk_path {
-            if let Err(error) = std::fs::remove_file(path) {
-                tx.rollback()?;
-                db.execute("DELETE FROM delete_intents WHERE note=?1", [id])?;
-                return Err(error.into());
-            }
-        }
-        tx.commit()?;
-        Ok(next)
-    }).await
-}
-
-/// 由系统选择现有 TXT，并将当前稿件与原文件关联。
-#[tauri::command]
-pub async fn open_text(window: Window, state: State<'_, Library>) -> Result<Option<Desk>, String> {
-    let folder = query(&state, |db| Ok(files::folder(db)?))?;
-    let file = rfd::AsyncFileDialog::new()
-        .set_parent(&window)
-        .set_directory(folder)
-        .set_title(tr("打开文本文件", "Open text file"))
-        .add_filter(tr("纯文本", "Plain text"), &["txt"])
-        .pick_file()
-        .await;
-    match file {
-        Some(file) => {
-            state
-                .with_files(move |db, active| {
-                    files::import(db, active, file.path(), true)?;
-                    Ok(Some(storage::desk(db)?))
-                })
-                .await
-        }
-        None => Ok(None),
-    }
-}
-
-/// 另存成功后，把后续自动保存切换到新文件。
-#[tauri::command]
-pub async fn save_as(
-    window: Window,
-    id: i64,
-    state: State<'_, Library>,
-) -> Result<Option<Saved>, String> {
-    let (folder, name) = query(&state, |db| {
-        let name: String =
-            db.query_row("SELECT label FROM notes WHERE id=?1", [id], |r| r.get(0))?;
-        Ok((files::folder(db)?, name))
-    })?;
-    let file = rfd::AsyncFileDialog::new()
-        .set_parent(&window)
-        .set_directory(folder)
-        .set_file_name(files::filename(&name))
-        .set_title(tr("另存为", "Save as"))
-        .add_filter(tr("纯文本", "Plain text"), &["txt"])
-        .save_file()
-        .await;
-    match file {
-        Some(file) => {
-            state
-                .with_files(move |db, active| publish(db, active, id, Some(file.path())).map(Some))
-                .await
-        }
-        None => Ok(None),
-    }
-}
-
-/// 打开系统目录选择器，取消时保留原设置。
-#[tauri::command]
-pub async fn choose_folder(
-    window: Window,
-    state: State<'_, Library>,
-) -> Result<Option<String>, String> {
-    let folder = query(&state, |db| Ok(files::folder(db)?))?;
-    let file = rfd::AsyncFileDialog::new()
-        .set_parent(&window)
-        .set_directory(folder)
-        .set_title(tr("选择默认保存目录", "Choose the default save folder"))
-        .pick_folder()
-        .await;
-    match file {
-        Some(dir) => {
-            state
-                .with_files(move |db, _| files::change_folder(db, dir.path()).map(Some))
-                .await
-        }
-        None => Ok(None),
-    }
-}
-
-/// 也允许直接粘贴目录，便于使用网络盘和较深的项目目录。
-#[tauri::command]
-pub async fn set_folder(path: String, state: State<'_, Library>) -> Result<String, String> {
-    state
-        .with_files(move |db, _| files::change_folder(db, Path::new(&path)))
-        .await
-}
-
-/// 点击状态栏路径即可在资源管理器中查看当前 TXT 所在目录。
-#[tauri::command]
-pub async fn open_location(id: i64, state: State<'_, Library>) -> Result<(), String> {
-    use rusqlite::OptionalExtension;
-    state
-        .with_files(move |db, active| {
-            active.before_open(db)?;
-            let file: Option<String> = db
-                .query_row("SELECT path FROM links WHERE note=?1", [id], |r| r.get(0))
-                .optional()?;
-            let dir = match file {
-                Some(path) => Path::new(&path)
-                    .parent()
-                    .ok_or(tr("文件缺少上级目录", "The file has no parent folder"))?
-                    .to_owned(),
-                None => {
-                    let dir = std::path::PathBuf::from(files::folder(db)?);
-                    std::fs::create_dir_all(&dir)?;
-                    dir
-                }
-            };
-            if !dir.is_dir() {
-                return Err(tr(
-                    "此目录已移动或当前不可访问。",
-                    "The folder has moved or is unavailable.",
-                )
-                .into());
-            }
-            std::process::Command::new("explorer.exe")
-                .arg(dir)
-                .spawn()?;
+#[tauri::command(rename_all = "snake_case")]
+pub async fn search_folder_contents(
+    app: AppHandle,
+    window: WebviewWindow,
+    term: String,
+    on_hit: Channel<SearchHit>,
+) -> Ipc<SearchResult> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    let generation = app.state::<WindowManager>().search_generation(&id);
+    let request = generation.fetch_add(1, Ordering::AcqRel) + 1;
+    let folder = current_folder(app, id).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        folders::search_folder_contents(&folder, &term, request, &generation, |hit| {
+            on_hit.send(hit.clone())?;
             Ok(())
         })
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .expect("folder search aborted")
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn cancel_folder_search(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    app.state::<WindowManager>().cancel_search(window.label());
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn close_tab(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<WindowSession> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    windows::on_main(&app, move |app| windows::close_tab(app, &id, doc_id)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn close_editor_window(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    lifecycle::close(app, window.label().to_owned()).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_window_pinned(
+    app: AppHandle,
+    window: WebviewWindow,
+    pinned: bool,
+) -> Ipc<WindowSession> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    windows::on_main(&app, move |app| windows::set_pinned(app, &id, pinned)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn summon_quick(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    windows::on_main(&app, windows::summon_quick).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn summon_main(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    windows::on_main(&app, windows::summon_main).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn promote_quick_tab(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<()> {
+    if window.label() != windows::QUICK {
+        return Err("Only the quick capture window can promote its active tab".to_owned());
+    }
+    lifecycle::promote_quick_tab(app, doc_id).await
+}
+
+#[tauri::command]
+pub async fn open_settings(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+    windows::require_app_window(&window)?;
+    windows::on_main(&app, move |app| windows::open_settings(app, &window)).await
+}
+
+fn source(window: &WebviewWindow, label: &str) -> Ipc<()> {
+    windows::require_editor(window)?;
+    if window.label() == label {
+        Ok(())
+    } else {
+        Err("Only the source window can drive a tab drag".to_owned())
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn probe_tab_drop(
+    app: AppHandle,
+    window: WebviewWindow,
+    source_window: String,
+) -> Ipc<TabDropTarget> {
+    source(&window, &source_window)?;
+    windows::on_main(&app, move |app| {
+        windows::probe_tab_drop(app, &source_window)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn cancel_tab_drop(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    windows::on_main(&app, move |app| windows::clear_preview(app, &id, None)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn detach_tab(
+    app: AppHandle,
+    window: WebviewWindow,
+    source_window: String,
+    doc_id: i64,
+    screen_x: i32,
+    screen_y: i32,
+    inherit_folder: bool,
+) -> Ipc<WindowSession> {
+    source(&window, &source_window)?;
+    windows::on_main(&app, move |app| {
+        windows::detach_tab(
+            app,
+            &source_window,
+            doc_id,
+            screen_x,
+            screen_y,
+            inherit_folder,
+        )
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn transfer_tab(
+    app: AppHandle,
+    window: WebviewWindow,
+    source_window: String,
+    target_window: String,
+    doc_id: i64,
+    position: usize,
+) -> Ipc<WindowSession> {
+    source(&window, &source_window)?;
+    windows::on_main(&app, move |app| {
+        windows::transfer_tab(app, &source_window, &target_window, doc_id, position)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn merge_all_windows(
+    app: AppHandle,
+    window: WebviewWindow,
+    target_window: String,
+) -> Ipc<WindowSession> {
+    source(&window, &target_window)?;
+    lifecycle::merge(app, target_window).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn reopen_last_closed(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Ipc<Option<WindowSession>> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    windows::on_main(&app, move |app| windows::reopen_last_closed(app, &id)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn acknowledge_window_flush(
+    app: AppHandle,
+    window: WebviewWindow,
+    result: lifecycle::FlushResult,
+) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    app.state::<lifecycle::Coordinator>()
+        .acknowledge(window.label(), result)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn request_app_exit(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    lifecycle::exit(app).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn record_recent_document(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    with_library(app, move |app, _, Session { db, .. }| {
+        let mut recent: Vec<i64> = storage::pref(db, "recent_documents")?;
+        if recent.first() == Some(&doc_id) {
+            return Ok(());
+        }
+        recent.retain(|id| *id != doc_id);
+        recent.insert(0, doc_id);
+        recent.truncate(24);
+        storage::set_pref(db, "recent_documents", &recent)?;
+        emit_pref(
+            app,
+            "recent_documents".to_owned(),
+            serde_json::to_value(recent)?,
+        )
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_prefs(app: AppHandle, window: WebviewWindow) -> Ipc<BTreeMap<String, Value>> {
+    windows::require_app_window(&window)?;
+    with_library(app, |_, _, Session { db, .. }| storage::prefs(db)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_pref(app: AppHandle, window: WebviewWindow, key: String, value: Value) -> Ipc<()> {
+    windows::require_app_window(&window)?;
+    match key.as_str() {
+        "portable_location" | "quick_geometry" | "recent_documents" => {
+            return Err("This preference is managed by the runtime".to_owned())
+        }
+        "hotkey_quick" | "hotkey_main" => {
+            let key_value = serde_json::from_value(value).map_err(|error| error.to_string())?;
+            let target = if key == "hotkey_quick" {
+                standby::Target::Quick
+            } else {
+                standby::Target::Main
+            };
+            return windows::on_main(&app, move |app| {
+                standby::bind(app, key_value, target).map(drop)
+            })
+            .await;
+        }
+        "language" => {
+            let language = serde_json::from_value(value).map_err(|error| error.to_string())?;
+            return windows::on_main(&app, move |app| standby::set_language(app, language)).await;
+        }
+        "tray_click_action" => {
+            let click = serde_json::from_value(value).map_err(|error| error.to_string())?;
+            return windows::on_main(&app, move |app| standby::set_tray_click_action(app, click))
+                .await;
+        }
+        "ui_scale" => {
+            serde_json::from_value::<storage::UiScale>(value.clone())
+                .map_err(|error| error.to_string())?;
+        }
+        _ => (),
+    }
+    with_library(app, move |app, _, Session { db, .. }| {
+        if matches!(
+            key.as_str(),
+            "restore_session" | "close_to_tray" | "silent_empty_draft"
+        ) && !value.is_boolean()
+        {
+            return Err("Window preferences require a boolean".into());
+        }
+        if key == "default_folder" {
+            let path: PathBuf = serde_json::from_value(value.clone())?;
+            if !path.is_absolute() || !path.is_dir() {
+                return Err("Default folder must be an existing absolute directory".into());
+            }
+        }
+        storage::set_pref(db, &key, &value)?;
+        emit_pref(app, key, value)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_revisions(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+) -> Ipc<Vec<archive::Revision>> {
+    windows::require_editor(&window)?;
+    with_library(app, move |_, _, Session { db, .. }| {
+        Ok(archive::list(db, doc_id)?)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn read_revision(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    seq: i64,
+) -> Ipc<String> {
+    windows::require_editor(&window)?;
+    with_library(app, move |_, _, Session { db, .. }| {
+        Ok(archive::read(db, doc_id, seq)?)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn create_revision(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    with_library(app, move |_, _, Session { db, .. }| {
+        let tx = db.transaction()?;
+        archive::checkpoint(&tx, doc_id, true)?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn choose_folder(
+    window: WebviewWindow,
+    directory: Option<PathBuf>,
+) -> Ipc<Option<PathBuf>> {
+    windows::require_app_window(&window)?;
+    let mut dialog = rfd::AsyncFileDialog::new().set_parent(&window);
+    if let Some(directory) = directory {
+        dialog = dialog.set_directory(directory);
+    }
+    Ok(dialog
+        .pick_folder()
         .await
+        .map(|folder| folder.path().to_owned()))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn choose_document_path(
+    app: AppHandle,
+    window: WebviewWindow,
+    save: bool,
+    name: Option<String>,
+) -> Ipc<Option<PathBuf>> {
+    windows::require_editor(&window)?;
+    let dir: PathBuf = with_library(app, |_, _, Session { db, .. }| {
+        storage::pref(db, "default_folder")
+    })
+    .await?;
+    let mut dialog = rfd::AsyncFileDialog::new().set_directory(dir);
+    for (label, extensions) in format::dialog_filters() {
+        dialog = dialog.add_filter(label, &extensions);
+    }
+    if let Some(name) = name {
+        dialog = dialog.set_file_name(name);
+    }
+    let picked = if save {
+        dialog.save_file().await
+    } else {
+        dialog.pick_file().await
+    };
+    Ok(picked.map(|file| file.path().to_owned()))
+}
+
+fn explorer(path: &Path, select: bool) -> Result<()> {
+    let root = env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
+    let mut command = Command::new(PathBuf::from(root).join("explorer.exe"));
+    if select {
+        let mut argument = std::ffi::OsString::from("/select,");
+        argument.push(path);
+        command.arg(argument);
+    } else {
+        command.arg(path);
+    }
+    command.spawn()?;
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn open_data_dir(
+    window: WebviewWindow,
+    profile: tauri::State<'_, crate::runtime::RuntimeProfile>,
+) -> Ipc<()> {
+    windows::require_app_window(&window)?;
+    explorer(&profile.data_dir, false).map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn open_document_location(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    with_library(app, move |_, _, Session { db, tracked }| {
+        let path = tracked
+            .save_path(db, doc_id)?
+            .ok_or("Save this scratch document first")?;
+        explorer(&path, true)
+    })
+    .await
 }

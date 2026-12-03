@@ -1,0 +1,736 @@
+
+import { isolateHistory } from "@codemirror/commands";
+import { FileText, LockKeyhole, X } from "lucide-react";
+import { createRoot } from "react-dom/client";
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
+import { Drawer, type DrawerFile } from "./drawer";
+import { FindBar, type FindRequest } from "./find-bar";
+import { useFloatingPosition } from "./floating-position";
+import { defaultExtension, parentPath, type OutlineItem } from "./formats";
+import { encodingName, errorText, locale, promoteQuickTabName, t, trayActionName } from "./i18n";
+import { desktop, ipc, listen, type DocumentSummary, type SearchHit, type TabDropTarget, type WindowSession } from "./ipc";
+import { defaultPrefs, loadPreferences, usePreferences, type Preferences } from "./preferences";
+import { manuscriptStats } from "./statistics";
+import { TabPool } from "./tabs";
+import { Titlebar, type TabLabel } from "./titlebar";
+import { page, selectText } from "./writing";
+import { Palette, type PaletteCommand } from "./palette";
+import { Settings } from "./settings";
+import { FolderSearch } from "./folder-search";
+import { Snapshots } from "./snapshots";
+import { DeleteFile, type DeleteFileTarget } from "./delete-file";
+import { shortcutAction, shortcutLabel, type ShortcutAction } from "./shortcuts";
+import "./style.css";
+
+type Control = "commands" | "folder-search" | "snapshots";
+interface MenuItem { label: string; run(): void; shortcut?: string; disabled?: boolean }
+interface Menu { x: number; y: number; items: (MenuItem | null)[]; kind?: "more" }
+interface Failure { message: string; docId: number | null }
+
+function Popup({ menu, close }: { menu: Menu; close(): void }) {
+  const node = useFloatingPosition(menu.x, menu.y, menu.kind === "more" ? "right-aligned" : "pointer");
+  useEffect(() => {
+    const first = node.current!.querySelector<HTMLButtonElement>("button:not(:disabled)");
+    first?.focus({ preventScroll: true });
+  }, [menu]);
+  return (
+    <div className="popup" ref={node} role="menu" aria-label={t("操作", "Actions")}
+      onKeyDown={event => {
+        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+        if ((event.target as Element).matches("input,select")) return;
+        const buttons = [...node.current!.querySelectorAll<HTMLButtonElement>("button[role=menuitem]:not(:disabled)")];
+        if (!buttons.length) return;
+        event.preventDefault();
+        const offset = buttons.indexOf(document.activeElement as HTMLButtonElement) + (event.key === "ArrowDown" ? 1 : -1);
+        buttons[(offset + buttons.length) % buttons.length]!.focus();
+      }}>
+      {menu.items.map((item, index) => item
+        ? <button type="button" role="menuitem" key={item.label} disabled={item.disabled} onClick={() => { close(); item.run(); }}>
+          <span>{item.label}</span>{item.shortcut && <kbd>{item.shortcut}</kbd>}
+        </button>
+        : <div className="menu-rule" role="separator" key={index} />)}
+    </div>
+  );
+}
+
+function App() {
+  const host = useRef<HTMLDivElement>(null);
+  const pool = useRef<TabPool>(null);
+  const windowState = useRef<WindowSession | null>(null);
+  const [layout, setLayout] = useState<WindowSession | null>(null);
+  const [windows, setWindows] = useState<WindowSession[]>([]);
+  const [documents, setDocuments] = useState<ReadonlyMap<number, DocumentSummary>>(new Map());
+  const applyEditorPrefs = useCallback((next: Preferences) => pool.current!.setPreferences(next), []);
+  const { prefs, currentPrefs, receivePrefs, syncPref, changePreference } = usePreferences(applyEditorPrefs);
+  const [drawer, setDrawer] = useState(false);
+  const [renaming, setRenaming] = useState<number | null>(null);
+  const [find, setFind] = useState<FindRequest | null>(null);
+  const [menu, setMenu] = useState<Menu | null>(null);
+  const [notice, setNotice] = useState<Failure | null>(null);
+  const [toast, setToast] = useState("");
+  const [mergePreview, setMergePreview] = useState(false);
+  const [externalDrag, setExternalDrag] = useState(false);
+  const [convert, setConvert] = useState<number | null>(null);
+  const [control, setControl] = useState<Control | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<DeleteFileTarget | null>(null);
+  const [, redraw] = useState(0);
+
+  const toastTimer = useRef<number | undefined>(undefined);
+  const zoomTimer = useRef<number | undefined>(undefined);
+  const focusTarget = useRef<number | null>(null);
+  const jumpTarget = useRef<{ id: number; line: number } | null>(null);
+  const inventoryTimer = useRef<number | undefined>(undefined);
+  const inventoryGeneration = useRef(0);
+  const latestMeta = useRef(new Map<number, number>());
+  const metaClock = useRef(0);
+  const incomingDrops = useRef<(paths: string[]) => Promise<void>>(async () => {});
+  const hotkeys = useRef<(event: KeyboardEvent) => void>(() => {});
+  const layoutClock = useRef(0);
+
+  const report = useCallback((error: unknown, docId: number | null = null) => {
+    const message = errorText(error);
+    setNotice(previous => docId === null && previous?.docId != null && message.includes(previous.message)
+      ? previous : { message, docId });
+  }, []);
+
+  function run(action: () => Promise<unknown>, docId: number | null = null) {
+    void action().catch(error => report(error, docId));
+  }
+
+  function notify(message: string) {
+    clearTimeout(toastTimer.current);
+    setToast(message);
+    toastTimer.current = window.setTimeout(() => setToast(""), 2200);
+  }
+
+
+  function openControl(next: Control) {
+    setDrawer(false);
+    setMenu(null);
+    setFind(null);
+    setControl(previous => previous === next ? null : next);
+  }
+
+  function closeControl() {
+    setControl(null);
+    requestAnimationFrame(() => pool.current?.view.focus());
+  }
+
+  const metadata = useCallback((summary: DocumentSummary) => {
+    latestMeta.current.set(summary.id, ++metaClock.current);
+    setDocuments(previous => new Map(previous).set(summary.id, summary));
+  }, []);
+
+  const refreshInventory = useCallback(() => {
+    clearTimeout(inventoryTimer.current);
+    const generation = ++inventoryGeneration.current;
+    inventoryTimer.current = window.setTimeout(() => {
+      const start = metaClock.current;
+      void Promise.all([ipc.listWindows(), ipc.listDocuments()]).then(([allWindows, docs]) => {
+        if (generation !== inventoryGeneration.current) return;
+        setWindows(allWindows);
+        setDocuments(previous => {
+          const result = new Map(docs.map(doc => [doc.id, doc]));
+          for (const [id, version] of latestMeta.current) {
+            if (version <= start) continue;
+            const current = previous.get(id);
+            if (current) result.set(id, current);
+            else result.delete(id);
+          }
+          return result;
+        });
+      }).catch(report);
+    }, 40);
+  }, [report]);
+
+  const receiveLayout = useCallback((snapshot: WindowSession) => {
+    layoutClock.current++;
+    const changed = windowState.current?.active_doc !== snapshot.active_doc;
+    windowState.current = snapshot;
+    pool.current!.setLayout(snapshot);
+    setLayout(snapshot);
+
+    if (snapshot.active_doc === null) setFind(null);
+    else if (changed && document.hasFocus()) void ipc.recordRecent(snapshot.active_doc).catch(report);
+  }, [report]);
+
+  useEffect(() => {
+    let disposed = false;
+    const mounted = new TabPool(host.current!, currentPrefs.current, () => {
+      redraw(value => value + 1);
+      const jump = jumpTarget.current;
+      if (jump && mounted.active?.docId === jump.id) {
+        jumpTarget.current = null;
+        focusTarget.current = null;
+        requestAnimationFrame(() => { if (!disposed) moveToLine(mounted, jump.id, jump.line); });
+      }
+      if (focusTarget.current !== null && mounted.active?.docId === focusTarget.current) {
+        const id = focusTarget.current;
+        focusTarget.current = null;
+        requestAnimationFrame(() => { if (!disposed) mounted.focus(id); });
+      }
+    }, metadata, report);
+    pool.current = mounted;
+    const listening = [
+      listen("window-session-changed", receiveLayout),
+      listen("windows-changed", refreshInventory),
+      listen("doc-patched", patch => mounted.patched(patch)),
+      listen("doc-reloaded", patch => mounted.reloaded(patch)),
+      listen("doc-meta-changed", doc => mounted.updateMetadata(doc)),
+      listen("document-deleted", id => {
+        mounted.discardDeleted(id);
+        latestMeta.current.set(id, ++metaClock.current);
+        setDocuments(previous => {
+          const next = new Map(previous);
+          next.delete(id);
+          return next;
+        });
+      }),
+      listen("prefs-changed", syncPref),
+      listen("tab-merge-preview", ({ active }) => setMergePreview(active)),
+      listen("window-flush-request", request => { void mounted.prepareExit(request).catch(report); }),
+      listen("window-flush-finished", id => mounted.finishExit(id)),
+      listen("window-action-error", message => report(message)),
+      desktop.onDragDropEvent(({ payload }) => {
+        if (payload.type === "enter" || payload.type === "over") setExternalDrag(true);
+        if (payload.type === "leave" || payload.type === "drop") setExternalDrag(false);
+        if (payload.type === "drop") void incomingDrops.current(payload.paths).catch(report);
+      }),
+    ];
+    void (async () => {
+      await Promise.all(listening);
+      const stored = await loadPreferences();
+      if (disposed) return;
+      receivePrefs(stored);
+      const clock = layoutClock.current;
+      const snapshot = await ipc.windowReady();
+      if (disposed) return;
+      if (clock === layoutClock.current) receiveLayout(snapshot);
+      refreshInventory();
+      const info = await ipc.runtimeInfo();
+      if (info.capabilities.file_association && !disposed) await ipc.registerTxtHandler();
+    })().catch(error => { if (!disposed) report(error); });
+    const key = (event: KeyboardEvent) => hotkeys.current(event);
+    const visit = () => {
+      const id = windowState.current?.active_doc;
+      if (id != null) void ipc.recordRecent(id).catch(report);
+    };
+    window.addEventListener("focus", visit);
+    window.addEventListener("keydown", key);
+    return () => {
+      disposed = true;
+      for (const listeningPromise of listening) void listeningPromise.then(unlisten => unlisten(), () => {});
+      window.removeEventListener("focus", visit);
+      window.removeEventListener("keydown", key);
+      clearTimeout(toastTimer.current);
+      clearTimeout(zoomTimer.current);
+      clearTimeout(inventoryTimer.current);
+      inventoryGeneration.current++;
+      mounted.dispose();
+      pool.current = null;
+    };
+  }, [currentPrefs, metadata, receiveLayout, receivePrefs, refreshInventory, report, syncPref]);
+
+  const zoom = useRef<(delta: number | "reset") => void>(() => {});
+  zoom.current = delta => {
+    const current = currentPrefs.current.text_size;
+    const size = delta === "reset" ? defaultPrefs.text_size : Math.max(12, Math.min(36, current + delta));
+    if (current === size) return;
+    receivePrefs({ ...currentPrefs.current, text_size: size });
+    clearTimeout(zoomTimer.current);
+    zoomTimer.current = window.setTimeout(() => run(() => changePreference("text_size", currentPrefs.current.text_size)), 140);
+  };
+
+  useEffect(() => {
+    const wheel = (event: WheelEvent) => {
+      if (!event.ctrlKey || !event.deltaY) return;
+      event.preventDefault();
+      zoom.current(event.deltaY > 0 ? -1 : 1);
+    };
+    window.addEventListener("wheel", wheel, { passive: false });
+    return () => window.removeEventListener("wheel", wheel);
+  }, []);
+
+  function focus(id: number) {
+    if (pool.current!.active?.docId === id) pool.current!.focus(id);
+    else focusTarget.current = id;
+  }
+
+  function activate(id: number) {
+    if (pool.current!.frozen) return;
+    focus(id);
+    if (windowState.current!.active_doc !== id) run(() => ipc.activateTab(id), id);
+  }
+
+  function create() {
+    if (!layout || pool.current!.frozen) return;
+    run(async () => focus(await ipc.createScratch()));
+  }
+
+  async function chooseFile() {
+    const path = await ipc.choosePath(false);
+    if (path) focus(await ipc.openDocument(path));
+  }
+
+  async function chooseFolder(showDrawer = true) {
+    const folder = await ipc.chooseFolder(windowState.current!.folder);
+    if (folder) {
+      if (windowState.current!.kind === "quick") await ipc.newWindow({ kind: "path", path: folder });
+      else {
+        await ipc.setFolder(folder);
+        if (showDrawer) setDrawer(true);
+      }
+    }
+  }
+
+  async function bindParent() {
+    const path = pool.current!.active?.summary.path;
+    if (!path) await chooseFolder();
+    else if (windowState.current!.kind === "quick") await ipc.newWindow({ kind: "path", path: parentPath(path) });
+    else await ipc.setFolder(parentPath(path));
+  }
+
+  function save(id: number, as = false) {
+    run(async () => {
+      const editor = pool.current!;
+      const doc = documents.get(id);
+      if (as || doc?.is_draft) {
+        const chosen = await ipc.choosePath(true, doc?.name ?? t("未命名", "Untitled") + "." + defaultExtension);
+        if (!chosen) return;
+        await editor.save(id, chosen);
+      } else await editor.save(id);
+      setNotice(previous => previous?.docId === id ? null : previous);
+    }, id);
+  }
+
+  async function rename(id: number, name: string) {
+    const editor = pool.current!;
+    await editor.withLockedTab(id, async () => {
+      await editor.save(id, null, false);
+      const doc = documents.get(id);
+      const summary = doc?.is_draft ? await ipc.nameDraft(id, name) : await ipc.rename(id, name);
+      editor.updateMetadata(summary);
+      if (summary.pending) await editor.save(id);
+    });
+    setRenaming(null);
+    focus(id);
+  }
+
+  function closeTab(id: number) {
+    run(async () => {
+      const editor = pool.current!;
+      if (editor.frozen) return;
+      await editor.withLockedTab(id, async () => {
+        await editor.save(id);
+        const next = await ipc.closeTab(id);
+        if (next.tabs.length === 0 && !next.folder) {
+          if (next.kind === "quick" || windows.some(window => window.id !== next.id && window.kind === "editor")) {
+            await ipc.closeWindow();
+          } else focus(await ipc.createScratch());
+        }
+      });
+    }, id);
+  }
+
+  function readOnly(id: number, value: boolean) {
+    run(async () => {
+      const editor = pool.current!;
+      await editor.withLockedTab(id, async () => {
+        await editor.save(id, null, false);
+        const changed = await ipc.setReadOnly(id, value);
+        receiveLayout(changed);
+      });
+    }, id);
+  }
+
+  async function dropTab(id: number, target: TabDropTarget) {
+    const editor = pool.current!;
+    await editor.withLockedTab(id, async () => {
+      await editor.save(id);
+      if (target.kind === "merge-into") {
+        await ipc.transferTab(id, target.window_id, Number.MAX_SAFE_INTEGER);
+      } else {
+        await ipc.detachTab(id, target, currentPrefs.current.inherit_folder);
+      }
+    });
+  }
+
+  async function detach(id: number) {
+    const pos = await desktop.outerPosition();
+    await dropTab(id, { kind: "detach-at", x: pos.x + 54, y: pos.y + 46 });
+  }
+
+  function openElsewhere(id: number, readOnly: boolean) {
+    run(async () => {
+      await pool.current!.save(id, null, false);
+      await ipc.newWindow({ kind: "document", doc_id: id, read_only: readOnly });
+    }, id);
+  }
+
+  async function openFromDrawer(file: DrawerFile, separate: boolean) {
+    setDrawer(false);
+    const id = file.document?.id;
+    if (separate) {
+      if (id !== undefined) {
+        await pool.current!.save(id, null, false);
+        await ipc.newWindow({ kind: "document", doc_id: id, read_only: false });
+      } else await ipc.newWindow({ kind: "path", path: file.path! });
+      return;
+    }
+    if (id !== undefined) {
+      if (windowState.current!.tabs.some(tab => tab.doc_id === id)) { activate(id); return; }
+      const elsewhere = windows.find(window => window.id !== desktop.label && window.tabs.some(tab => tab.doc_id === id));
+      if (elsewhere) { await ipc.focusDocument(elsewhere.id, id); return; }
+    }
+    if (file.relative !== null) focus(await ipc.openWorkspaceDocument(file.relative));
+    else if (file.path !== null) focus(await ipc.openDocument(file.path));
+    else {
+      await ipc.openExisting(id!);
+      focus(id!);
+    }
+  }
+
+  incomingDrops.current = async paths => {
+    const editor = pool.current!;
+    const here = windowState.current!;
+    const active = editor.active;
+    let bindHere = here.kind === "editor" && (here.tabs.length === 0 ||
+      (here.tabs.length === 1 && active?.summary.is_draft && active.editorState.doc.length === 0));
+    const classified = await ipc.classifyDrop(paths);
+    for (const target of classified) {
+      if (target.kind === "document") {
+        focus(await ipc.openDocument(target.path));
+        bindHere = false;
+      } else if (target.kind === "directory") {
+        if (bindHere) { await ipc.setFolder(target.path); setDrawer(true); }
+        else await ipc.newWindow({ kind: "path", path: target.path });
+        bindHere = false;
+      }
+    }
+    const skipped = classified.filter(path => path.kind === "unsupported").length;
+    if (skipped) notify(t("已跳过不支持的文件", "Unsupported files skipped") + " · " + skipped);
+  };
+
+  function openFind(replace: boolean) {
+    if (!pool.current!.active) return;
+    setControl(null);
+    setFind(previous => ({ replace, sequence: (previous?.sequence ?? 0) + 1 }));
+  }
+
+  function closeFind() {
+    setFind(null);
+    pool.current?.view.focus();
+  }
+
+  function jump(item: OutlineItem) {
+    const view = pool.current!.view;
+    if (item.pos > view.state.doc.length) return;
+    setDrawer(false);
+    const top = Math.max(0, view.lineBlockAt(item.pos).top - view.scrollDOM.clientHeight * 0.28);
+    view.dispatch({ selection: { anchor: item.pos } });
+    view.focus();
+    view.scrollDOM.scrollTo({ top, behavior: "smooth" });
+  }
+
+  function tabMenu(event: MouseEvent<HTMLDivElement>, tab: TabLabel) {
+    event.preventDefault();
+    const id = tab.id;
+    setMenu({ x: event.clientX, y: event.clientY, items: [
+      { label: t("重命名", "Rename"), shortcut: prefs.shortcuts.rename, run: () => setRenaming(id) },
+      { label: t("独立成窗", "Detach to window"), disabled: layout!.tabs.length < 2, run: () => run(() => detach(id), id) },
+      { label: t("在新窗口同步打开", "Open a synced copy"), run: () => openElsewhere(id, tab.readOnly) },
+      { label: tab.readOnly ? t("恢复编辑", "Resume editing") : t("只读阅读", "Read-only reading"), run: () => readOnly(id, !tab.readOnly) },
+      { label: t("在资源管理器中显示", "Show in Explorer"), disabled: !tab.path, run: () => run(() => ipc.reveal(id), id) },
+      null,
+      { label: t("关闭标签", "Close tab"), shortcut: prefs.shortcuts.close, run: () => closeTab(id) },
+      { label: t("关闭其他标签", "Close other tabs"), disabled: layout!.tabs.length < 2, run: () => run(async () => {
+        const others = windowState.current!.tabs.filter(tab => tab.doc_id !== id);
+        await ipc.activateTab(id);
+        for (const tab of others) {
+          await pool.current!.withLockedTab(tab.doc_id, async () => {
+            await pool.current!.save(tab.doc_id);
+            await ipc.closeTab(tab.doc_id);
+          });
+        }
+        focus(id);
+      }) },
+    ] });
+  }
+
+
+  function moveToLine(editor: TabPool, id: number, line: number) {
+    if (editor.active?.docId !== id) return;
+    const view = editor.view;
+    const at = view.state.doc.line(Math.min(line, view.state.doc.lines)).from;
+    selectText(view, at);
+    view.focus();
+  }
+
+  function goto(line: number) {
+    const editor = pool.current!;
+    const active = editor.active;
+    if (active) requestAnimationFrame(() => moveToLine(editor, active.docId, line));
+  }
+
+  async function openHit(hit: SearchHit) {
+    const id = await ipc.openWorkspaceDocument(hit.relative);
+    closeControl();
+    if (pool.current!.active?.docId === id) goto(hit.line);
+    else jumpTarget.current = { id, line: hit.line };
+  }
+
+  async function checkpoint(id: number) {
+    await pool.current!.save(id, null, false);
+    await ipc.createRevision(id);
+  }
+
+  function reopen() {
+    run(async () => {
+      const restored = await ipc.reopenClosed();
+      if (restored?.id === desktop.label && restored.active_doc !== null) focus(restored.active_doc);
+      if (!restored) notify(t("没有最近关闭的标签或窗口", "No recently closed tabs or windows"));
+    });
+  }
+
+  function unbind() { run(() => ipc.setFolder(null)); }
+  function newWindow() { run(() => ipc.newWindow({ kind: "empty" })); }
+  function openFolder() { run(chooseFolder); }
+
+  const activeId = layout?.active_doc ?? null;
+  const activeSummary = activeId === null ? undefined : documents.get(activeId);
+  const activeTab = layout?.tabs.find(tab => tab.doc_id === activeId);
+  const canMerge = windows.some(window => window.id !== desktop.label && window.kind === "editor");
+  const quickMainCommands: (PaletteCommand & { disabled?: boolean })[] = layout?.kind === "quick" ? [
+    { id: "main-window", title: trayActionName("main"), quick: true, run: () => run(ipc.summonMain) },
+    { id: "promote-quick-tab", title: promoteQuickTabName(), quick: true, disabled: activeId === null,
+      run: () => run(() => ipc.promoteQuickTab(activeId!), activeId) },
+  ] : [];
+  const actions: Record<ShortcutAction, () => void> = {
+    palette: () => openControl("commands"),
+    settings: () => run(ipc.openSettings),
+    folderSearch: () => openControl("folder-search"),
+    scratch: create, window: newWindow, close: () => activeId === null ? run(ipc.closeWindow) : closeTab(activeId),
+    reopen, drawer: () => setDrawer(value => !value), open: () => run(chooseFile),
+    find: () => openFind(false), replace: () => openFind(true),
+    save: () => { if (activeId !== null) save(activeId); },
+    saveAs: () => { if (activeId !== null) save(activeId, true); },
+    rename: () => { if (activeId !== null) setRenaming(activeId); },
+  };
+
+  function shortcutCommand(action: ShortcutAction, quick = false): PaletteCommand {
+    return { id: action, title: shortcutLabel(action), shortcut: prefs.shortcuts[action], run: actions[action], quick };
+  }
+
+  function paletteCommands() {
+    const commands: PaletteCommand[] = [
+      ...quickMainCommands.filter(command => !command.disabled),
+      shortcutCommand("scratch", true), shortcutCommand("open", true),
+      shortcutCommand("window"), shortcutCommand("reopen"), shortcutCommand("drawer"),
+      shortcutCommand("folderSearch", true), shortcutCommand("settings", true),
+      { id: "open-folder", title: t("打开文件夹", "Open folder"), run: openFolder },
+      { id: "quick", title: t("呼出置顶速记窗", "Summon quick capture"), run: () => run(ipc.summonQuick) },
+      { id: "pin", title: layout!.pinned ? t("取消窗口置顶", "Unpin window") : t("置顶当前窗口", "Pin window"),
+        run: () => run(() => ipc.pin(!layout!.pinned)) },
+      { id: "theme", title: prefs.theme === "night" ? t("切换为宣纸白", "Switch to Rice paper") : t("切换为深夜黑", "Switch to Midnight"),
+        keywords: "theme 主题", run: () => run(() => changePreference("theme", prefs.theme === "night" ? "paper" : "night")) },
+      { id: "font-sans", title: t("切换无衬线字体", "Use sans-serif font"), run: () => run(() => changePreference("font", "sans")) },
+      { id: "font-serif", title: t("切换宋体", "Use serif font"), run: () => run(() => changePreference("font", "serif")) },
+      { id: "font-mono", title: t("切换等宽字体", "Use monospace font"), run: () => run(() => changePreference("font", "mono")) },
+      { id: "language", title: prefs.language === "zh" ? "Switch to English" : "切换为简体中文",
+        keywords: "language 语言 中文 English", run: () => run(() => changePreference("language", prefs.language === "zh" ? "en" : "zh")) },
+    ];
+    if (layout!.folder) commands.push({ id: "unbind", title: t("关闭当前文件夹", "Unbind current folder"), run: unbind });
+    if (canMerge) commands.push({ id: "merge", title: t("合并全部编辑窗口到此窗", "Merge editor windows into this window"), run: () => run(ipc.mergeWindows) });
+    if (activeId !== null) {
+      const id = activeId;
+      commands.push(...(["save", "saveAs", "rename", "find", "replace"] as const).map(action => shortcutCommand(action)),
+        { id: "read-only", title: activeTab?.read_only ? t("恢复编辑", "Resume editing") : t("只读阅读", "Read-only reading"),
+          run: () => readOnly(id, !activeTab!.read_only) },
+        { id: "snapshots", title: t("查看版本快照", "View snapshots"), run: () => openControl("snapshots") },
+        { id: "checkpoint", title: t("保存当前快照", "Save snapshot"), run: () => run(() => checkpoint(id), id) });
+      if (layout!.tabs.length > 1) commands.push({ id: "detach", title: t("当前标签独立成窗", "Detach current tab"), run: () => run(() => detach(id), id) });
+      if (activeSummary?.path) {
+        commands.push(
+          { id: "reveal", title: t("在资源管理器中显示", "Show in Explorer"), run: () => run(() => ipc.reveal(id), id) },
+          { id: "delete", title: t("永久删除当前文件…", "Permanently delete current file…"), danger: true, run: () => run(async () => {
+            const path = await ipc.followPath(id);
+            if (!path) throw new Error(t("文件路径已失效。", "The file path is no longer available."));
+            setDeleteTarget({ id, path });
+          }, id) },
+        );
+        if (activeSummary.encoding !== "utf-8") commands.unshift({
+          id: "utf-8", title: t("转换为 UTF-8 保存", "Save as UTF-8"), prominent: true, quick: true, run: () => setConvert(id),
+        });
+      }
+    }
+    return commands;
+  }
+
+  function more(event: MouseEvent<HTMLButtonElement>) {
+    const location = event.currentTarget.getBoundingClientRect();
+    if (menu?.kind === "more") { setMenu(null); return; }
+    setMenu({ x: location.right, y: location.bottom, kind: "more", items: [
+      ...quickMainCommands.map(({ title, run, disabled }) => ({ label: title, run, disabled })),
+      ...(quickMainCommands.length ? [null] : []),
+      { label: shortcutLabel("palette"), shortcut: prefs.shortcuts.palette, run: actions.palette },
+      { label: layout!.pinned ? t("取消置顶", "Unpin window") : t("窗口置顶", "Pin window"),
+        run: () => run(() => ipc.pin(!layout!.pinned)) },
+      null,
+      { label: shortcutLabel("find"), shortcut: prefs.shortcuts.find, disabled: activeId === null, run: actions.find },
+      { label: shortcutLabel("replace"), shortcut: prefs.shortcuts.replace, disabled: activeId === null, run: actions.replace },
+      { label: activeTab?.read_only ? t("恢复编辑", "Resume editing") : t("只读阅读", "Read-only reading"),
+        disabled: !activeTab, run: () => readOnly(activeId!, !activeTab!.read_only) },
+      { label: t("版本快照", "Snapshots"), disabled: activeId === null, run: () => openControl("snapshots") },
+      null,
+      { label: shortcutLabel("open"), shortcut: prefs.shortcuts.open, run: actions.open },
+      { label: t("打开文件夹", "Open folder"), run: openFolder },
+      { label: shortcutLabel("folderSearch"), shortcut: prefs.shortcuts.folderSearch, run: actions.folderSearch },
+      { label: shortcutLabel("saveAs"), shortcut: prefs.shortcuts.saveAs, disabled: activeId === null, run: actions.saveAs },
+      null,
+      { label: t("当前标签独立成窗", "Detach current tab"), disabled: activeId === null || layout!.tabs.length < 2,
+        run: () => run(() => detach(activeId!), activeId) },
+      { label: t("合并全部编辑窗口", "Merge editor windows"), disabled: !canMerge, run: () => run(ipc.mergeWindows) },
+      { label: shortcutLabel("window"), shortcut: prefs.shortcuts.window, run: actions.window },
+      null,
+      { label: shortcutLabel("settings"), shortcut: prefs.shortcuts.settings, run: actions.settings },
+      { label: t("保存并退出", "Save and exit"), run: () => run(ipc.exit) },
+    ] });
+  }
+
+  hotkeys.current = event => {
+    if (event.isComposing || event.defaultPrevented || !layout) return;
+    const key = event.key.toLowerCase();
+    if (deleteTarget) return;
+    const action = shortcutAction(event, currentPrefs.current.shortcuts);
+    if (control && control !== "snapshots") {
+      if (action) {
+        event.preventDefault();
+        if (action === "palette" || action === "settings" || action === "folderSearch") actions[action]();
+      }
+      return;
+    }
+    if (key === "escape") {
+      if (menu) setMenu(null);
+      else if (convert !== null) setConvert(null);
+      else if (renaming !== null) setRenaming(null);
+      else if (control === "snapshots") closeControl();
+      else if (drawer) setDrawer(false);
+      else if (find) closeFind();
+      return;
+    }
+    if (action) { event.preventDefault(); actions[action](); return; }
+    if (!event.ctrlKey || event.altKey || event.metaKey) {
+      if (key === " " && host.current!.contains(event.target as Node) && page(pool.current!.view, event.shiftKey)) event.preventDefault();
+      return;
+    }
+    if (/^[1-9]$/.test(key)) {
+      event.preventDefault();
+      const tab = layout.tabs[Number(key) - 1];
+      if (tab) activate(tab.doc_id);
+    } else if (key === "+" || key === "=" || key === "-" || key === "0") {
+      event.preventDefault();
+      zoom.current(key === "0" ? "reset" : key === "-" ? -1 : 1);
+    }
+  };
+  const editor = pool.current;
+  const active = editor?.active;
+  const currentWindows = layout ? [...windows.filter(window => window.id !== layout.id), layout] : windows;
+  const tabs: TabLabel[] = layout?.tabs.map(tab => {
+    const doc = documents.get(tab.doc_id);
+    return {
+      id: tab.doc_id, name: doc?.name ?? (doc?.is_draft ? t("未命名草稿", "Untitled draft") : t("正在读取…", "Loading…")),
+      path: doc?.path ?? null, draft: doc?.is_draft ?? false,
+      dirty: Boolean(doc?.pending || editor?.dirty(tab.doc_id)), readOnly: tab.read_only,
+    };
+  }) ?? [];
+  const syncCount = active ? currentWindows.filter(window => window.tabs.some(tab => tab.doc_id === active.docId)).length : 0;
+  const dirty = active && (active.summary.pending || editor!.dirty(active.docId));
+  const pathLabel = active?.summary.path ?? (active?.summary.is_draft ? t("临时草稿", "Draft") : "");
+  const showEncoding = active && active.summary.encoding !== "utf-8";
+  const stats = active ? manuscriptStats(active.editorState) : null;
+
+  return (
+    <main className={"shell" + (externalDrag ? " os-drop" : "") + (layout?.kind === "quick" ? " quick" : "")}
+      onPointerDown={event => { if (menu && !(event.target as Element).closest(".popup,.title-actions")) setMenu(null); }}>
+      {layout ? <Titlebar tabs={tabs} active={layout.active_doc} pinned={layout.pinned}
+        drawerOpen={drawer} shortcuts={prefs.shortcuts} frozen={editor!.frozen} mergePreview={mergePreview} renaming={renaming}
+        activate={activate} closeTab={closeTab} create={create} toggleDrawer={() => setDrawer(value => !value)}
+        palette={actions.palette} togglePinned={() => run(() => ipc.pin(!layout.pinned))}
+        more={more} tabMenu={tabMenu} beginRename={id => setRenaming(id)} cancelRename={() => setRenaming(null)}
+        rename={rename} reorder={async (id, position) => { await ipc.moveTab(id, position); }} drop={dropTab}
+        closeWindow={() => run(ipc.closeWindow)} report={report} />
+        : <header className="titlebar starting" data-tauri-drag-region>{t("泉涌", "QuanY")}</header>}
+      <section className="workspace">
+        <div className={"writing" + (!active ? " writing-empty" : "")} ref={host} onPointerDown={() => { if (drawer) setDrawer(false); }} />
+        {layout && !layout.tabs.length && <button className="empty-editor" type="button" onClick={create}><FileText />{t("新建草稿", "New draft")}</button>}
+        {layout && drawer && <Drawer key={layout.folder ?? ""} layout={layout} windows={currentWindows} documents={documents}
+          body={active?.editorState.doc ?? null} activePath={active?.summary.path ?? null}
+          chooseFolder={() => run(chooseFolder)} bindParent={() => run(bindParent)}
+          unbind={() => run(async () => { await ipc.setFolder(null); setDrawer(true); })}
+          open={file => run(() => openFromDrawer(file, false), file.document?.id ?? null)}
+          openNew={file => run(() => openFromDrawer(file, true), file.document?.id ?? null)}
+          create={async (name, relative) => { focus(await ipc.createFile(name, relative)); setDrawer(false); }}
+          jump={jump} palette={actions.palette} settings={actions.settings} report={report} />}
+        {control === "snapshots" && active && <Snapshots key={active.docId} docId={active.docId}
+          body={active.editorState.doc} readOnly={editor!.view.state.readOnly}
+          mark={() => checkpoint(active.docId)}
+          restore={body => {
+            const view = editor!.view;
+            view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: body }, annotations: isolateHistory.of("full"), userEvent: "input.restore" });
+          }} close={closeControl} />}
+        {find && active && <FindBar view={editor!.view} request={find} close={closeFind} />}
+        {convert !== null && <section className="confirm-card" role="dialog" aria-label={t("转换为 UTF-8", "Convert to UTF-8")}>
+          <span>{t("转换为 UTF-8 保存？", "Save this file as UTF-8?")}</span>
+          <div><button type="button" onClick={() => setConvert(null)}>{t("取消", "Cancel")}</button>
+            <button type="button" className="accent" onClick={() => {
+              const id = convert;
+              setConvert(null);
+              run(async () => {
+                await editor!.withLockedTab(id, async () => {
+                  await editor!.save(id, null, false);
+                  editor!.updateMetadata(await ipc.toUtf8(id));
+                });
+              }, id);
+            }}>{t("转换", "Convert")}</button></div>
+        </section>}
+        {notice && <div className="save-error" role="alert">
+          <span>{notice.message}</span>
+          {notice.docId !== null && <div>
+            <button type="button" onClick={() => {
+              const id = notice.docId!;
+              run(async () => { await pool.current!.save(id); setNotice(null); }, id);
+            }}>{t("重试", "Retry")}</button>
+            <button type="button" onClick={() => save(notice.docId!, true)}>{t("另存为", "Save as")}</button>
+          </div>}
+          <button type="button" className="icon-button" aria-label={t("关闭提示", "Dismiss message")} onClick={() => setNotice(null)}><X /></button>
+        </div>}
+        {toast && <aside className="toast" role="status">{toast}</aside>}
+      </section>
+      <footer className="statusbar">
+        <div className="status-left">
+          {active && <i className={"status-dot" + (active.summary.is_draft ? " draft" : dirty ? " dirty" : "")} />}
+          {pathLabel && <span className="status-path" title={pathLabel}>{pathLabel}</span>}
+          {active?.readOnly && <button type="button" className="status-chip locked" title={t("点击恢复编辑", "Click to resume editing")}
+            onClick={() => readOnly(active.docId, false)}><LockKeyhole />{t("只读阅读", "Read only")}</button>}
+          {syncCount > 1 && <span className="sync-chip">· {syncCount}{t(" 窗同步", " windows synced")}</span>}
+          {showEncoding && <button type="button" className="status-chip encoding" title={t("转换为 UTF-8", "Convert to UTF-8")}
+            onClick={() => setConvert(active.docId)}>{encodingName(active.summary.encoding)}</button>}
+        </div>
+        {stats && <output className="word-count" aria-label={t("字数", "Character count")}>
+          {stats.选区 > 0 ? stats.选区.toLocaleString(locale) + " / " : ""}{stats.字数.toLocaleString(locale)}{t(" 字", " chars")}
+        </output>}
+      </footer>
+      {menu && <Popup menu={menu} close={() => setMenu(null)} />}
+      {layout && control === "commands" && <Palette layout={layout} windows={currentWindows} documents={documents}
+        recent={prefs.recent_documents} body={active?.editorState.doc ?? null}
+        commands={paletteCommands()} close={closeControl} goto={goto}
+        open={file => run(() => openFromDrawer(file, false), file.document?.id ?? null)} />}
+      {layout && control === "folder-search" && <FolderSearch folder={layout.folder} choose={() => chooseFolder(false)} open={openHit} close={closeControl} />}
+      {deleteTarget && <DeleteFile target={deleteTarget}
+        close={() => { setDeleteTarget(null); requestAnimationFrame(() => pool.current?.view.focus()); }}
+        confirm={() => ipc.deleteDocument(deleteTarget.id, deleteTarget.path)} />}
+    </main>
+  );
+}
+
+createRoot(document.getElementById("root")!).render(window.location.hash === "#settings" ? <Settings /> : <App />);

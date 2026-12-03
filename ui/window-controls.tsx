@@ -1,34 +1,37 @@
-import { t } from "./i18n";
+
 import { Copy, Minus, Square, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import { t } from "./i18n";
 import { desktop } from "./ipc";
 
-export function WindowControls() {
+export function WindowControls({ close, report }: { close: () => void; report: (error: unknown) => void }) {
   const [maximized, setMaximized] = useState(false);
   useEffect(() => {
     let active = true;
     const refresh = async () => {
-      const value = await desktop.isMaximized();
-      if (active) setMaximized(value);
+      try {
+        const value = await desktop.isMaximized();
+        if (active) setMaximized(value);
+      } catch (error) { if (active) report(error); }
     };
-    const listening = desktop.listen("tauri://resize", refresh);
-    void listening.then(refresh);
+    const listening = desktop.listen("tauri://resize", () => void refresh());
+    void listening.then(refresh).catch(report);
     return () => {
       active = false;
-      void listening.then((unlisten) => unlisten());
+      void listening.then(unlisten => unlisten(), () => {});
     };
-  }, []);
-  const maximizeLabel = maximized ? t("还原") : t("最大化");
+  }, [report]);
+
+  const maximizeLabel = maximized ? t("还原", "Restore") : t("最大化", "Maximize");
   return (
-    <div className="window-controls" role="group" aria-label={t("窗口控制")}>
-      <button type="button" title={t("最小化")} aria-label={t("最小化")} onClick={() => void desktop.minimize()}>
+    <div className="window-controls" role="group" aria-label={t("窗口控制", "Window controls")}>
+      <button type="button" title={t("最小化", "Minimize")} aria-label={t("最小化", "Minimize")} onClick={() => void desktop.minimize().catch(report)}>
         <Minus />
       </button>
-      <button type="button" title={maximizeLabel} aria-label={maximizeLabel} onClick={() => void desktop.toggleMaximize()}>
+      <button type="button" title={maximizeLabel} aria-label={maximizeLabel} onClick={() => void desktop.toggleMaximize().catch(report)}>
         {maximized ? <Copy /> : <Square />}
       </button>
-      {/* 发送系统关闭请求，沿用待命设置和编辑器的最后一次保存。 */}
-      <button type="button" className="window-close" title={t("关闭")} aria-label={t("关闭")} onClick={() => void desktop.close()}>
+      <button type="button" className="window-close" title={t("关闭窗口", "Close window")} aria-label={t("关闭窗口", "Close window")} onClick={close}>
         <X />
       </button>
     </div>

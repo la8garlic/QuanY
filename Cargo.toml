@@ -1,6 +1,6 @@
 [package]
 name = "quany"
-version = "1.10.0"
+version = "2.0.0"
 edition = "2021"
 description = "泉涌（QuanY）· 本地写作记事本"
 license = "Apache-2.0"
@@ -8,7 +8,7 @@ repository = "https://github.com/la8garlic/QuanY"
 build = "build.rs"
 
 [build-dependencies]
-tauri-build = "2"
+tauri-build = { version = "2", features = [] }
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]
@@ -27,8 +27,9 @@ tempfile = "3"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case"] }
 notify = { version = "8", default-features = false }
 tokio = { version = "1.54.1", default-features = false, features = ["sync", "time"] }
-winsafe = { version = "0.0.29", features = ["kernel"] }
+winsafe = { version = "0.0.29", features = ["kernel", "user"] }
 windows-namespace-request-sys = "0.5.4"
+encoding_rs = "0.8"
 dunce = "1"
 dirs = "7"
 sha2 = "0.11"

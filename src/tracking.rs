@@ -1,7 +1,8 @@
 //! 记录活动稿件的卷号和文件 ID。按需短暂打开句柄，让资源管理器仍能移动整个父目录。
-use crate::{files::Result, language::tr};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::{files::Result, format, language::tr};
+use rusqlite::{params, Connection};
 use std::{
+    collections::HashMap,
     fs::File,
     io,
     os::windows::fs::OpenOptionsExt,
@@ -28,119 +29,121 @@ fn final_path(file: File) -> Option<PathBuf> {
 }
 
 #[derive(Default)]
-pub struct ActiveFile(Option<Tracked>);
+pub struct TrackedFiles(HashMap<i64, Tracked>);
 
 struct Tracked {
-    id: i64,
     linked: PathBuf,
     physical: Option<PathBuf>,
     key: FileIdInfo,
     single_link: bool,
 }
 
-impl ActiveFile {
-    /// 文件操作都在同一把锁内；切稿后只记录新稿的身份。
-    pub fn select(&mut self, db: &Connection) -> Result<()> {
-        let link = db
-            .query_row(
-                "SELECT note,path FROM desk JOIN links USING(note) WHERE slot=1",
-                [],
-                |r| Ok((r.get::<_, i64>(0)?, PathBuf::from(r.get::<_, String>(1)?))),
-            )
-            .optional()?;
-        let Some((id, path)) = link else {
-            self.0 = None;
+impl TrackedFiles {
+    pub fn track(&mut self, db: &Connection, id: i64) -> Result<()> {
+        if self.0.contains_key(&id) {
             return Ok(());
-        };
-        if !self
-            .0
-            .as_ref()
-            .is_some_and(|t| t.id == id && t.linked == path)
-        {
-            // 离线稿仍可从 SQLite 恢复；原路径可访问后再建立跟踪。
-            self.0 = metadata_handle(&path)
-                .ok()
-                .and_then(|f| Tracked::new(id, &path, f).ok());
+        }
+        if let Some(path) = linked_path(db, id)? {
+            match metadata_handle(&path) {
+                Ok(file) => self.track_file(id, &path, file)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
         }
         Ok(())
     }
 
-    pub fn published(&mut self, db: &Connection, id: i64, path: &Path, file: File) -> Result<()> {
-        if db.query_row("SELECT note=?1 FROM desk WHERE slot=1", [id], |r| r.get(0))? {
-            // 原子替换会生成新的文件标识，接管实际发布的文件，避免按旧名字误认其他文件。
-            self.0 = Tracked::new(id, path, file).ok();
+    pub fn track_file(&mut self, id: i64, path: &Path, file: File) -> Result<()> {
+        match Tracked::new(path, file) {
+            Ok(tracked) => {
+                self.0.insert(id, tracked);
+            }
+            // Some volumes do not expose a usable file ID; writes still compare raw bytes.
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => self.untrack(id),
+            Err(error) => return Err(error.into()),
         }
         Ok(())
     }
 
-    pub fn following(&self, id: i64) -> bool {
-        self.0.as_ref().is_some_and(|t| t.id == id)
-    }
-
-    pub fn before_open(&mut self, db: &Connection) -> Result<()> {
-        if let Some(t) = &self.0 {
-            self.resolve(db, t.id)?;
-        }
-        Ok(())
+    pub fn untrack(&mut self, id: i64) {
+        self.0.remove(&id);
     }
 
     pub fn resolve(&mut self, db: &Connection, id: i64) -> Result<Option<PathBuf>> {
-        let Some(t) = self.0.as_mut().filter(|t| t.id == id) else {
-            return Ok(None);
+        let Some(tracked) = self.0.get_mut(&id) else {
+            return linked_path(db, id);
         };
-        // 普通输入只查原路径。原名失效或被另一文件占用，才向卷按文件 ID 查询。
-        let file = metadata_handle(&t.linked).ok().filter(|f| t.matches(f));
-        let candidate = match file {
+        let at_link = metadata_handle(&tracked.linked)
+            .ok()
+            .filter(|file| tracked.matches(file));
+        let candidate = match at_link {
             Some(file) => {
                 let physical = final_path(file);
-                if physical == t.physical || physical.is_none() {
-                    return Ok(Some(t.linked.clone()));
+                if physical == tracked.physical || physical.is_none() {
+                    return Ok(Some(tracked.linked.clone()));
                 }
                 physical
             }
-            None => t.by_id().and_then(final_path),
+            None => tracked.by_id().and_then(final_path),
         };
-        let candidate = candidate.filter(|p| {
-            p.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt"))
-                && !p
+        let candidate = candidate.filter(|path| {
+            format::is_supported_path(path)
+                && !path
                     .components()
                     .any(|c| c.as_os_str().eq_ignore_ascii_case("$Recycle.Bin"))
-                && metadata_handle(p).is_ok_and(|f| t.matches(&f))
+                && metadata_handle(path)
+                    .is_ok_and(|file| tracked.matches(&file) && single_link(&file))
         });
         let Some(path) = candidate else {
             return Ok(None);
         };
-        // 只更新路径，不接受磁盘内容为新基线，也不接管另一本稿件的路径。
         let changed = db.execute(
-            "UPDATE links SET path=?1 WHERE note=?2 AND path=?3
-            AND NOT EXISTS(SELECT 1 FROM links WHERE path=?1 AND note<>?2)",
-            params![path.to_string_lossy(), id, t.linked.to_string_lossy()],
+            "UPDATE documents SET path=?1 WHERE id=?2 AND path=?3
+            AND NOT EXISTS(SELECT 1 FROM documents WHERE path=?1 AND id<>?2)",
+            params![path.to_string_lossy(), id, tracked.linked.to_string_lossy()],
         )?;
         if changed == 0 {
             return Ok(None);
         }
-        t.physical = Some(path.clone());
-        t.linked = path.clone();
+        tracked.physical = Some(path.clone());
+        tracked.linked = path.clone();
         Ok(Some(path))
+    }
+
+    pub fn resolve_all(&mut self, db: &Connection) -> Result<()> {
+        for id in self.0.keys().copied().collect::<Vec<_>>() {
+            self.resolve(db, id)?;
+        }
+        Ok(())
     }
 
     pub fn save_path(&mut self, db: &Connection, id: i64) -> Result<Option<PathBuf>> {
         let path = self.resolve(db, id)?;
-        if self.following(id) && path.is_none() {
-            return Err(tr("原 TXT 已删除或暂时无法确认其位置，恢复稿已保留。","The original TXT was deleted or cannot currently be located. Your recovery copy is kept.").into());
+        if self.0.contains_key(&id) && path.is_none() {
+            return Err(tr(
+                "原文件已删除或暂时无法确认其位置，恢复稿已保留。",
+                "The original file was deleted or cannot currently be located. Your recovery copy is kept.",
+            ).into());
         }
         Ok(path)
     }
 }
 
+fn linked_path(db: &Connection, id: i64) -> Result<Option<PathBuf>> {
+    Ok(db
+        .query_row("SELECT path FROM documents WHERE id=?1", [id], |row| {
+            row.get::<_, Option<String>>(0)
+        })?
+        .map(PathBuf::from))
+}
+
 impl Tracked {
-    fn new(id: i64, path: &Path, file: File) -> io::Result<Self> {
+    fn new(path: &Path, file: File) -> io::Result<Self> {
         let key = identity(&file)?;
         if key.file_id() == [0; 16] {
             return Err(io::ErrorKind::Unsupported.into());
         }
         Ok(Self {
-            id,
             linked: path.to_owned(),
             single_link: single_link(&file),
             physical: final_path(file),
@@ -195,4 +198,44 @@ fn single_link(file: &File) -> bool {
         .ok()
         .and_then(|f| QueryFileInformationByHandle::new(f).perform().ok())
         .is_some_and(|info| info.nNumberOfLinks == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        files,
+        storage::{Library, Session},
+    };
+    use std::fs;
+
+    #[test]
+    fn follows_independent_file_ids_when_old_name_is_reused() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        let first = root.path().join("first.txt");
+        let moved = root.path().join("moved.txt");
+        let second = root.path().join("second.txt");
+        fs::write(&first, "first")?;
+        fs::write(&second, "second")?;
+        library.access(|Session { db, tracked }| {
+            let a = files::open_disk_file(db, tracked, &first)?.id;
+            let b = files::open_disk_file(db, tracked, &second)?.id;
+            fs::rename(&first, &moved)?;
+            fs::write(&first, "new file")?;
+            tracked.resolve_all(db)?;
+            assert_eq!(
+                tracked.save_path(db, a)?,
+                Some(dunce::canonicalize(&moved)?)
+            );
+            assert_eq!(
+                tracked.save_path(db, b)?,
+                Some(dunce::canonicalize(&second)?)
+            );
+            let replacement = files::open_disk_file(db, tracked, &first)?.id;
+            assert_ne!(replacement, a);
+            assert_eq!(crate::chunks::read_body(db, replacement)?, "new file");
+            Ok(())
+        })
+    }
 }
