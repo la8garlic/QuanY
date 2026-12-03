@@ -207,10 +207,52 @@ async fn publish_pending(app: &AppHandle, only: Option<String>) -> std::result::
     .await
 }
 
+enum CloseAction {
+    Destroy,
+    Hide,
+    Exit,
+}
+
+fn close_action(app: &AppHandle, id: &str) -> Result<CloseAction> {
+    if id == super::QUICK {
+        return Ok(CloseAction::Destroy);
+    }
+    for (other, window) in app.webview_windows() {
+        if other != id
+            && other != super::QUICK
+            && is_editor_window(&other)
+            && window.is_visible()?
+        {
+            return Ok(CloseAction::Destroy);
+        }
+    }
+    app.state::<Library>().access(|Session { db, .. }| {
+        Ok(if crate::storage::pref::<bool>(db, "close_to_tray")? {
+            CloseAction::Hide
+        } else {
+            CloseAction::Exit
+        })
+    })
+}
+
 pub async fn close(app: AppHandle, id: String) -> std::result::Result<(), String> {
+    let closing = id.clone();
+    let action = on_main(&app, move |app| close_action(app, &closing)).await?;
+    if matches!(action, CloseAction::Exit) {
+        return exit(app).await;
+    }
     let _guard = flush(&app, FlushReason::CloseWindow, Some(id.clone())).await?;
     publish_pending(&app, Some(id.clone())).await?;
-    on_main(&app, move |app| super::close_window(app, &id)).await
+    on_main(&app, move |app| match action {
+        CloseAction::Hide => {
+            super::save_layouts(app)?;
+            super::live(app, &id)?.hide()?;
+            Ok(())
+        }
+        CloseAction::Destroy => super::close_window(app, &id),
+        CloseAction::Exit => unreachable!("exit handled before closing"),
+    })
+    .await
 }
 
 pub async fn merge(app: AppHandle, id: String) -> std::result::Result<WindowSession, String> {

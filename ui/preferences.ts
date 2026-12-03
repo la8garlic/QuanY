@@ -1,6 +1,7 @@
 
 import { setLanguage, type Language } from "./i18n";
 import type { Json } from "./ipc";
+import { defaultShortcuts, readShortcuts, type Shortcuts } from "./shortcuts";
 
 export interface Preferences {
   theme: "night" | "paper";
@@ -13,12 +14,20 @@ export interface Preferences {
   autosave_ms: number;
   inherit_folder: boolean;
   language: Language;
+  restore_session: boolean;
+  close_to_tray: boolean;
+  silent_empty_draft: boolean;
+  default_folder: string | null;
+  recent_documents: number[];
+  shortcuts: Shortcuts;
 }
 
 export const defaultPrefs: Preferences = {
   theme: "night", font: "sans", text_size: 16, leading: 1.88,
   paragraph_spacing: "comfortable", width: "reading", wrap: true,
   autosave_ms: 650, inherit_folder: true, language: "zh",
+  restore_session: true, close_to_tray: true, silent_empty_draft: true,
+  default_folder: null, recent_documents: [], shortcuts: defaultShortcuts,
 };
 
 export function updatePreference(prefs: Preferences, key: string, value: Json): Preferences {
@@ -37,6 +46,16 @@ export function updatePreference(prefs: Preferences, key: string, value: Json): 
     case "wrap": return typeof value === "boolean" ? { ...prefs, wrap: value } : prefs;
     case "inherit_folder": return typeof value === "boolean" ? { ...prefs, inherit_folder: value } : prefs;
     case "language": return value === "zh" || value === "en" ? { ...prefs, language: value } : prefs;
+    case "restore_session":
+    case "close_to_tray":
+    case "silent_empty_draft":
+      return typeof value === "boolean" ? { ...prefs, [key]: value } : prefs;
+    case "default_folder": return typeof value === "string" ? { ...prefs, default_folder: value } : prefs;
+    case "shortcuts": return { ...prefs, shortcuts: readShortcuts(value) };
+    case "recent_documents":
+      return Array.isArray(value) ? { ...prefs, recent_documents: value.filter(
+        (id): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0,
+      ) } : prefs;
     default: return prefs;
   }
 }

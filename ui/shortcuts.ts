@@ -1,0 +1,64 @@
+
+import { t } from "./i18n";
+import type { Json } from "./ipc";
+
+export const defaultShortcuts = {
+  palette: "Ctrl+K", settings: "Ctrl+,", drawer: "Ctrl+B", scratch: "Ctrl+T",
+  window: "Ctrl+N", close: "Ctrl+W", reopen: "Ctrl+Shift+T", open: "Ctrl+O",
+  find: "Ctrl+F", replace: "Ctrl+H", folderSearch: "Ctrl+Shift+F",
+  save: "Ctrl+S", saveAs: "Ctrl+Shift+S", rename: "F2",
+};
+
+export type ShortcutAction = keyof typeof defaultShortcuts;
+export type Shortcuts = Record<ShortcutAction, string>;
+export const shortcutActions = Object.keys(defaultShortcuts) as ShortcutAction[];
+
+export function shortcutLabel(action: ShortcutAction) {
+  return {
+    palette: t("总控面板", "Command palette"), settings: t("设置中心", "Settings"),
+    drawer: t("文件与大纲", "Files and outline"), scratch: t("新建空白草稿", "New blank draft"),
+    window: t("新建独立窗口", "New window"), close: t("关闭标签", "Close tab"),
+    reopen: t("恢复最近关闭", "Reopen last closed"), open: t("打开文件", "Open file"),
+    find: t("在当前稿件中查找", "Find in document"), replace: t("查找替换", "Find and replace"),
+    folderSearch: t("文件夹正文全文搜索", "Search folder contents"),
+    save: t("保存", "Save"), saveAs: t("另存为", "Save as"), rename: t("重命名当前文件", "Rename current file"),
+  }[action];
+}
+
+const reserved = new Set([
+  "F3", "F5", "F12", "Alt+F4", "Ctrl+R", "Ctrl+Shift+R", "Ctrl+A", "Ctrl+C", "Ctrl+V", "Ctrl+X",
+  "Ctrl+Z", "Ctrl+Shift+Z", "Ctrl+Y", "Ctrl+Backspace", "Ctrl+Delete",
+  ...Array.from({ length: 10 }, (_, n) => "Ctrl+" + n),
+]);
+
+export function physicalChord(event: KeyboardEvent) {
+  const code = event.code.replace(/^Key(?=[A-Z]$)|^Digit(?=\d$)/, "");
+  if (!/^(?:[A-Z0-9]|F(?:[1-9]|1[0-9]|2[0-4])|Comma|Space)$/.test(code)) return "";
+  return [
+    event.ctrlKey && "Ctrl", event.altKey && "Alt", event.shiftKey && "Shift",
+    event.metaKey && "Super", code === "Comma" ? "," : code,
+  ].filter(Boolean).join("+");
+}
+
+export function isAssignable(chord: string, global = false) {
+  const match = /^(Ctrl\+)?(Alt\+)?(Shift\+)?([A-Z0-9]|,|Space|F(?:[1-9]|1[0-9]|2[0-4]))$/.exec(chord);
+  if (!match || reserved.has(chord)) return false;
+  const commandModifier = Boolean(match[1] || match[2]);
+  const functionKey = /^F\d+$/.test(match[4]!);
+  return commandModifier || (functionKey && (!global || Boolean(match[3])));
+}
+
+export function readShortcuts(value: Json): Shortcuts {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return defaultShortcuts;
+  const bindings = { ...defaultShortcuts };
+  for (const action of shortcutActions) {
+    const chord = value[action];
+    if (typeof chord === "string" && isAssignable(chord)) bindings[action] = chord;
+  }
+  return new Set(Object.values(bindings)).size === shortcutActions.length ? bindings : defaultShortcuts;
+}
+
+export function shortcutAction(event: KeyboardEvent, bindings: Shortcuts) {
+  const chord = physicalChord(event);
+  return shortcutActions.find(action => bindings[action] === chord);
+}

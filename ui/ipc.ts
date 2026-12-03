@@ -83,6 +83,7 @@ interface Events {
   "windows-changed": null;
   "tab-merge-preview": { source_window: string; active: boolean };
   "prefs-changed": { key: string; value: Json };
+  "standby-changed": null;
   "window-flush-request": FlushRequest;
   "window-flush-finished": number;
   "window-action-error": string;
@@ -122,7 +123,6 @@ export const ipc = {
   listWindows: () => invoke<WindowSession[]>("list_windows"),
   newWindow: (target: NewWindow) => invoke<WindowSession>("new_standalone_window", { target }),
   focusDocument: (window_id: string, doc_id: number) => invoke<void>("focus_window_document", { window_id, doc_id }),
-  openPaths: (paths: string[]) => invoke<string[]>("open_paths", { paths }),
   classifyDrop: (paths: string[]) => invoke<DroppedPath[]>("classify_dropped_paths", { paths }),
   createScratch: () => invoke<number>("create_scratch"),
   openDocument: (path: string, read_only = false) => invoke<number>("open_document", { path, read_only }),
@@ -142,7 +142,6 @@ export const ipc = {
     invoke<WindowSession>("transfer_tab", { source_window: desktop.label, target_window, doc_id, position }),
   mergeWindows: () => invoke<WindowSession>("merge_all_windows", { target_window: desktop.label }),
   reopenClosed: () => invoke<WindowSession | null>("reopen_last_closed"),
-  summonMain: () => invoke<void>("summon_main"),
   summonQuick: () => invoke<void>("summon_quick"),
   flushDone: (result: FlushResult) => invoke<void>("acknowledge_window_flush", { result }),
   exit: () => invoke<void>("request_app_exit"),
@@ -155,7 +154,7 @@ export const ipc = {
   toUtf8: (doc_id: number) => invoke<DocumentSummary>("convert_document_utf8", { doc_id }),
   followPath: (doc_id: number) => invoke<string | null>("follow_document_path", { doc_id }),
   reveal: (doc_id: number) => invoke<void>("open_document_location", { doc_id }),
-  deleteDocument: (doc_id: number) => invoke<void>("delete_document_permanently", { doc_id }),
+  deleteDocument: (doc_id: number, expected_path: string) => invoke<void>("delete_document_permanently", { doc_id, expected_path }),
   bookmark: (doc_id: number, place: Place) => invoke<void>("bookmark_document", { doc_id, place }),
   chooseFolder: (directory: string | null = null) => invoke<string | null>("choose_folder", { directory }),
   choosePath: (save: boolean, name: string | null = null) => invoke<string | null>("choose_document_path", { save, name }),
@@ -169,6 +168,7 @@ export const ipc = {
   revisions: (doc_id: number) => invoke<Revision[]>("list_revisions", { doc_id }),
   readRevision: (doc_id: number, seq: number) => invoke<string>("read_revision", { doc_id, seq }),
   createRevision: (doc_id: number) => invoke<void>("create_revision", { doc_id }),
+  recordRecent: (doc_id: number) => invoke<void>("record_recent_document", { doc_id }),
   listPrefs: () => invoke<Record<string, Json>>("list_prefs"),
   setPref: (key: string, value: Json) => invoke<void>("set_pref", { key, value }),
   runtimeInfo: () => invoke<RuntimeInfo>("runtime_info"),

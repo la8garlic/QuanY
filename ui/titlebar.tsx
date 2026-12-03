@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type Poi
 import { stripExtension } from "./formats";
 import { t } from "./i18n";
 import { ipc, type TabDropTarget } from "./ipc";
+import type { Shortcuts } from "./shortcuts";
 import { WindowControls } from "./window-controls";
 
 export interface TabLabel {
@@ -20,6 +21,7 @@ interface Props {
   active: number | null;
   pinned: boolean;
   drawerOpen: boolean;
+  shortcuts: Shortcuts;
   mergePreview: boolean;
   frozen: boolean;
   renaming: number | null;
@@ -206,7 +208,7 @@ export function Titlebar(props: Props) {
   return (
     <header ref={bar} className={"titlebar" + (props.mergePreview ? " merge-target" : "")} data-tauri-drag-region>
       <button className={"icon-button drawer-toggle" + (props.drawerOpen ? " selected" : "")} type="button"
-        title={t("文件与大纲（Ctrl+B）", "Files and outline (Ctrl+B)")} aria-label={t("文件与大纲", "Files and outline")}
+        title={t("文件与大纲", "Files and outline") + " (" + props.shortcuts.drawer + ")"} aria-label={t("文件与大纲", "Files and outline")}
         aria-expanded={props.drawerOpen} onClick={props.toggleDrawer}><PanelLeft /></button>
       <div className="ribbon" ref={ribbon} data-tauri-drag-region>
         <div className="tab-list" role="tablist" aria-label={t("文档标签", "Document tabs")}>
@@ -230,11 +232,11 @@ export function Titlebar(props: Props) {
           ))}
         </div>
         <button className={"icon-button tab-add" + (ghost?.end ? " drop-before" : "")}
-          type="button" disabled={props.frozen} title={t("新建草稿（Ctrl+T）", "New draft (Ctrl+T)")}
+          type="button" disabled={props.frozen} title={t("新建草稿", "New draft") + " (" + props.shortcuts.scratch + ")"}
           aria-label={t("新建草稿", "New draft")} onClick={props.create}><Plus /></button>
       </div>
       <div className="title-actions">
-        <button className="icon-button" type="button" title={t("总控面板（Ctrl+K）", "Command palette (Ctrl+K)")}
+        <button className="icon-button" type="button" title={t("总控面板", "Command palette") + " (" + props.shortcuts.palette + ")"}
           aria-label={t("总控面板", "Command palette")} onClick={props.palette}><Search /></button>
         <button className={"icon-button pin-button" + (props.pinned ? " selected" : "")} type="button"
           title={props.pinned ? t("取消置顶", "Unpin window") : t("窗口置顶", "Pin window")}

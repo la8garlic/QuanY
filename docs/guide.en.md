@@ -1,55 +1,61 @@
+
 # User guide
 
 [简体中文](guide.zh-CN.md) · [Home](../README.en.md)
 
-## Download and language
+## Install and launch
 
-Download [QuanY-Setup.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) (recommended per-user installer, no administrator rights required) or the portable [QuanY.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe). The installer keeps a single copy under `%LOCALAPPDATA%\泉涌`, so deleting the downloaded setup file does not affect shortcuts or file associations. QuanY starts in Chinese on Chinese-language systems and in English elsewhere. Choose **Settings → Tray & shortcuts → Language** to change or remember your preference.
+Download [QuanY-Setup.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) for a per-user installation or run the portable [QuanY.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe). To check a download, compare `Get-FileHash .\QuanY-Setup.exe -Algorithm SHA256` with `SHA256SUMS.txt` from the same release.
 
-To check that your download matches the release, compare the output below with `SHA256SUMS.txt` from the same release. The check is optional. Neither the installer nor the portable executable currently has a Windows code signature.
+In the installed edition, choose **Settings → Windows & files → Default TXT app** to open Windows settings and associate `.txt` with **泉涌 QuanY**. Opening individual TXT files from Explorer routes them to a standalone editor window. Dropping a file opens a tab. Dropping a folder can bind an empty editor or open a separate folder window.
 
-```powershell
-Get-FileHash .\QuanY-Setup.exe -Algorithm SHA256
-```
+## Tabs, windows and the drawer
 
-## Open TXT files from Explorer
+- Press **Ctrl+T** to open a draft. Press **F2** or double-click a tab to rename it in place. A linked document takes its tab label from the filename.
+- Drag a tab to reorder it, out of the title bar to detach it, or onto another title bar to merge. Use the pin to keep a window on top and **Ctrl+Shift+T** to reopen a closed tab or window.
+- Press **Ctrl+Alt+J** or click the tray icon for the pinned quick-capture window. Press **Ctrl+Alt+M** to summon the most recently active editor.
+- Press **Ctrl+B** for Files and Outline. Folder mode groups files by their directories and lets you create a file with the plus button. Standalone mode lists open files and drafts. Click a file that is open elsewhere to focus that window, or choose **New window** to open a separate view.
+- Choose read-only reading from a tab’s context menu. Press Space to page down and Shift+Space to page up.
 
-Open the installed edition. In **Settings → Files & saving → Default app for TXT files**, choose **Choose in Windows…** and select **泉涌 QuanY** for `.txt`. You can also right-click a TXT, choose **Open with**, select QuanY and choose **Always**.
+## Find, navigate and recover
 
-## Default shortcuts
-
-| Keys | Action |
+| Default keys | Action |
 | --- | --- |
-| Ctrl+Alt+M / Ctrl+Alt+J | Summon the main window / quick capture from another app |
-| Ctrl+N / Ctrl+O | Create a manuscript / open a TXT |
-| Ctrl+S / Ctrl+Shift+S | Save / save as |
-| Ctrl+F / Ctrl+H | Find / replace |
-| Ctrl+K / F8 | Switch manuscript / toggle focus mode |
+| Ctrl+K | Open the command palette with recently visited documents first |
+| Ctrl+F / Ctrl+H | Find in the current document / show Replace |
+| Ctrl+Shift+F | Search the bound folder and jump from a hit to its file and line |
+| Ctrl+N / Ctrl+O | Open a standalone window / open a TXT |
+| Ctrl+S / Ctrl+Shift+S | Save / Save as |
+| Ctrl+W / Ctrl+1–9 | Close a tab / switch tabs by position |
+| Ctrl+wheel / Ctrl+± / Ctrl+0 | Adjust text size / reset text size |
 | Ctrl+, | Settings |
 
-Choose **Save and quit** from the tray menu to exit fully. If a global shortcut is already registered by another program, open shortcut settings and record a different combination. Escape cancels recording.
+Type directly in the palette to search across files, drafts and commands. Start with `>` for commands or `@` for headings in the current document. Enter `:320` to jump to line 320. Use the arrow keys to select a result, Enter to run it, and Esc to close. Folder search skips individual files over 20 MB and shows up to 200 matching lines.
 
-## Saving and recovery
+Open **Snapshots** from the palette or the **⋯** menu to create a snapshot, compare a version with the current text, or restore it. Restore is an undoable edit. It keeps the linked file and follows normal autosave.
 
-Choose 0.65, 2 or 5 seconds of inactivity before autosave. The default folder controls where a new manuscript is first written. Existing manuscripts keep their linked paths. Use **Save as** for a separate copy. If another editor has changed the same file and QuanY reports a conflict, save your edits to a second file and compare both copies. For legacy encodings, keep the original and convert a copy to UTF-8 or BOM-marked UTF-16 before importing it.
+To permanently delete a file, choose **Permanently delete current file…**, verify its path and choose **Continue**, then type `DELETE` and confirm. This removes the disk file, recovery text and snapshots.
 
-A TXT contains the body. The SQLite library holds titles, tags, revisions and memos. The **Tray & shortcuts** tab in Settings shows your version, edition and data folder.
+## Saving, encoding and data folders
 
-| Edition | Data folder | Default manuscript folder |
+Draft edits are stored in local SQLite. Naming a draft or choosing a save path writes it to a TXT file. In a folder window, naming a draft saves it inside the bound folder. Standalone windows use the configured default folder. Linked files are saved after 0.65, 2 or 5 seconds of inactivity, depending on the setting.
+
+QuanY detects UTF-8, UTF-8 BOM, BOM-marked UTF-16 LE/BE and GB18030, including GBK and GB2312. Saving preserves encoding and mixed line endings. Use the encoding badge to convert to UTF-8 without a BOM. If another program changes a linked file, QuanY preserves the recovery text and offers Save as.
+
+| Edition | Data folder | Default folder |
 | --- | --- | --- |
 | Installed | `%LOCALAPPDATA%\cn.quany.writer` | `Documents\泉涌` |
 | Portable | `QuanY-Data` beside `QuanY.exe` | `QuanY-Data\drafts` |
-| Development | `.quany-dev\data` in the checkout, or `QuanY-DevData` beside the executable outside a checkout | `drafts` inside the data folder |
+| Development | `.quany-dev\data` in the checkout or `QuanY-DevData` beside the executable elsewhere | `drafts` inside the data folder |
 | Workspace | The folder passed to `--workspace <directory>` | `文本` inside the workspace |
 
-To make a backup, save and quit from the tray, then copy the data folder and any TXT files saved elsewhere. To move the portable edition, keep `QuanY.exe` and the entire `QuanY-Data` folder together in a writable location. The installed edition moves the old `%LOCALAPPDATA%\cn.jianji.writer` folder on startup if no library exists at the new location. To carry an older library into the portable edition, quit the old edition and copy its data folder as `QuanY-Data`.
+The v2 library uses `quany.sqlite3` in the data folder. Continue working on older manuscripts by opening their TXT files. Before backing up, choose **Save and exit** from the tray. Copy the data folder and any TXT files saved elsewhere. Move `QuanY.exe` with the entire `QuanY-Data` folder to relocate the portable edition.
 
-Right-click a manuscript in the sidebar and choose **Remove from library…** to hide it. Reopening the same TXT restores its tags and revision history. **Permanently delete…** deletes the linked TXT, recovery copy and revision history. Check the path, choose **Continue to delete**, then type `DELETE` and confirm. Press Esc at either step to cancel.
+## Settings, tray and updates
 
-## Updating and troubleshooting
+- **Appearance & layout** controls language, paper, typeface, size, line spacing, paragraph spacing, text width and line wrapping.
+- **Windows & files** controls session restore, the last editor’s close behavior, empty drafts, folder inheritance and the default save folder.
+- **Shortcuts & tray** lets you record editor bindings and both global shortcuts. Esc cancels recording, and conflicts leave the earlier binding in place. The installed edition also supports Windows sign-in startup.
+- **About & updates** shows the version, edition and data folder, with buttons to open the folder and view third-party notices. The installed edition checks for updates on demand, verifies the downloaded package offline, and saves all windows before starting NSIS. Other editions open the release page.
 
-The installed edition supports sign-in startup and setting the default TXT app. To check for updates, open **Settings → Tray & shortcuts → Updates** and click **Check for updates**. After verifying the Ed25519 signature, QuanY saves your manuscript and sticky notes before running the installer in place and restarting. You can also exit normally and run the new `QuanY-Setup.exe`. Uninstalling from Windows **Settings → Apps** preserves your local library by default.
-
-The portable, development and workspace editions link to the release page for updates. Their sign-in startup and default TXT app settings are disabled. To update the portable edition, exit normally, replace `QuanY.exe` and keep `QuanY-Data`.
-
-When reporting a problem, include the app and Windows versions, reproduction steps and what happens with a blank sample. Redact filenames, account paths and manuscript contents from screenshots.
+When reporting a problem, include your app and Windows versions, reproduction steps, and what happens with a blank sample. Redact filenames, account paths and manuscript contents from screenshots.

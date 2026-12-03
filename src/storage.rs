@@ -258,6 +258,10 @@ fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
         ("hotkey_main", serde_json::json!("Ctrl+Alt+M")),
         ("language", serde_json::json!("zh")),
         ("quick_geometry", serde_json::Value::Null),
+        ("restore_session", serde_json::json!(true)),
+        ("close_to_tray", serde_json::json!(true)),
+        ("silent_empty_draft", serde_json::json!(true)),
+        ("recent_documents", serde_json::json!([])),
     ] {
         tx.execute(
             "INSERT OR IGNORE INTO prefs VALUES(?1,?2)",

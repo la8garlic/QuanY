@@ -1,7 +1,7 @@
 
 import { ChangeSet, EditorState, Text, Transaction } from "@codemirror/state";
 import { EditorView, type ViewUpdate } from "@codemirror/view";
-import { errorText } from "./i18n";
+import { errorText, t } from "./i18n";
 import { ipc, type DocPatched, type DocReloaded, type DocumentSummary, type Edit, type FlushRequest, type Place, type WindowSession } from "./ipc";
 import type { Preferences } from "./preferences";
 import { remoteSync, writingConfiguration, writingState } from "./writing";
@@ -131,7 +131,7 @@ export class TabPool {
       if (readOnly === undefined) {
         clearTimeout(session.timer);
         if (session.pendingChanges.empty) this.sessions.delete(id);
-        else this.report(new Error("A tab closed before its last edit could be saved"), id);
+        else this.report(new Error(t("标签关闭时还有编辑尚未暂存。", "A tab closed before its last edit could be saved.")), id);
       } else {
         session.readOnly = readOnly;
         this.configure(session);
@@ -287,6 +287,19 @@ export class TabPool {
     this.metadata(summary);
   }
 
+  discardDeleted(id: number) {
+    const session = this.sessions.get(id);
+    if (session) clearTimeout(session.timer);
+    this.sessions.delete(id);
+    this.summaries.delete(id);
+    if (this.shown?.docId === id) {
+      clearTimeout(this.bookmarkTimer);
+      this.shown = null;
+      this.view.setState(this.emptyState());
+      this.changed();
+    }
+  }
+
   patched(record: DocPatched) { this.receive({ kind: "patch", record }); }
   reloaded(record: DocReloaded) { this.receive({ kind: "reload", record }); }
 
@@ -389,6 +402,7 @@ export class TabPool {
       if (publish) await this.writeBack(session, destination);
       await ipc.bookmark(id, this.place(session));
     });
+    if (!publish && session.summary.path && session.summary.pending) this.schedule(session);
   }
 
   private async writeBack(session: TabSession, destination: string | null) {

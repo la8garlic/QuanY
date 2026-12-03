@@ -160,6 +160,7 @@ fn main() {
             commands::reopen_last_closed,
             commands::acknowledge_window_flush,
             commands::request_app_exit,
+            commands::record_recent_document,
             commands::list_prefs,
             commands::set_pref,
             commands::list_revisions,

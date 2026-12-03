@@ -158,6 +158,10 @@ fn construct(app: &AppHandle, layout: &WindowSession) -> Result<WebviewWindow> {
     config.label.clone_from(&layout.id);
     config.title = window_title(&profile, layout.kind);
     config.visible = false;
+    #[cfg(feature = "custom-protocol")]
+    {
+        config.url = tauri::WebviewUrl::App(env!("QUANY_FRONTEND_ENTRY").into());
+    }
     config.always_on_top = layout.pinned;
     if layout.kind == WindowKind::Quick {
         config.width = 416.0;
@@ -286,12 +290,30 @@ pub fn restore(app: &AppHandle, visible: bool) -> Result<()> {
     let manager = app.state::<WindowManager>();
     app.state::<Library>().access(|Session { db, tracked }| {
         let sessions = session::list(db)?;
+        let restore: bool = storage::pref(db, "restore_session")?;
         let max = sessions
             .iter()
             .filter_map(|layout| layout.id.strip_prefix("editor-")?.parse().ok())
             .max()
             .unwrap_or(0);
         manager.next_editor.store(max, Ordering::Relaxed);
+        if !restore {
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM windows WHERE kind='editor'", [])?;
+            if storage::pref::<bool>(&tx, "silent_empty_draft")? {
+                for layout in sessions
+                    .iter()
+                    .filter(|layout| layout.kind == WindowKind::Editor)
+                {
+                    for tab in &layout.tabs {
+                        storage::delete_empty_scratch(&tx, tab.doc_id)?;
+                    }
+                }
+            }
+            tx.commit()?;
+            new_editor(app, db, None, None, visible)?;
+            return Ok(());
+        }
         for layout in sessions
             .iter()
             .filter(|layout| layout.kind == WindowKind::Editor)
@@ -623,7 +645,8 @@ pub fn close_tab(app: &AppHandle, id: &str, doc_id: i64) -> Result<WindowSession
         let mut layout = session::require(&tx, id)?;
         let (position, tab) = layout.remove_tab(doc_id)?;
         session::save(&tx, &layout)?;
-        let empty = storage::delete_empty_scratch(&tx, doc_id)?;
+        let empty = storage::pref::<bool>(&tx, "silent_empty_draft")?
+            && storage::delete_empty_scratch(&tx, doc_id)?;
         tx.commit()?;
         if session::recipients(db, doc_id)?.is_empty() {
             tracked.untrack(doc_id);
@@ -651,9 +674,11 @@ pub fn close_window(app: &AppHandle, id: &str) -> Result<()> {
         remember_quick(&tx, &layout)?;
         session::erase(&tx, id)?;
         let mut remove = Vec::new();
-        for tab in &layout.tabs {
-            if storage::delete_empty_scratch(&tx, tab.doc_id)? {
-                remove.push(tab.doc_id);
+        if storage::pref::<bool>(&tx, "silent_empty_draft")? {
+            for tab in &layout.tabs {
+                if storage::delete_empty_scratch(&tx, tab.doc_id)? {
+                    remove.push(tab.doc_id);
+                }
             }
         }
         tx.commit()?;

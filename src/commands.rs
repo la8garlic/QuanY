@@ -331,17 +331,21 @@ pub async fn follow_document_path(app: AppHandle, doc_id: i64) -> Ipc<Option<Pat
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn delete_document_permanently(app: AppHandle, doc_id: i64) -> Ipc<()> {
+pub async fn delete_document_permanently(
+    app: AppHandle,
+    doc_id: i64,
+    expected_path: PathBuf,
+) -> Ipc<()> {
     with_library(app, move |app, library, Session { db, tracked }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         let affected = session::recipients(db, doc_id)?;
-        files::delete_document_permanently(db, tracked, doc_id)?;
+        files::delete_document_permanently(db, tracked, doc_id, &expected_path)?;
         library.forget_version(doc_id);
         app.state::<WindowManager>().forget_document(doc_id);
+        app.emit("document-deleted", doc_id)?;
         for id in affected {
             windows::emit_session(app, &session::require(db, &id)?)?;
         }
-        app.emit("document-deleted", doc_id)?;
         Ok(())
     })
     .await
@@ -790,6 +794,27 @@ pub async fn request_app_exit(app: AppHandle) -> Ipc<()> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub async fn record_recent_document(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    with_library(app, move |app, _, Session { db, .. }| {
+        let mut recent: Vec<i64> = storage::pref(db, "recent_documents")?;
+        if recent.first() == Some(&doc_id) {
+            return Ok(());
+        }
+        recent.retain(|id| *id != doc_id);
+        recent.insert(0, doc_id);
+        recent.truncate(24);
+        storage::set_pref(db, "recent_documents", &recent)?;
+        emit_pref(
+            app,
+            "recent_documents".to_owned(),
+            serde_json::to_value(recent)?,
+        )
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub async fn list_prefs(app: AppHandle) -> Ipc<BTreeMap<String, Value>> {
     with_library(app, |_, _, Session { db, .. }| storage::prefs(db)).await
 }
@@ -797,7 +822,7 @@ pub async fn list_prefs(app: AppHandle) -> Ipc<BTreeMap<String, Value>> {
 #[tauri::command(rename_all = "snake_case")]
 pub async fn set_pref(app: AppHandle, key: String, value: Value) -> Ipc<()> {
     match key.as_str() {
-        "portable_location" | "quick_geometry" => {
+        "portable_location" | "quick_geometry" | "recent_documents" => {
             return Err("This preference is managed by the runtime".to_owned())
         }
         "hotkey_quick" | "hotkey_main" => {
@@ -819,6 +844,13 @@ pub async fn set_pref(app: AppHandle, key: String, value: Value) -> Ipc<()> {
         _ => (),
     }
     with_library(app, move |app, _, Session { db, .. }| {
+        if matches!(
+            key.as_str(),
+            "restore_session" | "close_to_tray" | "silent_empty_draft"
+        ) && !value.is_boolean()
+        {
+            return Err("Window preferences require a boolean".into());
+        }
         if key == "default_folder" {
             let path: PathBuf = serde_json::from_value(value.clone())?;
             if !path.is_absolute() || !path.is_dir() {

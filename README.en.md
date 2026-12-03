@@ -1,40 +1,40 @@
+
 # QuanY (泉涌)
 
 [简体中文](README.md) · [Download Windows x64 installer](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) · [Portable](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe) · [User guide](docs/guide.en.md)
 
-QuanY is a plain-text notepad for Windows with English and Simplified Chinese interfaces. Press **Ctrl+Alt+J** to capture a thought in a small window at the bottom right of your screen. Press **Ctrl+Alt+M** to bring back the writing desk. Your manuscripts are TXT files. The local library keeps the catalogue, editing positions and revision history.
+QuanY is a Windows plain-text editor with English and Simplified Chinese interfaces. Manuscripts are saved as TXT files. Drafts, snapshots and window sessions stay in the local library.
 
-![QuanY’s writing desk in Simplified Chinese, with tagged drafts on the left and an open manuscript on the right](docs/images/main-window.png)
+![QuanY’s paper editor and floating command palette](docs/images/main-window.png)
 
 ## Getting started
 
-1. Download `QuanY-Setup.exe` above to install QuanY for your Windows user account (no administrator rights required). Future updates overwrite the same installation in place. A single-file portable `QuanY.exe` is also available if you prefer managing the file manually.
-2. Open QuanY, enter a title and some text, and wait for **Saved**. Click the path in the status bar to open the containing folder.
-3. Under **Settings → Files & saving**, choose a folder for new manuscripts and an autosave interval. The initial folder is **泉涌** inside your Windows Documents folder.
-4. Under **Tray & shortcuts**, choose whether closing the window keeps the app in the tray, whether it starts at sign-in, and which shortcuts summon each window. The language selector is on the same page.
+1. Run `QuanY-Setup.exe` to install for your Windows account, or run the portable `QuanY.exe` directly.
+2. Press **Ctrl+T** for a new draft and **F2** to name it and save to disk, or **Ctrl+O** to open an existing TXT.
+3. Press **Ctrl+B** to open the Files and Outline drawer. Bind a folder to browse its subfolders, or use a standalone window to see open files and drafts.
+4. Press **Ctrl+,** for appearance, default save folder, shortcuts and tray behavior.
 
-The portable build targets Windows x64 and uses the Microsoft Edge WebView2 Evergreen Runtime. If the runtime is missing, install it from [Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/).
-
-## At the desk
+QuanY targets Windows x64 and uses the [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
 
 | Task | Controls |
 | --- | --- |
-| Long-form writing | Adjust the typeface, size, line spacing, paper colour and text width. Press F8 for focus mode. |
-| Finding a draft | Search titles and bodies, use Ctrl+K to switch, filter by tag, or sort by title or edit time in either direction. |
-| Editing an existing TXT | Open UTF-8 or BOM-marked UTF-16. Saving preserves the original encoding and newline convention. |
-| Working with references | Open a read-only reference alongside the manuscript or create an independent, always-on-top memo. |
-| Recovering an edit | Compare revisions, create a checkpoint or restore a prior revision. Each manuscript retains up to 40 revisions. |
+| Write side by side | Drag a tab out of the title bar to create a window, or onto another window’s title bar to merge |
+| Capture a thought | Press Ctrl+Alt+J for the pinned quick-capture window or Ctrl+Alt+M for the main window |
+| Find and navigate | Press Ctrl+K for files and commands, type `>` for commands, `@` for headings, or `:line` to jump |
+| Search text | Press Ctrl+F for the current document or Ctrl+Shift+F for the bound folder |
+| Edit older files | QuanY detects UTF-8, UTF-8 BOM, BOM-marked UTF-16 and GB18030 including GBK, with UTF-8 conversion in the status bar |
+| Compare and restore | Open Snapshots from the palette to compare lines or restore an earlier version |
 
 ## Building and contributing
 
-Install Node.js, Rust with the MSVC toolchain, Visual Studio C++ Build Tools and the Windows SDK. The contribution guide lists the CI versions and setup links.
+Install Node.js, the Rust MSVC toolchain, Visual Studio C++ Build Tools and the Windows SDK. See the contribution guide for versions.
 
 ```powershell
 npm ci
-npm run build:portable
+npm run distribute
 ```
 
-The portable executable is written to `release/portable/QuanY.exe`. Run `npm run distribute` to assemble `QuanY-Setup.exe`, `QuanY.exe`, and `SHA256SUMS.txt` under `release/distribution/`. Open Settings to read the embedded licenses and third-party notices. An optional SHA-256 checksum is available on the release page.
+The installer, portable executable and `SHA256SUMS.txt` are written to `release/distribution/`. Open **Settings → About & updates** for the data folder, updates, and third-party notices.
 
 - [User guide and backups](docs/guide.en.md)
 - [Contributing](CONTRIBUTING.en.md) · [Code of conduct](CODE_OF_CONDUCT.en.md)

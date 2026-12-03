@@ -387,8 +387,18 @@ pub fn delete_document_permanently(
     db: &mut Connection,
     tracked: &mut TrackedFiles,
     id: i64,
+    expected_path: &Path,
 ) -> Result<()> {
-    let linked = tracked.save_path(db, id)?;
+    let path = tracked
+        .save_path(db, id)?
+        .ok_or("Only a linked file can be permanently deleted here")?;
+    if path != expected_path {
+        return Err(tr(
+            "文件路径已变化，请重新核对后再删除。",
+            "The file path changed. Confirm its current location before deleting.",
+        )
+        .into());
+    }
     let tx = db.transaction()?;
     tx.execute(
         "UPDATE windows SET active_doc=(SELECT doc_id FROM window_tabs
@@ -396,7 +406,7 @@ pub fn delete_document_permanently(
         [id],
     )?;
     tx.execute("DELETE FROM documents WHERE id=?1", [id])?;
-    if let Some(path) = linked {
+    {
         let temporary = tempfile::tempdir_in(parent(&path)?)?;
         let parked = temporary.path().join("deleting");
         winsafe::MoveFile(&path.to_string_lossy(), &parked.to_string_lossy())?;
@@ -409,8 +419,6 @@ pub fn delete_document_permanently(
             return rollback(error.into(), restore);
         }
         temporary.close()?;
-    } else {
-        tx.commit()?;
     }
     tracked.untrack(id);
     Ok(())
@@ -506,7 +514,7 @@ mod tests {
             assert!(publish(db, tracked, draft, Some(&path)).is_err());
             let saved = publish(db, tracked, draft, Some(&root.path().join("draft.txt")))?;
             assert!(!saved.is_draft);
-            delete_document_permanently(db, tracked, id)?;
+            delete_document_permanently(db, tracked, id, &dunce::canonicalize(&path)?)?;
             assert!(!path.exists());
             assert!(storage::document_summary(db, id).is_err());
             Ok(())

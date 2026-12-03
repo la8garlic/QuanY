@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{env, io, sync::Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut};
 use winreg::{
     enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE},
@@ -91,6 +91,7 @@ fn startup_enabled(profile: &RuntimeProfile) -> io::Result<bool> {
 /// 设置当前用户登录后的后台启动项，仅管理泉涌自己的注册表值。
 #[tauri::command]
 pub fn set_autostart(
+    app: AppHandle,
     window: tauri::WebviewWindow,
     profile: State<'_, RuntimeProfile>,
     enabled: bool,
@@ -102,7 +103,7 @@ pub fn set_autostart(
         )
         .into());
     }
-    (|| -> io::Result<bool> {
+    let actual = (|| -> io::Result<bool> {
         if startup_enabled(&profile)? == enabled {
             return Ok(enabled);
         }
@@ -123,7 +124,10 @@ pub fn set_autostart(
                 "Could not update startup at sign-in:"
             )
         )
-    })
+    })?;
+    app.emit("standby-changed", ())
+        .map_err(|error| error.to_string())?;
+    Ok(actual)
 }
 
 #[derive(Deserialize, Serialize)]
