@@ -1,51 +1,79 @@
-import { Compartment, EditorSelection, EditorState } from "@codemirror/state";
+
+import { Annotation, Compartment, EditorSelection, EditorState, type Extension, type Text, type TransactionSpec } from "@codemirror/state";
 import { history, historyKeymap, insertNewline, standardKeymap } from "@codemirror/commands";
-import { drawSelection, EditorView, keymap, placeholder, type ViewUpdate } from "@codemirror/view";
-import { onLanguageChange, t } from "./i18n";
+import { Decoration, drawSelection, EditorView, keymap, placeholder, ViewPlugin, type ViewUpdate } from "@codemirror/view";
+import { t } from "./i18n";
 import { characters } from "./statistics";
 import type { Place } from "./ipc";
 
-// 文档和选区使用全文 UTF-16 偏移；DOM 只承载视口附近的行。
-export let writing: EditorView;
+export const remoteSync = Annotation.define<boolean>();
 const wrapping = new Compartment(), access = new Compartment(), labels = new Compartment();
-const subscribers = new Set<(update: ViewUpdate) => void>();
-let wrapped = true, locked = true;
-const accessRules = () => [EditorState.readOnly.of(locked), EditorView.editable.of(!locked)];
-const language = () => [placeholder(t("在这里写下正文…")),
-  EditorView.contentAttributes.of({ "aria-label": t("正文"), spellcheck: "false" })];
-const keys = keymap.of([{ key: "Enter", run: insertNewline, shift: insertNewline }, ...historyKeymap, ...standardKeymap]);
+const readRules = (readOnly: boolean) => [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)];
+const labelRules = () => [
+  placeholder(t("在这里写下正文…", "Start writing…")),
+  EditorView.contentAttributes.of({ "aria-label": t("正文", "Document body"), spellcheck: "false", tabindex: "0" }),
+];
 
-function state(doc: string, start: number, end: number) {
-  return EditorState.create({doc,
-    selection: EditorSelection.single(Math.min(doc.length, start), Math.min(doc.length, end)),
-    extensions: [characters, keys, history(), drawSelection(), labels.of(language()), access.of(accessRules()),
-      wrapping.of(wrapped ? EditorView.lineWrapping : []),
-      EditorView.updateListener.of(update => {
-        if (update.docChanged) for (const callback of subscribers) callback(update);
-      })],
+const spacedLine = Decoration.line({ class: "paragraph-start" });
+function paragraphDecorations(view: EditorView) {
+  const ranges = [];
+  let previous = -1;
+  for (const { from, to } of view.visibleRanges) {
+    let line = view.state.doc.lineAt(from);
+    while (line.from <= to) {
+      if (line.number > 1 && line.from !== previous && line.text.trim() && !view.state.doc.line(line.number - 1).text.trim()) {
+        ranges.push(spacedLine.range(line.from));
+        previous = line.from;
+      }
+      if (line.number === view.state.doc.lines) break;
+      line = view.state.doc.line(line.number + 1);
+    }
+  }
+  return Decoration.set(ranges);
+}
+
+const paragraphSpacing = ViewPlugin.fromClass(class {
+  decorations;
+  constructor(view: EditorView) { this.decorations = paragraphDecorations(view); }
+  update(update: ViewUpdate) {
+    if (update.docChanged || update.viewportChanged) this.decorations = paragraphDecorations(update.view);
+  }
+}, { decorations: plugin => plugin.decorations });
+
+export function page(view: EditorView, backwards: boolean) {
+  if (!view.state.readOnly) return false;
+  view.scrollDOM.scrollBy({ top: view.scrollDOM.clientHeight * (backwards ? -0.88 : 0.88), behavior: "smooth" });
+  return true;
+}
+
+const keys = keymap.of([
+  { key: "Space", run: view => page(view, false), shift: view => page(view, true) },
+  { key: "Enter", run: insertNewline, shift: insertNewline },
+  ...historyKeymap,
+  ...standardKeymap,
+]);
+
+export function writingState(doc: string | Text, place: Place, readOnly: boolean, wrap: boolean, updates: Extension) {
+  return EditorState.create({
+    doc,
+    selection: EditorSelection.single(Math.min(doc.length, place.cursor_start), Math.min(doc.length, place.cursor_end)),
+    extensions: [
+      characters, keys, history(), drawSelection(), paragraphSpacing, updates,
+      labels.of(labelRules()), access.of(readRules(readOnly)), wrapping.of(wrap ? EditorView.lineWrapping : []),
+    ],
   });
 }
 
-export function mountWriting(parent: HTMLElement) {
-  writing = new EditorView({parent, state: state("", 0, 0)});
-  onLanguageChange(() => writing.dispatch({effects: labels.reconfigure(language())}));
+export function writingConfiguration(state: EditorState, readOnly: boolean, wrap: boolean, relabel: boolean): TransactionSpec | undefined {
+  const effects = [];
+  if (state.readOnly !== readOnly) effects.push(access.reconfigure(readRules(readOnly)));
+  if ((wrapping.get(state) === EditorView.lineWrapping) !== wrap) {
+    effects.push(wrapping.reconfigure(wrap ? EditorView.lineWrapping : []));
+  }
+  if (relabel) effects.push(labels.reconfigure(labelRules()));
+  return effects.length ? { effects } : undefined;
 }
-export function onTextChange(callback: (update: ViewUpdate) => void) { subscribers.add(callback); }
-export function loadWriting(text: string, place: Place) {
-  // 切稿重置该窗口的撤销历史，避免撤销进入上一份手稿。
-  writing.setState(state(text, place.start, place.end));
-  writing.scrollDOM.scrollTop = place.top;
-}
-export function selectText(from: number, to: number) {
-  writing.dispatch({selection: {anchor: from, head: to}, scrollIntoView: true});
-}
-export function lockWriting(value: boolean) {
-  if (locked === value) return;
-  locked = value;
-  writing.dispatch({effects: access.reconfigure(accessRules())});
-}
-export function wrapWriting(value: boolean) {
-  if (wrapped === value) return;
-  wrapped = value;
-  writing.dispatch({effects: wrapping.reconfigure(value ? EditorView.lineWrapping : [])});
+
+export function selectText(view: EditorView, from: number, to = from) {
+  view.dispatch({ selection: { anchor: from, head: to }, effects: EditorView.scrollIntoView(from, { y: "center" }) });
 }

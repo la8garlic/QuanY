@@ -1,0 +1,447 @@
+
+import { ChangeSet, EditorState, Text, Transaction } from "@codemirror/state";
+import { EditorView, type ViewUpdate } from "@codemirror/view";
+import { errorText } from "./i18n";
+import { ipc, type DocPatched, type DocReloaded, type DocumentSummary, type Edit, type FlushRequest, type Place, type WindowSession } from "./ipc";
+import type { Preferences } from "./preferences";
+import { remoteSync, writingConfiguration, writingState } from "./writing";
+
+const capacity = 8;
+const emptyPlace: Place = { cursor_start: 0, cursor_end: 0, scroll_top: 0 };
+type Remote = { kind: "patch"; record: DocPatched } | { kind: "reload"; record: DocReloaded };
+
+interface StageBatch {
+  baseVersion: number;
+  token: string;
+  changes: ChangeSet;
+  tail: ChangeSet;
+}
+
+interface TabSession {
+  docId: number;
+  docVersion: number;
+  editorState: EditorState;
+  savedBody: Text;
+  pendingChanges: ChangeSet;
+  sending: StageBatch | null;
+  summary: DocumentSummary;
+  readOnly: boolean;
+  scrollTop: number;
+  lastUsedAt: number;
+  timer: number | undefined;
+  work: Promise<void>;
+  remote: Remote[];
+}
+
+interface LoadingTab { promise: Promise<TabSession>; remote: Remote[] }
+
+function toEdits(changes: ChangeSet) {
+  const edits: Edit[] = [];
+  changes.iterChanges((from, to, _newFrom, _newTo, inserted) => {
+    edits.push({ from, to, insert: inserted.toString() });
+  });
+  return edits;
+}
+
+function snapshotDiff(before: Text, after: Text) {
+  if (before.eq(after)) return ChangeSet.empty(before.length);
+  const oldBody = before.toString(), body = after.toString();
+  let from = 0, to = oldBody.length, end = body.length;
+  while (from < to && from < end && oldBody.charCodeAt(from) === body.charCodeAt(from)) from++;
+  while (from < to && from < end && oldBody.charCodeAt(to - 1) === body.charCodeAt(end - 1)) {
+    to--;
+    end--;
+  }
+  const low = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+  if (low(oldBody.charCodeAt(from)) || low(body.charCodeAt(from))) from--;
+  if (low(oldBody.charCodeAt(to)) || low(body.charCodeAt(end))) { to++; end++; }
+  return ChangeSet.of({ from, to, insert: body.slice(from, end) }, before.length);
+}
+
+/** One native EditorView, with independent state, undo history and save queue per tab. */
+export class TabPool {
+  readonly view: EditorView;
+  private readonly sessions = new Map<number, TabSession>();
+  private readonly summaries = new Map<number, DocumentSummary>();
+  private readonly loading = new Map<number, LoadingTab>();
+  private readonly locks = new Map<number, number>();
+  private readonly updates = EditorView.updateListener.of(update => this.onUpdate(update));
+  private layout: WindowSession | null = null;
+  private shown: TabSession | null = null;
+  private freezeRequest: number | null = null;
+  private activation = 0;
+  private bookmarkTimer: number | undefined;
+  private loadTail = Promise.resolve();
+  private disposed = false;
+
+  constructor(
+    parent: HTMLElement,
+    private prefs: Preferences,
+    private readonly changed: () => void,
+    private readonly metadata: (summary: DocumentSummary) => void,
+    private readonly report: (error: unknown, docId: number | null) => void,
+  ) {
+    this.view = new EditorView({ parent, state: this.emptyState() });
+    this.view.scrollDOM.addEventListener("scroll", this.onScroll, { passive: true });
+  }
+
+  get activeId() { return this.shown?.docId ?? null; }
+  get active() { return this.shown?.docId === this.layout?.active_doc ? this.shown : null; }
+  get frozen() { return this.freezeRequest !== null; }
+
+  dirty(id: number) {
+    const session = this.sessions.get(id);
+    return session !== undefined && !session.pendingChanges.empty;
+  }
+
+  focus(docId: number) {
+    if (this.activeId === docId) this.view.focus();
+  }
+
+  private emptyState() {
+    return writingState("", emptyPlace, true, this.prefs.wrap, this.updates);
+  }
+
+  private configure(session: TabSession, relabel = false) {
+    const locked = session.readOnly || this.frozen || this.locks.has(session.docId)
+      || (this.shown === session && this.layout?.active_doc !== session.docId);
+    const transaction = writingConfiguration(session.editorState, locked, this.prefs.wrap, relabel);
+    if (!transaction) return;
+    if (this.shown === session) this.view.dispatch(transaction);
+    else session.editorState = session.editorState.update(transaction).state;
+  }
+
+  setPreferences(prefs: Preferences) {
+    const relabel = prefs.language !== this.prefs.language;
+    const delayChanged = prefs.autosave_ms !== this.prefs.autosave_ms;
+    const sizeChanged = prefs !== this.prefs;
+    this.prefs = prefs;
+    for (const session of this.sessions.values()) {
+      this.configure(session, relabel);
+      if (delayChanged && session.timer !== undefined) this.schedule(session);
+    }
+    if (sizeChanged) this.view.requestMeasure();
+  }
+
+  setLayout(layout: WindowSession) {
+    this.layout = layout;
+    const tabs = new Map(layout.tabs.map(tab => [tab.doc_id, tab.read_only]));
+    for (const [id, session] of this.sessions) {
+      const readOnly = tabs.get(id);
+      if (readOnly === undefined) {
+        clearTimeout(session.timer);
+        if (session.pendingChanges.empty) this.sessions.delete(id);
+        else this.report(new Error("A tab closed before its last edit could be saved"), id);
+      } else {
+        session.readOnly = readOnly;
+        this.configure(session);
+      }
+    }
+    const generation = ++this.activation;
+    const id = layout.active_doc;
+    if (id === this.shown?.docId) return;
+    if (id === null) {
+      this.show(null);
+      return;
+    }
+    const cached = this.sessions.get(id);
+    if (cached) this.show(cached);
+    else {
+      this.show(null);
+      void this.load(id).then(session => {
+        if (generation === this.activation && !this.disposed) this.show(session);
+      }).catch(error => this.report(error, id));
+    }
+  }
+
+  private show(session: TabSession | null) {
+    if (this.shown) {
+      const previous = this.shown;
+      previous.scrollTop = this.view.scrollDOM.scrollTop;
+      clearTimeout(this.bookmarkTimer);
+      if (this.layout?.tabs.some(tab => tab.doc_id === previous.docId)) {
+        void this.queue(previous, () => ipc.bookmark(previous.docId, this.place(previous)))
+          .catch(error => this.report(error, previous.docId));
+      }
+    }
+    this.shown = null;
+    if (!session) {
+      this.view.setState(this.emptyState());
+      this.changed();
+      return;
+    }
+    this.configure(session);
+    session.lastUsedAt = performance.now();
+    this.shown = session;
+    this.view.setState(session.editorState);
+    const top = session.scrollTop;
+    this.view.scrollDOM.scrollTop = top;
+    this.view.requestMeasure({ read: () => top, write: value => {
+      if (this.shown === session) this.view.scrollDOM.scrollTop = value;
+    } });
+    this.changed();
+  }
+
+  private load(id: number) {
+    const cached = this.sessions.get(id);
+    if (cached) return Promise.resolve(cached);
+    const current = this.loading.get(id);
+    if (current) return current.promise;
+    const remote: Remote[] = [];
+    const promise = this.loadTail.then(async () => {
+      await this.makeRoom();
+      const data = await ipc.readDocument(id);
+      const tab = this.layout?.tabs.find(tab => tab.doc_id === id);
+      const doc = Text.of(data.body.split("\n"));
+      const state = writingState(doc, data.place, tab?.read_only ?? true, this.prefs.wrap, this.updates);
+      const session: TabSession = {
+        docId: id, docVersion: data.doc_version, editorState: state, savedBody: doc,
+        pendingChanges: ChangeSet.empty(doc.length), sending: null, summary: data.summary,
+        readOnly: tab?.read_only ?? true, scrollTop: data.place.scroll_top, lastUsedAt: performance.now(),
+        work: Promise.resolve(), remote, timer: undefined,
+      };
+      if (tab && !this.disposed) {
+        this.sessions.set(id, session);
+        this.updateMetadata(data.summary);
+        await this.queue(session, () => this.reconcile(session));
+        if (session.summary.pending && session.summary.path) this.schedule(session);
+      }
+      return session;
+    }).finally(() => this.loading.delete(id));
+    this.loading.set(id, { promise, remote });
+    this.loadTail = promise.then(() => {}, () => {});
+    return promise;
+  }
+
+  private async makeRoom() {
+    while (this.sessions.size >= capacity) {
+      const victim = [...this.sessions.values()].filter(session => session !== this.shown)
+        .sort((a, b) => a.lastUsedAt - b.lastUsedAt)[0]!;
+      clearTimeout(victim.timer);
+      await this.queue(victim, async () => {
+        await this.stage(victim);
+        await this.writeBack(victim, null).catch(error => this.report(error, victim.docId));
+      });
+      if (victim !== this.shown && victim.pendingChanges.empty) this.sessions.delete(victim.docId);
+    }
+  }
+
+  private readonly onScroll = () => {
+    if (this.shown) {
+      this.shown.scrollTop = this.view.scrollDOM.scrollTop;
+      this.scheduleBookmark(this.shown);
+    }
+  };
+
+  private onUpdate(update: ViewUpdate) {
+    const session = this.shown;
+    if (!session) return;
+    session.editorState = update.state;
+    if (update.docChanged && update.transactions.some(tr => tr.docChanged && !tr.annotation(remoteSync))) {
+      session.pendingChanges = session.pendingChanges.compose(update.changes);
+      if (session.sending) session.sending.tail = session.sending.tail.compose(update.changes);
+      this.schedule(session);
+    }
+    if (update.selectionSet && !update.docChanged) this.scheduleBookmark(session);
+    if (update.docChanged || update.selectionSet) this.changed();
+  }
+
+  private place(session: TabSession): Place {
+    const { anchor, head } = session.editorState.selection.main;
+    return {
+      cursor_start: anchor,
+      cursor_end: head,
+      scroll_top: this.shown === session ? this.view.scrollDOM.scrollTop : session.scrollTop,
+    };
+  }
+
+  private scheduleBookmark(session: TabSession) {
+    if (this.frozen) return;
+    clearTimeout(this.bookmarkTimer);
+    this.bookmarkTimer = window.setTimeout(() => {
+      if (this.shown !== session || this.frozen) return;
+      void this.queue(session, () => ipc.bookmark(session.docId, this.place(session)))
+        .catch(error => this.report(error, session.docId));
+    }, 500);
+  }
+
+  private schedule(session: TabSession) {
+    clearTimeout(session.timer);
+    if (this.frozen || this.disposed) return;
+    session.timer = window.setTimeout(() => {
+      session.timer = undefined;
+      void this.save(session.docId).catch(error => this.report(error, session.docId));
+    }, this.prefs.autosave_ms);
+  }
+
+  private queue<T>(session: TabSession, task: () => Promise<T>) {
+    const next = session.work.then(task);
+    session.work = next.then(() => {}, () => {});
+    return next;
+  }
+
+  updateMetadata(summary: DocumentSummary) {
+    this.summaries.set(summary.id, summary);
+    const session = this.sessions.get(summary.id);
+    if (session) session.summary = summary;
+    this.metadata(summary);
+  }
+
+  patched(record: DocPatched) { this.receive({ kind: "patch", record }); }
+  reloaded(record: DocReloaded) { this.receive({ kind: "reload", record }); }
+
+  private receive(remote: Remote) {
+    const session = this.sessions.get(remote.record.doc_id);
+    if (!session) {
+      this.loading.get(remote.record.doc_id)?.remote.push(remote);
+      return;
+    }
+    session.remote.push(remote);
+    void this.queue(session, () => this.reconcile(session)).catch(error => this.report(error, session.docId));
+  }
+
+  private applyRemote(session: TabSession, changes: ChangeSet, version: number) {
+    const local = session.pendingChanges;
+    // Place the committed remote changes first, then rebase unsent edits onto that version.
+    const display = changes.map(local, true);
+    session.pendingChanges = local.map(changes);
+    session.savedBody = changes.apply(session.savedBody);
+    session.docVersion = version;
+    const transaction = {
+      changes: display,
+      annotations: [remoteSync.of(true), Transaction.addToHistory.of(false)],
+    };
+    if (this.shown === session) this.view.dispatch(transaction);
+    else session.editorState = session.editorState.update(transaction).state;
+  }
+
+  private async refresh(session: TabSession) {
+    const current = await ipc.readDocument(session.docId);
+    if (current.doc_version < session.docVersion) return;
+    this.applyRemote(session, snapshotDiff(session.savedBody, Text.of(current.body.split("\n"))), current.doc_version);
+    this.updateMetadata(current.summary);
+  }
+
+  private async reconcile(session: TabSession) {
+    if (session.sending) return;
+    while (session.remote.length) {
+      const next = session.remote[0]!;
+      const version = next.record.doc_version;
+      if (version > session.docVersion) {
+        if (next.kind === "patch" && version === session.docVersion + 1) {
+          const { edits, pending, modified } = next.record;
+          this.applyRemote(session, ChangeSet.of(edits, session.savedBody.length), version);
+          this.updateMetadata({ ...session.summary, pending, modified });
+        } else await this.refresh(session);
+      }
+      session.remote.shift();
+    }
+  }
+
+
+  private async stage(session: TabSession) {
+    let conflicts = 0;
+    for (;;) {
+      if (!session.sending) {
+        await this.reconcile(session);
+        const changes = session.pendingChanges;
+        if (changes.empty) return;
+        session.sending = {
+          changes, baseVersion: session.docVersion, token: crypto.randomUUID(),
+          tail: ChangeSet.empty(changes.newLength),
+        };
+      }
+      const batch = session.sending;
+      try {
+        // Preserve this exact token and batch until the host confirms it or reports a version conflict.
+        const result = await ipc.stage({
+          doc_id: session.docId, base_version: batch.baseVersion, token: batch.token,
+          utf16_length: batch.changes.length, edits: toEdits(batch.changes), place: this.place(session),
+        });
+        session.savedBody = batch.changes.apply(session.savedBody);
+        session.pendingChanges = batch.tail;
+        session.docVersion = result.doc_version;
+        session.sending = null;
+        this.updateMetadata({ ...session.summary, pending: true });
+      } catch (error) {
+        if (!errorText(error).includes("Document version conflict")) throw error;
+        session.sending = null;
+        if (++conflicts > 4) throw error;
+        await this.reconcile(session);
+        if (session.docVersion === batch.baseVersion) await this.refresh(session);
+      }
+    }
+  }
+
+  async save(id: number, destination: string | null = null, publish = true) {
+    const session = this.sessions.get(id);
+    if (!session) {
+      const summary = this.summaries.get(id);
+      if (publish && (destination !== null || (summary?.path && summary.pending))) {
+        this.updateMetadata(await ipc.publish(id, destination));
+      }
+      return;
+    }
+    clearTimeout(session.timer);
+    session.timer = undefined;
+    await this.queue(session, async () => {
+      await this.stage(session);
+      if (publish) await this.writeBack(session, destination);
+      await ipc.bookmark(id, this.place(session));
+    });
+  }
+
+  private async writeBack(session: TabSession, destination: string | null) {
+    if (destination === null && (!session.summary.path || !session.summary.pending)) return;
+    const version = session.docVersion;
+    const saved = await ipc.publish(session.docId, destination);
+    if (version === session.docVersion) this.updateMetadata(saved);
+  }
+
+  async withLockedTab<T>(id: number, action: () => Promise<T>) {
+    this.locks.set(id, (this.locks.get(id) ?? 0) + 1);
+    const current = this.sessions.get(id);
+    if (current) this.configure(current);
+    try {
+      return await action();
+    } finally {
+      const count = this.locks.get(id)! - 1;
+      if (count) this.locks.set(id, count);
+      else this.locks.delete(id);
+      const session = this.sessions.get(id);
+      if (session) this.configure(session);
+    }
+  }
+
+  async prepareExit(request: FlushRequest) {
+    this.freezeRequest = request.request_id;
+    clearTimeout(this.bookmarkTimer);
+    for (const session of this.sessions.values()) this.configure(session);
+    this.changed();
+    const targets = [...this.sessions.values()];
+    const results = await Promise.allSettled(targets.map(session => this.save(session.docId)));
+    const failed = results.findIndex(result => result.status === "rejected");
+    const result = results[failed];
+    const error = result?.status === "rejected" ? errorText(result.reason) : null;
+    if (error) this.report(error, targets[failed]!.docId);
+    await ipc.flushDone({ request_id: request.request_id, error });
+  }
+
+  finishExit(requestId: number) {
+    if (this.freezeRequest !== requestId) return;
+    this.freezeRequest = null;
+    for (const session of this.sessions.values()) {
+      this.configure(session);
+      if (!session.pendingChanges.empty) this.schedule(session);
+    }
+    this.changed();
+  }
+
+  dispose() {
+    this.disposed = true;
+    clearTimeout(this.bookmarkTimer);
+    for (const session of this.sessions.values()) clearTimeout(session.timer);
+    this.view.scrollDOM.removeEventListener("scroll", this.onScroll);
+    this.view.destroy();
+  }
+}

@@ -128,7 +128,13 @@ pub async fn window_ready(app: AppHandle, window: WebviewWindow) -> Ipc<WindowSe
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn list_windows(app: AppHandle) -> Ipc<Vec<WindowSession>> {
-    with_library(app, |_, _, Session { db, .. }| Ok(session::list(db)?)).await
+    with_library(app, |app, _, Session { db, .. }| {
+        Ok(session::list(db)?
+            .into_iter()
+            .filter(|layout| app.get_webview_window(&layout.id).is_some())
+            .collect())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -389,6 +395,135 @@ pub async fn open_existing_document(
     .await
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum NewWindow {
+    Empty,
+    Document { doc_id: i64, read_only: bool },
+    Path { path: PathBuf },
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn new_standalone_window(
+    app: AppHandle,
+    window: WebviewWindow,
+    target: NewWindow,
+) -> Ipc<WindowSession> {
+    windows::require_editor(&window)?;
+    let (folder, tab) = with_library(app.clone(), move |app, library, Session { db, tracked }| {
+        app.state::<lifecycle::Coordinator>().ensure_idle()?;
+        match target {
+            NewWindow::Empty => Ok((None, None)),
+            NewWindow::Document { doc_id, read_only } => {
+                tracked.track(db, doc_id)?;
+                Ok((None, Some(session::WindowTab { doc_id, read_only })))
+            }
+            NewWindow::Path { path } => {
+                let path = dunce::canonicalize(path)?;
+                if path.is_dir() {
+                    Ok((Some(path), None))
+                } else {
+                    let file = files::open_disk_file(db, tracked, &path)?;
+                    emit_reload(app, library, db, &file)?;
+                    Ok((
+                        None,
+                        Some(session::WindowTab {
+                            doc_id: file.id,
+                            read_only: false,
+                        }),
+                    ))
+                }
+            }
+        }
+    })
+    .await?;
+    windows::on_main(&app, move |app| windows::open_new_editor(app, folder, tab)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn focus_window_document(
+    app: AppHandle,
+    window: WebviewWindow,
+    window_id: String,
+    doc_id: i64,
+) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    windows::on_main(&app, move |app| {
+        windows::focus_document(app, &window_id, doc_id)
+    })
+    .await
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DroppedPathKind {
+    Directory,
+    Document,
+    Unsupported,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct DroppedPath {
+    path: PathBuf,
+    kind: DroppedPathKind,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn classify_dropped_paths(
+    window: WebviewWindow,
+    paths: Vec<PathBuf>,
+) -> Ipc<Vec<DroppedPath>> {
+    windows::require_editor(&window)?;
+    Ok(tauri::async_runtime::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|path| {
+                let kind = if path.is_dir() {
+                    DroppedPathKind::Directory
+                } else if path.is_file() && format::is_supported_path(&path) {
+                    DroppedPathKind::Document
+                } else {
+                    DroppedPathKind::Unsupported
+                };
+                DroppedPath { path, kind }
+            })
+            .collect()
+    })
+    .await
+    .expect("drop classification aborted"))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn publish_named_draft(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    name: String,
+) -> Ipc<DocumentSummary> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    with_library(app, move |app, _, Session { db, tracked }| {
+        let layout = session::require(db, &id)?;
+        layout.tab_position(doc_id)?;
+        if !storage::document_summary(db, doc_id)?.is_draft {
+            return Err("Document has already been saved to disk".into());
+        }
+        let name = format::validate_filename(&name, format::default_extension())?;
+        let folder = match layout.folder {
+            Some(folder) => folder,
+            None => {
+                let folder: PathBuf = storage::pref(db, "default_folder")?;
+                std::fs::create_dir_all(&folder)?;
+                folder
+            }
+        };
+        let summary = files::publish(db, tracked, doc_id, Some(&folder.join(name)))?;
+        emit_metadata(app, db, &summary)?;
+        Ok(summary)
+    })
+    .await
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn open_paths(
     app: AppHandle,
@@ -421,12 +556,17 @@ pub async fn create_file_in_folder(
     app: AppHandle,
     window: WebviewWindow,
     name: String,
+    relative_dir: Option<PathBuf>,
 ) -> Ipc<i64> {
     windows::require_editor(&window)?;
     let id = window.label().to_owned();
     with_library(app, move |app, _, Session { db, tracked }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
-        let folder = workspace(db, &id)?;
+        let root = workspace(db, &id)?;
+        let folder = match relative_dir {
+            Some(relative) => folders::directory_in_folder(&root, &relative)?,
+            None => root,
+        };
         let doc_id = files::create_file_in_folder(db, tracked, &folder, &name)?;
         windows::attach_document(app, db, &id, doc_id, false)?;
         Ok(doc_id)

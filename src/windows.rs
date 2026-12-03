@@ -238,6 +238,7 @@ fn destroy(app: &AppHandle, layout: &WindowSession) -> Result<()> {
     clear_preview(app, &layout.id, None)?;
     window.destroy()?;
     unregister(app, layout);
+    app.emit("windows-changed", ())?;
     Ok(())
 }
 
@@ -277,6 +278,7 @@ fn commit_window(
         return Err(error.into());
     }
     acquire_watch(app, layout);
+    app.emit("windows-changed", ())?;
     Ok(window)
 }
 
@@ -328,20 +330,14 @@ fn new_editor(
     app: &AppHandle,
     db: &mut rusqlite::Connection,
     folder: Option<PathBuf>,
-    doc_id: Option<i64>,
+    tab: Option<WindowTab>,
     visible: bool,
 ) -> Result<WindowSession> {
     let tx = db.transaction()?;
     let mut layout = WindowSession::new(app.state::<WindowManager>().next_id(), WindowKind::Editor);
     layout.folder = folder;
-    if let Some(doc_id) = doc_id {
-        layout.insert_tab(
-            WindowTab {
-                doc_id,
-                read_only: false,
-            },
-            0,
-        );
+    if let Some(tab) = tab {
+        layout.insert_tab(tab, 0);
     } else {
         layout.add_scratch(&tx)?;
     }
@@ -351,6 +347,26 @@ fn new_editor(
         focus(&window)?;
     }
     Ok(layout)
+}
+
+pub fn open_new_editor(
+    app: &AppHandle,
+    folder: Option<PathBuf>,
+    tab: Option<WindowTab>,
+) -> Result<WindowSession> {
+    app.state::<lifecycle::Coordinator>().ensure_idle()?;
+    app.state::<Library>()
+        .access(|Session { db, .. }| new_editor(app, db, folder, tab, true))
+}
+
+pub fn focus_document(app: &AppHandle, id: &str, doc_id: i64) -> Result<()> {
+    let window = live(app, id)?;
+    update_layout(app, id, |_, layout| {
+        layout.tab_position(doc_id)?;
+        layout.active_doc = Some(doc_id);
+        Ok(())
+    })?;
+    focus(&window)
 }
 
 pub fn summon_main(app: &AppHandle) -> Result<()> {
@@ -427,7 +443,17 @@ pub async fn open_paths(
                     session::raise(db, id)?;
                     id.to_owned()
                 } else {
-                    new_editor(app, db, folder, doc_id, true)?.id
+                    new_editor(
+                        app,
+                        db,
+                        folder,
+                        doc_id.map(|doc_id| WindowTab {
+                            doc_id,
+                            read_only: false,
+                        }),
+                        true,
+                    )?
+                    .id
                 };
                 Ok(id)
             })
@@ -444,6 +470,7 @@ pub fn emit_session(app: &AppHandle, layout: &WindowSession) -> Result<()> {
         "window-session-changed",
         layout,
     )?;
+    app.emit("windows-changed", ())?;
     Ok(())
 }
 

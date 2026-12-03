@@ -254,8 +254,15 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             if !app.state::<Coordinator>().exit_allowed() {
                 api.prevent_close();
                 tauri::async_runtime::spawn(async move {
-                    if let Err(error) = close(app, id).await {
-                        crate::show_error(&error);
+                    if let Err(error) = close(app.clone(), id.clone()).await {
+                        if let Err(delivery) = app.emit_to(
+                            EventTarget::webview_window(id),
+                            "window-action-error",
+                            &error,
+                        ) {
+                            eprintln!("Could not report the close failure: {delivery}");
+                            crate::show_error(&error);
+                        }
                     }
                 });
             }

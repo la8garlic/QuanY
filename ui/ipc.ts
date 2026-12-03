@@ -1,111 +1,184 @@
-/** 所有跨进程交互集中在这里，编辑界面只依赖稿件和稿本的类型。 */
-export interface Details { tags: string[]; goal: number }
-export interface Entry extends Details { id: number; title: string; modified: number }
-export interface Place { start: number; end: number; top: number }
-export interface Snapshot {id:number;title:string;body:string;place:Place}
-export interface DraftEdits {id:number;title:string;label:string;place:Place;token:string;length:number;edits:{from:number;to:number;insert:string}[]}
-export interface Note extends Snapshot { modified:number; path: string | null; pending: boolean; notice: string | null }
-export interface Desk { entries: Entry[]; note: Note; folder:string }
-export interface FolderView { root: string; files: string[]; errors: string[] }
-export interface FolderFile { root: string; relative: string }
-export function folderFilePath(file: FolderFile) { return [file.root.replace(/[\\/]$/, ""), file.relative].join("\\"); }
-export interface Written {title:string;body:string}
-export interface Revision {seq:number;title:string;written:number}
-export interface SearchHit { id:number;snippet:string}
-export interface Saved { entry: Entry; path: string }
 
-interface DesktopWindow {
-  onCloseRequested(handler: (event: { preventDefault(): void }) => Promise<void>): Promise<() => void>;
-  minimize(): Promise<void>;
-  toggleMaximize(): Promise<void>;
-  isMaximized(): Promise<boolean>;
-  close(): Promise<void>;
-  destroy(): Promise<void>;
-  hide(): Promise<void>;
-  listen<T>(name:string,handler:(event:{payload:T})=>void):Promise<()=>void>;
+/** v2 wire types mirror the registered Rust commands and serde fields. */
+export type Encoding = "utf-8" | "utf-8-bom" | "utf-16-le" | "utf-16-be" | "gb18030";
+export interface Place { cursor_start: number; cursor_end: number; scroll_top: number }
+export interface DocumentSummary {
+  id: number;
+  name: string | null;
+  path: string | null;
+  is_draft: boolean;
+  encoding: Encoding;
+  pending: boolean;
+  modified: number;
 }
-declare global {
-  interface Window {
-    __TAURI__: {
-      core: { invoke<T>(name: string, args?: Record<string, unknown>): Promise<T> };
-      window: { getCurrentWindow(): DesktopWindow };
-    };
-  }
+export interface DocumentData {
+  summary: DocumentSummary;
+  body: string;
+  place: Place;
+  doc_version: number;
+  encoding_label: string | null;
 }
-const { invoke } = window.__TAURI__.core;
-/** 读写成功的应答只在数据库提交之后返回。 */
-export const library = {
-  setDetails:(id:number, details:Details)=>invoke<Entry>("set_details",{id,details}),
-  nextSearch:()=>invoke<number>("next_search"),
-  search:(term:string,generation:number)=>invoke<SearchHit[]>("search_notes",{term,generation}),
-  reference:(id:number)=>invoke<Written>("reference_note",{id}),
-  revisions:(id:number)=>invoke<Revision[]>("revisions",{id}),
-  version:(id:number,seq:number)=>invoke<Written>("revision_text",{id,seq}),
-  mark:(id:number)=>invoke<void>("mark_version",{id}),
-  memos:()=>invoke<{id:number;preview:string}[]>("memo_list"),
-  openMemo:(id:number|null)=>invoke<void>("open_memo",{id}),
-  readMemo:()=>invoke<string>("memo_read"),
-  writeMemo:(body:string)=>invoke<void>("memo_write",{body}),
-  deleteMemo:()=>invoke<void>("memo_delete"),
-  closeMemos:()=>invoke<void>("exit_editor"),
-  start: () => invoke<{desk: Desk; shell: boolean; errors: string[]}>("start"),
-  select: (id: number) => invoke<Note>("select_note", { id }),
-  create: (title: string, body: string) => invoke<Desk>("create_note", { title, body }),
-  stage: (note: DraftEdits) => invoke<void>("stage_note", {note}),
-  publish: (id: number) => invoke<Saved>("publish_note", {id}),
-  followPath: (id: number) => invoke<string | null>("follow_note_path", {id}),
-  bookmark: (id: number, place: Place) => invoke<void>("bookmark", { id, place }),
-  removalTarget: (id: number) => invoke<{title: string; path: string | null}>("note_removal_target", {id}),
-  remove: (id: number, operation: {kind: "hide"} | {kind: "delete"; path: string | null}) =>
-    invoke<Desk | null>("remove_note", {id, operation}),
-  hasShellFiles: () => invoke<boolean>("has_shell_files"),
-  openShellFiles: () => invoke<{desk: Desk | null; errors: string[]}>("open_shell_files"),
-  open: () => invoke<Desk|null>("open_text"),
-  chooseWorkspace: () => invoke<FolderView|null>("choose_workspace"),
-  readWorkspace: () => invoke<FolderView|null>("read_workspace"),
-  waitWorkspaceChange: (folder: string, after: number | null) =>
-    invoke<number | null>("wait_workspace_change", {folder, after}),
-  closeWorkspace: () => invoke<void>("close_workspace"),
-  openWorkspaceFile: (file: FolderFile) => invoke<Desk>("open_workspace_file", {file}),
-  workspaceFileId: (file: FolderFile) => invoke<number>("workspace_file_id", {file}),
-  saveAs: (id:number) => invoke<Saved|null>("save_as",{id}),
-  chooseFolder: () => invoke<string|null>("choose_folder"),
-  setFolder: (path:string) => invoke<string>("set_folder",{path}),
-  openLocation: (id:number) => invoke<void>("open_location",{id}),
-};
-/** 宿主发出关闭请求后，编辑器可等最后一笔写入落盘再销毁窗口。 */
-export const desktop = window.__TAURI__.window.getCurrentWindow();
-
-export type GlobalTarget="quick"|"main";
-export type Bindings=Record<GlobalTarget,Binding>;
-export interface Binding {key:string;issue:string|null}
-/** 桌面设置的应答反映实际系统注册结果。 */
-export const standby = {
-  registerTxt: () => invoke<void>("register_txt_handler"),
-  openDefaultApps: () => invoke<void>("open_default_apps"),
-  setLanguage: (english: boolean) => invoke<void>("set_language", { english }),
-  read: () => invoke<{bindings:Bindings;autostart:boolean;compact:boolean}>("standby_settings"),
-  startup: (enabled:boolean) => invoke<boolean>("set_autostart",{enabled}),
-  bind: (key:string,target:GlobalTarget) => invoke<Binding>("bind_summon",{key,target}),
-  display: (compact:boolean) => invoke<void>("display_editor",{compact}),
-};
-
-export type RuntimeMode = "dev" | "portable" | "installed" | "workspace";
+export interface Edit { from: number; to: number; insert: string }
+export interface StageDocument {
+  doc_id: number;
+  base_version: number;
+  token: string;
+  utf16_length: number;
+  edits: Edit[];
+  place: Place;
+}
+export interface DocPatched {
+  doc_id: number;
+  doc_version: number;
+  edits: Edit[];
+  pending: boolean;
+  modified: number;
+}
+export interface DocReloaded {
+  doc_id: number;
+  doc_version: number;
+  summary: DocumentSummary;
+}
+export interface Point { x: number; y: number }
+export interface Geometry extends Point { width: number; height: number; maximized: boolean }
+export interface WindowTab { doc_id: number; read_only: boolean }
+export interface WindowSession {
+  id: string;
+  kind: "editor" | "quick";
+  folder: string | null;
+  geometry: Geometry | null;
+  pinned: boolean;
+  active_doc: number | null;
+  z_order: number;
+  tabs: WindowTab[];
+}
+export type NewWindow = { kind: "empty" } | { kind: "document"; doc_id: number; read_only: boolean } |
+  { kind: "path"; path: string };
+export type TabDropTarget = { kind: "merge-into"; window_id: string } | ({ kind: "detach-at" } & Point);
+export interface DroppedPath { path: string; kind: "directory" | "document" | "unsupported" }
+export interface FolderView { root: string; directories: string[]; files: string[]; errors: string[] }
+export interface SearchHit { relative: string; line: number; snippet: string; matches: number }
+export interface SearchResult { hits: SearchHit[]; truncated: boolean; skipped_large: number; errors: string[]; cancelled: boolean }
+export interface Revision { seq: number; written: number; created: number }
+export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+export interface FlushRequest { request_id: number; reason: "close-window" | "merge-windows" | "exit" | "update" }
+export interface FlushResult { request_id: number; error: string | null }
 export interface RuntimeInfo {
-  mode: RuntimeMode;
+  mode: "dev" | "portable" | "installed" | "workspace";
   version: string;
   data_dir: string;
   default_folder: string;
   capabilities: { autostart: boolean; file_association: boolean; in_app_update: boolean };
 }
-export const runtimeInfo = () => invoke<RuntimeInfo>("runtime_info");
+interface Binding { key: string; issue: string | null }
+export interface StandbySettings { bindings: { quick: Binding; main: Binding }; autostart: boolean }
+export type UpdateCheck = { status: "up-to-date"; version: string } |
+  { status: "available"; version: string; notes: string | null };
+interface Events {
+  "doc-patched": DocPatched;
+  "doc-reloaded": DocReloaded;
+  "doc-meta-changed": DocumentSummary;
+  "document-deleted": number;
+  "window-session-changed": WindowSession;
+  "windows-changed": null;
+  "tab-merge-preview": { source_window: string; active: boolean };
+  "prefs-changed": { key: string; value: Json };
+  "window-flush-request": FlushRequest;
+  "window-flush-finished": number;
+  "window-action-error": string;
+}
 
-export type UpdateCheck =
-  | { status: "up-to-date"; version: string }
-  | { status: "available"; version: string; notes: string | null };
-export const updater = {
-  check: () => invoke<UpdateCheck>("check_update"),
-  download: () => invoke<void>("download_update"),
-  install: () => invoke<void>("install_update"),
+type DropEvent = { type: "enter" | "drop"; paths: string[]; position: Point } |
+  { type: "over"; position: Point } | { type: "leave" };
+interface DesktopWindow {
+  label: string;
+  minimize(): Promise<void>;
+  toggleMaximize(): Promise<void>;
+  isMaximized(): Promise<boolean>;
+  outerPosition(): Promise<Point>;
+  listen<T>(name: string, handler: (event: { payload: T }) => void): Promise<() => void>;
+  onDragDropEvent(handler: (event: { payload: DropEvent }) => void): Promise<() => void>;
+}
+declare global {
+  interface Window {
+    __TAURI__: {
+      core: {
+        invoke<T>(name: string, args?: Record<string, unknown>): Promise<T>;
+        Channel: new <T>(onMessage: (data: T) => void) => unknown;
+      };
+      webviewWindow: { getCurrentWebviewWindow(): DesktopWindow };
+    };
+  }
+}
+const { invoke, Channel } = window.__TAURI__.core;
+export const desktop = window.__TAURI__.webviewWindow.getCurrentWebviewWindow();
+
+export function listen<K extends keyof Events>(event: K, receive: (payload: Events[K]) => void) {
+  return desktop.listen<Events[K]>(event, ({ payload }) => receive(payload));
+}
+
+export const ipc = {
+  windowReady: () => invoke<WindowSession>("window_ready"),
+  listWindows: () => invoke<WindowSession[]>("list_windows"),
+  newWindow: (target: NewWindow) => invoke<WindowSession>("new_standalone_window", { target }),
+  focusDocument: (window_id: string, doc_id: number) => invoke<void>("focus_window_document", { window_id, doc_id }),
+  openPaths: (paths: string[]) => invoke<string[]>("open_paths", { paths }),
+  classifyDrop: (paths: string[]) => invoke<DroppedPath[]>("classify_dropped_paths", { paths }),
+  createScratch: () => invoke<number>("create_scratch"),
+  openDocument: (path: string, read_only = false) => invoke<number>("open_document", { path, read_only }),
+  openExisting: (doc_id: number, read_only = false) => invoke<WindowSession>("open_existing_document", { doc_id, read_only }),
+  setFolder: (folder: string | null) => invoke<WindowSession>("set_workspace_folder", { folder }),
+  activateTab: (doc_id: number) => invoke<WindowSession>("activate_tab", { doc_id }),
+  moveTab: (doc_id: number, position: number) => invoke<WindowSession>("move_tab", { doc_id, position }),
+  closeTab: (doc_id: number) => invoke<WindowSession>("close_tab", { doc_id }),
+  closeWindow: () => invoke<void>("close_editor_window"),
+  setReadOnly: (doc_id: number, read_only: boolean) => invoke<WindowSession>("set_tab_read_only", { doc_id, read_only }),
+  pin: (pinned: boolean) => invoke<WindowSession>("set_window_pinned", { pinned }),
+  probeTabDrop: () => invoke<TabDropTarget>("probe_tab_drop", { source_window: desktop.label }),
+  cancelTabDrop: () => invoke<void>("cancel_tab_drop"),
+  detachTab: (doc_id: number, point: Point, inherit_folder: boolean) =>
+    invoke<WindowSession>("detach_tab", { source_window: desktop.label, doc_id, screen_x: point.x, screen_y: point.y, inherit_folder }),
+  transferTab: (doc_id: number, target_window: string, position: number) =>
+    invoke<WindowSession>("transfer_tab", { source_window: desktop.label, target_window, doc_id, position }),
+  mergeWindows: () => invoke<WindowSession>("merge_all_windows", { target_window: desktop.label }),
+  reopenClosed: () => invoke<WindowSession | null>("reopen_last_closed"),
+  summonMain: () => invoke<void>("summon_main"),
+  summonQuick: () => invoke<void>("summon_quick"),
+  flushDone: (result: FlushResult) => invoke<void>("acknowledge_window_flush", { result }),
+  exit: () => invoke<void>("request_app_exit"),
+  listDocuments: () => invoke<DocumentSummary[]>("list_documents"),
+  readDocument: (doc_id: number) => invoke<DocumentData>("read_document", { doc_id }),
+  stage: (patch: StageDocument) => invoke<{ doc_version: number }>("stage_document", { patch }),
+  publish: (doc_id: number, destination: string | null = null) => invoke<DocumentSummary>("publish_document", { doc_id, destination }),
+  nameDraft: (doc_id: number, name: string) => invoke<DocumentSummary>("publish_named_draft", { doc_id, name }),
+  rename: (doc_id: number, new_name: string) => invoke<DocumentSummary>("rename_document_file", { doc_id, new_name }),
+  toUtf8: (doc_id: number) => invoke<DocumentSummary>("convert_document_utf8", { doc_id }),
+  followPath: (doc_id: number) => invoke<string | null>("follow_document_path", { doc_id }),
+  reveal: (doc_id: number) => invoke<void>("open_document_location", { doc_id }),
+  deleteDocument: (doc_id: number) => invoke<void>("delete_document_permanently", { doc_id }),
+  bookmark: (doc_id: number, place: Place) => invoke<void>("bookmark_document", { doc_id, place }),
+  chooseFolder: (directory: string | null = null) => invoke<string | null>("choose_folder", { directory }),
+  choosePath: (save: boolean, name: string | null = null) => invoke<string | null>("choose_document_path", { save, name }),
+  createFile: (name: string, relative_dir: string | null) => invoke<number>("create_file_in_folder", { name, relative_dir }),
+  openWorkspaceDocument: (relative: string, read_only = false) => invoke<number>("open_workspace_document", { relative, read_only }),
+  scanFolder: () => invoke<FolderView>("scan_folder"),
+  waitFolderChange: (after: number | null) => invoke<number | null>("wait_folder_change", { after }),
+  searchFolder: (term: string, onHit: (hit: SearchHit) => void) =>
+    invoke<SearchResult>("search_folder_contents", { term, on_hit: new Channel(onHit) }),
+  cancelSearch: () => invoke<void>("cancel_folder_search"),
+  revisions: (doc_id: number) => invoke<Revision[]>("list_revisions", { doc_id }),
+  readRevision: (doc_id: number, seq: number) => invoke<string>("read_revision", { doc_id, seq }),
+  createRevision: (doc_id: number) => invoke<void>("create_revision", { doc_id }),
+  listPrefs: () => invoke<Record<string, Json>>("list_prefs"),
+  setPref: (key: string, value: Json) => invoke<void>("set_pref", { key, value }),
+  runtimeInfo: () => invoke<RuntimeInfo>("runtime_info"),
+  openDataDir: () => invoke<void>("open_data_dir"),
+  standbySettings: () => invoke<StandbySettings>("standby_settings"),
+  setAutostart: (enabled: boolean) => invoke<boolean>("set_autostart", { enabled }),
+  checkUpdate: () => invoke<UpdateCheck>("check_update"),
+  downloadUpdate: () => invoke<void>("download_update"),
+  installUpdate: () => invoke<void>("install_update"),
   openReleases: () => invoke<void>("open_releases"),
+  registerTxtHandler: () => invoke<void>("register_txt_handler"),
+  openDefaultApps: () => invoke<void>("open_default_apps"),
 };

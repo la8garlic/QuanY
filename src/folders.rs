@@ -317,7 +317,7 @@ pub fn search_folder_contents(
     Ok(result)
 }
 
-pub fn document_in_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
+fn path_in_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
     if relative.as_os_str().is_empty()
         || relative
             .components()
@@ -327,9 +327,22 @@ pub fn document_in_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
     }
     let path = dunce::canonicalize(root.join(relative))?;
     if !path.starts_with(dunce::canonicalize(root)?) {
-        return Err("Document is outside the workspace folder".into());
+        return Err("Path is outside the workspace folder".into());
     }
+    Ok(path)
+}
+
+pub fn document_in_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
+    let path = path_in_folder(root, relative)?;
     format::ensure_supported_extension(&path)?;
+    Ok(path)
+}
+
+pub fn directory_in_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
+    let path = path_in_folder(root, relative)?;
+    if !path.is_dir() {
+        return Err("Expected a workspace directory".into());
+    }
     Ok(path)
 }
 

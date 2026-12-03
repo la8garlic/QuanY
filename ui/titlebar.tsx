@@ -1,0 +1,250 @@
+
+import { Ellipsis, PanelLeft, Pin, Plus, Search, X } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { stripExtension } from "./formats";
+import { t } from "./i18n";
+import { ipc, type TabDropTarget } from "./ipc";
+import { WindowControls } from "./window-controls";
+
+export interface TabLabel {
+  id: number;
+  name: string;
+  path: string | null;
+  draft: boolean;
+  dirty: boolean;
+  readOnly: boolean;
+}
+
+interface Props {
+  tabs: TabLabel[];
+  active: number | null;
+  pinned: boolean;
+  drawerOpen: boolean;
+  mergePreview: boolean;
+  frozen: boolean;
+  renaming: number | null;
+  activate(id: number): void;
+  closeTab(id: number): void;
+  create(): void;
+  toggleDrawer(): void;
+  palette(): void;
+  togglePinned(): void;
+  more(event: MouseEvent<HTMLButtonElement>): void;
+  tabMenu(event: MouseEvent<HTMLDivElement>, tab: TabLabel): void;
+  beginRename(id: number): void;
+  cancelRename(): void;
+  rename(id: number, name: string): Promise<void>;
+  reorder(id: number, position: number): Promise<void>;
+  drop(id: number, target: TabDropTarget): Promise<void>;
+  closeWindow(): void;
+  report(error: unknown): void;
+}
+
+interface Drag {
+  tab: TabLabel;
+  owner: HTMLDivElement;
+  pointer: number;
+  startX: number;
+  startY: number;
+  dragging: boolean;
+  inside: boolean;
+  position: number;
+  target: TabDropTarget | null;
+  probe: Promise<void> | null;
+  lastProbe: number;
+}
+interface Ghost { x: number; y: number; name: string; hint: string; before: number | null; end: boolean }
+
+function RenameField({ tab, commit, cancel, report }: {
+  tab: TabLabel; commit(name: string): Promise<void>; cancel(): void; report(error: unknown): void;
+}) {
+  const [value, setValue] = useState(tab.draft ? "" : stripExtension(tab.name));
+  const [busy, setBusy] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => { input.current!.focus(); input.current!.select(); }, []);
+  return (
+    <input className="tab-rename" ref={input} value={value} readOnly={busy} aria-label={t("文件名", "Filename")}
+      placeholder={t("文件名，回车确认", "Filename, then Enter")}
+      onChange={event => setValue(event.target.value)}
+      onBlur={() => { if (!busy) cancel(); }}
+      onKeyDown={event => {
+        if (event.nativeEvent.isComposing) return;
+        if (event.key === "Escape") { event.stopPropagation(); cancel(); }
+        if (event.key !== "Enter" || busy || !value.trim()) return;
+        event.preventDefault();
+        setBusy(true);
+        void commit(value).catch(error => {
+          report(error);
+          setBusy(false);
+          input.current?.focus();
+          input.current?.select();
+        });
+      }} />
+  );
+}
+
+export function Titlebar(props: Props) {
+  const bar = useRef<HTMLElement>(null);
+  const ribbon = useRef<HTMLDivElement>(null);
+  const gesture = useRef<Drag | null>(null);
+  const [ghost, setGhost] = useState<Ghost | null>(null);
+  const finishing = useRef(false);
+  const pointerHandlers = useRef({ move, end });
+  pointerHandlers.current = { move, end };
+
+  useEffect(() => {
+    const moving = (event: PointerEvent) => pointerHandlers.current.move(event);
+    const released = (event: PointerEvent) => pointerHandlers.current.end(event, false);
+    const cancelled = (event: PointerEvent) => pointerHandlers.current.end(event, true);
+    window.addEventListener("pointermove", moving);
+    window.addEventListener("pointerup", released);
+    window.addEventListener("pointercancel", cancelled);
+    return () => {
+      window.removeEventListener("pointermove", moving);
+      window.removeEventListener("pointerup", released);
+      window.removeEventListener("pointercancel", cancelled);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (props.active === null) return;
+    ribbon.current!.querySelector('[data-doc="' + props.active + '"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [props.active]);
+
+  function start(event: ReactPointerEvent<HTMLDivElement>, tab: TabLabel) {
+    if (event.button !== 0 || props.frozen || finishing.current || gesture.current || (event.target as Element).closest("input,.tab-close")) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    gesture.current = {
+      tab, owner: event.currentTarget, pointer: event.pointerId, startX: event.clientX, startY: event.clientY,
+      dragging: false, inside: true, position: 0, target: null, probe: null, lastProbe: -Infinity,
+    };
+  }
+
+  function move(event: PointerEvent) {
+    const drag = gesture.current;
+    if (!drag || drag.pointer !== event.pointerId) return;
+    if ((event.buttons & 1) === 0) { end(event, true); return; }
+    const { clientX: x, clientY: y } = event;
+    if (!drag.dragging && Math.hypot(x - drag.startX, y - drag.startY) <= 9) return;
+    drag.dragging = true;
+    // WebView2 can release capture when a native gesture takes over a pointer event.
+    // Window-level listeners still see the gesture, and reacquire capture at its next move.
+    if (drag.owner.isConnected && !drag.owner.hasPointerCapture(drag.pointer)) {
+      drag.owner.setPointerCapture(drag.pointer);
+    }
+    const bounds = bar.current!.getBoundingClientRect();
+    const inside = x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
+    const rect = ribbon.current!.getBoundingClientRect();
+    const tabs = [...ribbon.current!.querySelectorAll<HTMLElement>("[data-doc]")]
+      .filter(tab => Number(tab.dataset.doc) !== drag.tab.id);
+    let before: number | null = null;
+    let hint = t("拖动标签", "Move tab");
+    if (inside) {
+      if (!drag.inside) {
+        drag.target = null;
+        if (!drag.probe) void ipc.cancelTabDrop().catch(props.report);
+      }
+      if (x < rect.left + 20) ribbon.current!.scrollLeft -= 16;
+      else if (x > rect.right - 20) ribbon.current!.scrollLeft += 16;
+      const position = tabs.findIndex(tab => {
+        const bounds = tab.getBoundingClientRect();
+        return x < bounds.left + bounds.width / 2;
+      });
+      drag.position = position < 0 ? tabs.length : position;
+      before = position < 0 ? null : Number(tabs[position]!.dataset.doc);
+      hint = t("松手调序", "Release to reorder");
+    } else {
+      hint = drag.target?.kind === "merge-into" ? t("松手合并", "Release to merge")
+        : props.tabs.length > 1 ? t("松手独立成窗", "Release to detach") : hint;
+    }
+    drag.inside = inside;
+    setGhost({
+      x: Math.max(6, Math.min(x + 14, window.innerWidth - 176)),
+      y: Math.max(3, Math.min(y + 14, window.innerHeight - 38)),
+      name: drag.tab.name, before, hint, end: inside && before === null,
+    });
+    if (!inside && !drag.probe && performance.now() - drag.lastProbe >= 65) {
+      drag.lastProbe = performance.now();
+      drag.probe = ipc.probeTabDrop().then(async target => {
+        if (gesture.current === drag && !drag.inside) {
+          drag.target = target;
+          if (target.kind === "merge-into") setGhost(previous => previous && { ...previous, hint: t("松手合并", "Release to merge") });
+        } else await ipc.cancelTabDrop();
+      }).catch(props.report).finally(() => { drag.probe = null; });
+    }
+  }
+
+  function end(event: PointerEvent, cancelled: boolean) {
+    const drag = gesture.current;
+    if (!drag || drag.pointer !== event.pointerId) return;
+    gesture.current = null;
+    setGhost(null);
+    if (!drag.dragging) {
+      if (!cancelled) props.activate(drag.tab.id);
+      return;
+    }
+    finishing.current = true;
+    void (async () => {
+      try {
+        await drag.probe;
+        if (cancelled) return;
+        const bounds = bar.current!.getBoundingClientRect();
+        const inside = event.clientX >= bounds.left && event.clientX <= bounds.right &&
+          event.clientY >= bounds.top && event.clientY <= bounds.bottom;
+        if (inside && drag.inside) await props.reorder(drag.tab.id, drag.position);
+        else if (!inside) {
+          const target = await ipc.probeTabDrop();
+          if (target.kind === "merge-into" || props.tabs.length > 1) await props.drop(drag.tab.id, target);
+        }
+      } finally {
+        try { await ipc.cancelTabDrop(); }
+        finally { finishing.current = false; }
+      }
+    })().catch(props.report);
+  }
+
+  return (
+    <header ref={bar} className={"titlebar" + (props.mergePreview ? " merge-target" : "")} data-tauri-drag-region>
+      <button className={"icon-button drawer-toggle" + (props.drawerOpen ? " selected" : "")} type="button"
+        title={t("文件与大纲（Ctrl+B）", "Files and outline (Ctrl+B)")} aria-label={t("文件与大纲", "Files and outline")}
+        aria-expanded={props.drawerOpen} onClick={props.toggleDrawer}><PanelLeft /></button>
+      <div className="ribbon" ref={ribbon} data-tauri-drag-region>
+        <div className="tab-list" role="tablist" aria-label={t("文档标签", "Document tabs")}>
+          {props.tabs.map(tab => (
+            <div key={tab.id} data-doc={tab.id}
+              className={["tab", props.active === tab.id && "active", props.tabs.length === 1 && "single", tab.draft && "scratch", ghost?.before === tab.id && "drop-before"].filter(Boolean).join(" ")}
+              onPointerDown={event => start(event, tab)}
+              onAuxClick={event => { if (event.button === 1) { event.preventDefault(); props.closeTab(tab.id); } }}
+              onDoubleClick={event => { if (!(event.target as Element).closest("input,.tab-close")) props.beginRename(tab.id); }}
+              onContextMenu={event => props.tabMenu(event, tab)}>
+              {(tab.draft || tab.dirty) && <i className={"tab-dot " + (tab.draft ? "draft" : "dirty")} />}
+              {props.renaming === tab.id
+                ? <RenameField tab={tab} commit={name => props.rename(tab.id, name)} cancel={props.cancelRename} report={props.report} />
+                : <button type="button" role="tab" aria-selected={props.active === tab.id} title={tab.path ?? tab.name}
+                  className="tab-name" onClick={event => { if (event.detail === 0) props.activate(tab.id); }}>
+                  {tab.draft ? tab.name : stripExtension(tab.name)}
+                </button>}
+              <button className="tab-close" type="button" aria-label={t("关闭", "Close") + " " + tab.name}
+                title={t("关闭标签", "Close tab")} onClick={() => props.closeTab(tab.id)}><X /></button>
+            </div>
+          ))}
+        </div>
+        <button className={"icon-button tab-add" + (ghost?.end ? " drop-before" : "")}
+          type="button" disabled={props.frozen} title={t("新建草稿（Ctrl+T）", "New draft (Ctrl+T)")}
+          aria-label={t("新建草稿", "New draft")} onClick={props.create}><Plus /></button>
+      </div>
+      <div className="title-actions">
+        <button className="icon-button" type="button" title={t("总控面板（Ctrl+K）", "Command palette (Ctrl+K)")}
+          aria-label={t("总控面板", "Command palette")} onClick={props.palette}><Search /></button>
+        <button className={"icon-button pin-button" + (props.pinned ? " selected" : "")} type="button"
+          title={props.pinned ? t("取消置顶", "Unpin window") : t("窗口置顶", "Pin window")}
+          aria-label={t("窗口置顶", "Pin window")} aria-pressed={props.pinned}
+          onClick={props.togglePinned}><Pin /></button>
+        <button className="icon-button" type="button" title={t("更多操作", "More actions")}
+          aria-label={t("更多操作", "More actions")} aria-haspopup="menu" onClick={props.more}><Ellipsis /></button>
+      </div>
+      <WindowControls close={props.closeWindow} report={props.report} />
+      {ghost && <div className="tab-ghost" style={{ left: ghost.x, top: ghost.y }}><span>{stripExtension(ghost.name)}</span><small>{ghost.hint}</small></div>}
+    </header>
+  );
+}
