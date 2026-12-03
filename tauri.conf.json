@@ -15,16 +15,18 @@
       "minWidth": 540,
       "minHeight": 420,
       "center": true,
-      "dragDropEnabled": false
+      "dragDropEnabled": true
     }],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'",
       "capabilities": [{
         "identifier": "editor",
-        "windows": ["main","memo-*"],
-        "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-destroy","core:window:allow-hide",
+        "windows": ["editor-*", "quick"],
+        "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-hide",
           "core:window:allow-close", "core:window:allow-minimize", "core:window:allow-is-maximized",
-          "core:window:allow-toggle-maximize", "core:window:allow-start-dragging", "core:window:allow-internal-toggle-maximize"]
+          "core:window:allow-toggle-maximize", "core:window:allow-start-dragging", "core:window:allow-internal-toggle-maximize",
+          "core:window:allow-set-always-on-top", "core:window:allow-outer-position", "core:window:allow-outer-size",
+          "core:window:allow-set-focus", "core:window:allow-unminimize"]
       }]
     }
   },

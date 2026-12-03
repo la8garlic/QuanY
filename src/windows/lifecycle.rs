@@ -1,0 +1,341 @@
+use super::{is_editor_window, on_main, session, WindowManager, WindowSession};
+use crate::{
+    commands, files,
+    files::Result,
+    storage::{Library, Session},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
+use tauri::{AppHandle, Emitter, EventTarget, Manager};
+use tokio::sync::mpsc;
+
+#[derive(Default)]
+pub struct Coordinator {
+    next_request: AtomicU64,
+    round: Mutex<Option<Round>>,
+    exit_allowed: AtomicBool,
+}
+
+struct Round {
+    id: u64,
+    pending: HashSet<String>,
+    send: mpsc::UnboundedSender<std::result::Result<(), String>>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FlushReason {
+    CloseWindow,
+    MergeWindows,
+    Exit,
+    Update,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct FlushRequest {
+    request_id: u64,
+    reason: FlushReason,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct FlushResult {
+    pub request_id: u64,
+    pub error: Option<String>,
+}
+
+struct FlushGuard {
+    app: AppHandle,
+    id: u64,
+    windows: Vec<String>,
+}
+
+impl Drop for FlushGuard {
+    fn drop(&mut self) {
+        let coordinator = self.app.state::<Coordinator>();
+        let mut round = coordinator
+            .round
+            .lock()
+            .expect("flush coordinator lock poisoned");
+        for id in &self.windows {
+            if let Err(error) = self.app.emit_to(
+                EventTarget::webview_window(id),
+                "window-flush-finished",
+                self.id,
+            ) {
+                eprintln!(
+                    "Could not release window {id} from flush {}: {error}",
+                    self.id
+                );
+            }
+        }
+        *round = None;
+    }
+}
+
+impl Coordinator {
+    pub fn ensure_idle(&self) -> Result<()> {
+        if self
+            .round
+            .lock()
+            .expect("flush coordinator lock poisoned")
+            .is_some()
+            || self.exit_allowed()
+        {
+            return Err("Window changes are paused while QuanY saves its session".into());
+        }
+        Ok(())
+    }
+
+    pub fn ensure_editable(&self, window_id: &str) -> Result<()> {
+        let round = self.round.lock().expect("flush coordinator lock poisoned");
+        if self.exit_allowed()
+            || round
+                .as_ref()
+                .is_some_and(|round| !round.pending.contains(window_id))
+        {
+            return Err("This editor has finished flushing and is temporarily frozen".into());
+        }
+        Ok(())
+    }
+
+    pub fn exit_allowed(&self) -> bool {
+        self.exit_allowed.load(Ordering::Acquire)
+    }
+
+    pub fn acknowledge(&self, window_id: &str, result: FlushResult) -> Result<()> {
+        let mut round = self.round.lock().expect("flush coordinator lock poisoned");
+        let round = round
+            .as_mut()
+            .filter(|round| round.id == result.request_id)
+            .ok_or("Flush request is no longer active")?;
+        if !round.pending.remove(window_id) {
+            return Err("Window was not awaiting a flush acknowledgement".into());
+        }
+        round.send.send(match result.error {
+            Some(error) => Err(format!("{window_id}: {error}")),
+            None => Ok(()),
+        })?;
+        Ok(())
+    }
+}
+
+async fn flush(
+    app: &AppHandle,
+    reason: FlushReason,
+    only: Option<String>,
+) -> std::result::Result<FlushGuard, String> {
+    let (guard, mut receive) = on_main(app, move |app| {
+        let coordinator = app.state::<Coordinator>();
+        coordinator.ensure_idle()?;
+        let manager = app.state::<WindowManager>();
+        let windows: Vec<_> = manager
+            .ready
+            .lock()
+            .expect("ready window lock poisoned")
+            .iter()
+            .filter(|id| only.as_ref().is_none_or(|only| only == *id))
+            .cloned()
+            .collect();
+        let id = coordinator.next_request.fetch_add(1, Ordering::Relaxed) + 1;
+        let (send, receive) = mpsc::unbounded_channel();
+        *coordinator
+            .round
+            .lock()
+            .expect("flush coordinator lock poisoned") = Some(Round {
+            id,
+            pending: windows.iter().cloned().collect(),
+            send,
+        });
+        let guard = FlushGuard {
+            app: app.clone(),
+            id,
+            windows,
+        };
+        for label in &guard.windows {
+            app.emit_to(
+                EventTarget::webview_window(label),
+                "window-flush-request",
+                FlushRequest {
+                    request_id: id,
+                    reason,
+                },
+            )?;
+        }
+        Ok((guard, receive))
+    })
+    .await?;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for _ in &guard.windows {
+            receive
+                .recv()
+                .await
+                .ok_or("Editor flush channel closed")??;
+        }
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|_| "Timed out waiting for editor windows to flush".to_owned())??;
+    Ok(guard)
+}
+
+async fn publish_pending(app: &AppHandle, only: Option<String>) -> std::result::Result<(), String> {
+    commands::with_library(app.clone(), move |app, _, Session { db, tracked }| {
+        let ids = {
+            let mut query = db.prepare(
+                "SELECT DISTINCT d.id FROM documents d
+                JOIN window_tabs t ON d.id=t.doc_id WHERE d.pending=1 AND d.path IS NOT NULL
+                AND (?1 IS NULL OR t.window_id=?1) ORDER BY d.id",
+            )?;
+            let ids = query
+                .query_map([only], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ids
+        };
+        for id in ids {
+            let summary = files::publish(db, tracked, id, None)?;
+            commands::emit_metadata(app, db, &summary)?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+pub async fn close(app: AppHandle, id: String) -> std::result::Result<(), String> {
+    let _guard = flush(&app, FlushReason::CloseWindow, Some(id.clone())).await?;
+    publish_pending(&app, Some(id.clone())).await?;
+    on_main(&app, move |app| super::close_window(app, &id)).await
+}
+
+pub async fn merge(app: AppHandle, id: String) -> std::result::Result<WindowSession, String> {
+    let _guard = flush(&app, FlushReason::MergeWindows, None).await?;
+    publish_pending(&app, None).await?;
+    on_main(&app, move |app| super::merge_all_windows(app, &id)).await
+}
+
+async fn prepare(app: &AppHandle, reason: FlushReason) -> std::result::Result<FlushGuard, String> {
+    let guard = flush(app, reason, None).await?;
+    publish_pending(app, None).await?;
+    on_main(app, super::save_layouts).await?;
+    Ok(guard)
+}
+
+pub async fn exit(app: AppHandle) -> std::result::Result<(), String> {
+    let _guard = prepare(&app, FlushReason::Exit).await?;
+    app.state::<Coordinator>()
+        .exit_allowed
+        .store(true, Ordering::Release);
+    app.exit(0);
+    Ok(())
+}
+
+pub async fn install_update(
+    app: &AppHandle,
+    install: impl FnOnce() -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    let _guard = prepare(app, FlushReason::Update).await?;
+    install()
+}
+
+pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    let id = window.label().to_owned();
+    if !is_editor_window(&id) {
+        return;
+    }
+    let app = window.app_handle().clone();
+    match event {
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            if !app.state::<Coordinator>().exit_allowed() {
+                api.prevent_close();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = close(app, id).await {
+                        crate::show_error(&error);
+                    }
+                });
+            }
+        }
+        tauri::WindowEvent::Focused(true) => {
+            // A show/focus call can trigger this while a session transaction is in progress.
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = on_main(&app, move |app| {
+                    app.state::<Library>()
+                        .access(|Session { db, .. }| Ok(session::raise(db, &id)?))
+                })
+                .await
+                {
+                    eprintln!("Could not record editor focus: {error}");
+                }
+            });
+        }
+        _ => (),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_one_matching_ack_per_window_and_freezes_acknowledged_editors() -> Result<()> {
+        let coordinator = Coordinator::default();
+        let (send, mut receive) = mpsc::unbounded_channel();
+        *coordinator.round.lock().expect("round") = Some(Round {
+            id: 4,
+            pending: HashSet::from(["editor-1".into(), "quick".into()]),
+            send,
+        });
+        assert!(coordinator.ensure_idle().is_err());
+        assert!(coordinator.ensure_editable("quick").is_ok());
+        assert!(coordinator
+            .acknowledge(
+                "quick",
+                FlushResult {
+                    request_id: 3,
+                    error: None
+                }
+            )
+            .is_err());
+        assert!(coordinator
+            .acknowledge(
+                "editor-2",
+                FlushResult {
+                    request_id: 4,
+                    error: None
+                }
+            )
+            .is_err());
+        coordinator.acknowledge(
+            "quick",
+            FlushResult {
+                request_id: 4,
+                error: None,
+            },
+        )?;
+        assert!(receive.try_recv()?.is_ok());
+        assert!(coordinator.ensure_editable("quick").is_err());
+        assert!(coordinator
+            .acknowledge(
+                "quick",
+                FlushResult {
+                    request_id: 4,
+                    error: None
+                }
+            )
+            .is_err());
+        coordinator.acknowledge(
+            "editor-1",
+            FlushResult {
+                request_id: 4,
+                error: Some("stage failed".into()),
+            },
+        )?;
+        assert_eq!(receive.try_recv()?, Err("editor-1: stage failed".into()));
+        Ok(())
+    }
+}

@@ -3,16 +3,62 @@ use crate::files::Result;
 use crate::language::tr;
 use std::collections::HashMap;
 
-#[derive(Clone, Copy)]
-enum Encoding {
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Encoding {
+    #[serde(rename = "utf-8")]
     Utf8,
-    Bom,
-    Le,
-    Be,
+    #[serde(rename = "utf-8-bom")]
+    Utf8Bom,
+    #[serde(rename = "utf-16-le")]
+    Utf16Le,
+    #[serde(rename = "utf-16-be")]
+    Utf16Be,
+    Gb18030,
 }
+
+impl Encoding {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Utf8 => "UTF-8",
+            Self::Utf8Bom => "UTF-8 BOM",
+            Self::Utf16Le => "UTF-16 LE",
+            Self::Utf16Be => "UTF-16 BE",
+            Self::Gb18030 => "GB18030",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Utf8 => "utf-8",
+            Self::Utf8Bom => "utf-8-bom",
+            Self::Utf16Le => "utf-16-le",
+            Self::Utf16Be => "utf-16-be",
+            Self::Gb18030 => "gb18030",
+        }
+    }
+
+    pub fn from_str(name: &str) -> Self {
+        match name {
+            "utf-8" => Self::Utf8,
+            "utf-8-bom" => Self::Utf8Bom,
+            "utf-16-le" => Self::Utf16Le,
+            "utf-16-be" => Self::Utf16Be,
+            "gb18030" => Self::Gb18030,
+            _ => panic!("Unknown stored encoding: {name}"),
+        }
+    }
+
+    pub fn is_utf8(self) -> bool {
+        self == Self::Utf8
+    }
+}
+
 pub struct Text {
     pub body: String,
-    encoding: Encoding,
+    pub encoding: Encoding,
     newline: Ending,
     mixed: Vec<Ending>,
 }
@@ -36,52 +82,65 @@ impl Ending {
 
 impl Text {
     pub fn read(raw: &[u8]) -> Result<Self> {
-        let (encoding, data) = if let Some(s) = raw.strip_prefix(&[0xef, 0xbb, 0xbf]) {
-            (Encoding::Bom, s)
-        } else if let Some(s) = raw.strip_prefix(&[0xff, 0xfe]) {
-            (Encoding::Le, s)
-        } else if let Some(s) = raw.strip_prefix(&[0xfe, 0xff]) {
-            (Encoding::Be, s)
-        } else {
-            (Encoding::Utf8, raw)
+        let unsupported = || {
+            tr(
+                "不支持此文件编码，请使用 UTF-8、带 BOM 的 UTF-16 或 GB18030。",
+                "Unsupported encoding. Use UTF-8, UTF-16 with a BOM, or GB18030.",
+            )
         };
-        let text = match encoding {
-            Encoding::Utf8 | Encoding::Bom => std::str::from_utf8(data)
-                .map_err(|_| {
-                    tr(
-                        "无法按 UTF-8 读取，请选用 UTF-8 或带 BOM 的 UTF-16 文本。",
-                        "Use UTF-8 or UTF-16 text with a byte order mark for UTF-16.",
-                    )
-                })?
-                .to_owned(),
-            Encoding::Le | Encoding::Be => {
-                let (pairs, rest) = data.as_chunks::<2>();
-                if !rest.is_empty() {
-                    return Err(tr(
-                        "UTF-16 文件末尾不完整。",
-                        "Incomplete UTF-16 character at the end of the file.",
-                    )
-                    .into());
-                }
-                let units: Vec<_> = pairs
-                    .iter()
-                    .map(|p| {
-                        if matches!(encoding, Encoding::Le) {
-                            u16::from_le_bytes(*p)
-                        } else {
-                            u16::from_be_bytes(*p)
-                        }
-                    })
-                    .collect();
-                String::from_utf16(&units)?
-            }
-        };
-        if text.contains('\0') {
-            return Err(tr(
+        let null = || {
+            tr(
                 "文件含空字符，请选择纯文本文件。",
                 "The file contains null characters. Choose a plain-text file.",
             )
-            .into());
+        };
+        let (encoding, text) = if let Some(data) = raw.strip_prefix(b"\xef\xbb\xbf") {
+            (
+                Encoding::Utf8Bom,
+                std::str::from_utf8(data)
+                    .map_err(|_| unsupported())?
+                    .to_owned(),
+            )
+        } else if raw.starts_with(&[0xff, 0xfe]) || raw.starts_with(&[0xfe, 0xff]) {
+            let le = raw[0] == 0xff;
+            let (pairs, rest) = raw[2..].as_chunks::<2>();
+            if !rest.is_empty() {
+                return Err(tr(
+                    "UTF-16 文件末尾不完整。",
+                    "Incomplete UTF-16 character at the end of the file.",
+                )
+                .into());
+            }
+            let units: Vec<_> = pairs
+                .iter()
+                .copied()
+                .map(if le {
+                    u16::from_le_bytes
+                } else {
+                    u16::from_be_bytes
+                })
+                .collect();
+            (
+                if le {
+                    Encoding::Utf16Le
+                } else {
+                    Encoding::Utf16Be
+                },
+                String::from_utf16(&units)?,
+            )
+        } else if let Ok(text) = std::str::from_utf8(raw) {
+            (Encoding::Utf8, text.to_owned())
+        } else {
+            if raw.contains(&0) {
+                return Err(null().into());
+            }
+            let text = encoding_rs::GB18030
+                .decode_without_bom_handling_and_without_replacement(raw)
+                .ok_or_else(unsupported)?;
+            (Encoding::Gb18030, text.into_owned())
+        };
+        if text.contains('\0') {
+            return Err(null().into());
         }
         let mut breaks = text.match_indices(['\r', '\n']).peekable();
         let mut newline = Ending::CrLf;
@@ -170,21 +229,82 @@ impl Text {
         }
         result
     }
-    pub fn encode(&self, body: &str) -> Vec<u8> {
+
+    pub fn encode(&self, body: &str) -> Result<Vec<u8>> {
         let text = self.restore_endings(body);
-        match self.encoding {
+        Ok(match self.encoding {
             Encoding::Utf8 => text.into_bytes(),
-            Encoding::Bom => [b"\xef\xbb\xbf".as_slice(), text.as_bytes()].concat(),
-            Encoding::Le => [
+            Encoding::Utf8Bom => [b"\xef\xbb\xbf".as_slice(), text.as_bytes()].concat(),
+            Encoding::Utf16Le => [
                 vec![0xff, 0xfe],
                 text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
             ]
             .concat(),
-            Encoding::Be => [
+            Encoding::Utf16Be => [
                 vec![0xfe, 0xff],
                 text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
             ]
             .concat(),
+            Encoding::Gb18030 => {
+                let (bytes, _, had_errors) = encoding_rs::GB18030.encode(&text);
+                if had_errors
+                    || encoding_rs::GB18030
+                        .decode_without_bom_handling_and_without_replacement(&bytes)
+                        .as_deref()
+                        != Some(text.as_str())
+                {
+                    return Err(tr(
+                        "GB18030 无法无损保存这些字符，请转为 UTF-8。",
+                        "GB18030 cannot preserve these characters. Convert the file to UTF-8.",
+                    )
+                    .into());
+                }
+                bytes.into_owned()
+            }
+        })
+    }
+
+    pub fn encode_utf8(&self, body: &str) -> Vec<u8> {
+        self.restore_endings(body).into_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodings_round_trip() -> Result<()> {
+        for (encoding, raw) in [
+            (Encoding::Utf8, "中文\n".as_bytes()),
+            (Encoding::Utf8Bom, b"\xef\xbb\xbf\xe4\xb8\xad\xe6\x96\x87\n"),
+            (Encoding::Utf16Le, b"\xff\xfe\x2d\x4e\x87\x65\n\0"),
+            (Encoding::Utf16Be, b"\xfe\xff\x4e\x2d\x65\x87\0\n"),
+            (Encoding::Gb18030, b"\xd6\xd0\xce\xc4\n"),
+        ] {
+            let text = Text::read(raw)?;
+            assert_eq!(text.encoding, encoding);
+            assert_eq!(text.body, "中文\n");
+            assert_eq!(text.encode(&text.body)?, raw);
+            assert_eq!(text.encode_utf8(&text.body), "中文\n".as_bytes());
+            assert_eq!(Encoding::from_str(encoding.as_str()), encoding);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_endings_and_invalid_text() -> Result<()> {
+        let text = Text::read(b"one\ntwo\r\nthree\rfour")?;
+        assert_eq!(
+            text.encode("one\nnew\nthree\nfour")?,
+            b"one\nnew\r\nthree\rfour"
+        );
+        assert!(Text::read(b"a\0b").is_err());
+        assert!(Text::read(b"\xff\xfe\x01").is_err());
+        assert!(Text::read(b"\xff").is_err());
+        // WHATWG maps these bytes to U+3000, so the legacy PUA mapping would lose a character.
+        let chinese = Text::read(b"\xd6\xd0")?;
+        assert!(chinese.encode("\u{e5e5}").is_err());
+        Ok(())
     }
 }

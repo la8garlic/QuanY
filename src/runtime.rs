@@ -1,5 +1,5 @@
 use crate::language::tr;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     env,
@@ -12,7 +12,6 @@ use tauri::{utils::config::BundleType, Manager, State, WebviewWindow};
 
 const INSTALLED_ID: &str = "cn.quany.writer";
 const DEV_ID: &str = "cn.quany.writer.dev";
-const LEGACY_ID: &str = "cn.jianji.writer";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RuntimeMode {
@@ -42,7 +41,7 @@ impl RuntimeMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RuntimeCapabilities {
     pub autostart: bool,
     pub file_association: bool,
@@ -58,9 +57,9 @@ pub struct RuntimeProfile {
     pub capabilities: RuntimeCapabilities,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct RuntimeInfo {
-    mode: &'static str,
+    mode: String,
     version: String,
     data_dir: PathBuf,
     default_folder: PathBuf,
@@ -166,7 +165,6 @@ impl RuntimeProfile {
 
     pub fn prepare_directories(&self) -> io::Result<()> {
         if self.mode == RuntimeMode::Installed {
-            migrate_legacy_profile(&self.data_dir)?;
             return fs::create_dir_all(&self.data_dir);
         }
         for dir in [&self.data_dir, &self.webview_dir, &self.default_folder] {
@@ -193,46 +191,33 @@ impl RuntimeProfile {
     }
 }
 
-fn migrate_legacy_profile(target: &Path) -> io::Result<()> {
-    let legacy = target.with_file_name(LEGACY_ID);
-    if !legacy.try_exists()? || target.join("notes.sqlite3").try_exists()? {
-        return Ok(());
-    }
-    if target.try_exists()? {
-        // Windows cannot rename over a directory. Only remove an empty placeholder.
-        fs::remove_dir(target).map_err(|error| io::Error::new(error.kind(), format!(
-            "Could not clear the empty migration destination {}. Keep both profiles and check this directory.\n无法清理迁移目标目录。请保留两个稿本并检查该目录。\n{error}",
-            target.display()
-        )))?;
-    }
-    fs::rename(&legacy, target).map_err(|error| io::Error::new(error.kind(), format!(
-        "Could not move the old QuanY profile {}. Save and quit the old version from its tray menu, then retry.\n无法迁移旧版泉涌稿本。请在旧版托盘菜单中保存并退出，再重试。\n{error}",
-        legacy.display()
-    )))
-}
-
 #[tauri::command]
 pub fn runtime_info(
     window: WebviewWindow,
     profile: State<'_, RuntimeProfile>,
+    library: State<'_, crate::storage::Library>,
 ) -> Result<RuntimeInfo, String> {
-    if window.label() != "main" {
+    if !crate::windows::is_editor_window(window.label()) {
         return Err(tr(
-            "仅可从主窗口查看运行形态。",
-            "Runtime information is only available in the main window.",
+            "仅可从编辑窗口查看运行形态。",
+            "Runtime information is only available in editor windows.",
         )
         .into());
     }
+    let default_folder = library
+        .access(|session| crate::storage::pref(&session.db, "default_folder"))
+        .map_err(|error| error.to_string())?;
     Ok(RuntimeInfo {
         mode: match profile.mode {
             RuntimeMode::Workspace(_) => "workspace",
             RuntimeMode::Dev => "dev",
             RuntimeMode::Installed => "installed",
             RuntimeMode::Portable => "portable",
-        },
+        }
+        .to_owned(),
         version: window.package_info().version.to_string(),
         data_dir: profile.data_dir.clone(),
-        default_folder: profile.default_folder.clone(),
+        default_folder,
         capabilities: profile.capabilities,
     })
 }

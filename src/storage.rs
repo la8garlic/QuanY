@@ -1,87 +1,74 @@
-//! SQLite 只接收完整稿件快照，正文、标题和修改时间在同一次提交中落盘。
-
-use crate::language::tr;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use crate::{
+    archive,
+    chunks::{self, Edit},
+    files::Result,
+    text::Encoding,
+    tracking::TrackedFiles,
+};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{
-    error::Error,
+    collections::{BTreeMap, HashMap},
     fs::{self, File},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::Mutex,
 };
 
 pub struct Library {
-    pub db: Mutex<Connection>,
-    pub search_path: std::path::PathBuf,
-    pub search_generation: Arc<std::sync::atomic::AtomicU64>,
-    files: Arc<Mutex<(Connection, crate::tracking::ActiveFile)>>,
-    // 锁随进程释放，异常退出后无需清理标记文件。
+    session: Mutex<Session>,
+    doc_versions: Mutex<HashMap<i64, u64>>,
     _writer: File,
 }
 
-#[derive(Serialize)]
-pub struct Entry {
-    #[serde(flatten)]
-    details: Details,
-    id: i64,
-    title: String,
-    modified: i64,
+pub struct Session {
+    pub db: Connection,
+    pub tracked: TrackedFiles,
 }
 
-/// 标签和目标随稿本保存，写出纯文本时只取正文。
-#[derive(Serialize, Deserialize)]
-pub struct Details {
-    tags: Vec<String>,
-    goal: u32,
-}
-
-#[derive(Serialize)]
-pub struct Note {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DocumentSummary {
     pub id: i64,
-    title: String,
-    body: String,
-    modified: i64,
-    place: Place,
-    path: Option<String>,
-    pending: bool,
-    pub notice: Option<String>,
+    pub name: Option<String>,
+    pub path: Option<String>,
+    pub is_draft: bool,
+    pub encoding: Encoding,
+    pub pending: bool,
+    pub modified: i64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Place {
-    start: u32,
-    end: u32,
-    top: f64,
+    pub cursor_start: u32,
+    pub cursor_end: u32,
+    pub scroll_top: f64,
 }
 
-#[derive(Serialize)]
-pub struct Desk {
-    entries: Vec<Entry>,
-    pub note: Note,
-    folder: String,
+#[derive(Deserialize, Serialize)]
+pub struct Document {
+    pub summary: DocumentSummary,
+    pub body: String,
+    pub place: Place,
+    pub doc_version: u64,
+    pub encoding_label: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct StageDocument {
+    pub doc_id: i64,
+    pub base_version: u64,
+    pub token: String,
+    pub utf16_length: usize,
+    pub edits: Vec<Edit>,
+    pub place: Place,
+}
+
+pub struct StageResult {
+    pub doc_version: u64,
+    pub changed: bool,
 }
 
 impl Library {
-    /// TXT 读写串行；等待外部卷不占用便笺与检索的连接或异步执行线程。
-    pub async fn with_files<T: Send + 'static>(
-        &self,
-        action: impl FnOnce(&mut Connection, &mut crate::tracking::ActiveFile) -> crate::files::Result<T>
-            + Send
-            + 'static,
-    ) -> Result<T, String> {
-        let files = Arc::clone(&self.files);
-        tauri::async_runtime::spawn_blocking(move || {
-            let mut session = files.lock().expect("文件操作锁损坏");
-            let (db, active) = &mut *session;
-            let result = action(db, active).map_err(|e| e.to_string())?;
-            active.select(db).map_err(|e| e.to_string())?;
-            Ok(result)
-        })
-        .await
-        .expect("文件操作线程异常退出")
-    }
-
-    pub fn open(dir: &Path, texts: &Path) -> Result<Self, Box<dyn Error>> {
+    pub fn open(dir: &Path, default_folder: &Path, portable: bool) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let writer = File::options()
             .create(true)
@@ -90,120 +77,247 @@ impl Library {
             .write(true)
             .open(dir.join("writer.lock"))?;
         match writer.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
+            Ok(()) => (),
+            Err(fs::TryLockError::WouldBlock) => {
                 return Err(
-                    "This library is already open in QuanY. / 这个稿本已经在另一个泉涌窗口中打开。"
+                    "This library is already open in QuanY. / 这个稿本已经在另一进程中打开。"
                         .into(),
                 )
             }
-            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
-        let open_connection = || -> rusqlite::Result<Connection> {
-            let mut db = Connection::open(dir.join("notes.sqlite3"))?;
-            db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
-            // 写事务先取得写入权，避免两条连接同时从读事务升级。
-            db.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
-            Ok(db)
-        };
-        let mut db = open_connection()?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS notes (
-                 id INTEGER PRIMARY KEY, title TEXT NOT NULL, label TEXT NOT NULL, body TEXT NOT NULL,
-                 modified INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
-             );
-             CREATE TABLE IF NOT EXISTS draft_pieces (
-                 note INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE, part INTEGER NOT NULL,
-                 start_byte INTEGER NOT NULL, keep_bytes INTEGER NOT NULL, addition TEXT NOT NULL,
-                 PRIMARY KEY(note,part)
-             ) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS stage_receipts (
-                 note INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE, token TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS details (
-                 note INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE,
-                 pinned INTEGER NOT NULL, tags TEXT NOT NULL, goal INTEGER NOT NULL CHECK(goal>=0)
-             );
-             CREATE VIEW IF NOT EXISTS catalog AS
-                 SELECT id,label,modified,coalesce(pinned,0) AS pinned,coalesce(tags,'') AS tags,coalesce(goal,0) AS goal
-                 FROM notes LEFT JOIN details ON details.note=notes.id;
-             CREATE TABLE IF NOT EXISTS revisions(seq INTEGER PRIMARY KEY,note INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
-                 title TEXT NOT NULL,body TEXT NOT NULL,written INTEGER NOT NULL,created INTEGER NOT NULL DEFAULT(unixepoch()));
-             CREATE INDEX IF NOT EXISTS revision_note ON revisions(note,seq DESC);
-             CREATE TABLE IF NOT EXISTS memos(id INTEGER PRIMARY KEY,body TEXT NOT NULL,modified INTEGER NOT NULL DEFAULT(unixepoch()));
-             CREATE INDEX IF NOT EXISTS contents ON notes(modified DESC,id DESC,label);
-             CREATE TABLE IF NOT EXISTS places (
-                 note INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE,
-                 start INTEGER NOT NULL, end INTEGER NOT NULL, top REAL NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS links (
-                 note INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE,
-                 path TEXT NOT NULL UNIQUE COLLATE NOCASE, baseline BLOB NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS outbox (note INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE);
-             CREATE TABLE IF NOT EXISTS hidden_notes (note INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE);
-             CREATE TABLE IF NOT EXISTS delete_intents (note INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE,
-                 path TEXT NOT NULL);
-             CREATE VIEW IF NOT EXISTS visible_catalog AS
-                 SELECT * FROM catalog WHERE id NOT IN (SELECT note FROM hidden_notes);
-             CREATE TABLE IF NOT EXISTS save_options (slot INTEGER PRIMARY KEY CHECK(slot=1), folder TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS workspace_folder (slot INTEGER PRIMARY KEY CHECK(slot=1), path TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS desk (
-                 slot INTEGER PRIMARY KEY CHECK(slot=1), note INTEGER NOT NULL REFERENCES notes(id)
-             );",
-        )?;
-        let tx = db.transaction()?;
-        let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-        if version == 0 {
-            tx.execute_batch(include_str!("manuscript_view_v1.sql"))?;
+        let mut db = Connection::open(dir.join("quany.sqlite3"))?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+        db.set_transaction_behavior(TransactionBehavior::Immediate);
+        initialize(&mut db, default_folder)?;
+        if portable {
+            relocate_portable_paths(&mut db, dir)?;
         }
-        if version < 2 {
-            tx.execute_batch(include_str!("manuscript_v2.sql"))?;
-        }
-        tx.execute(
-            "INSERT OR IGNORE INTO save_options VALUES(1,?1)",
-            [texts.to_string_lossy().as_ref()],
-        )?;
-        if tx.query_row("SELECT count(*) FROM desk", [], |r| r.get::<_, i64>(0))? == 0 {
-            let id = insert(&tx, "", "")?;
-            tx.execute("INSERT INTO desk VALUES(1, ?1)", [id])?;
-        }
-        tx.commit()?;
         Ok(Self {
-            db: Mutex::new(db),
-            search_path: dir.join("notes.sqlite3"),
-            search_generation: Arc::default(),
-            files: Arc::new(Mutex::new((open_connection()?, Default::default()))),
+            session: Mutex::new(Session {
+                db,
+                tracked: TrackedFiles::default(),
+            }),
+            doc_versions: Mutex::new(HashMap::new()),
             _writer: writer,
+        })
+    }
+
+    pub fn access<T>(&self, operation: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+        let mut session = self.session.lock().expect("library lock poisoned");
+        operation(&mut session)
+    }
+
+    // The session lock also orders reads, version increments and event enqueueing.
+    pub fn version(&self, id: i64) -> u64 {
+        self.doc_versions
+            .lock()
+            .expect("version lock poisoned")
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn advance_version(&self, id: i64) -> u64 {
+        let mut versions = self.doc_versions.lock().expect("version lock poisoned");
+        let version = versions.entry(id).or_default();
+        *version += 1;
+        *version
+    }
+
+    pub fn forget_version(&self, id: i64) {
+        self.doc_versions
+            .lock()
+            .expect("version lock poisoned")
+            .remove(&id);
+    }
+
+    pub fn stage(&self, db: &mut Connection, patch: &StageDocument) -> Result<StageResult> {
+        let id = patch.doc_id;
+        let version = self.version(id);
+        let receipt: Option<String> = db
+            .query_row(
+                "SELECT token FROM stage_receipts WHERE doc_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if receipt.as_deref() == Some(patch.token.as_str())
+            && patch.base_version.checked_add(1) == Some(version)
+        {
+            return Ok(StageResult {
+                doc_version: version,
+                changed: false,
+            });
+        }
+        if patch.base_version != version {
+            return Err(format!(
+                "文档版本冲突 / Document version conflict: doc_id={id}, base={}, current={version}",
+                patch.base_version
+            )
+            .into());
+        }
+        let tx = db.transaction()?;
+        bookmark(&tx, id, &patch.place)?;
+        if patch.edits.is_empty() {
+            tx.commit()?;
+            return Ok(StageResult {
+                doc_version: version,
+                changed: false,
+            });
+        }
+        archive::checkpoint(&tx, id, false)?;
+        chunks::apply(&tx, id, patch.utf16_length, &patch.edits)?;
+        tx.execute(
+            "UPDATE documents SET pending=1, modified=unixepoch() WHERE id=?1",
+            [id],
+        )?;
+        tx.execute(
+            "INSERT INTO stage_receipts VALUES(?1,?2)
+            ON CONFLICT(doc_id) DO UPDATE SET token=excluded.token",
+            params![id, patch.token],
+        )?;
+        tx.commit()?;
+        Ok(StageResult {
+            doc_version: self.advance_version(id),
+            changed: true,
+        })
+    }
+
+    pub fn document(&self, db: &Connection, id: i64) -> Result<Document> {
+        let summary = document_summary(db, id)?;
+        let place = db.query_row(
+            "SELECT cursor_start,cursor_end,scroll_top FROM documents WHERE id=?1",
+            [id],
+            |r| {
+                Ok(Place {
+                    cursor_start: r.get(0)?,
+                    cursor_end: r.get(1)?,
+                    scroll_top: r.get(2)?,
+                })
+            },
+        )?;
+        Ok(Document {
+            encoding_label: (!summary.encoding.is_utf8())
+                .then(|| summary.encoding.label().to_owned()),
+            summary,
+            body: chunks::read_body(db, id)?,
+            place,
+            doc_version: self.version(id),
         })
     }
 }
 
-/// Rebase paths carried inside QuanY-Data atomically when the portable library moves.
-pub fn relocate_portable_paths(db: &mut Connection, dir: &Path) -> rusqlite::Result<()> {
+fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
     let tx = db.transaction()?;
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS portable_location (slot INTEGER PRIMARY KEY CHECK(slot=1), path TEXT NOT NULL);",
+    let version: u32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    match version {
+        0 => tx.execute_batch(
+            "CREATE TABLE documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE COLLATE NOCASE,
+                baseline BLOB, encoding TEXT NOT NULL DEFAULT 'utf-8', body TEXT NOT NULL,
+                pending INTEGER NOT NULL DEFAULT 0, cursor_start INTEGER NOT NULL DEFAULT 0,
+                cursor_end INTEGER NOT NULL DEFAULT 0, scroll_top REAL NOT NULL DEFAULT 0,
+                modified INTEGER NOT NULL
+             );
+             CREATE TABLE draft_pieces (
+                doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                part INTEGER NOT NULL, start_byte INTEGER NOT NULL,
+                keep_bytes INTEGER NOT NULL, addition TEXT NOT NULL,
+                PRIMARY KEY(doc_id, part)
+             ) WITHOUT ROWID;
+             CREATE TABLE stage_receipts (
+                doc_id INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE, token TEXT NOT NULL
+             );
+             CREATE TABLE revisions (
+                seq INTEGER PRIMARY KEY, doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                body TEXT NOT NULL, written INTEGER NOT NULL, created INTEGER NOT NULL DEFAULT (unixepoch())
+             );
+             CREATE INDEX revision_doc ON revisions(doc_id, seq DESC);
+             CREATE TABLE windows (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, folder TEXT, x INTEGER, y INTEGER,
+                width INTEGER, height INTEGER, maximized INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0, active_doc INTEGER REFERENCES documents(id) ON DELETE SET NULL,
+                z_order INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE window_tabs (
+                window_id TEXT NOT NULL REFERENCES windows(id) ON DELETE CASCADE,
+                doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL, read_only INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(window_id, doc_id)
+             );
+             CREATE TABLE prefs (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             PRAGMA user_version = 1;",
+        )?,
+        1 => (),
+        _ => return Err(format!("Unsupported QuanY database version {version}").into()),
+    }
+    for (key, value) in [
+        ("default_folder", serde_json::to_value(default_folder)?),
+        ("hotkey_quick", serde_json::json!("Ctrl+Alt+J")),
+        ("hotkey_main", serde_json::json!("Ctrl+Alt+M")),
+        ("language", serde_json::json!("zh")),
+        ("quick_geometry", serde_json::Value::Null),
+    ] {
+        tx.execute(
+            "INSERT OR IGNORE INTO prefs VALUES(?1,?2)",
+            params![key, serde_json::to_string(&value)?],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn pref<T: serde::de::DeserializeOwned>(db: &Connection, key: &str) -> Result<T> {
+    let stored: String = db.query_row("SELECT value FROM prefs WHERE key=?1", [key], |row| {
+        row.get(0)
+    })?;
+    Ok(serde_json::from_str(&stored)?)
+}
+
+pub fn prefs(db: &Connection) -> Result<BTreeMap<String, serde_json::Value>> {
+    let mut statement = db.prepare(
+        "SELECT key,value FROM prefs WHERE key NOT IN ('portable_location','quick_geometry')",
     )?;
+    let mut rows = statement.query([])?;
+    let mut result = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        result.insert(
+            row.get(0)?,
+            serde_json::from_str(row.get_ref(1)?.as_str()?)?,
+        );
+    }
+    Ok(result)
+}
+
+pub fn set_pref(db: &Connection, key: &str, value: &impl Serialize) -> Result<()> {
+    db.execute(
+        "INSERT INTO prefs VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, serde_json::to_string(value)?],
+    )?;
+    Ok(())
+}
+
+fn relocate_portable_paths(db: &mut Connection, dir: &Path) -> Result<()> {
+    let tx = db.transaction()?;
     let previous: Option<String> = tx
         .query_row(
-            "SELECT path FROM portable_location WHERE slot=1",
+            "SELECT value FROM prefs WHERE key='portable_location'",
             [],
             |row| row.get(0),
         )
         .optional()?;
-    let current = dir.to_string_lossy();
-    if previous.as_deref() == Some(current.as_ref()) {
-        return tx.commit();
-    }
     if let Some(previous) = previous {
-        for (table, column) in [
-            ("save_options", "folder"),
-            ("links", "path"),
-            ("delete_intents", "path"),
-            ("workspace_folder", "path"),
-        ] {
-            let mut select = tx.prepare(&format!("SELECT rowid,{column} FROM {table}"))?;
+        let previous: String = serde_json::from_str(&previous)?;
+        let previous = Path::new(&previous);
+        if previous == dir {
+            tx.commit()?;
+            return Ok(());
+        }
+        for (table, column) in [("documents", "path"), ("windows", "folder")] {
+            let mut select = tx.prepare(&format!(
+                "SELECT rowid,{column} FROM {table} WHERE {column} IS NOT NULL"
+            ))?;
             let paths = select
                 .query_map([], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
@@ -212,24 +326,19 @@ pub fn relocate_portable_paths(db: &mut Connection, dir: &Path) -> rusqlite::Res
             let mut update =
                 tx.prepare(&format!("UPDATE {table} SET {column}=?1 WHERE rowid=?2"))?;
             for (id, path) in paths {
-                if let Some(relative) =
-                    portable_relative_path(Path::new(&path), Path::new(&previous))
-                {
-                    let relocated = if relative.as_os_str().is_empty() {
-                        dir.to_path_buf()
-                    } else {
-                        dir.join(relative)
-                    };
-                    update.execute(params![relocated.to_string_lossy().as_ref(), id])?;
+                if let Some(relative) = portable_relative_path(Path::new(&path), previous) {
+                    update.execute(params![dir.join(relative).to_string_lossy(), id])?;
                 }
             }
         }
+        let folder: String = pref(&tx, "default_folder")?;
+        if let Some(relative) = portable_relative_path(Path::new(&folder), previous) {
+            set_pref(&tx, "default_folder", &dir.join(relative))?;
+        }
     }
-    tx.execute(
-        "INSERT INTO portable_location VALUES(1,?1) ON CONFLICT(slot) DO UPDATE SET path=excluded.path",
-        [current.as_ref()],
-    )?;
-    tx.commit()
+    set_pref(&tx, "portable_location", &dir)?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn portable_relative_path<'a>(path: &'a Path, previous: &Path) -> Option<&'a Path> {
@@ -257,239 +366,272 @@ fn portable_relative_path<'a>(path: &'a Path, previous: &Path) -> Option<&'a Pat
     Some(remaining.as_path())
 }
 
-fn read_note(db: &Connection, id: i64) -> rusqlite::Result<Note> {
-    db.query_row("SELECT n.id,n.title,n.body,n.modified,coalesce(p.start,0),coalesce(p.end,0),coalesce(p.top,0),
-                         l.path, EXISTS(SELECT 1 FROM outbox WHERE note=n.id)
-                  FROM manuscript_text n LEFT JOIN places p ON p.note=n.id LEFT JOIN links l ON l.note=n.id WHERE n.id=?1", [id], |r| Ok(Note {
-        id: r.get(0)?,
-        title: r.get(1)?,
-        body: r.get(2)?,
-        modified: r.get(3)?,
-        place: Place { start: r.get(4)?, end: r.get(5)?, top: r.get(6)? },
-        path: r.get(7)?, pending: r.get(8)?, notice: None,
-    }))
-}
-
-pub fn desk(db: &Connection) -> rusqlite::Result<Desk> {
-    let id = db.query_row("SELECT note FROM desk WHERE slot=1", [], |r| r.get(0))?;
-    let note = read_note(db, id)?;
-    // 稿本列表只读索引信息，打开一本长稿不会把其他稿件的正文带入界面。
-    let mut query = db.prepare(
-        "SELECT id,label,modified,tags,goal FROM visible_catalog ORDER BY modified DESC,id DESC",
-    )?;
-    let entries = query
-        .query_map([], entry)?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(Desk {
-        entries,
-        note,
-        folder: crate::files::folder(db)?,
+fn summary(row: &Row<'_>) -> rusqlite::Result<DocumentSummary> {
+    let path: Option<String> = row.get(1)?;
+    Ok(DocumentSummary {
+        id: row.get(0)?,
+        name: path.as_ref().map(|path| {
+            Path::new(path)
+                .file_name()
+                .expect("linked document has a filename")
+                .to_string_lossy()
+                .into_owned()
+        }),
+        is_draft: path.is_none(),
+        path,
+        encoding: Encoding::from_str(row.get_ref(2)?.as_str()?),
+        pending: row.get(3)?,
+        modified: row.get(4)?,
     })
 }
 
-pub fn read_entry(db: &Connection, id: i64) -> rusqlite::Result<Entry> {
+pub fn document_summary(db: &Connection, id: i64) -> rusqlite::Result<DocumentSummary> {
     db.query_row(
-        "SELECT id,label,modified,tags,goal FROM catalog WHERE id=?1",
+        "SELECT id,path,encoding,pending,modified FROM documents WHERE id=?1",
         [id],
-        entry,
+        summary,
     )
 }
 
-pub fn set_details(db: &mut Connection, id: i64, details: Details) -> crate::files::Result<Entry> {
-    let mut tags = Vec::new();
-    for tag in &details.tags {
-        let tag = tag.trim();
-        if tag.is_empty() {
-            continue;
-        }
-        if tag.contains(['\r', '\n', ',', '，']) {
-            return Err(tr(
-                "标签名称中不能包含逗号或换行。",
-                "Tags cannot contain commas or newlines.",
-            )
-            .into());
-        }
-        if !tags.contains(&tag) {
-            tags.push(tag);
-        }
+pub fn list_documents(db: &Connection) -> rusqlite::Result<Vec<DocumentSummary>> {
+    let mut statement = db.prepare(
+        "SELECT id,path,encoding,pending,modified FROM documents ORDER BY modified DESC,id DESC",
+    )?;
+    let documents = statement.query_map([], summary)?.collect();
+    documents
+}
+
+pub fn insert_scratch(db: &Connection) -> rusqlite::Result<i64> {
+    db.execute(
+        "INSERT INTO documents(body,modified) VALUES('',unixepoch())",
+        [],
+    )?;
+    Ok(db.last_insert_rowid())
+}
+
+pub fn delete_empty_scratch(db: &Connection, id: i64) -> Result<bool> {
+    let eligible: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM documents WHERE id=?1 AND path IS NULL
+        AND NOT EXISTS(SELECT 1 FROM window_tabs WHERE doc_id=?1))",
+        [id],
+        |row| row.get(0),
+    )?;
+    if eligible && chunks::read_body(db, id)?.is_empty() {
+        db.execute("DELETE FROM documents WHERE id=?1", [id])?;
+        return Ok(true);
     }
-    let tx = db.transaction()?;
-    // 旧稿本的 pinned 列有非空约束，写入中性值即可沿用现有表结构。
-    tx.execute(
-        "INSERT INTO details(note,pinned,tags,goal) VALUES(?1,0,?2,?3)
-                ON CONFLICT(note) DO UPDATE SET tags=excluded.tags,goal=excluded.goal",
-        params![id, tags.join("\n"), details.goal],
-    )?;
-    let result = read_entry(&tx, id)?;
-    tx.commit()?;
-    Ok(result)
-}
-
-fn entry(r: &Row<'_>) -> rusqlite::Result<Entry> {
-    Ok(Entry {
-        details: Details {
-            tags: r.get::<_, String>(3)?.lines().map(str::to_owned).collect(),
-            goal: r.get(4)?,
-        },
-        id: r.get(0)?,
-        title: r.get(1)?,
-        modified: r.get(2)?,
-    })
-}
-
-fn label(title: &str, body: &str) -> String {
-    let text = if title.trim().is_empty() {
-        body.trim_start()
-    } else {
-        title.trim()
-    };
-    text.chars().take_while(|c| *c != '\n').take(80).collect()
-}
-
-pub fn reload_body(db: &Connection, id: i64, body: &str) -> rusqlite::Result<()> {
-    let different: bool = db.query_row(
-        "SELECT body<>?2 FROM manuscript_text WHERE id=?1",
-        params![id, body],
-        |r| r.get(0),
-    )?;
-    if !different {
-        return Ok(());
-    }
-    crate::archive::checkpoint(db, id, false)?;
-    let title: String = db.query_row("SELECT title FROM notes WHERE id=?1", [id], |r| r.get(0))?;
-    db.execute(
-        "UPDATE manuscript_bodies SET body=?2 WHERE note=?1",
-        params![id, body],
-    )?;
-    db.execute(
-        "UPDATE notes SET label=?2,modified=CAST(unixepoch('subsec')*1000 AS INTEGER)
-        WHERE id=?1",
-        params![id, label(&title, body)],
-    )?;
-    Ok(())
-}
-
-pub fn insert(db: &Connection, title: &str, body: &str) -> rusqlite::Result<i64> {
-    db.execute(
-        "INSERT INTO notes(title,label) VALUES(?1,?2)",
-        params![title, label(title, body)],
-    )?;
-    let id = db.last_insert_rowid();
-    db.execute(
-        "INSERT INTO manuscript_bodies(note,body) VALUES(?1,?2)",
-        params![id, body],
-    )?;
-    Ok(id)
-}
-
-pub fn select(db: &Connection, id: i64) -> rusqlite::Result<Note> {
-    let note = read_note(db, id)?;
-    db.execute("UPDATE desk SET note=?1 WHERE slot=1", [id])?;
-    Ok(note)
-}
-
-pub fn create(db: &mut Connection, title: &str, body: &str) -> rusqlite::Result<Desk> {
-    let tx = db.transaction()?;
-    let id = insert(&tx, title, body)?;
-    tx.execute("UPDATE desk SET note=?1 WHERE slot=1", [id])?;
-    let result = desk(&tx)?;
-    tx.commit()?;
-    Ok(result)
+    Ok(false)
 }
 
 pub fn bookmark(db: &Connection, id: i64, place: &Place) -> rusqlite::Result<()> {
-    db.execute("INSERT INTO places(note,start,end,top) VALUES(?1,?2,?3,?4)
-                ON CONFLICT(note) DO UPDATE SET start=excluded.start,end=excluded.end,top=excluded.top",
-                params![id, place.start, place.end, place.top])?;
-    Ok(())
-}
-
-/// 收据与改动在同一事务落盘，IPC 回执丢失时重发不会重复插字。
-pub fn stage(db: &mut Connection, note: &crate::commands::DraftEdits) -> crate::files::Result<()> {
-    let tx = db.transaction()?;
-    let id = note.id;
-    let repeated: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM stage_receipts WHERE note=?1 AND token=?2)",
-        params![id, note.token],
-        |r| r.get(0),
-    )?;
-    if repeated {
-        return Ok(());
+    if db.execute(
+        "UPDATE documents SET cursor_start=?2,cursor_end=?3,scroll_top=?4 WHERE id=?1",
+        params![id, place.cursor_start, place.cursor_end, place.scroll_top],
+    )? == 0
+    {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
     }
-    crate::archive::checkpoint(&tx, id, false)?;
-    crate::chunks::apply(&tx, id, note.length, &note.edits)?;
-    tx.execute("UPDATE notes SET title=?2,label=?3,modified=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE id=?1",
-        params![id,note.title,note.label])?;
-    bookmark(&tx, id, &note.place)?;
-    // 纯标题修改不需要写已有的 TXT；旧的待写标记必须留给重试。
-    tx.execute("INSERT OR IGNORE INTO outbox SELECT ?1 WHERE ?2 OR NOT EXISTS(SELECT 1 FROM links WHERE note=?1)",
-        params![id, !note.edits.is_empty()])?;
-    tx.execute("INSERT INTO stage_receipts(note,token) VALUES(?1,?2) ON CONFLICT(note) DO UPDATE SET token=excluded.token",params![id,note.token])?;
-    tx.commit()?;
     Ok(())
-}
-
-/// 操作后台稿件时保持当前编辑器和撤销栈；最后一篇移走后创建空白稿。
-pub fn move_off_note(tx: &Connection, id: i64) -> rusqlite::Result<bool> {
-    let active: i64 = tx.query_row("SELECT note FROM desk WHERE slot=1", [], |r| r.get(0))?;
-    if active != id {
-        return Ok(false);
-    }
-    let next = tx
-        .query_row(
-            "SELECT id FROM visible_catalog WHERE id<>?1 ORDER BY modified DESC,id DESC LIMIT 1",
-            [id],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?;
-    let next = match next {
-        Some(next) => next,
-        None => insert(tx, "", "")?,
-    };
-    // 切换到相邻稿件和删除必须一起成功，恢复窗口时始终有一篇有效稿件。
-    tx.execute("UPDATE desk SET note=?1 WHERE slot=1", [next])?;
-    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows::session::{self, Geometry, WindowKind, WindowSession, WindowTab};
+    use std::path::PathBuf;
 
     #[test]
-    fn portable_move_rebases_case_variants_and_keeps_external_paths() -> Result<(), Box<dyn Error>>
-    {
-        let root = tempfile::tempdir()?;
-        let previous = Path::new(r"C:\Écriture\QuanY-Data");
-        let old_drafts = r"c:\écriture\quany-data\Drafts";
-        let external = r"c:\écriture\quany-data-extra\note.txt";
-        let library = Library::open(root.path(), Path::new(old_drafts))?;
-        let mut db = library.db.lock().expect("library lock poisoned");
-        relocate_portable_paths(&mut db, previous)?;
-        db.execute("INSERT INTO workspace_folder VALUES(1,?1)", [external])?;
-        db.execute(
-            "INSERT INTO links SELECT note,?1,X'' FROM desk",
-            [format!(r"{old_drafts}\note.txt")],
-        )?;
-        db.execute(
-            "INSERT INTO delete_intents SELECT note,?1 FROM desk",
-            [previous.to_string_lossy().as_ref()],
-        )?;
+    fn creates_isolated_v2_library_and_locks_writer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let legacy = dir.path().join("notes.sqlite3");
+        fs::write(&legacy, b"original")?;
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        assert!(Library::open(dir.path(), dir.path(), false).is_err());
+        assert_eq!(fs::read(legacy)?, b"original");
+        assert!(dir.path().join("quany.sqlite3").is_file());
+        library.access(|Session { db, .. }| {
+            let mut query = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?;
+            let names = query.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(names, ["documents", "draft_pieces", "prefs", "revisions", "stage_receipts", "window_tabs", "windows"]);
+            assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?, 1);
+            assert_eq!(db.query_row("PRAGMA synchronous", [], |r| r.get::<_, u32>(0))?, 2);
+            assert_eq!(db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, u32>(0))?, 1);
+            Ok(())
+        })
+    }
 
-        relocate_portable_paths(&mut db, root.path())?;
-        let path = |sql| db.query_row(sql, [], |row| row.get::<_, String>(0));
-        assert_eq!(
-            path("SELECT folder FROM save_options")?,
-            root.path().join("Drafts").to_string_lossy()
-        );
-        assert_eq!(
-            path("SELECT path FROM links")?,
-            root.path().join(r"Drafts\note.txt").to_string_lossy()
-        );
-        assert_eq!(
-            path("SELECT path FROM delete_intents")?,
-            root.path().to_string_lossy()
-        );
-        assert_eq!(path("SELECT path FROM workspace_folder")?, external);
-        Ok(())
+    #[test]
+    fn versions_conflicts_idempotency_and_utf16_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        library.access(|Session { db, .. }| {
+            let doc_id = insert_scratch(db)?;
+            let mut patch = StageDocument {
+                doc_id,
+                base_version: 0,
+                token: "first".to_owned(),
+                utf16_length: 0,
+                edits: vec![Edit {
+                    from: 0,
+                    to: 0,
+                    insert: "甲😀乙".to_owned(),
+                }],
+                place: Place::default(),
+            };
+            assert_eq!(library.stage(db, &patch)?.doc_version, 1);
+            assert!(!library.stage(db, &patch)?.changed);
+            patch.token = "second".to_owned();
+            assert!(library.stage(db, &patch).is_err());
+            patch.base_version = 1;
+            patch.utf16_length = 4;
+            patch.edits[0] = Edit {
+                from: 2,
+                to: 3,
+                insert: "错".to_owned(),
+            };
+            assert!(library.stage(db, &patch).is_err());
+            assert_eq!(library.document(db, doc_id)?.body, "甲😀乙");
+            patch.edits[0].from = 1;
+            assert_eq!(library.stage(db, &patch)?.doc_version, 2);
+            assert_eq!(library.document(db, doc_id)?.body, "甲错乙");
+            assert_eq!(archive::list(db, doc_id)?.len(), 1);
+            archive::checkpoint(db, doc_id, true)?;
+            assert_eq!(archive::list(db, doc_id)?.len(), 2);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn clean_scratch_requires_empty_effective_body_and_no_window_reference() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        library.access(|Session { db, .. }| {
+            let id = insert_scratch(db)?;
+            let mut editor = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            editor.insert_tab(
+                WindowTab {
+                    doc_id: id,
+                    read_only: false,
+                },
+                0,
+            );
+            session::save(db, &editor)?;
+            assert!(!delete_empty_scratch(db, id)?);
+            session::erase(db, &editor.id)?;
+            assert!(delete_empty_scratch(db, id)?);
+
+            let draft = insert_scratch(db)?;
+            chunks::apply(
+                db,
+                draft,
+                0,
+                &[Edit {
+                    from: 0,
+                    to: 0,
+                    insert: "仅暂存".into(),
+                }],
+            )?;
+            assert!(!delete_empty_scratch(db, draft)?);
+            db.execute(
+                "INSERT INTO documents(path,body,modified) VALUES('a.txt','',0)",
+                [],
+            )?;
+            assert!(!delete_empty_scratch(db, db.last_insert_rowid())?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn relocates_paths_case_insensitively_without_affecting_external_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        library.access(|Session { db, .. }| {
+            set_pref(db, "portable_location", &r"C:\Étage\QuanY-Data")?;
+            set_pref(db, "default_folder", &r"c:\étage\quany-data\Drafts")?;
+            let window = WindowSession {
+                folder: Some(Path::new(r"c:\étage\QUANY-DATA\Workspace").into()),
+                ..WindowSession::new("editor-1".into(), WindowKind::Editor)
+            };
+            session::save(db, &window)?;
+            for path in [
+                r"c:\étage\quany-data\Drafts\章.txt",
+                r"C:\Étage\QuanY-Data-old\章.txt",
+            ] {
+                db.execute(
+                    "INSERT INTO documents(path,body,modified) VALUES(?1,'',0)",
+                    [path],
+                )?;
+            }
+            let new_root = Path::new(r"D:\Portable\QuanY-Data");
+            relocate_portable_paths(db, new_root)?;
+            assert_eq!(
+                pref::<PathBuf>(db, "default_folder")?,
+                new_root.join("Drafts")
+            );
+            assert_eq!(
+                session::require(db, "editor-1")?.folder,
+                Some(new_root.join("Workspace"))
+            );
+            assert_eq!(
+                document_summary(db, 1)?.path.as_deref(),
+                new_root.join(r"Drafts\章.txt").to_str()
+            );
+            assert_eq!(
+                document_summary(db, 2)?.path.as_deref(),
+                Some(r"C:\Étage\QuanY-Data-old\章.txt")
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn saves_sessions_and_moves_tabs_with_folder_routing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        library.access(|Session { db, .. }| {
+            let mut first = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            first.folder = Some(Path::new(r"C:\写作").to_owned());
+            let a = first.add_scratch(db)?;
+            let b = first.add_scratch(db)?;
+            first.tabs[0].read_only = true;
+            first.geometry = Some(Geometry {
+                x: -600,
+                y: 95,
+                width: 540,
+                height: 420,
+                maximized: true,
+            });
+            first.pinned = true;
+            session::save(db, &first)?;
+            let loaded = session::require(db, &first.id)?;
+            assert_eq!(loaded.active_doc, Some(b));
+            assert_eq!(loaded.geometry.expect("geometry").x, -600);
+            assert!(loaded.pinned);
+            let mut second = WindowSession::new("editor-2".into(), WindowKind::Editor);
+            let tx = db.transaction()?;
+            assert!(!session::move_tab(&tx, &mut first, &mut second, a, 0)?);
+            tx.commit()?;
+            assert!(session::require(db, &second.id)?.tabs[0].read_only);
+            let mut quick = WindowSession::new("quick".into(), WindowKind::Quick);
+            quick.add_scratch(db)?;
+            session::save(db, &quick)?;
+            let layouts = session::list(db)?;
+            assert_eq!(session::route(&layouts, None), Some("editor-2"));
+            assert_eq!(
+                session::route(&layouts, first.folder.as_deref()),
+                Some("editor-1")
+            );
+            assert_eq!(session::route(&layouts, Some(Path::new(r"D:\other"))), None);
+            let tx = db.transaction()?;
+            assert!(session::move_tab(&tx, &mut second, &mut first, a, 1)?);
+            tx.commit()?;
+            assert!(session::find(db, "editor-2")?.is_none());
+            assert_eq!(session::require(db, "editor-1")?.active_doc, Some(a));
+            session::merge_tabs(&mut first, &quick);
+            session::merge_tabs(&mut first, &quick);
+            assert_eq!(first.tabs.len(), 3);
+            assert_eq!(first.active_doc, Some(a));
+            Ok(())
+        })
     }
 }

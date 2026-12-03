@@ -1,7 +1,7 @@
-//! 手动检查更新与离线验签安装；仅主窗口可调用，且只在用户点击时访问发行源。
+//! 手动检查更新与离线验签安装；仅编辑窗口可调用，且只在用户点击时访问发行源。
 use crate::language::tr;
 use crate::runtime::RuntimeProfile;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{env, io, path::PathBuf, process::Command, sync::Mutex, time::Duration};
 use tauri::{AppHandle, State, WebviewWindow};
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -16,7 +16,7 @@ struct StagedUpdate {
 #[derive(Default)]
 pub struct PendingUpdate(Mutex<Option<StagedUpdate>>);
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum UpdateCheck {
     UpToDate {
@@ -28,13 +28,13 @@ pub enum UpdateCheck {
     },
 }
 
-fn require_main(window: &WebviewWindow) -> Result<(), String> {
-    if window.label() == "main" {
+fn require_editor(window: &WebviewWindow) -> Result<(), String> {
+    if crate::windows::is_editor_window(window.label()) {
         Ok(())
     } else {
         Err(tr(
-            "仅可从主窗口检查更新。",
-            "Updates can only be checked from the main window.",
+            "仅可从编辑窗口检查更新。",
+            "Updates can only be checked from editor windows.",
         )
         .into())
     }
@@ -65,7 +65,7 @@ pub async fn check_update(
     state: State<'_, PendingUpdate>,
     profile: State<'_, RuntimeProfile>,
 ) -> Result<UpdateCheck, String> {
-    require_main(&window)?;
+    require_editor(&window)?;
     *state.0.lock().expect("更新状态锁损坏") = None;
     let current = app.package_info().version.to_string();
     let updater = app
@@ -112,7 +112,7 @@ pub async fn download_update(
     state: State<'_, PendingUpdate>,
     profile: State<'_, RuntimeProfile>,
 ) -> Result<(), String> {
-    require_main(&window)?;
+    require_editor(&window)?;
     require_in_app_update(&profile)?;
     let staged = state
         .0
@@ -145,15 +145,33 @@ pub async fn download_update(
     }
 }
 
-/// 仅在编辑器完成稿件与便笺落盘后调用，启动已验签的 NSIS 安装程序覆盖更新。
+/// 协调所有编辑窗口落盘，保存会话，然后启动已验签的 NSIS 安装程序。
 #[tauri::command]
 pub async fn install_update(
     window: WebviewWindow,
+    app: AppHandle,
     state: State<'_, PendingUpdate>,
     profile: State<'_, RuntimeProfile>,
 ) -> Result<(), String> {
-    require_main(&window)?;
+    require_editor(&window)?;
     require_in_app_update(&profile)?;
+    {
+        let pending = state.0.lock().expect("更新状态锁损坏");
+        if !pending
+            .as_ref()
+            .is_some_and(|staged| staged.bytes.is_some())
+        {
+            return Err(tr(
+                "更新包尚未下载完成。",
+                "The update package has not finished downloading.",
+            )
+            .into());
+        }
+    }
+    crate::windows::lifecycle::install_update(&app, || install_staged(&state)).await
+}
+
+fn install_staged(state: &PendingUpdate) -> Result<(), String> {
     let staged = state
         .0
         .lock()
@@ -191,7 +209,7 @@ pub async fn install_update(
 
 #[tauri::command]
 pub async fn open_releases(window: WebviewWindow) -> Result<(), String> {
-    require_main(&window)?;
+    require_editor(&window)?;
     Command::new(
         windows_dir()
             .map_err(|e| e.to_string())?

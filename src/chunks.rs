@@ -1,18 +1,18 @@
 //! 恢复稿按 UTF-8 块保存，编辑坐标沿用 WebView 的 UTF-16 码元。
 use crate::files::Result;
 use rusqlite::{params, Connection};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Edit {
-    from: usize,
-    to: usize,
-    insert: String,
+    pub from: usize,
+    pub to: usize,
+    pub insert: String,
 }
 
 /// 每个基稿只读取一次，避免许多离散修改让 SQLite 为每段重复截取大 BLOB。
 pub fn read_body(db: &Connection, id: i64) -> Result<String> {
-    let mut source = db.prepare("SELECT body FROM manuscript_bodies WHERE note=?1")?;
+    let mut source = db.prepare("SELECT body FROM documents WHERE id=?1")?;
     let mut rows = source.query([id])?;
     let base = rows
         .next()?
@@ -20,7 +20,7 @@ pub fn read_body(db: &Connection, id: i64) -> Result<String> {
         .get_ref(0)?
         .as_str()?;
     let mut pieces = db.prepare(
-        "SELECT start_byte,keep_bytes,addition FROM draft_pieces WHERE note=?1 ORDER BY part",
+        "SELECT start_byte,keep_bytes,addition FROM draft_pieces WHERE doc_id=?1 ORDER BY part",
     )?;
     let mut rows = pieces.query([id])?;
     let mut piece = rows.next()?;
@@ -55,20 +55,20 @@ fn byte_offset(text: &str, units: usize) -> Result<usize> {
     Err("Edit offset is outside the text or splits a surrogate pair".into())
 }
 
-/// 仅记录保留的原文区间和新增文本，合并之前保留 manuscript_bodies 中的基稿。
+/// 仅记录保留的原文区间和新增文本，合并之前保留 documents 中的基稿。
 pub fn apply(db: &Connection, id: i64, expected: usize, edits: &[Edit]) -> Result<()> {
     if edits.is_empty() {
         return Ok(());
     }
     // 在上一次导出前又收到新批次时，先在同一个事务中合并旧批次。
     if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM draft_pieces WHERE note=?1)",
+        "SELECT EXISTS(SELECT 1 FROM draft_pieces WHERE doc_id=?1)",
         [id],
         |r| r.get(0),
     )? {
         consolidate(db, id, &read_body(db, id)?)?;
     }
-    let mut source = db.prepare("SELECT body FROM manuscript_bodies WHERE note=?1")?;
+    let mut source = db.prepare("SELECT body FROM documents WHERE id=?1")?;
     let mut rows = source.query([id])?;
     let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     let base = row.get_ref(0)?.as_str()?;
@@ -76,7 +76,7 @@ pub fn apply(db: &Connection, id: i64, expected: usize, edits: &[Edit]) -> Resul
         return Err("Draft length changed. Reopen the recovery copy.".into());
     }
     let mut add = db.prepare(
-        "INSERT INTO draft_pieces(note,part,start_byte,keep_bytes,addition) VALUES(?1,?2,?3,?4,?5)",
+        "INSERT INTO draft_pieces(doc_id,part,start_byte,keep_bytes,addition) VALUES(?1,?2,?3,?4,?5)",
     )?;
     let mut units = 0;
     let mut start = 0;
@@ -105,11 +105,12 @@ pub fn apply(db: &Connection, id: i64, expected: usize, edits: &[Edit]) -> Resul
     Ok(())
 }
 
-/// 将重建的正文设为新基稿，触发器在同一事务中清除已合并的片段。
+/// 将重建的正文设为新基稿，在同一事务中清除已合并的片段。
 pub fn consolidate(db: &Connection, id: i64, body: &str) -> rusqlite::Result<()> {
     db.execute(
-        "UPDATE manuscript_bodies SET body=?2 WHERE note=?1 AND EXISTS(SELECT 1 FROM draft_pieces WHERE note=?1)",
+        "UPDATE documents SET body=?2 WHERE id=?1 AND EXISTS(SELECT 1 FROM draft_pieces WHERE doc_id=?1)",
         params![id, body],
     )?;
+    db.execute("DELETE FROM draft_pieces WHERE doc_id=?1", [id])?;
     Ok(())
 }
