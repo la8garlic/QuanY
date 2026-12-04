@@ -237,13 +237,13 @@ pub fn move_tab(
     let (_, tab) = source.remove_tab(doc_id)?;
     target.insert_tab(tab, position);
     save(db, target)?;
-    if source.tabs.is_empty() {
+    let empty = source.tabs.is_empty();
+    if empty && source.kind == WindowKind::Editor {
         erase(db, &source.id)?;
-        Ok(true)
     } else {
         save(db, source)?;
-        Ok(false)
     }
+    Ok(empty)
 }
 
 pub fn merge_tabs(target: &mut WindowSession, source: &WindowSession) {

@@ -1,6 +1,6 @@
 
 import { FolderOpen, Info, Keyboard, Palette, PanelTop, X } from "lucide-react";
-import { useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useState, type KeyboardEvent, type ReactNode } from "react";
 import { errorText, interfaceSizeName, runtimeName, t, trayActionName } from "./i18n";
 import { desktop, ipc, listen, type RuntimeInfo, type StandbySettings, type UpdateCheck } from "./ipc";
 import { defaultPrefs, loadPreferences, usePreferences, type Preferences, type UiScale } from "./preferences";
@@ -122,6 +122,14 @@ export function Settings() {
     void ipc.runtimeInfo().then(value => { if (active) setInfo(value); }).catch(report);
     return () => { active = false; for (const watch of watches) void watch.then(unlisten => unlisten(), () => {}); };
   }, [receivePrefs, syncPref]);
+
+  useLayoutEffect(() => {
+    if (!loaded) return;
+    const frame = window.setTimeout(() => {
+      void ipc.windowFirstFrame().catch(error => setError(errorText(error)));
+    }, 0);
+    return () => clearTimeout(frame);
+  }, [loaded]);
 
   useEffect(() => {
     const escape = (event: globalThis.KeyboardEvent) => {

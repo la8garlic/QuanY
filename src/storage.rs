@@ -116,7 +116,9 @@ impl Library {
             Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
         let mut db = Connection::open(dir.join("quany.sqlite3"))?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+        set_journal_mode(&db, "wal")?;
+        db.execute_batch("PRAGMA synchronous=NORMAL;")?;
         db.set_transaction_behavior(TransactionBehavior::Immediate);
         initialize(&mut db, default_folder)?;
         if portable {
@@ -135,6 +137,26 @@ impl Library {
     pub fn access<T>(&self, operation: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
         let mut session = self.session.lock().expect("library lock poisoned");
         operation(&mut session)
+    }
+
+    pub fn checkpoint_wal(&self) -> Result<()> {
+        self.access(|Session { db, .. }| {
+            let busy = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i32>(0)
+            })?;
+            if busy != 0 {
+                return Err(
+                    "SQLite could not finish the WAL checkpoint while the library is in use".into(),
+                );
+            }
+            Ok(())
+        })
+    }
+
+    pub fn set_wal(&self, enabled: bool) -> Result<()> {
+        self.access(|Session { db, .. }| {
+            set_journal_mode(db, if enabled { "wal" } else { "delete" })
+        })
     }
 
     // The session lock also orders reads, version increments and event enqueueing.
@@ -235,6 +257,17 @@ impl Library {
             doc_version: self.version(id),
         })
     }
+}
+
+fn set_journal_mode(db: &Connection, mode: &str) -> Result<()> {
+    let actual: String =
+        db.pragma_update_and_check(None, "journal_mode", mode, |row| row.get(0))?;
+    if actual != mode {
+        return Err(
+            format!("SQLite could not switch journal mode to {mode} (current: {actual})").into(),
+        );
+    }
+    Ok(())
 }
 
 fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
@@ -508,6 +541,36 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn wal_checkpoint_truncates_and_shutdown_removes_sidecars() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path(), dir.path(), true)?;
+        let db_path = dir.path().join("quany.sqlite3");
+        let wal = dir.path().join("quany.sqlite3-wal");
+        let shm = dir.path().join("quany.sqlite3-shm");
+        let id = library.access(|Session { db, .. }| {
+            let journal: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+            let synchronous: i64 = db.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+            assert_eq!((journal.as_str(), synchronous), ("wal", 1));
+            Ok(insert_scratch(db)?)
+        })?;
+        assert!(fs::metadata(&wal)?.len() > 0);
+        library.checkpoint_wal()?;
+        assert_eq!(fs::metadata(&wal)?.len(), 0);
+        library.set_wal(false)?;
+        assert!(!wal.exists());
+        assert!(!shm.exists());
+        let copy = dir.path().join("copy.sqlite3");
+        fs::copy(db_path, &copy)?;
+        assert_eq!(document_summary(&Connection::open(copy)?, id)?.id, id);
+        library.set_wal(true)?;
+        library.access(|Session { db, .. }| {
+            let journal: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+            assert_eq!(journal, "wal");
+            Ok(())
+        })
+    }
+
+    #[test]
     fn tray_click_defaults_to_main_and_preserves_a_quick_capture_preference() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut db = Connection::open_in_memory()?;
@@ -571,7 +634,7 @@ mod tests {
             let names = query.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             assert_eq!(names, ["documents", "draft_pieces", "prefs", "revisions", "stage_receipts", "window_tabs", "windows"]);
             assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?, 1);
-            assert_eq!(db.query_row("PRAGMA synchronous", [], |r| r.get::<_, u32>(0))?, 2);
+            assert_eq!(db.query_row("PRAGMA synchronous", [], |r| r.get::<_, u32>(0))?, 1);
             assert_eq!(db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, u32>(0))?, 1);
             Ok(())
         })

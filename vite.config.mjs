@@ -29,9 +29,9 @@ export default defineConfig({
     rollupOptions: {
       input: fileURLToPath(new URL("./ui/index.html", import.meta.url)),
       output: {
-        manualChunks: {
-          editor: ["@codemirror/state", "@codemirror/view", "@codemirror/commands"],
-          react: ["react", "react-dom/client"],
+        manualChunks(id) {
+          if (id.includes("/node_modules/@codemirror/")) return "editor";
+          if (/\/node_modules\/(react|react-dom|scheduler)\//.test(id)) return "react";
         },
       },
     },

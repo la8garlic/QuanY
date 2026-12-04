@@ -1,6 +1,8 @@
 //! Register the installed EXE as a candidate. Windows owns the user's default choice.
 use crate::{language::tr, runtime::RuntimeProfile};
-use std::{env, io, os::windows::process::CommandExt, path::PathBuf, process::Command};
+use std::{
+    env, io, os::windows::process::CommandExt, path::PathBuf, process::Command, sync::Mutex,
+};
 use tauri::{State, WebviewWindow};
 use winreg::{
     enums::{HKEY_CURRENT_USER, REG_NONE},
@@ -11,6 +13,7 @@ use winreg::{
 const APP_NAME: &str = "泉涌 QuanY";
 const PROG_ID: &str = "QuanY.Text";
 const CAPABILITIES: &str = r"Software\QuanY\Capabilities";
+static TXT_REGISTERED: Mutex<bool> = Mutex::new(false);
 
 fn update(key: &RegKey, name: &str, value: RegValue<'_>) -> io::Result<bool> {
     match key.get_raw_value(name) {
@@ -96,6 +99,17 @@ fn register() -> io::Result<()> {
     Ok(())
 }
 
+fn register_once() -> io::Result<()> {
+    let mut registered = TXT_REGISTERED
+        .lock()
+        .expect("TXT registration lock poisoned");
+    if !*registered {
+        register()?;
+        *registered = true;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn register_txt_handler(
     window: WebviewWindow,
@@ -104,7 +118,10 @@ pub async fn register_txt_handler(
     if !crate::windows::is_editor_window(window.label()) || !profile.capabilities.file_association {
         return Ok(());
     }
-    register().map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(register_once)
+        .await
+        .expect("TXT registration worker aborted")
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -122,12 +139,14 @@ pub async fn open_default_apps(
     }
     let mut settings = tauri::Url::parse("ms-settings:defaultapps").expect("valid settings URI");
     settings.set_query(Some(&format!("registeredAppUser={APP_NAME}")));
-    register()
-        .and_then(|()| {
-            Command::new(windows_dir()?.join("explorer.exe"))
-                .arg(settings.as_str())
-                .spawn()
-                .map(|_| ())
-        })
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || -> io::Result<()> {
+        register_once()?;
+        Command::new(windows_dir()?.join("explorer.exe"))
+            .arg(settings.as_str())
+            .spawn()?;
+        Ok(())
+    })
+    .await
+    .expect("Default apps worker aborted")
+    .map_err(|e| e.to_string())
 }

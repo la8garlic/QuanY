@@ -1,9 +1,9 @@
 
-import type { Text } from "@codemirror/state";
 import { Plus, X } from "lucide-react";
-import { useDeferredValue, useEffect, useMemo, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { errorText, locale, t } from "./i18n";
 import { ipc, type Revision } from "./ipc";
+import type { ActiveBody } from "./tabs";
 
 type DiffLine = { kind: "add" | "remove" | "same"; text: string; line: number };
 const maxRows = 500;
@@ -44,7 +44,7 @@ function preview(previous: string, current: string) {
 
 export function Snapshots({ docId, body, readOnly, mark, restore, close }: {
   docId: number;
-  body: Text;
+  body: ActiveBody;
   readOnly: boolean;
   mark(): Promise<void>;
   restore(body: string): void;
@@ -55,7 +55,7 @@ export function Snapshots({ docId, body, readOnly, mark, restore, close }: {
   const [snapshot, setSnapshot] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [writing, setWriting] = useState(false);
-  const current = useDeferredValue(body);
+  const current = useDeferredValue(useSyncExternalStore(body.subscribeBody, body.getBody));
 
   useEffect(() => {
     let live = true;
@@ -72,7 +72,7 @@ export function Snapshots({ docId, body, readOnly, mark, restore, close }: {
     return () => { live = false; };
   }, [docId, selected]);
 
-  const diff = useMemo(() => snapshot === null ? null : preview(snapshot, current.toString()), [snapshot, current]);
+  const diff = useMemo(() => snapshot === null || current === null ? null : preview(snapshot, current.toString()), [snapshot, current]);
   const date = useMemo(() => new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }), [locale]);
 
   function checkpoint() {

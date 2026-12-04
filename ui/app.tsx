@@ -1,31 +1,37 @@
 
 import { isolateHistory } from "@codemirror/commands";
 import { FileText, LockKeyhole, X } from "lucide-react";
-import { createRoot } from "react-dom/client";
-import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { Drawer, type DrawerFile } from "./drawer";
-import { FindBar, type FindRequest } from "./find-bar";
+import type { FindRequest } from "./find-bar";
 import { useFloatingPosition } from "./floating-position";
 import { defaultExtension, parentPath, type OutlineItem } from "./formats";
 import { encodingName, errorText, locale, promoteQuickTabName, t, trayActionName } from "./i18n";
-import { desktop, ipc, listen, type DocumentSummary, type SearchHit, type TabDropTarget, type WindowSession } from "./ipc";
-import { defaultPrefs, loadPreferences, usePreferences, type Preferences } from "./preferences";
-import { manuscriptStats } from "./statistics";
+import { desktop, ipc, listen, type DocumentData, type DocumentSummary, type RuntimeInfo, type SearchHit, type TabDropTarget, type WindowSession } from "./ipc";
+import { defaultPrefs, parsePreferences, usePreferences, type Preferences } from "./preferences";
 import { TabPool } from "./tabs";
 import { Titlebar, type TabLabel } from "./titlebar";
 import { page, selectText } from "./writing";
-import { Palette, type PaletteCommand } from "./palette";
-import { Settings } from "./settings";
-import { FolderSearch } from "./folder-search";
-import { Snapshots } from "./snapshots";
-import { DeleteFile, type DeleteFileTarget } from "./delete-file";
+import type { PaletteCommand } from "./palette";
+import type { DeleteFileTarget } from "./delete-file";
 import { shortcutAction, shortcutLabel, type ShortcutAction } from "./shortcuts";
-import "./style.css";
+
+const Palette = lazy(() => import("./palette").then(module => ({ default: module.Palette })));
+const FolderSearch = lazy(() => import("./folder-search").then(module => ({ default: module.FolderSearch })));
+const Snapshots = lazy(() => import("./snapshots").then(module => ({ default: module.Snapshots })));
+const DeleteFile = lazy(() => import("./delete-file").then(module => ({ default: module.DeleteFile })));
+const FindBar = lazy(() => import("./find-bar").then(module => ({ default: module.FindBar })));
 
 type Control = "commands" | "folder-search" | "snapshots";
 interface MenuItem { label: string; run(): void; shortcut?: string; disabled?: boolean }
 interface Menu { x: number; y: number; items: (MenuItem | null)[]; kind?: "more" }
 interface Failure { message: string; docId: number | null }
+
+function useEvent<Args extends unknown[], Result>(handler: (...args: Args) => Result) {
+  const committed = useRef(handler);
+  useLayoutEffect(() => { committed.current = handler; });
+  return useCallback((...args: Args) => committed.current(...args), []);
+}
 
 function Popup({ menu, close }: { menu: Menu; close(): void }) {
   const node = useFloatingPosition(menu.x, menu.y, menu.kind === "more" ? "right-aligned" : "pointer");
@@ -53,11 +59,21 @@ function Popup({ menu, close }: { menu: Menu; close(): void }) {
   );
 }
 
-function App() {
+function WordCount({ editor }: { editor: TabPool }) {
+  const stats = useSyncExternalStore(editor.subscribeStats, editor.getStats);
+  return stats && <output className="word-count" aria-label={t("字数", "Character count")}>
+    {stats.选区 > 0 ? stats.选区.toLocaleString(locale) + " / " : ""}{stats.字数.toLocaleString(locale)}{t(" 字", " chars")}
+  </output>;
+}
+
+export function App() {
   const host = useRef<HTMLDivElement>(null);
   const pool = useRef<TabPool>(null);
   const windowState = useRef<WindowSession | null>(null);
   const [layout, setLayout] = useState<WindowSession | null>(null);
+  const [capabilities, setCapabilities] = useState<RuntimeInfo["capabilities"] | null>(null);
+  const firstFrameSent = useRef(false);
+  const [quickRefill, setQuickRefill] = useState<number | null>(null);
   const [windows, setWindows] = useState<WindowSession[]>([]);
   const [documents, setDocuments] = useState<ReadonlyMap<number, DocumentSummary>>(new Map());
   const applyEditorPrefs = useCallback((next: Preferences) => pool.current!.setPreferences(next), []);
@@ -73,7 +89,7 @@ function App() {
   const [convert, setConvert] = useState<number | null>(null);
   const [control, setControl] = useState<Control | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteFileTarget | null>(null);
-  const [, redraw] = useState(0);
+  const [structureVersion, redraw] = useState(0);
 
   const toastTimer = useRef<number | undefined>(undefined);
   const zoomTimer = useRef<number | undefined>(undefined);
@@ -85,7 +101,6 @@ function App() {
   const metaClock = useRef(0);
   const incomingDrops = useRef<(paths: string[]) => Promise<void>>(async () => {});
   const hotkeys = useRef<(event: KeyboardEvent) => void>(() => {});
-  const layoutClock = useRef(0);
 
   const report = useCallback((error: unknown, docId: number | null = null) => {
     const message = errorText(error);
@@ -143,11 +158,10 @@ function App() {
     }, 40);
   }, [report]);
 
-  const receiveLayout = useCallback((snapshot: WindowSession) => {
-    layoutClock.current++;
+  const receiveLayout = useCallback((snapshot: WindowSession, documentData?: DocumentData) => {
     const changed = windowState.current?.active_doc !== snapshot.active_doc;
     windowState.current = snapshot;
-    pool.current!.setLayout(snapshot);
+    pool.current!.setLayout(snapshot, documentData);
     setLayout(snapshot);
 
     if (snapshot.active_doc === null) setFind(null);
@@ -156,6 +170,12 @@ function App() {
 
   useEffect(() => {
     let disposed = false;
+    let bootstrapping = true;
+    const events: (() => void)[] = [];
+    const afterBootstrap = (apply: () => void) => {
+      if (bootstrapping) events.push(apply);
+      else apply();
+    };
     const mounted = new TabPool(host.current!, currentPrefs.current, () => {
       redraw(value => value + 1);
       const jump = jumpTarget.current;
@@ -172,12 +192,17 @@ function App() {
     }, metadata, report);
     pool.current = mounted;
     const listening = [
-      listen("window-session-changed", receiveLayout),
-      listen("windows-changed", refreshInventory),
-      listen("doc-patched", patch => mounted.patched(patch)),
-      listen("doc-reloaded", patch => mounted.reloaded(patch)),
-      listen("doc-meta-changed", doc => mounted.updateMetadata(doc)),
-      listen("document-deleted", id => {
+      listen("window-session-changed", layout => afterBootstrap(() => receiveLayout(layout))),
+      listen("quick-refilled", ([layout, doc]) => afterBootstrap(() => {
+        metadata(doc.summary);
+        receiveLayout(layout, doc);
+        setQuickRefill(doc.summary.id);
+      })),
+      listen("windows-changed", () => afterBootstrap(refreshInventory)),
+      listen("doc-patched", patch => afterBootstrap(() => mounted.patched(patch))),
+      listen("doc-reloaded", patch => afterBootstrap(() => mounted.reloaded(patch))),
+      listen("doc-meta-changed", doc => afterBootstrap(() => mounted.updateMetadata(doc))),
+      listen("document-deleted", id => afterBootstrap(() => {
         mounted.discardDeleted(id);
         latestMeta.current.set(id, ++metaClock.current);
         setDocuments(previous => {
@@ -185,8 +210,8 @@ function App() {
           next.delete(id);
           return next;
         });
-      }),
-      listen("prefs-changed", syncPref),
+      })),
+      listen("prefs-changed", pref => afterBootstrap(() => syncPref(pref))),
       listen("tab-merge-preview", ({ active }) => setMergePreview(active)),
       listen("window-flush-request", request => { void mounted.prepareExit(request).catch(report); }),
       listen("window-flush-finished", id => mounted.finishExit(id)),
@@ -199,16 +224,19 @@ function App() {
     ];
     void (async () => {
       await Promise.all(listening);
-      const stored = await loadPreferences();
       if (disposed) return;
-      receivePrefs(stored);
-      const clock = layoutClock.current;
-      const snapshot = await ipc.windowReady();
+      events.length = 0;
+      const snapshot = await ipc.windowBootstrap();
       if (disposed) return;
-      if (clock === layoutClock.current) receiveLayout(snapshot);
-      refreshInventory();
-      const info = await ipc.runtimeInfo();
-      if (info.capabilities.file_association && !disposed) await ipc.registerTxtHandler();
+      receivePrefs(parsePreferences(snapshot.prefs));
+      setWindows(snapshot.windows);
+      setDocuments(new Map(snapshot.documents.map(doc => [doc.id, doc])));
+      windowState.current = snapshot.layout;
+      mounted.setLayout(snapshot.layout, snapshot.active_document);
+      setLayout(snapshot.layout);
+      setCapabilities(snapshot.capabilities);
+      bootstrapping = false;
+      for (const apply of events.splice(0)) apply();
     })().catch(error => { if (!disposed) report(error); });
     const key = (event: KeyboardEvent) => hotkeys.current(event);
     const visit = () => {
@@ -634,51 +662,98 @@ function App() {
   };
   const editor = pool.current;
   const active = editor?.active;
-  const currentWindows = layout ? [...windows.filter(window => window.id !== layout.id), layout] : windows;
-  const tabs: TabLabel[] = layout?.tabs.map(tab => {
+  const mountedDoc = active?.docId ?? null;
+  const quick = layout?.kind === "quick";
+  const bodyMounted = layout !== null && mountedDoc === layout.active_doc;
+  useLayoutEffect(() => {
+    if (!capabilities || !bodyMounted || firstFrameSent.current) return;
+    const frame = window.setTimeout(() => {
+      if (quick && mountedDoc !== null) editor!.focus(mountedDoc);
+      firstFrameSent.current = true;
+      void ipc.windowFirstFrame().then(() => {
+        if (capabilities.file_association) {
+          window.setTimeout(() => { void ipc.registerTxtHandler().catch(report); }, 0);
+        }
+      }).catch(report);
+    }, 0);
+    return () => clearTimeout(frame);
+  }, [bodyMounted, capabilities, editor, mountedDoc, quick, report]);
+  useLayoutEffect(() => {
+    if (quickRefill === null || quickRefill !== mountedDoc) return;
+    editor!.focus(quickRefill);
+    setQuickRefill(null);
+    void ipc.windowFirstFrame(quickRefill).catch(report);
+  }, [editor, mountedDoc, quickRefill, report]);
+
+  const currentWindows = useMemo(
+    () => layout ? [...windows.filter(window => window.id !== layout.id), layout] : windows,
+    [layout, windows],
+  );
+  const layoutTabs = layout?.tabs;
+  const tabs = useMemo<TabLabel[]>(() => layoutTabs?.map(tab => {
     const doc = documents.get(tab.doc_id);
     return {
       id: tab.doc_id, name: doc?.name ?? (doc?.is_draft ? t("未命名草稿", "Untitled draft") : t("正在读取…", "Loading…")),
       path: doc?.path ?? null, draft: doc?.is_draft ?? false,
       dirty: Boolean(doc?.pending || editor?.dirty(tab.doc_id)), readOnly: tab.read_only,
     };
-  }) ?? [];
+  }) ?? [], [layoutTabs, documents, editor, structureVersion, prefs.language]);
+  const titlebarActions = {
+    activate: useEvent(activate),
+    closeTab: useEvent(closeTab),
+    create: useEvent(create),
+    toggleDrawer: useEvent(() => setDrawer(value => !value)),
+    palette: useEvent(actions.palette),
+    togglePinned: useEvent(() => run(() => ipc.pin(!layout!.pinned))),
+    more: useEvent(more),
+    tabMenu: useEvent(tabMenu),
+    beginRename: setRenaming,
+    cancelRename: useEvent(() => setRenaming(null)),
+    rename: useEvent(rename),
+    reorder: useEvent(async (id: number, position: number) => { await ipc.moveTab(id, position); }),
+    drop: useEvent(dropTab),
+    closeWindow: useEvent(() => run(ipc.closeWindow)),
+    report,
+  };
+  const drawerActions = {
+    chooseFolder: useEvent(() => run(chooseFolder)),
+    bindParent: useEvent(() => run(bindParent)),
+    unbind: useEvent(() => run(async () => { await ipc.setFolder(null); setDrawer(true); })),
+    open: useEvent((file: DrawerFile) => run(() => openFromDrawer(file, false), file.document?.id ?? null)),
+    openNew: useEvent((file: DrawerFile) => run(() => openFromDrawer(file, true), file.document?.id ?? null)),
+    create: useEvent(async (name: string, relative: string | null) => { focus(await ipc.createFile(name, relative)); setDrawer(false); }),
+    jump: useEvent(jump),
+    palette: titlebarActions.palette,
+    settings: useEvent(actions.settings),
+    report,
+  };
   const syncCount = active ? currentWindows.filter(window => window.tabs.some(tab => tab.doc_id === active.docId)).length : 0;
   const dirty = active && (active.summary.pending || editor!.dirty(active.docId));
   const pathLabel = active?.summary.path ?? (active?.summary.is_draft ? t("临时草稿", "Draft") : "");
   const showEncoding = active && active.summary.encoding !== "utf-8";
-  const stats = active ? manuscriptStats(active.editorState) : null;
 
   return (
     <main className={"shell" + (externalDrag ? " os-drop" : "") + (layout?.kind === "quick" ? " quick" : "")}
       onPointerDown={event => { if (menu && !(event.target as Element).closest(".popup,.title-actions")) setMenu(null); }}>
       {layout ? <Titlebar tabs={tabs} active={layout.active_doc} pinned={layout.pinned}
         drawerOpen={drawer} shortcuts={prefs.shortcuts} frozen={editor!.frozen} mergePreview={mergePreview} renaming={renaming}
-        activate={activate} closeTab={closeTab} create={create} toggleDrawer={() => setDrawer(value => !value)}
-        palette={actions.palette} togglePinned={() => run(() => ipc.pin(!layout.pinned))}
-        more={more} tabMenu={tabMenu} beginRename={id => setRenaming(id)} cancelRename={() => setRenaming(null)}
-        rename={rename} reorder={async (id, position) => { await ipc.moveTab(id, position); }} drop={dropTab}
-        closeWindow={() => run(ipc.closeWindow)} report={report} />
+        {...titlebarActions} />
         : <header className="titlebar starting" data-tauri-drag-region>{t("泉涌", "QuanY")}</header>}
       <section className="workspace">
         <div className={"writing" + (!active ? " writing-empty" : "")} ref={host} onPointerDown={() => { if (drawer) setDrawer(false); }} />
         {layout && !layout.tabs.length && <button className="empty-editor" type="button" onClick={create}><FileText />{t("新建草稿", "New draft")}</button>}
         {layout && drawer && <Drawer key={layout.folder ?? ""} layout={layout} windows={currentWindows} documents={documents}
-          body={active?.editorState.doc ?? null} activePath={active?.summary.path ?? null}
-          chooseFolder={() => run(chooseFolder)} bindParent={() => run(bindParent)}
-          unbind={() => run(async () => { await ipc.setFolder(null); setDrawer(true); })}
-          open={file => run(() => openFromDrawer(file, false), file.document?.id ?? null)}
-          openNew={file => run(() => openFromDrawer(file, true), file.document?.id ?? null)}
-          create={async (name, relative) => { focus(await ipc.createFile(name, relative)); setDrawer(false); }}
-          jump={jump} palette={actions.palette} settings={actions.settings} report={report} />}
-        {control === "snapshots" && active && <Snapshots key={active.docId} docId={active.docId}
-          body={active.editorState.doc} readOnly={editor!.view.state.readOnly}
-          mark={() => checkpoint(active.docId)}
-          restore={body => {
-            const view = editor!.view;
-            view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: body }, annotations: isolateHistory.of("full"), userEvent: "input.restore" });
-          }} close={closeControl} />}
-        {find && active && <FindBar view={editor!.view} request={find} close={closeFind} />}
+          body={editor!} activePath={active?.summary.path ?? null} locale={locale} {...drawerActions} />}
+        <Suspense fallback={null}>
+          {control === "snapshots" && active && <Snapshots key={active.docId} docId={active.docId}
+            body={editor!} readOnly={editor!.view.state.readOnly}
+            mark={() => checkpoint(active.docId)}
+            restore={body => {
+              const view = editor!.view;
+              view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: body }, annotations: isolateHistory.of("full"), userEvent: "input.restore" });
+            }} close={closeControl} />}
+          {find && active && <FindBar view={editor!.view} request={find} close={closeFind} />}
+        </Suspense>
         {convert !== null && <section className="confirm-card" role="dialog" aria-label={t("转换为 UTF-8", "Convert to UTF-8")}>
           <span>{t("转换为 UTF-8 保存？", "Save this file as UTF-8?")}</span>
           <div><button type="button" onClick={() => setConvert(null)}>{t("取消", "Cancel")}</button>
@@ -716,21 +791,19 @@ function App() {
           {showEncoding && <button type="button" className="status-chip encoding" title={t("转换为 UTF-8", "Convert to UTF-8")}
             onClick={() => setConvert(active.docId)}>{encodingName(active.summary.encoding)}</button>}
         </div>
-        {stats && <output className="word-count" aria-label={t("字数", "Character count")}>
-          {stats.选区 > 0 ? stats.选区.toLocaleString(locale) + " / " : ""}{stats.字数.toLocaleString(locale)}{t(" 字", " chars")}
-        </output>}
+        {editor && <WordCount editor={editor} />}
       </footer>
       {menu && <Popup menu={menu} close={() => setMenu(null)} />}
-      {layout && control === "commands" && <Palette layout={layout} windows={currentWindows} documents={documents}
-        recent={prefs.recent_documents} body={active?.editorState.doc ?? null}
-        commands={paletteCommands()} close={closeControl} goto={goto}
-        open={file => run(() => openFromDrawer(file, false), file.document?.id ?? null)} />}
-      {layout && control === "folder-search" && <FolderSearch folder={layout.folder} choose={() => chooseFolder(false)} open={openHit} close={closeControl} />}
-      {deleteTarget && <DeleteFile target={deleteTarget}
-        close={() => { setDeleteTarget(null); requestAnimationFrame(() => pool.current?.view.focus()); }}
-        confirm={() => ipc.deleteDocument(deleteTarget.id, deleteTarget.path)} />}
+      <Suspense fallback={null}>
+        {layout && control === "commands" && <Palette layout={layout} windows={currentWindows} documents={documents}
+          recent={prefs.recent_documents} body={editor!}
+          commands={paletteCommands()} close={closeControl} goto={goto}
+          open={file => run(() => openFromDrawer(file, false), file.document?.id ?? null)} />}
+        {layout && control === "folder-search" && <FolderSearch folder={layout.folder} choose={() => chooseFolder(false)} open={openHit} close={closeControl} />}
+        {deleteTarget && <DeleteFile target={deleteTarget}
+          close={() => { setDeleteTarget(null); requestAnimationFrame(() => pool.current?.view.focus()); }}
+          confirm={() => ipc.deleteDocument(deleteTarget.id, deleteTarget.path)} />}
+      </Suspense>
     </main>
   );
 }
-
-createRoot(document.getElementById("root")!).render(window.location.hash === "#settings" ? <Settings /> : <App />);

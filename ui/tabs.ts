@@ -2,8 +2,9 @@
 import { ChangeSet, EditorState, Text, Transaction } from "@codemirror/state";
 import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { errorText, t } from "./i18n";
-import { ipc, type DocPatched, type DocReloaded, type DocumentSummary, type Edit, type FlushRequest, type Place, type WindowSession } from "./ipc";
+import { ipc, type DocPatched, type DocReloaded, type DocumentData, type DocumentSummary, type Edit, type FlushRequest, type Place, type WindowSession } from "./ipc";
 import type { Preferences } from "./preferences";
+import { manuscriptStats } from "./statistics";
 import { remoteSync, writingConfiguration, writingState } from "./writing";
 
 const capacity = 8;
@@ -35,6 +36,11 @@ interface TabSession {
 
 interface LoadingTab { promise: Promise<TabSession>; remote: Remote[] }
 
+export interface ActiveBody {
+  subscribeBody(receive: () => void): () => void;
+  getBody(): Text | null;
+}
+
 function toEdits(changes: ChangeSet) {
   const edits: Edit[] = [];
   changes.iterChanges((from, to, _newFrom, _newTo, inserted) => {
@@ -59,25 +65,30 @@ function snapshotDiff(before: Text, after: Text) {
 }
 
 /** One native EditorView, with independent state, undo history and save queue per tab. */
-export class TabPool {
+export class TabPool implements ActiveBody {
   readonly view: EditorView;
   private readonly sessions = new Map<number, TabSession>();
   private readonly summaries = new Map<number, DocumentSummary>();
   private readonly loading = new Map<number, LoadingTab>();
   private readonly locks = new Map<number, number>();
   private readonly updates = EditorView.updateListener.of(update => this.onUpdate(update));
+  private readonly statsListeners = new Set<() => void>();
+  private readonly bodyListeners = new Set<() => void>();
+  private statsState: EditorState | null = null;
+  private stats: ReturnType<typeof manuscriptStats> | null = null;
   private layout: WindowSession | null = null;
   private shown: TabSession | null = null;
   private freezeRequest: number | null = null;
   private activation = 0;
   private bookmarkTimer: number | undefined;
+  private bodyTimer: number | undefined;
   private loadTail = Promise.resolve();
   private disposed = false;
 
   constructor(
     parent: HTMLElement,
     private prefs: Preferences,
-    private readonly changed: () => void,
+    private readonly structureChanged: () => void,
     private readonly metadata: (summary: DocumentSummary) => void,
     private readonly report: (error: unknown, docId: number | null) => void,
   ) {
@@ -88,6 +99,28 @@ export class TabPool {
   get activeId() { return this.shown?.docId ?? null; }
   get active() { return this.shown?.docId === this.layout?.active_doc ? this.shown : null; }
   get frozen() { return this.freezeRequest !== null; }
+
+  readonly subscribeStats = (receive: () => void) => {
+    this.statsListeners.add(receive);
+    return () => { this.statsListeners.delete(receive); };
+  };
+
+  readonly getStats = () => {
+    const state = this.active?.editorState ?? null;
+    if (state !== this.statsState) {
+      this.statsState = state;
+      const stats = state && manuscriptStats(state);
+      if (stats?.字数 !== this.stats?.字数 || stats?.选区 !== this.stats?.选区) this.stats = stats;
+    }
+    return this.stats;
+  };
+
+  readonly subscribeBody = (receive: () => void) => {
+    this.bodyListeners.add(receive);
+    return () => { this.bodyListeners.delete(receive); };
+  };
+
+  readonly getBody = () => this.active?.editorState.doc ?? null;
 
   dirty(id: number) {
     const session = this.sessions.get(id);
@@ -125,9 +158,15 @@ export class TabPool {
     if (layoutChanged || relabel) this.view.requestMeasure();
   }
 
-  setLayout(layout: WindowSession) {
+  setLayout(layout: WindowSession, data?: DocumentData | null) {
     this.layout = layout;
     const tabs = new Map(layout.tabs.map(tab => [tab.doc_id, tab.read_only]));
+    if (data) {
+      const session = this.createSession(data, tabs.get(data.summary.id)!, []);
+      this.sessions.set(session.docId, session);
+      this.summaries.set(session.docId, session.summary);
+      if (session.summary.pending && session.summary.path) this.schedule(session);
+    }
     for (const [id, session] of this.sessions) {
       const readOnly = tabs.get(id);
       if (readOnly === undefined) {
@@ -157,6 +196,7 @@ export class TabPool {
   }
 
   private show(session: TabSession | null) {
+    if (session === this.shown) return;
     if (this.shown) {
       const previous = this.shown;
       previous.scrollTop = this.view.scrollDOM.scrollTop;
@@ -169,19 +209,36 @@ export class TabPool {
     this.shown = null;
     if (!session) {
       this.view.setState(this.emptyState());
-      this.changed();
-      return;
+    } else {
+      this.configure(session);
+      session.lastUsedAt = performance.now();
+      this.shown = session;
+      this.view.setState(session.editorState);
+      const top = session.scrollTop;
+      this.view.scrollDOM.scrollTop = top;
+      this.view.requestMeasure({ read: () => top, write: value => {
+        if (this.shown === session) this.view.scrollDOM.scrollTop = value;
+      } });
     }
-    this.configure(session);
-    session.lastUsedAt = performance.now();
-    this.shown = session;
-    this.view.setState(session.editorState);
-    const top = session.scrollTop;
-    this.view.scrollDOM.scrollTop = top;
-    this.view.requestMeasure({ read: () => top, write: value => {
-      if (this.shown === session) this.view.scrollDOM.scrollTop = value;
-    } });
-    this.changed();
+    this.activeChanged();
+  }
+
+  private activeChanged() {
+    clearTimeout(this.bodyTimer);
+    this.structureChanged();
+    for (const receive of this.statsListeners) receive();
+    for (const receive of this.bodyListeners) receive();
+  }
+
+  private createSession(data: DocumentData, readOnly: boolean, remote: Remote[]): TabSession {
+    const doc = Text.of(data.body.split("\n"));
+    return {
+      docId: data.summary.id, docVersion: data.doc_version,
+      editorState: writingState(doc, data.place, readOnly, this.prefs.wrap, this.updates),
+      savedBody: doc, pendingChanges: ChangeSet.empty(doc.length), sending: null, summary: data.summary,
+      readOnly, scrollTop: data.place.scroll_top, lastUsedAt: performance.now(),
+      work: Promise.resolve(), remote, timer: undefined,
+    };
   }
 
   private load(id: number) {
@@ -194,14 +251,7 @@ export class TabPool {
       await this.makeRoom();
       const data = await ipc.readDocument(id);
       const tab = this.layout?.tabs.find(tab => tab.doc_id === id);
-      const doc = Text.of(data.body.split("\n"));
-      const state = writingState(doc, data.place, tab?.read_only ?? true, this.prefs.wrap, this.updates);
-      const session: TabSession = {
-        docId: id, docVersion: data.doc_version, editorState: state, savedBody: doc,
-        pendingChanges: ChangeSet.empty(doc.length), sending: null, summary: data.summary,
-        readOnly: tab?.read_only ?? true, scrollTop: data.place.scroll_top, lastUsedAt: performance.now(),
-        work: Promise.resolve(), remote, timer: undefined,
-      };
+      const session = this.createSession(data, tab?.read_only ?? true, remote);
       if (tab && !this.disposed) {
         this.sessions.set(id, session);
         this.updateMetadata(data.summary);
@@ -240,12 +290,20 @@ export class TabPool {
     if (!session) return;
     session.editorState = update.state;
     if (update.docChanged && update.transactions.some(tr => tr.docChanged && !tr.annotation(remoteSync))) {
+      const wasClean = session.pendingChanges.empty;
       session.pendingChanges = session.pendingChanges.compose(update.changes);
       if (session.sending) session.sending.tail = session.sending.tail.compose(update.changes);
       this.schedule(session);
+      if (wasClean !== session.pendingChanges.empty) this.structureChanged();
     }
     if (update.selectionSet && !update.docChanged) this.scheduleBookmark(session);
-    if (update.docChanged || update.selectionSet) this.changed();
+    if (update.docChanged || update.selectionSet) for (const receive of this.statsListeners) receive();
+    if (update.docChanged && this.bodyListeners.size) {
+      clearTimeout(this.bodyTimer);
+      this.bodyTimer = window.setTimeout(() => {
+        for (const receive of this.bodyListeners) receive();
+      }, 130);
+    }
   }
 
   private place(session: TabSession): Place {
@@ -298,7 +356,7 @@ export class TabPool {
       clearTimeout(this.bookmarkTimer);
       this.shown = null;
       this.view.setState(this.emptyState());
-      this.changed();
+      this.activeChanged();
     }
   }
 
@@ -328,6 +386,7 @@ export class TabPool {
     };
     if (this.shown === session) this.view.dispatch(transaction);
     else session.editorState = session.editorState.update(transaction).state;
+    if (local.empty !== session.pendingChanges.empty) this.structureChanged();
   }
 
   private async refresh(session: TabSession) {
@@ -378,6 +437,7 @@ export class TabPool {
         session.docVersion = result.doc_version;
         session.sending = null;
         this.updateMetadata({ ...session.summary, pending: true });
+        if (batch.tail.empty) this.structureChanged();
       } catch (error) {
         if (!errorText(error).includes("Document version conflict")) throw error;
         session.sending = null;
@@ -437,7 +497,7 @@ export class TabPool {
       session.timer = undefined;
       this.configure(session);
     }
-    this.changed();
+    this.structureChanged();
     const targets = [...this.sessions.values()].filter(session => request.reason !== "promote-quick-tab" || session.docId === request.doc_id);
     const results = await Promise.allSettled(targets.map(session => this.save(session.docId)));
     const failed = results.findIndex(result => result.status === "rejected");
@@ -454,12 +514,13 @@ export class TabPool {
       this.configure(session);
       if (!session.pendingChanges.empty || (session.summary.path && session.summary.pending)) this.schedule(session);
     }
-    this.changed();
+    this.structureChanged();
   }
 
   dispose() {
     this.disposed = true;
     clearTimeout(this.bookmarkTimer);
+    clearTimeout(this.bodyTimer);
     for (const session of this.sessions.values()) clearTimeout(session.timer);
     this.view.scrollDOM.removeEventListener("scroll", this.onScroll);
     this.view.destroy();

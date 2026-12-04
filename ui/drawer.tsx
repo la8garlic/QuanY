@@ -1,10 +1,10 @@
 
-import type { Text } from "@codemirror/state";
 import { ChevronDown, FolderOpen, Plus, RefreshCw, Search, Settings, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { fileName, joinPath, parentPath, parseOutline, pathKey, stripExtension, suggestNextSequentialName, type OutlineItem } from "./formats";
-import { locale, t } from "./i18n";
+import { t, type locale } from "./i18n";
 import { ipc, type DocumentSummary, type FolderView, type WindowSession } from "./ipc";
+import type { ActiveBody } from "./tabs";
 
 export interface DrawerFile {
   name: string;
@@ -17,7 +17,8 @@ interface Props {
   windows: WindowSession[];
   documents: ReadonlyMap<number, DocumentSummary>;
   activePath: string | null;
-  body: Text | null;
+  body: ActiveBody;
+  locale: typeof locale;
   chooseFolder(): void;
   bindParent(): void;
   unbind(): void;
@@ -30,14 +31,22 @@ interface Props {
   report(error: unknown): void;
 }
 
-export function Drawer(props: Props) {
+function DrawerOutline({ body, activePath, jump }: Pick<Props, "body" | "activePath" | "jump">) {
+  const doc = useSyncExternalStore(body.subscribeBody, body.getBody);
+  const outline = useMemo(() => doc ? parseOutline(doc, activePath) : [], [doc, activePath]);
+  return outline.length ? outline.map(item => (
+    <button type="button" key={item.pos} className={"outline-item level-" + item.level}
+      onClick={() => jump(item)}>{item.title}</button>
+  )) : <p className="drawer-empty">{t("章节标题会出现在这里。", "Chapter headings will appear here.")}</p>;
+}
+
+export const Drawer = memo(function Drawer(props: Props) {
   const [view, setView] = useState<"files" | "outline">("files");
   const [folderView, setFolderView] = useState<FolderView | null>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [createIn, setCreateIn] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [creating, setCreating] = useState(false);
-  const [outline, setOutline] = useState<readonly OutlineItem[]>([]);
   const [revision, setRevision] = useState(0);
   const field = useRef<HTMLInputElement>(null);
   const folder = props.layout.folder;
@@ -67,13 +76,7 @@ export function Drawer(props: Props) {
     input.setSelectionRange(input.value.length, input.value.length);
   }, [createIn]);
 
-  useEffect(() => {
-    if (view !== "outline") return;
-    const timer = window.setTimeout(() => setOutline(props.body ? parseOutline(props.body, props.activePath) : []), 130);
-    return () => clearTimeout(timer);
-  }, [props.body, props.activePath, view]);
-
-  const natural = useMemo(() => new Intl.Collator(locale, { numeric: true, sensitivity: "base" }), [locale]);
+  const natural = useMemo(() => new Intl.Collator(props.locale, { numeric: true, sensitivity: "base" }), [props.locale]);
   const activeListing = folder && folderView && pathKey(folder) === pathKey(folderView.root) ? folderView : null;
   const openIds = new Set(props.windows.flatMap(window => window.tabs.map(tab => tab.doc_id)));
   const byPath = new Map([...props.documents.values()].flatMap(doc => doc.path ? [[pathKey(doc.path), doc] as const] : []));
@@ -165,10 +168,7 @@ export function Drawer(props: Props) {
 
   let contents: ReactNode;
   if (view === "outline") {
-    contents = outline.length ? outline.map(item => (
-      <button type="button" key={item.pos} className={"outline-item level-" + item.level}
-        onClick={() => props.jump(item)}>{item.title}</button>
-    )) : <p className="drawer-empty">{t("章节标题会出现在这里。", "Chapter headings will appear here.")}</p>;
+    contents = <DrawerOutline body={props.body} activePath={props.activePath} jump={props.jump} />;
   } else {
     contents = <>
       {folder ? (
@@ -204,4 +204,4 @@ export function Drawer(props: Props) {
       </footer>
     </aside>
   );
-}
+});
