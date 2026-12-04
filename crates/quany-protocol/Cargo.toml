@@ -1,8 +1,8 @@
 [package]
 name = "quany-protocol"
-version = "2.2.0"
+version = "2.4.0"
 edition = "2021"
-license = "Apache-2.0"
+license = "AGPL-3.0-only"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -1,8 +1,8 @@
 {
   "name": "quany",
-  "version": "2.2.0",
+  "version": "2.4.0",
   "private": true,
-  "license": "Apache-2.0",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
     "dev": "tauri dev --config tauri.dev.conf.json",
