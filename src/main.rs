@@ -150,6 +150,7 @@ fn main() {
             commands::rename_document_file,
             commands::convert_document_utf8,
             commands::follow_document_path,
+            commands::adjacent_document,
             commands::delete_document_permanently,
             commands::open_document,
             commands::open_existing_document,

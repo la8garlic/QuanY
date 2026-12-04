@@ -121,6 +121,8 @@ interface DesktopWindow {
   minimize(): Promise<void>;
   toggleMaximize(): Promise<void>;
   isMaximized(): Promise<boolean>;
+  setFullscreen(fullscreen: boolean): Promise<void>;
+  isFullscreen(): Promise<boolean>;
   outerPosition(): Promise<Point>;
   listen<T>(name: string, handler: (event: { payload: T }) => void): Promise<() => void>;
   onDragDropEvent(handler: (event: { payload: DropEvent }) => void): Promise<() => void>;
@@ -186,6 +188,7 @@ export const ipc = {
   rename: (doc_id: number, new_name: string) => invoke<DocumentSummary>("rename_document_file", { doc_id, new_name }),
   toUtf8: (doc_id: number) => invoke<DocumentSummary>("convert_document_utf8", { doc_id }),
   followPath: (doc_id: number) => invoke<string | null>("follow_document_path", { doc_id }),
+  adjacentDocument: (doc_id: number, direction: number) => invoke<string | null>("adjacent_document", { doc_id, direction }),
   reveal: (doc_id: number) => invoke<void>("open_document_location", { doc_id }),
   deleteDocument: (doc_id: number, expected_path: string) => invoke<void>("delete_document_permanently", { doc_id, expected_path }),
   bookmark: (doc_id: number, place: Place) => invoke<void>("bookmark_document", { doc_id, place }),

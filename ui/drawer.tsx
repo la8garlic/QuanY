@@ -33,9 +33,33 @@ interface Props {
 
 function DrawerOutline({ body, activePath, jump, scrollRef }: Pick<Props, "body" | "activePath" | "jump"> & { scrollRef: RefObject<HTMLDivElement | null> }) {
   const doc = useSyncExternalStore(body.subscribeBody, body.getBody);
+  const cursorPos = useSyncExternalStore(body.subscribeCursor, body.getCursorPos);
   const outline = useMemo(() => doc ? parseOutline(doc, activePath) : [], [doc, activePath]);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
+  // Binary search for the last heading at or before the caret.
+  const currentIndex = useMemo(() => {
+    let low = 0, high = outline.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (outline[middle]!.pos <= cursorPos) low = middle + 1;
+      else high = middle;
+    }
+    return low - 1;
+  }, [outline, cursorPos]);
+  const rowHeight = useMemo(() => Math.round(parseFloat(getComputedStyle(document.documentElement).fontSize) * 2), []);
+  const positioned = useRef(false);
+
+  // Land on the current chapter when the outline first opens, never on the previous tab's offset.
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (!element || positioned.current || !outline.length) return;
+    positioned.current = true;
+    if (currentIndex < 0) { element.scrollTop = 0; return; }
+    const row = element.querySelector<HTMLElement>(".outline-item.current");
+    const top = row ? row.offsetTop : currentIndex * rowHeight;
+    element.scrollTop = Math.max(0, top - element.clientHeight * 0.35);
+  }, [currentIndex, outline.length, rowHeight, scrollRef]);
 
   useEffect(() => {
     const element = scrollRef.current;
@@ -55,18 +79,20 @@ function DrawerOutline({ body, activePath, jump, scrollRef }: Pick<Props, "body"
   }, [scrollRef, outline.length]);
 
   if (!outline.length) return <p className="drawer-empty">{t("章节标题会出现在这里。", "Chapter headings will appear here.")}</p>;
-  if (outline.length <= 120) return <>{outline.map(item => (
-    <button type="button" key={item.pos} className={"outline-item level-" + item.level}
+  if (outline.length <= 120) return <>{outline.map((item, index) => (
+    <button type="button" key={item.pos} className={"outline-item level-" + item.level + (index === currentIndex ? " current" : "")}
+      aria-current={index === currentIndex ? "true" : undefined}
       onClick={() => jump(item)}>{item.title}</button>
   ))}</>;
 
-  const rowHeight = Math.round(parseFloat(getComputedStyle(document.documentElement).fontSize) * 2);
   const start = Math.max(0, Math.floor(scrollTop / rowHeight) - 15);
   const end = Math.min(outline.length, Math.ceil((scrollTop + viewportHeight) / rowHeight) + 15);
   return (
     <div style={{ position: "relative", height: outline.length * rowHeight }}>
       {outline.slice(start, end).map((item, index) => (
-        <button type="button" key={item.pos} className={"outline-item virtual level-" + item.level} title={item.title}
+        <button type="button" key={item.pos} title={item.title}
+          className={"outline-item virtual level-" + item.level + (start + index === currentIndex ? " current" : "")}
+          aria-current={start + index === currentIndex ? "true" : undefined}
           onClick={() => jump(item)}
           style={{ position: "absolute", top: (start + index) * rowHeight, left: 0, right: 0, height: rowHeight }}>{item.title}</button>
       ))}
@@ -110,6 +136,11 @@ export const Drawer = memo(function Drawer(props: Props) {
     input.focus();
     input.setSelectionRange(input.value.length, input.value.length);
   }, [createIn]);
+
+  // Each tab owns its own reading position; never inherit the other tab's offset.
+  useEffect(() => {
+    if (view === "files" && scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [view]);
 
   const natural = useMemo(() => new Intl.Collator(props.locale, { numeric: true, sensitivity: "base" }), [props.locale]);
   const activeListing = folder && folderView && pathKey(folder) === pathKey(folderView.root) ? folderView : null;

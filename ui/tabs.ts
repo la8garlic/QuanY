@@ -40,6 +40,8 @@ interface LoadingTab { promise: Promise<TabSession>; remote: Remote[] }
 export interface ActiveBody {
   subscribeBody(receive: () => void): () => void;
   getBody(): Text | null;
+  subscribeCursor(receive: () => void): () => void;
+  getCursorPos(): number;
 }
 
 function toEdits(changes: ChangeSet) {
@@ -75,6 +77,8 @@ export class TabPool implements ActiveBody {
   private readonly updates = EditorView.updateListener.of(update => this.onUpdate(update));
   private readonly statsListeners = new Set<() => void>();
   private readonly bodyListeners = new Set<() => void>();
+  private readonly cursorListeners = new Set<() => void>();
+  private cursorLine = 0;
   private statsState: EditorState | null = null;
   private stats: ReturnType<typeof manuscriptStats> | null = null;
   private layout: WindowSession | null = null;
@@ -86,6 +90,7 @@ export class TabPool implements ActiveBody {
   private activation = 0;
   private bookmarkTimer: number | undefined;
   private bodyTimer: number | undefined;
+  private cursorTimer: number | undefined;
   private loadTail = Promise.resolve();
   private disposed = false;
 
@@ -157,6 +162,13 @@ export class TabPool implements ActiveBody {
 
   readonly getBody = () => this.active?.editorState.doc ?? null;
 
+  readonly subscribeCursor = (receive: () => void) => {
+    this.cursorListeners.add(receive);
+    return () => { this.cursorListeners.delete(receive); };
+  };
+
+  readonly getCursorPos = () => this.active?.editorState.selection.main.head ?? 0;
+
   dirty(id: number) {
     const session = this.sessions.get(id);
     return session !== undefined && !session.pendingChanges.empty;
@@ -167,13 +179,13 @@ export class TabPool implements ActiveBody {
   }
 
   private emptyState() {
-    return writingState("", emptyPlace, true, this.prefs.wrap, this.prefs.paragraph_spacing !== "compact", this.updates);
+    return writingState("", emptyPlace, true, this.prefs.wrap, this.prefs.paragraph_spacing !== "compact", this.prefs.typewriter, this.updates);
   }
 
   private configure(session: TabSession, relabel = false) {
     const locked = session.readOnly || this.frozenTab(session.docId) || this.locks.has(session.docId)
       || (this.shown === session && this.layout?.active_doc !== session.docId);
-    const transaction = writingConfiguration(session.editorState, locked, this.prefs.wrap, this.prefs.paragraph_spacing !== "compact", relabel);
+    const transaction = writingConfiguration(session.editorState, locked, this.prefs.wrap, this.prefs.paragraph_spacing !== "compact", this.prefs.typewriter, relabel);
     if (!transaction) return;
     if (this.shown === session) this.view.dispatch(transaction);
     else session.editorState = session.editorState.update(transaction).state;
@@ -263,16 +275,19 @@ export class TabPool implements ActiveBody {
 
   private activeChanged() {
     clearTimeout(this.bodyTimer);
+    clearTimeout(this.cursorTimer);
+    this.cursorLine = 0;
     this.structureChanged();
     for (const receive of this.statsListeners) receive();
     for (const receive of this.bodyListeners) receive();
+    for (const receive of this.cursorListeners) receive();
   }
 
   private createSession(data: DocumentData, readOnly: boolean, remote: Remote[]): TabSession {
     const doc = Text.of(data.body.split("\n"));
     return {
       docId: data.summary.id, docVersion: data.doc_version,
-      editorState: writingState(doc, data.place, readOnly, this.prefs.wrap, this.prefs.paragraph_spacing !== "compact", this.updates),
+      editorState: writingState(doc, data.place, readOnly, this.prefs.wrap, this.prefs.paragraph_spacing !== "compact", this.prefs.typewriter, this.updates),
       savedBody: doc, pendingChanges: ChangeSet.empty(doc.length), sending: null, summary: data.summary,
       readOnly, scrollTop: data.place.scroll_top, lastUsedAt: performance.now(),
       work: Promise.resolve(), remote, timer: undefined,
@@ -351,6 +366,17 @@ export class TabPool implements ActiveBody {
     }
     if (update.selectionSet && !update.docChanged) this.scheduleBookmark(session);
     if (update.docChanged || update.selectionSet) for (const receive of this.statsListeners) receive();
+    if ((update.docChanged || update.selectionSet) && this.cursorListeners.size) {
+      // Only a caret that crossed a line boundary can change the highlighted heading.
+      const line = update.state.doc.lineAt(update.state.selection.main.head).number;
+      if (line !== this.cursorLine) {
+        this.cursorLine = line;
+        clearTimeout(this.cursorTimer);
+        this.cursorTimer = window.setTimeout(() => {
+          for (const receive of this.cursorListeners) receive();
+        }, 130);
+      }
+    }
     if (update.docChanged && this.bodyListeners.size) {
       clearTimeout(this.bodyTimer);
       this.bodyTimer = window.setTimeout(() => {
@@ -620,6 +646,7 @@ export class TabPool implements ActiveBody {
     this.disposed = true;
     clearTimeout(this.bookmarkTimer);
     clearTimeout(this.bodyTimer);
+    clearTimeout(this.cursorTimer);
     for (const session of this.sessions.values()) clearTimeout(session.timer);
     this.view.scrollDOM.removeEventListener("scroll", this.onScroll);
     this.view.destroy();

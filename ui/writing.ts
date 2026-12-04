@@ -8,6 +8,7 @@ import type { Place } from "./ipc";
 
 export const remoteSync = Annotation.define<boolean>();
 const wrapping = new Compartment(), access = new Compartment(), labels = new Compartment(), spacing = new Compartment();
+const typewriter = new Compartment();
 const readRules = (readOnly: boolean) => [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)];
 const labelRules = () => [
   placeholder(t("在这里写下正文…", "Start writing…")),
@@ -46,6 +47,23 @@ export function page(view: EditorView, backwards: boolean) {
   return true;
 }
 
+/** Keeps the caret near the 45% line while typing. Wheel scrolling never triggers an update, so manual reading stays free. */
+const typewriterScroll = EditorView.updateListener.of(update => {
+  if (!update.selectionSet && !update.docChanged) return;
+  if (!update.view.hasFocus) return;
+  if (update.transactions.length && update.transactions.every(transaction => transaction.annotation(remoteSync))) return;
+  update.view.requestMeasure({
+    read: view => view.coordsAtPos(view.state.selection.main.head),
+    write: (coords, view) => {
+      if (!coords) return;
+      const scroller = view.scrollDOM;
+      const box = scroller.getBoundingClientRect();
+      const offset = (coords.top + coords.bottom) / 2 - (box.top + box.height * 0.45);
+      if (Math.abs(offset) > 24) scroller.scrollTop += offset;
+    },
+  });
+});
+
 const keys = keymap.of([
   { key: "Space", run: view => page(view, false), shift: view => page(view, true) },
   { key: "Enter", run: insertNewline, shift: insertNewline },
@@ -53,18 +71,19 @@ const keys = keymap.of([
   ...standardKeymap,
 ]);
 
-export function writingState(doc: string | Text, place: Place, readOnly: boolean, wrap: boolean, spaced: boolean, updates: Extension) {
+export function writingState(doc: string | Text, place: Place, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, updates: Extension) {
   return EditorState.create({
     doc,
     selection: EditorSelection.single(Math.min(doc.length, place.cursor_start), Math.min(doc.length, place.cursor_end)),
     extensions: [
       characters, keys, history(), drawSelection(), spacing.of(spaced ? paragraphSpacing : []), updates,
+      typewriter.of(typewriterMode ? typewriterScroll : []),
       labels.of(labelRules()), access.of(readRules(readOnly)), wrapping.of(wrap ? EditorView.lineWrapping : []),
     ],
   });
 }
 
-export function writingConfiguration(state: EditorState, readOnly: boolean, wrap: boolean, spaced: boolean, relabel: boolean): TransactionSpec | undefined {
+export function writingConfiguration(state: EditorState, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, relabel: boolean): TransactionSpec | undefined {
   const effects = [];
   if (state.readOnly !== readOnly) effects.push(access.reconfigure(readRules(readOnly)));
   if ((wrapping.get(state) === EditorView.lineWrapping) !== wrap) {
@@ -72,6 +91,9 @@ export function writingConfiguration(state: EditorState, readOnly: boolean, wrap
   }
   if ((spacing.get(state) === paragraphSpacing) !== spaced) {
     effects.push(spacing.reconfigure(spaced ? paragraphSpacing : []));
+  }
+  if ((typewriter.get(state) === typewriterScroll) !== typewriterMode) {
+    effects.push(typewriter.reconfigure(typewriterMode ? typewriterScroll : []));
   }
   if (relabel) effects.push(labels.reconfigure(labelRules()));
   return effects.length ? { effects } : undefined;

@@ -9,7 +9,7 @@ export type UiScale = keyof typeof uiScaleFactors;
 export type TrayClickAction = "main" | "quick";
 
 export interface Preferences {
-  theme: "night" | "paper";
+  theme: "night" | "paper" | "mist" | "sage";
   font: "sans" | "serif" | "mono";
   ui_scale: UiScale;
   text_size: number;
@@ -17,6 +17,7 @@ export interface Preferences {
   paragraph_spacing: "compact" | "comfortable" | "loose";
   width: "reading" | "full";
   wrap: boolean;
+  typewriter: boolean;
   autosave_ms: number;
   inherit_folder: boolean;
   language: Language;
@@ -31,7 +32,7 @@ export interface Preferences {
 
 export const defaultPrefs: Preferences = {
   theme: "night", font: "sans", ui_scale: "standard", text_size: 16, leading: 1.88,
-  paragraph_spacing: "comfortable", width: "reading", wrap: true,
+  paragraph_spacing: "comfortable", width: "reading", wrap: true, typewriter: false,
   autosave_ms: 650, inherit_folder: true, language: "zh",
   restore_session: true, close_to_tray: true, tray_click_action: "main", silent_empty_draft: true,
   default_folder: null, recent_documents: [], shortcuts: defaultShortcuts,
@@ -39,7 +40,9 @@ export const defaultPrefs: Preferences = {
 
 export function updatePreference(prefs: Preferences, key: string, value: Json): Preferences {
   switch (key) {
-    case "theme": return value === "night" || value === "paper" ? { ...prefs, theme: value } : prefs;
+    case "theme":
+      return value === "night" || value === "paper" || value === "mist" || value === "sage"
+        ? { ...prefs, theme: value } : prefs;
     case "font": return value === "sans" || value === "serif" || value === "mono" ? { ...prefs, font: value } : prefs;
     case "width": return value === "reading" || value === "full" ? { ...prefs, width: value } : prefs;
     case "ui_scale":
@@ -54,6 +57,7 @@ export function updatePreference(prefs: Preferences, key: string, value: Json): 
     case "autosave_ms":
       return typeof value === "number" && value >= 150 && value <= 60000 ? { ...prefs, autosave_ms: value } : prefs;
     case "wrap": return typeof value === "boolean" ? { ...prefs, wrap: value } : prefs;
+    case "typewriter": return typeof value === "boolean" ? { ...prefs, typewriter: value } : prefs;
     case "inherit_folder": return typeof value === "boolean" ? { ...prefs, inherit_folder: value } : prefs;
     case "language": return value === "zh" || value === "en" ? { ...prefs, language: value } : prefs;
     case "tray_click_action": return value === "main" || value === "quick" ? { ...prefs, tray_click_action: value } : prefs;
