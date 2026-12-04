@@ -5,10 +5,10 @@ resolver = "2"
 [package]
 name = "quany"
 default-run = "quany"
-version = "2.2.0"
+version = "2.4.0"
 edition = "2021"
 description = "泉涌（QuanY）· 本地写作记事本"
-license = "Apache-2.0"
+license = "AGPL-3.0-only"
 repository = "https://github.com/la8garlic/QuanY"
 build = "build.rs"
 

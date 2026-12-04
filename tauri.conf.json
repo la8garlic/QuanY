@@ -1,6 +1,6 @@
 {
   "productName": "泉涌",
-  "version": "2.2.0",
+  "version": "2.4.0",
   "identifier": "cn.quany.writer",
   "build": { "frontendDist": "dist", "beforeBuildCommand": "npm run build:ui" },
   "app": {
@@ -52,7 +52,7 @@
     "targets": ["nsis"],
     "icon": ["assets/icon.ico"],
     "resources": {},
-    "license": "Apache-2.0",
+    "license": "AGPL-3.0-only",
     "publisher": "la8garlic",
     "copyright": "Copyright 2026 la8garlic and QuanY contributors",
     "windows": {

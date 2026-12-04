@@ -37,4 +37,5 @@ for (const name of [...Object.keys(packages).filter(path => path && !packages[pa
 }
 sections.push("Microsoft WebView2 SDK loader\nhttps://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47",
   ...["Microsoft-WebView2-SDK.txt", "Microsoft-WebView2-NOTICE.txt"].map(file => readFileSync(join("scripts/license-texts", file), "utf8")));
-process.stdout.write([readFileSync("LICENSE", "utf8"), readFileSync("NOTICE", "utf8"), ...sections].join("\n\n") + "\n");
+const themeLicense = "QuanY built-in themes (MIT)\n" + readFileSync("themes/LICENSE", "utf8");
+process.stdout.write([readFileSync("LICENSE", "utf8"), readFileSync("NOTICE", "utf8"), themeLicense, ...sections].join("\n\n") + "\n");

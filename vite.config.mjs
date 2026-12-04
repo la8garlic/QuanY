@@ -26,6 +26,8 @@ export default defineConfig({
   build: {
     outDir: "../dist",
     emptyOutDir: true,
+    // Optional diagram renderers such as ELK can be large and load on demand from Tauri's bundled assets.
+    chunkSizeWarningLimit: 1600,
     rollupOptions: {
       input: fileURLToPath(new URL("./ui/index.html", import.meta.url)),
       output: {

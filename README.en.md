@@ -39,6 +39,12 @@ The installer, portable executable and `SHA256SUMS.txt` are written to `release/
 - [User guide and backups](docs/guide.en.md)
 - [Contributing](CONTRIBUTING.en.md) · [Code of conduct](CODE_OF_CONDUCT.en.md)
 - [Report a vulnerability privately](SECURITY.en.md) · [Repository and release operations](docs/maintaining.en.md)
-- [Release history](https://github.com/la8garlic/QuanY/releases) · [Apache-2.0 license](LICENSE)
+- [Release history](https://github.com/la8garlic/QuanY/releases)
 
 [Agent CLI guide](docs/cli.en.md)
+
+## Licensing
+
+QuanY source code is dual-licensed under [AGPL-3.0-only](LICENSE) and a commercial license. Personal and open-source use is free. Contact the author, la8garlic, for a commercial license for proprietary software integration or closed-source redistribution.
+
+Brand and trademark rights are reserved for the names "泉涌" and "QuanY" and the application and document icons under `assets/`. JSON theme templates and built-in color palettes in `themes/` use the [MIT License](themes/LICENSE). See [NOTICE](NOTICE).

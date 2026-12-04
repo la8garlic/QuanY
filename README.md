@@ -39,6 +39,12 @@ npm run distribute
 - [使用指南与数据备份](docs/guide.zh-CN.md)
 - [参与开发](CONTRIBUTING.md) · [社区行为准则](CODE_OF_CONDUCT.md)
 - [私密报告漏洞](SECURITY.md) · [仓库管理与发版](docs/maintaining.zh-CN.md)
-- [发行记录](https://github.com/la8garlic/QuanY/releases) · [Apache-2.0 许可证](LICENSE)
+- [发行记录](https://github.com/la8garlic/QuanY/releases)
 
 [Agent CLI 使用说明](docs/cli.zh-CN.md)
+
+## 许可证
+
+泉涌源码采用 [AGPL-3.0-only](LICENSE) 与商业双许可。个人与开源使用免费。闭源或专有软件集成，或以闭源形式二次分发，需联系作者 la8garlic 获取商业授权。
+
+「泉涌」「QuanY」名称及 `assets/` 内的应用与文档图标保留品牌和商标权。`themes/` 内的 JSON 主题模板与内置主题配色采用 [MIT 许可](themes/LICENSE)。详见 [NOTICE](NOTICE)。

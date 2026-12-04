@@ -29,4 +29,6 @@ npm run build:portable
 
 `ui/` contains the React interface, editor behaviour and command calls. `src/` implements persistence, file conflict handling and Windows integration. Explain which entry point needs any new IPC or window permission. For changes to persistence, describe behaviour on retries, existing libraries and external file changes.
 
-Keep each PR focused and include verification commands and their results. Redacted light and dark screenshots help with UI changes. Commit lockfile updates alongside dependency changes and check distribution notices when adding a dependency. Maintainers squash-merge once the Windows check passes and review conversations are resolved. Contributions use the project's Apache-2.0 license. Preserve upstream notices when importing code.
+Keep each PR focused and include verification commands and their results. Redacted light and dark screenshots help with UI changes. Commit lockfile updates alongside dependency changes and check distribution notices when adding a dependency. Maintainers squash-merge once the Windows check passes and review conversations are resolved.
+
+QuanY source code is dual-licensed under AGPL-3.0-only and a commercial license. By submitting a pull request, external contributors grant the project maintainers a non-exclusive right to distribute their contribution under AGPL-3.0-only and under a commercial license. Preserve the original license and attribution notices for any third-party code you import.

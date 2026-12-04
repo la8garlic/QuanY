@@ -1,5 +1,24 @@
 QuanY (泉涌)
+Copyright (c) 2026 la8garlic (泉涌 QuanY)
 Copyright 2026 la8garlic and QuanY contributors.
 
+双许可 / Dual licensing
+泉涌源码以 AGPL-3.0-only 发布。闭源分发或集成可联系作者 la8garlic 获取商业许可。
+QuanY source code is available under AGPL-3.0-only. Contact the author,
+la8garlic, for a commercial license for closed-source distribution or integration.
+
+品牌与商标 / Branding and trademarks
+「泉涌」「QuanY」名称及 assets/ 内的应用与文档图标保留品牌和商标权。
+源码许可不授予使用这些标识进行冒名分发的权利。
+Brand and trademark rights are reserved for the names "泉涌" and "QuanY" and
+the application and document icons under assets/. The source code license
+does not grant permission to use these marks for impersonating distributions.
+
+主题 / Themes
+themes/ 内的 JSON 主题模板及内置主题配色采用 MIT 许可，见 themes/LICENSE。
+JSON theme templates and built-in color palettes in themes/ are available
+under the MIT License in themes/LICENSE.
+
+第三方软件 / Third-party software
 The portable executable includes third-party software. Open Settings and
 select "Licenses and notices" to read the bundled notices and license texts.
