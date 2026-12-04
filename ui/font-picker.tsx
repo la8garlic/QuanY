@@ -125,8 +125,8 @@ export function FontPicker({ label, value, fallbackLabel, groups, loading, selec
   return <>
     <button type="button" ref={trigger} className="panel-button font-picker-trigger" aria-haspopup="listbox"
       aria-expanded={open} aria-label={label} onClick={() => setOpen(shown => !shown)}>
-      <span style={current ? { fontFamily: cssFamily(current.family) } : undefined}>
-        {current ? displayName(current) : fallbackLabel}
+      <span style={value ? { fontFamily: cssFamily(value) } : undefined}>
+        {current ? displayName(current) : value || fallbackLabel}
       </span>
     </button>
     {open && createPortal(

@@ -260,7 +260,8 @@ export function Settings() {
     shortcuts: { label: t("快捷键与待命", "Shortcuts & tray"), icon: Keyboard },
     about: { label: t("关于与更新", "About & updates"), icon: Info },
   };
-  const skin = t("纸张主题", "Paper theme"), font = t("正文字体", "Typeface");
+  const skin = t("纸张主题", "Paper theme"), font = t("正文默认预设", "Default writing preset");
+  const fontHelp = t("未指定本机正文字体时使用；点击会切回该预设。", "Used when no installed writing font is chosen; clicking switches back to this preset.");
   const size = t("正文字号", "Text size"), wrap = t("自动换行", "Wrap lines"), width = t("正文宽度", "Text width");
   const typewriter = t("打字机居中滚动", "Typewriter scrolling");
   const interfaceSize = t("界面尺寸", "Interface size");
@@ -279,8 +280,8 @@ export function Settings() {
       { label: t("等宽字体（推荐）", "Monospace (recommended)"), fonts: mono },
       { label: t("其他本机字体", "Other installed fonts"), fonts: rest },
     ];
-  }, [fonts]);
-  const flatFontGroups = useMemo<FontGroup[]>(() => [{ label: t("本机字体", "Installed fonts"), fonts: fontGroups.flatMap(group => group.fonts) }], [fontGroups]);
+  }, [fonts, prefs.language]);
+  const flatFontGroups = useMemo<FontGroup[]>(() => [{ label: t("本机字体", "Installed fonts"), fonts: fontGroups.flatMap(group => group.fonts) }], [fontGroups, prefs.language]);
   const tight = t("紧凑", "Compact"), loose = t("宽松", "Loose");
   const restore = t("启动时恢复窗口会话", "Restore window sessions at startup");
   const tray = t("关闭最后一个编辑窗时在托盘待命", "Keep the app in the tray when closing the last editor");
@@ -298,6 +299,8 @@ export function Settings() {
           <Options label={t("界面语言", "Interface language")} value={prefs.language}
             choices={[["zh", "简体中文"], ["en", "English"]]} select={value => changeTo("language", value)} />
         </Row>
+        <Row label={interfaceSize}><Options label={interfaceSize} value={prefs.ui_scale}
+          choices={interfaceSizes.map(value => [value, interfaceSizeName(value)])} select={value => changeTo("ui_scale", value)} /></Row>
         <Row label={skin} help={t("内置主题之外，可把 JSON 主题文件放进主题目录后重新加载。", "Beyond the built-ins, drop JSON theme files into the theme folder and reload.")}>
           <div className="theme-actions">
             <button type="button" className="panel-button" disabled={busy} onClick={() => run(ipc.openThemesDir)}>
@@ -332,15 +335,18 @@ export function Settings() {
             groups={flatFontGroups} loading={fontsLoading}
             select={value => changeTo("writing_font", value)} refresh={() => readFonts(true)} />
         </Row>
-        <Row label={font}><Options label={font} value={prefs.font}
-          choices={[["sans", t("无衬线", "Sans")], ["serif", t("宋体", "Serif")], ["mono", t("等宽", "Mono")]]} select={value => changeTo("font", value)} /></Row>
+        <Row label={font} help={fontHelp}><Options label={font} value={prefs.font}
+          choices={[["sans", t("无衬线", "Sans")], ["serif", t("宋体", "Serif")], ["mono", t("等宽", "Mono")]]}
+          select={value => {
+            if (prefs.writing_font) changeTo("writing_font", "");
+            changeTo("font", value);
+          }} /></Row>
         <Row label={codeFontLabel} help={t("代码块与行内代码；推荐等宽字体。", "Code blocks and inline code; a monospace family is recommended.")}>
           <FontPicker label={codeFontLabel} value={prefs.code_font} fallbackLabel={smartDefault}
             groups={fontGroups} loading={fontsLoading}
             select={value => changeTo("code_font", value)} refresh={() => readFonts(true)} />
         </Row>
-        <Row label={interfaceSize}><Options label={interfaceSize} value={prefs.ui_scale}
-          choices={interfaceSizes.map(value => [value, interfaceSizeName(value)])} select={value => changeTo("ui_scale", value)} /></Row>
+        <h3 className="settings-heading">{t("排版与阅读", "Typography & reading")}</h3>
         <Row label={size}><div className="size-control">
           <input type="range" min={12} max={36} step={1} value={prefs.text_size} aria-label={size}
             onChange={event => changeTo("text_size", event.currentTarget.valueAsNumber)} />

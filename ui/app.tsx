@@ -8,7 +8,7 @@ import { useFloatingPosition } from "./floating-position";
 import { documentExtension, draftSaveName, inferDraftFormat, parentPath, stripExtension, type OutlineItem } from "./formats";
 import { encodingName, errorText, locale, promoteQuickTabName, t, trayActionName } from "./i18n";
 import { desktop, ipc, listen, type DocumentData, type DocumentSummary, type RuntimeInfo, type SearchHit, type TabDropTarget, type WindowSession } from "./ipc";
-import { defaultPrefs, parsePreferences, usePreferences, type Preferences } from "./preferences";
+import { defaultPrefs, parsePreferences, usePreferences, type FontPreset, type Preferences } from "./preferences";
 import { TabPool } from "./tabs";
 import { Titlebar, type TabLabel } from "./titlebar";
 import { page, selectText } from "./writing";
@@ -204,6 +204,12 @@ export function App() {
     void action().catch(error => report(error, docId));
   }
 
+  /** A preset only takes effect once any installed writing family is cleared. */
+  async function chooseFontPreset(preset: FontPreset) {
+    if (currentPrefs.current.writing_font) await changePreference("writing_font", "");
+    await changePreference("font", preset);
+  }
+
   function notify(message: string) {
     clearTimeout(toastTimer.current);
     setToast(message);
@@ -334,7 +340,8 @@ export function App() {
         });
       })),
       listen("prefs-changed", pref => afterBootstrap(() => syncPref(pref))),
-      listen("tab-merge-preview", ({ active }) => setMergePreview(active)),      listen("window-flush-request", request => { void mounted.prepareExit(request).catch(report); }),
+      listen("tab-merge-preview", ({ active }) => setMergePreview(active)),
+      listen("window-flush-request", request => { void mounted.prepareExit(request).catch(report); }),
       listen("window-flush-finished", id => mounted.finishExit(id)),
       listen("window-action-error", message => report(message)),
       desktop.onDragDropEvent(({ payload }) => {
@@ -790,12 +797,12 @@ export function App() {
         keywords: "theme 主题 " + theme.id + " " + theme.name.zh + " " + theme.name.en,
         run: () => run(() => changePreference("theme", theme.id)),
       })),
-      { id: "font-sans", title: t("切换无衬线字体", "Use sans-serif font"), run: () => run(() => changePreference("font", "sans")) },
-      { id: "font-serif", title: t("切换宋体", "Use serif font"), run: () => run(() => changePreference("font", "serif")) },
-      { id: "font-mono", title: t("切换等宽字体", "Use monospace font"), run: () => run(() => changePreference("font", "mono")) },
+      { id: "font-sans", title: t("切换无衬线字体", "Use sans-serif font"), run: () => run(() => chooseFontPreset("sans")) },
+      { id: "font-serif", title: t("切换宋体", "Use serif font"), run: () => run(() => chooseFontPreset("serif")) },
+      { id: "font-mono", title: t("切换等宽字体", "Use monospace font"), run: () => run(() => chooseFontPreset("mono")) },
       { id: "language", title: prefs.language === "zh" ? "Switch to English" : "切换为简体中文",
         keywords: "language 语言 中文 English", run: () => run(() => changePreference("language", prefs.language === "zh" ? "en" : "zh")) },
-      { id: "focus-mode", title: t("专注全屏（F11）", "Focus fullscreen (F11)"), shortcut: "F11",
+      { id: "focus-mode", title: t("专注全屏", "Focus fullscreen"), shortcut: "F11",
         keywords: "focus fullscreen 专注 全屏", run: toggleFocusMode },
       { id: "typewriter", title: prefs.typewriter ? t("关闭打字机居中滚动", "Turn off typewriter scrolling") : t("切换打字机居中滚动", "Toggle typewriter scrolling"),
         keywords: "typewriter 打字机 居中", run: () => run(() => changePreference("typewriter", !prefs.typewriter)) },
