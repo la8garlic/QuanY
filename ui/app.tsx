@@ -15,6 +15,7 @@ import { page, selectText } from "./writing";
 import type { PaletteCommand } from "./palette";
 import type { DeleteFileTarget } from "./delete-file";
 import { shortcutAction, shortcutLabel, type ShortcutAction } from "./shortcuts";
+import { formatChineseProse } from "./text-tools";
 
 const Palette = lazy(() => import("./palette").then(module => ({ default: module.Palette })));
 const FolderSearch = lazy(() => import("./folder-search").then(module => ({ default: module.FolderSearch })));
@@ -89,6 +90,7 @@ export function App() {
   const [convert, setConvert] = useState<number | null>(null);
   const [control, setControl] = useState<Control | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteFileTarget | null>(null);
+  const [focusMode, setFocusMode] = useState(false);
   const [structureVersion, redraw] = useState(0);
 
   const toastTimer = useRef<number | undefined>(undefined);
@@ -130,6 +132,22 @@ export function App() {
     setControl(null);
     requestAnimationFrame(() => pool.current?.view.focus());
   }
+
+  function toggleFocusMode() {
+    const next = !focusMode;
+    setFocusMode(next);
+    void desktop.setFullscreen(next).catch(report);
+  }
+
+  useEffect(() => {
+    let active = true;
+    // Leaving fullscreen by any other means (system shortcut, window manager) keeps the chrome in sync.
+    const sync = () => {
+      void desktop.isFullscreen().then(value => { if (active) setFocusMode(value); }).catch(() => {});
+    };
+    window.addEventListener("resize", sync);
+    return () => { active = false; window.removeEventListener("resize", sync); };
+  }, []);
 
   const metadata = useCallback((summary: DocumentSummary) => {
     latestMeta.current.set(summary.id, ++metaClock.current);
@@ -544,6 +562,60 @@ export function App() {
   function newWindow() { run(() => ipc.newWindow({ kind: "empty" })); }
   function openFolder() { run(chooseFolder); }
 
+  async function openAdjacent(direction: number) {
+    const id = pool.current!.active?.docId;
+    if (id === undefined) return;
+    const path = await ipc.adjacentDocument(id, direction);
+    if (!path) {
+      notify(direction < 0 ? t("已经是同目录第一篇", "Already the first file in this folder")
+        : t("已经是同目录最后一篇", "Already the last file in this folder"));
+      return;
+    }
+    focus(await ipc.openDocument(path));
+  }
+
+  function formatProse(spaceCjkLatin: boolean) {
+    const view = pool.current?.view;
+    if (!view) return;
+    if (view.state.readOnly) {
+      notify(t("只读阅读下无法排版", "Cannot format while reading only"));
+      return;
+    }
+    const body = view.state.doc.toString();
+    const formatted = formatChineseProse(body, { spaceCjkLatin });
+    if (formatted === body) {
+      notify(t("正文已经符合规范", "The text is already normalized"));
+      return;
+    }
+    // One dispatch keeps the whole rewrite a single undo step for Ctrl+Z.
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: formatted }, userEvent: "input.format" });
+    notify(t("已规范排版，Ctrl+Z 可撤回", "Formatted. Ctrl+Z undoes it"));
+  }
+
+  // CodeMirror only renders the viewport, so printing needs the whole document laid out first.
+  useEffect(() => {
+    const expand = () => {
+      const view = pool.current?.view;
+      if (!view) return;
+      view.scrollDOM.dataset.printHeight = String(view.contentHeight);
+      view.scrollDOM.style.height = view.contentHeight + "px";
+      view.requestMeasure();
+    };
+    const restore = () => {
+      const view = pool.current?.view;
+      if (!view) return;
+      delete view.scrollDOM.dataset.printHeight;
+      view.scrollDOM.style.height = "";
+      view.requestMeasure();
+    };
+    window.addEventListener("beforeprint", expand);
+    window.addEventListener("afterprint", restore);
+    return () => {
+      window.removeEventListener("beforeprint", expand);
+      window.removeEventListener("afterprint", restore);
+    };
+  }, []);
+
   const activeId = layout?.active_doc ?? null;
   const activeSummary = activeId === null ? undefined : documents.get(activeId);
   const activeTab = layout?.tabs.find(tab => tab.doc_id === activeId);
@@ -587,6 +659,12 @@ export function App() {
       { id: "font-mono", title: t("切换等宽字体", "Use monospace font"), run: () => run(() => changePreference("font", "mono")) },
       { id: "language", title: prefs.language === "zh" ? "Switch to English" : "切换为简体中文",
         keywords: "language 语言 中文 English", run: () => run(() => changePreference("language", prefs.language === "zh" ? "en" : "zh")) },
+      { id: "focus-mode", title: t("专注全屏（F11）", "Focus fullscreen (F11)"), shortcut: "F11",
+        keywords: "focus fullscreen 专注 全屏", run: toggleFocusMode },
+      { id: "typewriter", title: prefs.typewriter ? t("关闭打字机居中滚动", "Turn off typewriter scrolling") : t("切换打字机居中滚动", "Toggle typewriter scrolling"),
+        keywords: "typewriter 打字机 居中", run: () => run(() => changePreference("typewriter", !prefs.typewriter)) },
+      { id: "print", title: t("打印 / 导出 PDF", "Print / export PDF"),
+        keywords: "print pdf 打印 导出", run: () => window.print() },
     ];
     if (layout!.folder) commands.push({ id: "unbind", title: t("关闭当前文件夹", "Unbind current folder"), run: unbind });
     if (canMerge) commands.push({ id: "merge", title: t("合并全部编辑窗口到此窗", "Merge editor windows into this window"), run: () => run(ipc.mergeWindows) });
@@ -596,7 +674,15 @@ export function App() {
         { id: "read-only", title: activeTab?.read_only ? t("恢复编辑", "Resume editing") : t("只读阅读", "Read-only reading"),
           run: () => readOnly(id, !activeTab!.read_only) },
         { id: "snapshots", title: t("查看版本快照", "View snapshots"), run: () => openControl("snapshots") },
-        { id: "checkpoint", title: t("保存当前快照", "Save snapshot"), run: () => run(() => checkpoint(id), id) });
+        { id: "checkpoint", title: t("保存当前快照", "Save snapshot"), run: () => run(() => checkpoint(id), id) },
+        { id: "adjacent-prev", title: t("同目录上一篇", "Previous file in folder"), shortcut: "Alt+←",
+          keywords: "previous adjacent 上一篇 同目录", run: () => run(() => openAdjacent(-1), id) },
+        { id: "adjacent-next", title: t("同目录下一篇", "Next file in folder"), shortcut: "Alt+→",
+          keywords: "next adjacent 下一篇 同目录", run: () => run(() => openAdjacent(1), id) },
+        { id: "format-chinese", title: t("一键中文规范排版", "Normalize Chinese prose"),
+          keywords: "format chinese 排版 中文 规范", run: () => formatProse(false) },
+        { id: "format-chinese-space", title: t("中文规范排版（含中英间距）", "Normalize Chinese prose (with CJK–Latin spacing)"),
+          keywords: "format chinese spacing 排版 中文 间距", run: () => formatProse(true) });
       if (layout!.tabs.length > 1) commands.push({ id: "detach", title: t("当前标签独立成窗", "Detach current tab"), run: () => run(() => detach(id), id) });
       if (activeSummary?.path) {
         commands.push(
@@ -651,6 +737,11 @@ export function App() {
     const key = event.key.toLowerCase();
     if (deleteTarget) return;
     const action = shortcutAction(event, currentPrefs.current.shortcuts);
+    if (!action && key === "f11" && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) {
+      event.preventDefault();
+      toggleFocusMode();
+      return;
+    }
     if (control && control !== "snapshots") {
       if (action) {
         event.preventDefault();
@@ -668,6 +759,12 @@ export function App() {
       return;
     }
     if (action) { event.preventDefault(); actions[action](); return; }
+    if (event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey && !control && !menu && !find
+      && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+      event.preventDefault();
+      run(() => openAdjacent(event.key === "ArrowLeft" ? -1 : 1));
+      return;
+    }
     if (!event.ctrlKey || event.altKey || event.metaKey) {
       if (key === " " && host.current!.contains(event.target as Node) && page(pool.current!.view, event.shiftKey)) event.preventDefault();
       return;
@@ -754,8 +851,10 @@ export function App() {
   const showEncoding = active && active.summary.encoding !== "utf-8";
 
   return (
-    <main className={"shell" + (externalDrag ? " os-drop" : "") + (layout?.kind === "quick" ? " quick" : "")}
+    <main className={"shell" + (externalDrag ? " os-drop" : "") + (layout?.kind === "quick" ? " quick" : "") + (focusMode ? " focus-mode" : "")}
       onPointerDown={event => { if (menu && !(event.target as Element).closest(".popup,.title-actions")) setMenu(null); }}>
+      {focusMode && <button type="button" className="focus-exit" onClick={toggleFocusMode}
+        aria-label={t("退出专注（F11）", "Exit focus (F11)")}>{t("退出专注（F11）", "Exit focus (F11)")}</button>}
       {layout ? <Titlebar tabs={tabs} active={layout.active_doc} pinned={layout.pinned}
         drawerOpen={drawer} shortcuts={prefs.shortcuts} frozen={editor!.frozen} mergePreview={mergePreview} renaming={renaming}
         {...titlebarActions} />

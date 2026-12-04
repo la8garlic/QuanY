@@ -346,6 +346,102 @@ pub fn directory_in_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// One digit run or one lowercased character, so numbers compare numerically.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum Chunk {
+    Number(u128),
+    Text(String),
+}
+
+/// Splits a file name into digit runs and single characters so that numbers
+/// compare numerically, matching the frontend collator's `numeric: true`.
+fn natural_chunks(name: &str) -> Vec<Chunk> {
+    fn flush(chunks: &mut Vec<Chunk>, digits: &mut String) {
+        if !digits.is_empty() {
+            chunks.push(Chunk::Number(
+                digits.trim_start_matches('0').parse::<u128>().unwrap_or(0),
+            ));
+            digits.clear();
+        }
+    }
+    let mut chunks = Vec::new();
+    let mut digits = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else {
+            flush(&mut chunks, &mut digits);
+            chunks.push(Chunk::Text(ch.to_lowercase().to_string()));
+        }
+    }
+    flush(&mut chunks, &mut digits);
+    chunks
+}
+
+/// Compares file names the way the frontend collator does: digits compare as
+/// numbers so `第2章` sorts before `第10章`, and case is ignored.
+fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (left, right) = (natural_chunks(left), natural_chunks(right));
+    for (one, two) in left.iter().zip(right.iter()) {
+        // A digit run sorts before a character at the same position.
+        let order = match (one, two) {
+            (Chunk::Number(a), Chunk::Number(b)) => a.cmp(b),
+            (Chunk::Number(_), Chunk::Text(_)) => Ordering::Less,
+            (Chunk::Text(_), Chunk::Number(_)) => Ordering::Greater,
+            (Chunk::Text(a), Chunk::Text(b)) => a.cmp(b),
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+/// Returns the neighbouring supported document in `current`'s folder, ordered by
+/// natural file name. `direction < 0` walks backwards, `direction > 0` forwards;
+/// running off either end yields `Ok(None)`.
+pub fn adjacent_document(current: &Path, direction: i32) -> Result<Option<PathBuf>> {
+    if direction == 0 {
+        return Ok(None);
+    }
+    let Some(parent) = current.parent() else {
+        return Ok(None);
+    };
+    let name = current
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase());
+    let mut siblings: Vec<PathBuf> = fs::read_dir(parent)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && format::is_supported_path(path))
+        .collect();
+    siblings.sort_by(|left, right| {
+        let left = left
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let right = right
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        natural_cmp(&left, &right)
+    });
+    let Some(index) = siblings.iter().position(|path| {
+        path.file_name()
+            .map(|candidate| candidate.to_string_lossy().to_lowercase())
+            == name
+    }) else {
+        return Ok(None);
+    };
+    let target = if direction < 0 {
+        index.checked_sub(1)
+    } else {
+        index.checked_add(1).filter(|next| *next < siblings.len())
+    };
+    Ok(target.map(|at| siblings[at].clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,5 +534,69 @@ mod tests {
             assert_eq!(result.hits.len(), MAX_HITS);
         }
         Ok(())
+    }
+
+    #[test]
+    fn walks_siblings_in_natural_order() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for name in [
+            "第1章.txt",
+            "第2章.txt",
+            "第10章.txt",
+            "第3章.TXT",
+            "笔记.md",
+            "子目录",
+        ] {
+            let path = root.path().join(name);
+            if name == "子目录" {
+                fs::create_dir(&path)?;
+            } else {
+                fs::write(&path, "正文")?;
+            }
+        }
+        let name_of = |found: Option<PathBuf>| {
+            found.map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            })
+        };
+        let next = |name: &str| adjacent_document(&root.path().join(name), 1);
+        let previous = |name: &str| adjacent_document(&root.path().join(name), -1);
+
+        // 第2章 precedes 第10章, and unsupported files and folders stay out of the sequence.
+        assert_eq!(name_of(next("第1章.txt")?).as_deref(), Some("第2章.txt"));
+        assert_eq!(name_of(next("第2章.txt")?).as_deref(), Some("第3章.TXT"));
+        assert_eq!(name_of(next("第3章.TXT")?).as_deref(), Some("第10章.txt"));
+        assert_eq!(
+            name_of(previous("第10章.txt")?).as_deref(),
+            Some("第3章.TXT")
+        );
+        assert_eq!(
+            name_of(previous("第3章.TXT")?).as_deref(),
+            Some("第2章.txt")
+        );
+        assert_eq!(
+            name_of(previous("第2章.txt")?).as_deref(),
+            Some("第1章.txt")
+        );
+
+        // Both ends report no neighbour instead of wrapping around.
+        assert_eq!(previous("第1章.txt")?, None);
+        assert_eq!(next("第10章.txt")?, None);
+        assert_eq!(adjacent_document(&root.path().join("第1章.txt"), 0)?, None);
+        // A file outside the supported sequence has no position in it.
+        assert_eq!(next("笔记.md")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn natural_cmp_orders_numbers_numerically() {
+        use std::cmp::Ordering;
+        assert_eq!(natural_cmp("第2章.txt", "第10章.txt"), Ordering::Less);
+        assert_eq!(natural_cmp("第10章.txt", "第2章.txt"), Ordering::Greater);
+        assert_eq!(natural_cmp("第02章.txt", "第2章.txt"), Ordering::Equal);
+        assert_eq!(natural_cmp("a.txt", "B.txt"), Ordering::Less);
+        assert_eq!(natural_cmp("第1章.txt", "第1章.txt"), Ordering::Equal);
     }
 }

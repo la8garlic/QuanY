@@ -463,6 +463,23 @@ pub async fn follow_document_path(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub async fn adjacent_document(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    direction: i32,
+) -> Ipc<Option<PathBuf>> {
+    windows::require_editor(&window)?;
+    with_library(app, move |_, _, Session { db, tracked }| {
+        let Some(path) = tracked.resolve(db, doc_id)? else {
+            return Ok(None);
+        };
+        folders::adjacent_document(&path, direction)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub async fn delete_document_permanently(
     app: AppHandle,
     window: WebviewWindow,

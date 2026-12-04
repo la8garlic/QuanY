@@ -214,6 +214,7 @@ export function Settings() {
   };
   const skin = t("纸张主题", "Paper theme"), font = t("正文字体", "Typeface");
   const size = t("正文字号", "Text size"), wrap = t("自动换行", "Wrap lines"), width = t("正文宽度", "Text width");
+  const typewriter = t("打字机居中滚动", "Typewriter scrolling");
   const interfaceSize = t("界面尺寸", "Interface size");
   const leading = t("行距", "Line spacing"), paragraphs = t("视觉段间距", "Paragraph spacing");
   const tight = t("紧凑", "Compact"), loose = t("宽松", "Loose");
@@ -234,7 +235,8 @@ export function Settings() {
             choices={[["zh", "简体中文"], ["en", "English"]]} select={value => changeTo("language", value)} />
         </Row>
         <Row label={skin}><Options label={skin} value={prefs.theme}
-          choices={[["night", t("深夜黑", "Midnight")], ["paper", t("宣纸白", "Rice paper")]]} select={value => changeTo("theme", value)} /></Row>
+          choices={[["night", t("深夜黑", "Midnight")], ["paper", t("宣纸白", "Rice paper")],
+            ["mist", t("暖灰护眼", "Warm mist")], ["sage", t("松烟青纸", "Sage paper")]]} select={value => changeTo("theme", value)} /></Row>
         <Row label={font}><Options label={font} value={prefs.font}
           choices={[["sans", t("无衬线", "Sans")], ["serif", t("宋体", "Serif")], ["mono", t("等宽", "Mono")]]} select={value => changeTo("font", value)} /></Row>
         <Row label={interfaceSize}><Options label={interfaceSize} value={prefs.ui_scale}
@@ -253,6 +255,8 @@ export function Settings() {
         <Row label={width}><Options label={width} value={prefs.width}
           choices={[["reading", t("阅读宽度", "Reading")], ["full", t("铺满", "Full width")]]} select={value => changeTo("width", value)} /></Row>
         <Row label={wrap}><Switch label={wrap} checked={prefs.wrap} select={value => changeTo("wrap", value)} /></Row>
+        <Row label={typewriter} help={t("光标保持在正文区域中部附近，鼠标滚轮翻看不受影响。", "Keep the caret near the middle of the page. Mouse wheel scrolling stays untouched.")}>
+          <Switch label={typewriter} checked={prefs.typewriter} select={value => changeTo("typewriter", value)} /></Row>
       </>;
       break;
     case "windows":

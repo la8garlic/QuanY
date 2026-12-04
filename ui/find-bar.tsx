@@ -11,8 +11,10 @@ export function FindBar({ view, request, close }: { view: EditorView; request: F
   const find = useMemo(() => new FindSession(view), [view]);
   const [query, setQuery] = useState("");
   const [value, setValue] = useState("");
+  const [regex, setRegex] = useState(false);
   const [expanded, setExpanded] = useState(request.replace);
   const [count, setCount] = useState<number | null>(0);
+  const [invalid, setInvalid] = useState(false);
   const field = useRef<HTMLInputElement>(null);
   const replacement = useRef<HTMLInputElement>(null);
   const document = view.state.doc;
@@ -26,21 +28,24 @@ export function FindBar({ view, request, close }: { view: EditorView; request: F
   }, [request, view]);
 
   useEffect(() => {
-    if (!query) { setCount(0); return; }
+    if (!query) { setCount(0); setInvalid(false); return; }
     setCount(null);
-    const timer = window.setTimeout(() => setCount(find.count(query)), 150);
+    const timer = window.setTimeout(() => {
+      setCount(find.count(query, regex));
+      setInvalid(regex && find.regexInvalid);
+    }, 150);
     return () => clearTimeout(timer);
-  }, [query, find, document]);
+  }, [query, regex, find, document]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "F3" || event.isComposing) return;
       event.preventDefault();
-      find.move(query, event.shiftKey);
+      find.move(query, event.shiftKey, regex);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [find, query]);
+  }, [find, query, regex]);
 
   return (
     <section className="findbar" aria-label={t("查找和替换", "Find and replace")}>
@@ -51,11 +56,17 @@ export function FindBar({ view, request, close }: { view: EditorView; request: F
           onKeyDown={event => {
             if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
             event.preventDefault();
-            find.move(query, event.shiftKey);
+            find.move(query, event.shiftKey, regex);
           }} />
-        <span className="find-count" aria-live="polite">{query ? count === null ? "…" : count.toLocaleString(locale) + t(" 处", " matches") : ""}</span>
-        <button type="button" className="icon-button" title={t("上一处", "Previous match")} aria-label={t("上一处", "Previous match")} disabled={!query} onClick={() => find.move(query, true)}><ChevronUp /></button>
-        <button type="button" className="icon-button" title={t("下一处", "Next match")} aria-label={t("下一处", "Next match")} disabled={!query} onClick={() => find.move(query, false)}><ChevronDown /></button>
+        <span className="find-count" aria-live="polite">{query
+          ? invalid ? t("正则无效", "Invalid regex") : count === null ? "…" : count.toLocaleString(locale) + t(" 处", " matches")
+          : ""}</span>
+        <button type="button" className={"icon-button regex-toggle" + (regex ? " selected" : "")} aria-pressed={regex}
+          title={t("使用正则表达式（.*）", "Use regular expression (.*)")}
+          aria-label={t("使用正则表达式", "Use regular expression")}
+          onClick={() => setRegex(!regex)}>.*</button>
+        <button type="button" className="icon-button" title={t("上一处", "Previous match")} aria-label={t("上一处", "Previous match")} disabled={!query} onClick={() => find.move(query, true, regex)}><ChevronUp /></button>
+        <button type="button" className="icon-button" title={t("下一处", "Next match")} aria-label={t("下一处", "Next match")} disabled={!query} onClick={() => find.move(query, false, regex)}><ChevronDown /></button>
         <button type="button" className={"icon-button" + (expanded ? " selected" : "")} title={t("替换", "Replace")} aria-label={t("替换", "Replace")} aria-expanded={expanded}
           onClick={() => { setExpanded(!expanded); requestAnimationFrame(() => (expanded ? field : replacement).current?.focus()); }}><Replace /></button>
         <button type="button" className="icon-button" title={t("关闭查找", "Close find")} aria-label={t("关闭查找", "Close find")} onClick={close}><X /></button>
@@ -66,10 +77,10 @@ export function FindBar({ view, request, close }: { view: EditorView; request: F
           onKeyDown={event => {
             if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
             event.preventDefault();
-            find.replace(query, value, false);
+            find.replace(query, value, false, regex);
           }} />
-        <button type="button" disabled={view.state.readOnly || !query} onClick={() => find.replace(query, value, false)}>{t("替换", "Replace")}</button>
-        <button type="button" disabled={view.state.readOnly || !query} onClick={() => find.replace(query, value, true)}>{t("全部替换", "Replace all")}</button>
+        <button type="button" disabled={view.state.readOnly || !query} onClick={() => find.replace(query, value, false, regex)}>{t("替换", "Replace")}</button>
+        <button type="button" disabled={view.state.readOnly || !query} onClick={() => find.replace(query, value, true, regex)}>{t("全部替换", "Replace all")}</button>
       </div>}
     </section>
   );
