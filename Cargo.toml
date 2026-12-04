@@ -5,7 +5,7 @@ resolver = "2"
 [package]
 name = "quany"
 default-run = "quany"
-version = "2.0.1"
+version = "2.1.0"
 edition = "2021"
 description = "泉涌（QuanY）· 本地写作记事本"
 license = "Apache-2.0"
