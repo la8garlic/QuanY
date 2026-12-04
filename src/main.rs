@@ -8,6 +8,7 @@ mod commands;
 mod document_watch;
 mod files;
 mod folders;
+mod fonts;
 mod format;
 mod language;
 mod launch;
@@ -15,6 +16,7 @@ mod runtime;
 mod standby;
 mod storage;
 mod text;
+mod themes;
 mod tracking;
 mod updater;
 mod windows;
@@ -193,6 +195,11 @@ fn main() {
             commands::open_document_location,
             commands::read_document_asset,
             commands::save_document_image,
+            commands::list_system_fonts,
+            commands::list_themes,
+            commands::open_themes_dir,
+            commands::export_theme_template,
+            commands::reload_themes,
         ])
         .build(context);
     match built {

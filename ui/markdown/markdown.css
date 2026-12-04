@@ -457,7 +457,8 @@
 
 /* Semantic tokens only. One light palette (GitHub Light) covers the three paper themes, one
    dark palette (VS Code Dark+) covers night, and the .hljs-* rules below never mention a
-   colour — so a new theme is a token block, never a rewrite of the class map. */
+   colour — so a new theme is a token block, never a rewrite of the class map. A JSON theme
+   writes these same variables inline, which is why the dark block also keys off the mode. */
 :root {
   --hl-keyword: #cf222e;
   --hl-keyword-decl: #0550ae;
@@ -473,7 +474,7 @@
   --hl-deletion: #cf222e;
 }
 
-:root[data-theme="night"] {
+:is(:root[data-theme="night"], :root[data-theme-mode="dark"]) {
   --hl-keyword: #c586c0;
   --hl-keyword-decl: #569cd6;
   --hl-string: #ce9178;
@@ -521,20 +522,21 @@
   .workspace:has(> .md-reader) > .writing, .md-reader-toolbar { display: none; }
   .md-reader { position: static; overflow: visible; background: #fff; }
   .md-reader-sheet { width: auto; padding: 0; color: #000; }
-  /* Printing always uses the light palette: night tokens on white paper are unreadable. */
-  :root, :root[data-theme="night"] {
-    --hl-keyword: #cf222e;
-    --hl-keyword-decl: #0550ae;
-    --hl-string: #0a3069;
-    --hl-number: #0550ae;
-    --hl-function: #8250df;
-    --hl-type: #953800;
-    --hl-variable: #953800;
-    --hl-tag: #116329;
-    --hl-meta: #0550ae;
-    --hl-comment: #57606a;
-    --hl-addition: #116329;
-    --hl-deletion: #cf222e;
+  /* Printing always uses the light palette: dark tokens on white paper are unreadable.
+     `!important` is required because applyTheme() writes the live theme inline on :root. */
+  :root, :root[data-theme="night"], :root[data-theme-mode="dark"] {
+    --hl-keyword: #cf222e !important;
+    --hl-keyword-decl: #0550ae !important;
+    --hl-string: #0a3069 !important;
+    --hl-number: #0550ae !important;
+    --hl-function: #8250df !important;
+    --hl-type: #953800 !important;
+    --hl-variable: #953800 !important;
+    --hl-tag: #116329 !important;
+    --hl-meta: #0550ae !important;
+    --hl-comment: #57606a !important;
+    --hl-addition: #116329 !important;
+    --hl-deletion: #cf222e !important;
   }
 }
 

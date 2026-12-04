@@ -8,7 +8,7 @@ import { useFloatingPosition } from "./floating-position";
 import { documentExtension, draftSaveName, inferDraftFormat, parentPath, stripExtension, type OutlineItem } from "./formats";
 import { encodingName, errorText, locale, promoteQuickTabName, t, trayActionName } from "./i18n";
 import { desktop, ipc, listen, type DocumentData, type DocumentSummary, type RuntimeInfo, type SearchHit, type TabDropTarget, type WindowSession } from "./ipc";
-import { defaultPrefs, parsePreferences, usePreferences, type Preferences } from "./preferences";
+import { defaultPrefs, parsePreferences, usePreferences, type FontPreset, type Preferences } from "./preferences";
 import { TabPool } from "./tabs";
 import { Titlebar, type TabLabel } from "./titlebar";
 import { page, selectText } from "./writing";
@@ -17,6 +17,7 @@ import type { DeleteFileTarget } from "./delete-file";
 import { shortcutAction, shortcutLabel, type ShortcutAction } from "./shortcuts";
 import { detailedStats, type DetailedStats } from "./statistics";
 import { formatChineseProse } from "./text-tools";
+import { currentMode, installedThemes, loadThemes, watchThemes } from "./themes";
 
 const Palette = lazy(() => import("./palette").then(module => ({ default: module.Palette })));
 const FolderSearch = lazy(() => import("./folder-search").then(module => ({ default: module.FolderSearch })));
@@ -203,6 +204,12 @@ export function App() {
     void action().catch(error => report(error, docId));
   }
 
+  /** A preset only takes effect once any installed writing family is cleared. */
+  async function chooseFontPreset(preset: FontPreset) {
+    if (currentPrefs.current.writing_font) await changePreference("writing_font", "");
+    await changePreference("font", preset);
+  }
+
   function notify(message: string) {
     clearTimeout(toastTimer.current);
     setToast(message);
@@ -382,6 +389,13 @@ export function App() {
       pool.current = null;
     };
   }, [currentPrefs, metadata, receiveLayout, receivePrefs, refreshInventory, report, syncPref]);
+
+  // The host resolves every theme; the stylesheet already painted the first frame, so this
+  // only fills in the full token set. A reload from any window re-applies it here too.
+  useEffect(() => {
+    void loadThemes().catch(report);
+    return watchThemes();
+  }, [report]);
 
   const zoom = useRef<(delta: number | "reset") => void>(() => {});
   zoom.current = delta => {
@@ -775,14 +789,20 @@ export function App() {
       { id: "quick", title: t("呼出置顶速记窗", "Summon quick capture"), run: () => run(ipc.summonQuick) },
       { id: "pin", title: layout!.pinned ? t("取消窗口置顶", "Unpin window") : t("置顶当前窗口", "Pin window"),
         run: () => run(() => ipc.pin(!layout!.pinned)) },
-      { id: "theme", title: prefs.theme === "night" ? t("切换为宣纸白", "Switch to Rice paper") : t("切换为深夜黑", "Switch to Midnight"),
-        keywords: "theme 主题", run: () => run(() => changePreference("theme", prefs.theme === "night" ? "paper" : "night")) },
-      { id: "font-sans", title: t("切换无衬线字体", "Use sans-serif font"), run: () => run(() => changePreference("font", "sans")) },
-      { id: "font-serif", title: t("切换宋体", "Use serif font"), run: () => run(() => changePreference("font", "serif")) },
-      { id: "font-mono", title: t("切换等宽字体", "Use monospace font"), run: () => run(() => changePreference("font", "mono")) },
+      { id: "theme", title: currentMode() === "dark" ? t("切换为宣纸白", "Switch to Rice paper") : t("切换为深夜黑", "Switch to Midnight"),
+        keywords: "theme 主题 明暗 light dark", run: () => run(() => changePreference("theme", currentMode() === "dark" ? "paper" : "night")) },
+      ...installedThemes().map(theme => ({
+        id: "theme-" + theme.id,
+        title: t("主题：", "Theme: ") + t(theme.name.zh, theme.name.en),
+        keywords: "theme 主题 " + theme.id + " " + theme.name.zh + " " + theme.name.en,
+        run: () => run(() => changePreference("theme", theme.id)),
+      })),
+      { id: "font-sans", title: t("切换无衬线字体", "Use sans-serif font"), run: () => run(() => chooseFontPreset("sans")) },
+      { id: "font-serif", title: t("切换宋体", "Use serif font"), run: () => run(() => chooseFontPreset("serif")) },
+      { id: "font-mono", title: t("切换等宽字体", "Use monospace font"), run: () => run(() => chooseFontPreset("mono")) },
       { id: "language", title: prefs.language === "zh" ? "Switch to English" : "切换为简体中文",
         keywords: "language 语言 中文 English", run: () => run(() => changePreference("language", prefs.language === "zh" ? "en" : "zh")) },
-      { id: "focus-mode", title: t("专注全屏（F11）", "Focus fullscreen (F11)"), shortcut: "F11",
+      { id: "focus-mode", title: t("专注全屏", "Focus fullscreen"), shortcut: "F11",
         keywords: "focus fullscreen 专注 全屏", run: toggleFocusMode },
       { id: "typewriter", title: prefs.typewriter ? t("关闭打字机居中滚动", "Turn off typewriter scrolling") : t("切换打字机居中滚动", "Toggle typewriter scrolling"),
         keywords: "typewriter 打字机 居中", run: () => run(() => changePreference("typewriter", !prefs.typewriter)) },

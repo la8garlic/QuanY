@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "id": "sage",
+  "name": { "zh": "松烟青纸", "en": "Sage paper" },
+  "mode": "light",
+  "colors": {
+    "canvas": "#e8efe8",
+    "chrome": "#dde6dd",
+    "ink": "#233026",
+    "muted": "#55655a",
+    "subtle": "#66776b",
+    "line": "#23302618",
+    "border": "#23302626",
+    "hover": "#23302610",
+    "tab": "#eef4ee",
+    "panel": "#edf3edf8",
+    "accent": "#3f6b52",
+    "accent_soft": "#3f6b521f",
+    "draft": "#8a6a2c",
+    "saved": "#3f7a55",
+    "error": "#8f4034",
+    "format_md_ink": "#194e99",
+    "format_md_bg": "#2563eb22",
+    "format_txt_ink": "#943824",
+    "format_txt_bg": "#ae41221c"
+  },
+  "syntax": {
+    "keyword": "#cf222e",
+    "keyword_decl": "#0550ae",
+    "string": "#0a3069",
+    "number": "#0550ae",
+    "function": "#8250df",
+    "type": "#953800",
+    "variable": "#953800",
+    "tag": "#116329",
+    "meta": "#0550ae",
+    "comment": "#66776b",
+    "addition": "#116329",
+    "deletion": "#cf222e"
+  },
+  "chart": [
+    "#9e4c33",
+    "#4e9061",
+    "#3f7cac",
+    "#ae6e1c",
+    "#7a5ea8",
+    "#b5495b",
+    "#2f8f83",
+    "#8a6d3b"
+  ]
+}

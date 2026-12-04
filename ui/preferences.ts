@@ -3,14 +3,23 @@ import { useCallback, useRef, useState } from "react";
 import { setLanguage, type Language } from "./i18n";
 import { ipc, type Json } from "./ipc";
 import { defaultShortcuts, readShortcuts, type Shortcuts } from "./shortcuts";
+import { applyThemeById } from "./themes";
 
 const uiScaleFactors = { compact: 0.9, standard: 1, comfortable: 1.15, large: 1.3 } as const;
 export type UiScale = keyof typeof uiScaleFactors;
 export type TrayClickAction = "main" | "quick";
+export type FontPreset = "sans" | "serif" | "mono";
 
 export interface Preferences {
-  theme: "night" | "paper" | "mist" | "sage";
-  font: "sans" | "serif" | "mono";
+  /** Any installed theme id. The host validates it; a missing theme falls back in the UI. */
+  theme: string;
+  font: FontPreset;
+  /** Installed family for the interface. Empty means "follow the system default". */
+  ui_font: string;
+  /** Installed family for the writing surface. Empty means "follow the `font` preset". */
+  writing_font: string;
+  /** Installed family for code. Empty means "use the smart monospace default". */
+  code_font: string;
   ui_scale: UiScale;
   text_size: number;
   leading: number;
@@ -31,19 +40,43 @@ export interface Preferences {
 }
 
 export const defaultPrefs: Preferences = {
-  theme: "night", font: "sans", ui_scale: "standard", text_size: 16, leading: 1.88,
+  theme: "night", font: "sans", ui_font: "", writing_font: "", code_font: "",
+  ui_scale: "standard", text_size: 16, leading: 1.88,
   paragraph_spacing: "comfortable", width: "reading", wrap: true, typewriter: false,
   autosave_ms: 650, inherit_folder: true, language: "zh",
   restore_session: true, close_to_tray: true, tray_click_action: "main", silent_empty_draft: true,
   default_folder: null, recent_documents: [], shortcuts: defaultShortcuts,
 };
 
+/** Mirrors the stylesheet stacks so a chosen family keeps a sane fallback chain. */
+const UI_FALLBACK = '"Segoe UI Variable Text", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif';
+const CODE_FALLBACK = '"Cascadia Code", "Cascadia Mono", "JetBrains Mono", "Fira Code", "Maple Mono", "Sarasa Mono SC", Consolas, "Microsoft YaHei UI", "PingFang SC", monospace';
+const WRITING_FALLBACK: Record<FontPreset, string> = {
+  sans: '"HarmonyOS Sans SC", "MiSans", "PingFang SC", "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif',
+  serif: '"Source Han Serif SC", "Noto Serif SC", "LXGW WenKai", "Songti SC", "STSong", Georgia, serif',
+  mono: CODE_FALLBACK,
+};
+
+/** Same shape the host enforces: plain text, no quotes, backslashes, braces or semicolons. */
+const SAFE_FONT_NAME = /^[^{}"'`\\;]*$/;
+
+function quoteFont(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed || trimmed.length > 128 || !SAFE_FONT_NAME.test(trimmed)) return "";
+  return `"${trimmed}"`;
+}
+
 export function updatePreference(prefs: Preferences, key: string, value: Json): Preferences {
   switch (key) {
     case "theme":
-      return value === "night" || value === "paper" || value === "mist" || value === "sage"
+      return typeof value === "string" && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(value)
         ? { ...prefs, theme: value } : prefs;
     case "font": return value === "sans" || value === "serif" || value === "mono" ? { ...prefs, font: value } : prefs;
+    case "ui_font":
+    case "writing_font":
+    case "code_font":
+      return typeof value === "string" && value.length <= 128 && SAFE_FONT_NAME.test(value)
+        ? { ...prefs, [key]: value } : prefs;
     case "width": return value === "reading" || value === "full" ? { ...prefs, width: value } : prefs;
     case "ui_scale":
       return value === "compact" || value === "standard" || value === "comfortable" || value === "large"
@@ -75,15 +108,29 @@ export function updatePreference(prefs: Preferences, key: string, value: Json): 
   }
 }
 
+/**
+ * A zone with no explicit family must fall back to the stylesheet, so the inline property
+ * is removed rather than set to an empty value.
+ */
+function setFontStack(variable: string, family: string, fallback: string) {
+  const root = document.documentElement;
+  const quoted = quoteFont(family);
+  if (quoted) root.style.setProperty(variable, `${quoted}, ${fallback}`);
+  else root.style.removeProperty(variable);
+}
+
 export function applyPreferences(prefs: Preferences) {
   const root = document.documentElement;
-  root.dataset.theme = prefs.theme;
+  applyThemeById(prefs.theme);
   root.dataset.font = prefs.font;
   root.dataset.width = prefs.width;
   root.dataset.paragraphs = prefs.paragraph_spacing;
   root.style.setProperty("--ui-scale", String(uiScaleFactors[prefs.ui_scale]));
   root.style.setProperty("--text-size", prefs.text_size + "px");
   root.style.setProperty("--leading", String(prefs.leading));
+  setFontStack("--ui-font", prefs.ui_font, UI_FALLBACK);
+  setFontStack("--writing-font", prefs.writing_font, WRITING_FALLBACK[prefs.font]);
+  setFontStack("--code-font", prefs.code_font, CODE_FALLBACK);
   setLanguage(prefs.language);
 }
 

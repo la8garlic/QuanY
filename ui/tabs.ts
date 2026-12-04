@@ -266,7 +266,10 @@ export class TabPool implements ActiveBody {
     const delayChanged = prefs.autosave_ms !== this.prefs.autosave_ms;
     const layoutChanged = prefs.ui_scale !== this.prefs.ui_scale || prefs.text_size !== this.prefs.text_size ||
       prefs.font !== this.prefs.font || prefs.leading !== this.prefs.leading || prefs.width !== this.prefs.width ||
-      prefs.paragraph_spacing !== this.prefs.paragraph_spacing || prefs.wrap !== this.prefs.wrap;
+      prefs.paragraph_spacing !== this.prefs.paragraph_spacing || prefs.wrap !== this.prefs.wrap ||
+      // The three zones are plain CSS variables, but CodeMirror caches line metrics.
+      prefs.ui_font !== this.prefs.ui_font || prefs.writing_font !== this.prefs.writing_font ||
+      prefs.code_font !== this.prefs.code_font;
     this.prefs = prefs;
     for (const session of this.sessions.values()) {
       this.configure(session, relabel);

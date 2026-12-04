@@ -94,6 +94,22 @@ interface Binding { key: string; issue: string | null }
 export interface StandbySettings { bindings: { quick: Binding; main: Binding }; autostart: boolean }
 export type UpdateCheck = { status: "up-to-date"; version: string } |
   { status: "available"; version: string; notes: string | null };
+/** One installed font family, as reported by the host's safe sfnt reader. */
+export interface SystemFont { family: string; label: string; monospace: boolean; path: string }
+export interface ThemeName { zh: string; en: string }
+/** A theme with every colour, syntax and chart token already merged from its base. */
+export interface ResolvedTheme {
+  id: string;
+  name: ThemeName;
+  mode: "light" | "dark";
+  colors: Record<string, string>;
+  syntax: Record<string, string>;
+  chart: string[];
+  builtin: boolean;
+  path: string | null;
+}
+export interface ThemeIssue { file: string; message: string }
+export interface ThemeListing { themes: ResolvedTheme[]; issues: ThemeIssue[]; dir: string }
 interface Events {
   "doc-patched": DocPatched;
   "doc-reloaded": DocReloaded;
@@ -111,6 +127,7 @@ interface Events {
   "window-flush-request": FlushRequest;
   "window-flush-finished": number;
   "window-action-error": string;
+  "themes-changed": ThemeListing;
 }
 
 type DropEvent = { type: "enter" | "drop"; paths: string[]; position: Point } |
@@ -222,4 +239,12 @@ export const ipc = {
   readDocumentAsset: (doc_id: number, relative_path: string) => invoke<string>("read_document_asset", { doc_id, relative_path }),
   /** Store a pasted screenshot beside the document and return its `assets/<name>` reference. */
   saveDocumentImage: (doc_id: number, bytes: number[]) => invoke<string>("save_document_image", { doc_id, bytes }),
+  /** Enumerate installed font families. Cached by the host unless `refresh` is set. */
+  listSystemFonts: (refresh = false) => invoke<SystemFont[]>("list_system_fonts", { refresh }),
+  listThemes: () => invoke<ThemeListing>("list_themes"),
+  openThemesDir: () => invoke<void>("open_themes_dir"),
+  /** Write a ready-to-edit template modelled on `base_id`; never overwrites an existing file. */
+  exportThemeTemplate: (base_id: string) => invoke<string>("export_theme_template", { base_id }),
+  /** Rescan the theme folder and broadcast the result to every open window. */
+  reloadThemes: () => invoke<ThemeListing>("reload_themes"),
 };
