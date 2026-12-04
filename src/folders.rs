@@ -479,7 +479,7 @@ mod tests {
         )?;
         fs::write(root.path().join("gb.txt"), b"\xd6\xd0\xce\xc4\r\n")?;
         fs::write(root.path().join("utf16.txt"), b"\xff\xfe\x2d\x4e\x87\x65")?;
-        fs::write(root.path().join("skip.md"), "中文")?;
+        fs::write(root.path().join("skip.exe"), "中文")?;
         fs::File::create(root.path().join("large.txt"))?.set_len(MAX_FILE_BYTES + 1)?;
         let folder = scan_folder(root.path());
         assert_eq!(folder.directories, [Path::new("子目录")]);
@@ -544,7 +544,8 @@ mod tests {
             "第2章.txt",
             "第10章.txt",
             "第3章.TXT",
-            "笔记.md",
+            "第4章.md",
+            "笔记.pdf",
             "子目录",
         ] {
             let path = root.path().join(name);
@@ -567,11 +568,13 @@ mod tests {
         // 第2章 precedes 第10章, and unsupported files and folders stay out of the sequence.
         assert_eq!(name_of(next("第1章.txt")?).as_deref(), Some("第2章.txt"));
         assert_eq!(name_of(next("第2章.txt")?).as_deref(), Some("第3章.TXT"));
-        assert_eq!(name_of(next("第3章.TXT")?).as_deref(), Some("第10章.txt"));
+        assert_eq!(name_of(next("第3章.TXT")?).as_deref(), Some("第4章.md"));
+        assert_eq!(name_of(next("第4章.md")?).as_deref(), Some("第10章.txt"));
         assert_eq!(
             name_of(previous("第10章.txt")?).as_deref(),
-            Some("第3章.TXT")
+            Some("第4章.md")
         );
+        assert_eq!(name_of(previous("第4章.md")?).as_deref(), Some("第3章.TXT"));
         assert_eq!(
             name_of(previous("第3章.TXT")?).as_deref(),
             Some("第2章.txt")
@@ -586,7 +589,7 @@ mod tests {
         assert_eq!(next("第10章.txt")?, None);
         assert_eq!(adjacent_document(&root.path().join("第1章.txt"), 0)?, None);
         // A file outside the supported sequence has no position in it.
-        assert_eq!(next("笔记.md")?, None);
+        assert_eq!(next("笔记.pdf")?, None);
         Ok(())
     }
 

@@ -1,7 +1,8 @@
 
-import { ChangeSet, EditorState, Text, Transaction } from "@codemirror/state";
+import { ChangeSet, EditorState, Text, Transaction, type Extension } from "@codemirror/state";
 import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { errorText, t } from "./i18n";
+import { isMarkdownPath } from "./formats";
 import { ipc, type DocPatched, type DocReloaded, type DocumentData, type DocumentSummary, type Edit, type ExternalConflict, type FlushRequest, type Place, type WindowSession } from "./ipc";
 import type { Preferences } from "./preferences";
 import { manuscriptStats } from "./statistics";
@@ -10,7 +11,10 @@ import { remoteSync, writingConfiguration, writingState } from "./writing";
 const capacity = 8;
 const maxCachedChars = 6_000_000;
 const emptyPlace: Place = { cursor_start: 0, cursor_end: 0, scroll_top: 0 };
+/** Shared identity so a `.txt` compartment is never reconfigured by accident. */
+const noMarkdown: Extension = [];
 type Remote = { kind: "patch"; record: DocPatched } | { kind: "reload"; record: DocReloaded };
+type MarkdownModule = typeof import("./markdown");
 
 interface StageBatch {
   baseVersion: number;
@@ -33,6 +37,8 @@ interface TabSession {
   timer: number | undefined;
   work: Promise<void>;
   remote: Remote[];
+  /** The Markdown live preview extension for this document, or `noMarkdown` for `.txt`. */
+  markdownExt: Extension;
 }
 
 interface LoadingTab { promise: Promise<TabSession>; remote: Remote[] }
@@ -79,6 +85,9 @@ export class TabPool implements ActiveBody {
   private readonly bodyListeners = new Set<() => void>();
   private readonly cursorListeners = new Set<() => void>();
   private cursorLine = 0;
+  /** The Markdown engine is loaded on first use; a `.txt`-only session never fetches it. */
+  private markdownModule: MarkdownModule | null = null;
+  private markdownLoading: Promise<void> | null = null;
   private statsState: EditorState | null = null;
   private stats: ReturnType<typeof manuscriptStats> | null = null;
   private layout: WindowSession | null = null;
@@ -103,7 +112,19 @@ export class TabPool implements ActiveBody {
   ) {
     this.view = new EditorView({ parent, state: this.emptyState() });
     this.view.scrollDOM.addEventListener("scroll", this.onScroll, { passive: true });
+    this.view.contentDOM.addEventListener("paste", this.onPaste, true);
   }
+
+  /** A pasted screenshot is stored beside a linked, writable `.md` and inserted as `![](…)`. */
+  private readonly onPaste = (event: ClipboardEvent) => {
+    const session = this.shown;
+    if (!session || !this.markdownModule || !isMarkdownPath(session.summary.path)) return;
+    if (!event.clipboardData?.items.length) return;
+    const canWrite = !session.readOnly && !this.frozenTab(session.docId)
+      && !this.locks.has(session.docId) && session.summary.path !== null;
+    void this.markdownModule.pasteClipboardImage(this.view, event, session.docId, canWrite,
+      error => this.report(error, session.docId));
+  };
 
   get activeId() { return this.shown?.docId ?? null; }
   get active() { return this.shown?.docId === this.layout?.active_doc ? this.shown : null; }
@@ -179,13 +200,38 @@ export class TabPool implements ActiveBody {
   }
 
   private emptyState() {
-    return writingState("", emptyPlace, true, this.prefs.wrap, this.prefs.paragraph_spacing !== "compact", this.prefs.typewriter, this.updates);
+    return writingState("", emptyPlace, true, this.prefs.wrap, this.prefs.paragraph_spacing !== "compact",
+      this.prefs.typewriter, this.updates, noMarkdown);
+  }
+
+  /** Resolve the Markdown extension for a document, loading the module only when needed. */
+  private async markdownExtension(summary: DocumentSummary): Promise<Extension> {
+    if (!isMarkdownPath(summary.path)) return noMarkdown;
+    this.markdownLoading ??= import("./markdown").then(module => {
+      this.markdownModule = module;
+    }).catch(error => {
+      this.markdownLoading = null;
+      throw error;
+    });
+    await this.markdownLoading;
+    return this.markdownModule!.markdownExtension(summary.id);
+  }
+
+  /** Re-apply the Markdown extension after an async load or a rename that changed the path. */
+  private refreshMarkdown(session: TabSession) {
+    void this.markdownExtension(session.summary).then(extension => {
+      if (this.disposed || this.sessions.get(session.docId) !== session) return;
+      if (extension === session.markdownExt) return;
+      session.markdownExt = extension;
+      this.configure(session);
+    }).catch(error => this.report(error, session.docId));
   }
 
   private configure(session: TabSession, relabel = false) {
     const locked = session.readOnly || this.frozenTab(session.docId) || this.locks.has(session.docId)
       || (this.shown === session && this.layout?.active_doc !== session.docId);
-    const transaction = writingConfiguration(session.editorState, locked, this.prefs.wrap, this.prefs.paragraph_spacing !== "compact", this.prefs.typewriter, relabel);
+    const transaction = writingConfiguration(session.editorState, locked, this.prefs.wrap,
+      this.prefs.paragraph_spacing !== "compact", this.prefs.typewriter, relabel, session.markdownExt);
     if (!transaction) return;
     if (this.shown === session) this.view.dispatch(transaction);
     else session.editorState = session.editorState.update(transaction).state;
@@ -215,6 +261,7 @@ export class TabPool implements ActiveBody {
       const session = this.createSession(data, tabs.get(data.summary.id)!, []);
       this.sessions.set(session.docId, session);
       this.summaries.set(session.docId, session.summary);
+      this.refreshMarkdown(session);
       if (session.summary.pending && session.summary.path) this.schedule(session);
     }
     for (const [id, session] of this.sessions) {
@@ -287,10 +334,11 @@ export class TabPool implements ActiveBody {
     const doc = Text.of(data.body.split("\n"));
     return {
       docId: data.summary.id, docVersion: data.doc_version,
-      editorState: writingState(doc, data.place, readOnly, this.prefs.wrap, this.prefs.paragraph_spacing !== "compact", this.prefs.typewriter, this.updates),
+      editorState: writingState(doc, data.place, readOnly, this.prefs.wrap, this.prefs.paragraph_spacing !== "compact",
+        this.prefs.typewriter, this.updates, noMarkdown),
       savedBody: doc, pendingChanges: ChangeSet.empty(doc.length), sending: null, summary: data.summary,
       readOnly, scrollTop: data.place.scroll_top, lastUsedAt: performance.now(),
-      work: Promise.resolve(), remote, timer: undefined,
+      work: Promise.resolve(), remote, timer: undefined, markdownExt: noMarkdown,
     };
   }
 
@@ -308,6 +356,7 @@ export class TabPool implements ActiveBody {
       if (tab && !this.disposed) {
         this.sessions.set(id, session);
         this.updateMetadata(data.summary);
+        this.refreshMarkdown(session);
         await this.queue(session, () => this.reconcile(session));
         if (session.summary.pending && session.summary.path) this.schedule(session);
       }
@@ -422,7 +471,12 @@ export class TabPool implements ActiveBody {
   updateMetadata(summary: DocumentSummary) {
     this.summaries.set(summary.id, summary);
     const session = this.sessions.get(summary.id);
-    if (session) session.summary = summary;
+    if (session) {
+      // A rename or Save As can turn a draft into `.md` (or back), so re-resolve the extension.
+      const wasMarkdown = session.markdownExt !== noMarkdown;
+      session.summary = summary;
+      if (wasMarkdown !== isMarkdownPath(summary.path)) this.refreshMarkdown(session);
+    }
     this.metadata(summary);
   }
 
@@ -649,6 +703,7 @@ export class TabPool implements ActiveBody {
     clearTimeout(this.cursorTimer);
     for (const session of this.sessions.values()) clearTimeout(session.timer);
     this.view.scrollDOM.removeEventListener("scroll", this.onScroll);
+    this.view.contentDOM.removeEventListener("paste", this.onPaste, true);
     this.view.destroy();
   }
 }

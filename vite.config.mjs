@@ -30,7 +30,28 @@ export default defineConfig({
       input: fileURLToPath(new URL("./ui/index.html", import.meta.url)),
       output: {
         manualChunks(id) {
-          if (id.includes("/node_modules/@codemirror/")) return "editor";
+          // Vite's dynamic-import helper is shared by every lazy boundary. Left to Rollup it
+          // drifts into whichever chunk is built last, which would make the entry bundle
+          // statically import that chunk. Pinning it keeps the graph honest.
+          if (id.includes("vite/preload-helper")) return "vite-preload";
+          // DOMPurify is shared by the reader and by Mermaid. Without an explicit home Rollup
+          // folds it into the Mermaid chunk, which would drag Mermaid into the Markdown chunk
+          // as a static import.
+          if (id.includes("/node_modules/dompurify/") || id.includes("/node_modules/marked/")) return "sanitize";
+          // Rich content blocks stay out of every statically imported bundle. They are only
+          // reached through dynamic import() from ui/markdown/renderers.ts, so a plain .txt or
+          // prose-only .md tab never downloads them.
+          if (id.includes("/node_modules/katex/")) return "katex";
+          if (id.includes("/node_modules/echarts/") || id.includes("/node_modules/zrender/")) return "echarts";
+          // Mermaid pulls one module per diagram type through import(). Folding those into the
+          // manual chunk would turn them into eager imports of the entry bundle, so they are
+          // left to Rollup and stay asynchronous.
+          if (id.includes("/node_modules/mermaid/dist/chunks/")) return;
+          if (id.includes("/node_modules/mermaid/") || id.includes("/node_modules/cytoscape") || id.includes("/node_modules/d3")) return "mermaid";
+          // The Markdown grammar, its HTML/CSS/JS sub-languages and the syntax-tree API belong to
+          // the lazily loaded ui/markdown module, not to the always-loaded editor chunk.
+          if (/\/node_modules\/(?:@codemirror\/(?:language|lang-markdown|lang-html|lang-css|lang-javascript|autocomplete)|@lezer\/(?:markdown|highlight|css|html|javascript|lr))\//.test(id)) return;
+          if (id.includes("/node_modules/@codemirror/") || id.includes("/node_modules/@lezer/")) return "editor";
           if (/\/node_modules\/(react|react-dom|scheduler)\//.test(id)) return "react";
         },
       },

@@ -9,6 +9,8 @@ import type { Place } from "./ipc";
 export const remoteSync = Annotation.define<boolean>();
 const wrapping = new Compartment(), access = new Compartment(), labels = new Compartment(), spacing = new Compartment();
 const typewriter = new Compartment();
+/** Holds the Markdown live preview for `.md` tabs and stays empty (`[]`) for `.txt`. */
+export const markdown = new Compartment();
 const readRules = (readOnly: boolean) => [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)];
 const labelRules = () => [
   placeholder(t("在这里写下正文…", "Start writing…")),
@@ -71,7 +73,7 @@ const keys = keymap.of([
   ...standardKeymap,
 ]);
 
-export function writingState(doc: string | Text, place: Place, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, updates: Extension) {
+export function writingState(doc: string | Text, place: Place, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, updates: Extension, markdownExt: Extension) {
   return EditorState.create({
     doc,
     selection: EditorSelection.single(Math.min(doc.length, place.cursor_start), Math.min(doc.length, place.cursor_end)),
@@ -79,11 +81,12 @@ export function writingState(doc: string | Text, place: Place, readOnly: boolean
       characters, keys, history(), drawSelection(), spacing.of(spaced ? paragraphSpacing : []), updates,
       typewriter.of(typewriterMode ? typewriterScroll : []),
       labels.of(labelRules()), access.of(readRules(readOnly)), wrapping.of(wrap ? EditorView.lineWrapping : []),
+      markdown.of(markdownExt),
     ],
   });
 }
 
-export function writingConfiguration(state: EditorState, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, relabel: boolean): TransactionSpec | undefined {
+export function writingConfiguration(state: EditorState, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, relabel: boolean, markdownExt: Extension): TransactionSpec | undefined {
   const effects = [];
   if (state.readOnly !== readOnly) effects.push(access.reconfigure(readRules(readOnly)));
   if ((wrapping.get(state) === EditorView.lineWrapping) !== wrap) {
@@ -94,6 +97,9 @@ export function writingConfiguration(state: EditorState, readOnly: boolean, wrap
   }
   if ((typewriter.get(state) === typewriterScroll) !== typewriterMode) {
     effects.push(typewriter.reconfigure(typewriterMode ? typewriterScroll : []));
+  }
+  if (markdown.get(state) !== markdownExt) {
+    effects.push(markdown.reconfigure(markdownExt));
   }
   if (relabel) effects.push(labels.reconfigure(labelRules()));
   return effects.length ? { effects } : undefined;

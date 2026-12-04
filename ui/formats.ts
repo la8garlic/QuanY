@@ -43,8 +43,50 @@ function plainOutline(doc: Text): readonly OutlineItem[] {
   return items;
 }
 
+/**
+ * Markdown outline: every ATX heading from `#` to `######`. The outline panel only has two
+ * visual levels, so h1/h2 keep their level and h3–h6 fold into level 2.
+ */
+function markdownOutline(doc: Text): readonly OutlineItem[] {
+  const existing = outlineBlocks.get(doc);
+  if (existing) return existing;
+  const items: OutlineItem[] = [];
+  if (doc.children) {
+    let pos = 0, lines = 0;
+    for (const child of doc.children) {
+      for (const item of markdownOutline(child)) {
+        items.push({ ...item, pos: item.pos + pos, line: item.line + lines });
+      }
+      pos += child.length + 1;
+      lines += child.lines;
+    }
+  } else {
+    let pos = 0, line = 1;
+    let fence: string | null = null;
+    for (const raw of doc.iterLines()) {
+      const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(raw);
+      if (fenceMatch) {
+        // A fenced block toggles; headings inside it are literal code, not structure.
+        if (fence === null) fence = fenceMatch[1]![0]!;
+        else if (fenceMatch[1]![0] === fence) fence = null;
+      } else if (fence === null) {
+        const heading = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(raw);
+        if (heading) {
+          const depth = heading[1]!.length;
+          items.push({ level: depth === 1 ? 1 : 2, title: heading[2]!, pos, line });
+        }
+      }
+      pos += raw.length + 1;
+      line++;
+    }
+  }
+  outlineBlocks.set(doc, items);
+  return items;
+}
+
 const plainText: DocumentFormat = { extension: "txt", parseOutline: plainOutline };
-const formats = [plainText];
+const markdown: DocumentFormat = { extension: "md", parseOutline: markdownOutline };
+const formats = [plainText, markdown];
 export const defaultExtension = plainText.extension;
 
 export function fileName(path: string) {
@@ -68,6 +110,11 @@ export function pathKey(path: string) {
 function formatOf(path: string) {
   const name = fileName(path).toLowerCase();
   return formats.find(format => name.length > format.extension.length + 1 && name.endsWith("." + format.extension));
+}
+
+/** True for `.md` documents, which get the Markdown live preview and reader view. */
+export function isMarkdownPath(path: string | null) {
+  return path !== null && formatOf(path) === markdown;
 }
 
 export function isSupportedPath(path: string) {

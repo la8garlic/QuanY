@@ -13,6 +13,8 @@ use winreg::{
 const APP_NAME: &str = "泉涌 QuanY";
 const PROG_ID: &str = "QuanY.Text";
 const CAPABILITIES: &str = r"Software\QuanY\Capabilities";
+// `.md` is offered as a candidate only. Windows keeps owning the user's default choice.
+const CANDIDATE_EXTENSIONS: [&str; 2] = [".txt", ".md"];
 static TXT_REGISTERED: Mutex<bool> = Mutex::new(false);
 
 fn update(key: &RegKey, name: &str, value: RegValue<'_>) -> io::Result<bool> {
@@ -58,7 +60,6 @@ fn register() -> io::Result<()> {
             "ApplicationDescription",
             "泉涌 · QuanY plain-text editor",
         ),
-        (&caps.create_subkey("FileAssociations")?.0, ".txt", PROG_ID),
         (
             &user.create_subkey(r"Software\RegisteredApplications")?.0,
             APP_NAME,
@@ -67,17 +68,23 @@ fn register() -> io::Result<()> {
     ] {
         changed |= update(key, name, value.to_reg_value())?;
     }
-    let candidates = user
-        .create_subkey(r"Software\Classes\.txt\OpenWithProgids")?
-        .0;
-    changed |= update(
-        &candidates,
-        PROG_ID,
-        RegValue {
-            vtype: REG_NONE,
-            bytes: (&[][..]).into(),
-        },
-    )?;
+    for extension in CANDIDATE_EXTENSIONS {
+        changed |= update(
+            &caps.create_subkey("FileAssociations")?.0,
+            extension,
+            PROG_ID.to_reg_value(),
+        )?;
+        changed |= update(
+            &user
+                .create_subkey(format!(r"Software\Classes\{extension}\OpenWithProgids"))?
+                .0,
+            PROG_ID,
+            RegValue {
+                vtype: REG_NONE,
+                bytes: (&[][..]).into(),
+            },
+        )?;
+    }
     if changed {
         // Notify Explorer only when the registration changes, including after moving the EXE.
         let result =
