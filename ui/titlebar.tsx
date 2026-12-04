@@ -1,6 +1,6 @@
 
 import { Ellipsis, PanelLeft, Pin, Plus, Search, X } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useFloatingPosition } from "./floating-position";
 import { stripExtension } from "./formats";
 import { t } from "./i18n";
@@ -91,7 +91,7 @@ function RenameField({ tab, commit, cancel, report }: {
   );
 }
 
-export function Titlebar(props: Props) {
+export const Titlebar = memo(function Titlebar(props: Props) {
   const bar = useRef<HTMLElement>(null);
   const ribbon = useRef<HTMLDivElement>(null);
   const gesture = useRef<Drag | null>(null);
@@ -257,4 +257,4 @@ export function Titlebar(props: Props) {
       {ghost && <TabGhost {...ghost} />}
     </header>
   );
-}
+});

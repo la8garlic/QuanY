@@ -1,12 +1,12 @@
 
-import type { Text } from "@codemirror/state";
 import { ArrowRight, FileText, List, Search, Terminal, X } from "lucide-react";
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { DrawerFile } from "./drawer";
 import { fileName, joinPath, parseOutline, pathKey, stripExtension } from "./formats";
 import { errorText, t } from "./i18n";
 import { ipc, type DocumentSummary, type FolderView, type WindowSession } from "./ipc";
 import { Overlay } from "./overlay";
+import type { ActiveBody } from "./tabs";
 
 export interface PaletteCommand {
   id: string;
@@ -24,7 +24,7 @@ interface Props {
   windows: WindowSession[];
   documents: ReadonlyMap<number, DocumentSummary>;
   recent: number[];
-  body: Text | null;
+  body: ActiveBody;
   commands: PaletteCommand[];
   open(file: DrawerFile): void;
   goto(line: number): void;
@@ -64,7 +64,8 @@ function score(text: string, query: string) {
   return points;
 }
 
-export function Palette({ layout, windows, documents, recent, body, commands, open, goto, close }: Props) {
+export function Palette({ layout, windows, documents, recent, body: source, commands, open, goto, close }: Props) {
+  const body = useSyncExternalStore(source.subscribeBody, source.getBody);
   const [query, setQuery] = useState("");
   const deferred = useDeferredValue(query);
   const [selected, setSelected] = useState(0);

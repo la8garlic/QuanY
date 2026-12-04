@@ -6,18 +6,20 @@ use crate::{
     files::Result,
     folders::WorkspaceWatch,
     language::tr,
-    runtime::RuntimeProfile,
+    runtime::{RuntimeCapabilities, RuntimeProfile},
     storage::{self, Library, Session},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use session::{Geometry, WindowKind, WindowSession, WindowTab};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
 use tauri::{
     AppHandle, Emitter, EventTarget, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
@@ -33,8 +35,17 @@ pub struct WindowManager {
     next_editor: AtomicU64,
     closed: Mutex<Vec<Closed>>,
     ready: Mutex<HashSet<String>>,
+    first_frames: Mutex<HashMap<String, Option<ShowRequest>>>,
+    next_show: AtomicU64,
+    quick_parked: AtomicBool,
     searches: Mutex<HashMap<String, Arc<AtomicU64>>>,
     previews: Mutex<HashMap<String, String>>,
+}
+
+#[derive(Clone, Copy)]
+struct ShowRequest {
+    ticket: u64,
+    focus: bool,
 }
 
 enum Closed {
@@ -44,6 +55,7 @@ enum Closed {
         tab: WindowTab,
     },
     Window(WindowSession),
+    Quick,
 }
 
 impl WindowManager {
@@ -72,6 +84,7 @@ impl WindowManager {
                 }
                 !session.tabs.is_empty() || session.folder.is_some()
             }
+            Closed::Quick => true,
         });
     }
 
@@ -80,6 +93,37 @@ impl WindowManager {
             .lock()
             .expect("ready window lock poisoned")
             .contains(window_id)
+    }
+
+    fn bootstrap(
+        &self,
+        coordinator: &lifecycle::Coordinator,
+        library: &Library,
+        db: &rusqlite::Connection,
+        id: &str,
+        capabilities: RuntimeCapabilities,
+        listed: impl Fn(&str) -> bool,
+    ) -> Result<WindowBootstrap> {
+        let windows = list_windows(db, listed)?;
+        let layout = windows
+            .iter()
+            .find(|layout| layout.id == id)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?
+            .clone();
+        let active_document = layout
+            .active_doc
+            .map(|doc_id| library.document(db, doc_id))
+            .transpose()?;
+        let snapshot = WindowBootstrap {
+            layout,
+            prefs: storage::prefs(db)?,
+            active_document,
+            windows,
+            documents: storage::list_documents(db)?,
+            capabilities,
+        };
+        coordinator.register_ready(self, id)?;
+        Ok(snapshot)
     }
 
     pub fn search_generation(&self, window_id: &str) -> Arc<AtomicU64> {
@@ -108,6 +152,10 @@ pub fn is_editor_window(label: &str) -> bool {
         || label.strip_prefix("editor-").is_some_and(|suffix| {
             !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
         })
+}
+
+pub fn is_main_editor(label: &str) -> bool {
+    label != QUICK && is_editor_window(label)
 }
 
 pub fn is_app_window(label: &str) -> bool {
@@ -174,7 +222,7 @@ pub fn update_titles(app: &AppHandle) -> Result<()> {
 pub fn open_settings(app: &AppHandle, source: &WebviewWindow) -> Result<()> {
     app.state::<lifecycle::Coordinator>().ensure_idle()?;
     if let Some(window) = app.get_webview_window(SETTINGS) {
-        return focus(&window);
+        return focus(app, &window);
     }
 
     let monitor = source
@@ -187,6 +235,7 @@ pub fn open_settings(app: &AppHandle, source: &WebviewWindow) -> Result<()> {
     config.label = SETTINGS.into();
     config.title = settings_title().into();
     config.visible = false;
+    config.focus = false;
     config.center = false;
     config.width = size.width;
     config.height = size.height;
@@ -201,7 +250,7 @@ pub fn open_settings(app: &AppHandle, source: &WebviewWindow) -> Result<()> {
     let window = WebviewWindowBuilder::from_config(app, &config)?
         .data_directory(profile.webview_dir.clone())
         .build()?;
-    let show = || -> Result<()> {
+    let position = || -> Result<()> {
         window.set_position(area.position)?;
         window.set_size(size)?;
         let outer = window.outer_size()?;
@@ -209,13 +258,14 @@ pub fn open_settings(app: &AppHandle, source: &WebviewWindow) -> Result<()> {
             area.position.x + (area.size.width.saturating_sub(outer.width) / 2) as i32,
             area.position.y + (area.size.height.saturating_sub(outer.height) / 2) as i32,
         ))?;
-        focus(&window)
+        Ok(())
     };
-    if let Err(error) = show() {
+    if let Err(error) = position() {
         window.destroy()?;
         return Err(error);
     }
-    Ok(())
+    await_first_frame(app, &window);
+    focus(app, &window)
 }
 
 fn construct(app: &AppHandle, layout: &WindowSession) -> Result<WebviewWindow> {
@@ -224,6 +274,7 @@ fn construct(app: &AppHandle, layout: &WindowSession) -> Result<WebviewWindow> {
     config.label.clone_from(&layout.id);
     config.title = window_title(&profile, layout.kind);
     config.visible = false;
+    config.focus = false;
     #[cfg(feature = "custom-protocol")]
     {
         config.url = tauri::WebviewUrl::App(env!("QUANY_FRONTEND_ENTRY").into());
@@ -243,6 +294,7 @@ fn construct(app: &AppHandle, layout: &WindowSession) -> Result<WebviewWindow> {
         window.destroy()?;
         return Err(error);
     }
+    await_first_frame(app, &window);
     Ok(window)
 }
 
@@ -285,10 +337,95 @@ fn position_window(app: &AppHandle, window: &WebviewWindow, layout: &WindowSessi
     Ok(())
 }
 
-fn focus(window: &WebviewWindow) -> Result<()> {
-    window.unminimize()?;
+fn reveal(window: &WebviewWindow, focus: bool) -> Result<()> {
+    if focus {
+        window.unminimize()?;
+    }
     window.show()?;
-    window.set_focus()?;
+    if focus {
+        window.set_focus()?;
+    }
+    Ok(())
+}
+
+fn await_first_frame(app: &AppHandle, window: &WebviewWindow) {
+    app.state::<WindowManager>()
+        .first_frames
+        .lock()
+        .expect("first frame lock poisoned")
+        .insert(window.label().to_owned(), None);
+}
+
+fn show_when_ready(app: &AppHandle, window: &WebviewWindow, focus: bool) -> Result<()> {
+    let manager = app.state::<WindowManager>();
+    let mut frames = manager
+        .first_frames
+        .lock()
+        .expect("first frame lock poisoned");
+    let Some(pending) = frames.get_mut(window.label()) else {
+        drop(frames);
+        return reveal(window, focus);
+    };
+    if let Some(request) = pending {
+        request.focus |= focus;
+        return Ok(());
+    }
+    let ticket = manager.next_show.fetch_add(1, Ordering::Relaxed);
+    *pending = Some(ShowRequest { ticket, focus });
+    let app = app.clone();
+    let id = window.label().to_owned();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        if let Err(error) = on_main(&app, move |app| {
+            complete_first_frame(app, &id, Some(ticket))
+        })
+        .await
+        {
+            eprintln!("Could not show a starting window: {error}");
+        }
+    });
+    Ok(())
+}
+
+pub fn complete_first_frame(app: &AppHandle, id: &str, timeout_ticket: Option<u64>) -> Result<()> {
+    let manager = app.state::<WindowManager>();
+    let mut frames = manager
+        .first_frames
+        .lock()
+        .expect("first frame lock poisoned");
+    if let Some(ticket) = timeout_ticket {
+        if !frames
+            .get(id)
+            .copied()
+            .flatten()
+            .is_some_and(|request| request.ticket == ticket)
+        {
+            return Ok(());
+        }
+    }
+    let request = frames.remove(id).flatten();
+    drop(frames);
+    if let (Some(request), Some(window)) = (request, app.get_webview_window(id)) {
+        reveal(&window, request.focus)?;
+    }
+    Ok(())
+}
+
+fn focus(app: &AppHandle, window: &WebviewWindow) -> Result<()> {
+    show_when_ready(app, window, true)
+}
+
+fn hide(app: &AppHandle, window: &WebviewWindow) -> Result<()> {
+    window.hide()?;
+    if let Some(pending) = app
+        .state::<WindowManager>()
+        .first_frames
+        .lock()
+        .expect("first frame lock poisoned")
+        .get_mut(window.label())
+    {
+        *pending = None;
+    }
     Ok(())
 }
 
@@ -323,6 +460,11 @@ fn unregister(app: &AppHandle, layout: &WindowSession) {
         .ready
         .lock()
         .expect("ready window lock poisoned")
+        .remove(&layout.id);
+    manager
+        .first_frames
+        .lock()
+        .expect("first frame lock poisoned")
         .remove(&layout.id);
     if let Some(generation) = manager
         .searches
@@ -380,35 +522,22 @@ pub fn restore(app: &AppHandle, visible: bool) -> Result<()> {
             new_editor(app, db, None, None, visible)?;
             return Ok(());
         }
-        for layout in sessions
+        let mut editors = sessions
             .iter()
             .filter(|layout| layout.kind == WindowKind::Editor)
-        {
+            .peekable();
+        if editors.peek().is_none() {
+            new_editor(app, db, None, None, visible)?;
+        }
+        while let Some(layout) = editors.next() {
             for tab in &layout.tabs {
                 tracked.track(db, tab.doc_id)?;
             }
             let window = construct(app, layout)?;
             acquire_watch(app, layout);
             if visible {
-                window.show()?;
+                show_when_ready(app, &window, editors.peek().is_none())?;
             }
-        }
-        if sessions
-            .iter()
-            .any(|layout| layout.kind == WindowKind::Editor)
-        {
-            if visible {
-                let id = sessions
-                    .iter()
-                    .rev()
-                    .find(|layout| layout.kind == WindowKind::Editor)
-                    .expect("restored editor")
-                    .id
-                    .as_str();
-                focus(&live(app, id)?)?;
-            }
-        } else {
-            new_editor(app, db, None, None, visible)?;
         }
         Ok(())
     })
@@ -432,7 +561,7 @@ fn new_editor(
     session::save(&tx, &layout)?;
     let window = commit_window(app, tx, &layout)?;
     if visible {
-        focus(&window)?;
+        focus(app, &window)?;
     }
     Ok(layout)
 }
@@ -454,7 +583,7 @@ pub fn focus_document(app: &AppHandle, id: &str, doc_id: i64) -> Result<()> {
         layout.active_doc = Some(doc_id);
         Ok(())
     })?;
-    focus(&window)
+    focus(app, &window)
 }
 
 fn recent_main(
@@ -471,7 +600,7 @@ pub fn summon_main(app: &AppHandle) -> Result<()> {
     app.state::<lifecycle::Coordinator>().ensure_idle()?;
     app.state::<Library>().access(|Session { db, .. }| {
         if let Some(layout) = recent_main(db, |id| app.get_webview_window(id).is_some())? {
-            focus(&live(app, &layout.id)?)?;
+            focus(app, &live(app, &layout.id)?)?;
         } else {
             new_editor(app, db, None, None, true)?;
         }
@@ -482,7 +611,17 @@ pub fn summon_main(app: &AppHandle) -> Result<()> {
 pub fn summon_quick(app: &AppHandle) -> Result<()> {
     app.state::<lifecycle::Coordinator>().ensure_idle()?;
     if let Some(window) = app.get_webview_window(QUICK) {
-        return focus(&window);
+        if !app
+            .state::<WindowManager>()
+            .quick_parked
+            .load(Ordering::Acquire)
+        {
+            return focus(app, &window);
+        }
+        return app.state::<Library>().access(|Session { db, .. }| {
+            revive_quick(app, db, &window)?;
+            Ok(())
+        });
     }
     app.state::<Library>().access(|Session { db, tracked }| {
         let tx = db.transaction()?;
@@ -501,8 +640,57 @@ pub fn summon_quick(app: &AppHandle) -> Result<()> {
             layout.add_scratch(&tx)?;
         }
         session::save(&tx, &layout)?;
-        focus(&commit_window(app, tx, &layout)?)
+        focus(app, &commit_window(app, tx, &layout)?)
     })
+}
+
+fn refill_parked_quick(db: &mut rusqlite::Connection) -> Result<(WindowSession, bool)> {
+    let mut layout = session::require(db, QUICK)?;
+    let refilled = layout.tabs.is_empty();
+    if refilled {
+        let tx = db.transaction()?;
+        layout.add_scratch(&tx)?;
+        session::save(&tx, &layout)?;
+        tx.commit()?;
+    }
+    Ok((layout, refilled))
+}
+
+fn revive_quick(
+    app: &AppHandle,
+    db: &mut rusqlite::Connection,
+    window: &WebviewWindow,
+) -> Result<WindowSession> {
+    let (layout, refilled) = refill_parked_quick(db)?;
+    let geometry = layout.geometry.as_ref().expect("parked quick geometry");
+    let fits = app
+        .monitor_from_point(f64::from(geometry.x), f64::from(geometry.y))?
+        .is_some_and(|monitor| {
+            let area = monitor.work_area();
+            i64::from(geometry.x) + i64::from(geometry.width)
+                <= i64::from(area.position.x) + i64::from(area.size.width)
+                && i64::from(geometry.y) + i64::from(geometry.height)
+                    <= i64::from(area.position.y) + i64::from(area.size.height)
+                && geometry.x >= area.position.x
+                && geometry.y >= area.position.y
+        });
+    if !fits {
+        position_window(app, window, &layout)?;
+    }
+    focus(app, window)?;
+    let manager = app.state::<WindowManager>();
+    manager.quick_parked.store(false, Ordering::Release);
+    manager
+        .closed
+        .lock()
+        .expect("closed history lock poisoned")
+        .retain(|entry| !matches!(entry, Closed::Quick));
+    if refilled {
+        emit_session(app, &layout)?;
+    } else {
+        app.emit("windows-changed", ())?;
+    }
+    Ok(layout)
 }
 
 pub async fn open_paths(
@@ -533,7 +721,7 @@ pub async fn open_paths(
                     if let Some(doc_id) = doc_id {
                         attach_document(app, db, id, doc_id, false)?;
                     }
-                    focus(&window)?;
+                    focus(app, &window)?;
                     session::raise(db, id)?;
                     id.to_owned()
                 } else {
@@ -629,17 +817,55 @@ pub fn bind_folder(app: &AppHandle, id: &str, folder: Option<PathBuf>) -> Result
     })
 }
 
-pub fn ready(app: &AppHandle, id: &str) -> Result<WindowSession> {
-    app.state::<lifecycle::Coordinator>().ensure_idle()?;
-    let layout = app
-        .state::<Library>()
-        .access(|Session { db, .. }| Ok(session::require(db, id)?))?;
-    app.state::<WindowManager>()
-        .ready
-        .lock()
-        .expect("ready window lock poisoned")
-        .insert(id.to_owned());
-    Ok(layout)
+#[derive(Serialize)]
+pub struct WindowBootstrap {
+    layout: WindowSession,
+    prefs: BTreeMap<String, Value>,
+    active_document: Option<storage::Document>,
+    windows: Vec<WindowSession>,
+    documents: Vec<storage::DocumentSummary>,
+    capabilities: RuntimeCapabilities,
+}
+
+fn list_windows(
+    db: &rusqlite::Connection,
+    listed: impl Fn(&str) -> bool,
+) -> Result<Vec<WindowSession>> {
+    Ok(session::list(db)?
+        .into_iter()
+        .filter(|layout| listed(&layout.id))
+        .collect())
+}
+
+fn listed_window(app: &AppHandle, id: &str) -> bool {
+    app.get_webview_window(id).is_some()
+        && !(id == QUICK
+            && app
+                .state::<WindowManager>()
+                .quick_parked
+                .load(Ordering::Acquire))
+}
+
+pub fn live_sessions(app: &AppHandle, db: &rusqlite::Connection) -> Result<Vec<WindowSession>> {
+    list_windows(db, |id| listed_window(app, id))
+}
+
+pub fn bootstrap(
+    app: &AppHandle,
+    library: &Library,
+    db: &rusqlite::Connection,
+    id: &str,
+) -> Result<WindowBootstrap> {
+    live(app, id)?;
+    let capabilities = app.state::<RuntimeProfile>().capabilities;
+    app.state::<WindowManager>().bootstrap(
+        &app.state::<lifecycle::Coordinator>(),
+        library,
+        db,
+        id,
+        capabilities,
+        |label| label == id || listed_window(app, label),
+    )
 }
 
 fn capture_geometry(app: &AppHandle, layout: &mut WindowSession) -> Result<()> {
@@ -696,12 +922,71 @@ fn remember_quick(db: &rusqlite::Connection, layout: &WindowSession) -> Result<(
     Ok(())
 }
 
+fn save_parked_quick(db: &rusqlite::Connection, layout: &mut WindowSession) -> Result<Vec<i64>> {
+    remember_quick(db, layout)?;
+    let mut removed = Vec::new();
+    if storage::pref::<bool>(db, "silent_empty_draft")? {
+        db.execute("DELETE FROM window_tabs WHERE window_id=?1", [&layout.id])?;
+        for tab in &layout.tabs {
+            if storage::delete_empty_scratch(db, tab.doc_id)? {
+                removed.push(tab.doc_id);
+            }
+        }
+        for &id in &removed {
+            layout.remove_tab(id)?;
+        }
+    }
+    session::save(db, layout)?;
+    Ok(removed)
+}
+
+fn hide_quick(app: &AppHandle, layout: &WindowSession) -> Result<()> {
+    clear_preview(app, QUICK, None)?;
+    let manager = app.state::<WindowManager>();
+    let sources: Vec<_> = manager
+        .previews
+        .lock()
+        .expect("tab previews lock poisoned")
+        .iter()
+        .filter(|(_, target)| *target == QUICK)
+        .map(|(source, _)| source.clone())
+        .collect();
+    for source in sources {
+        clear_preview(app, &source, None)?;
+    }
+    hide(app, &live(app, QUICK)?)?;
+    manager.quick_parked.store(true, Ordering::Release);
+    emit_session(app, layout)
+}
+
+fn park_quick(app: &AppHandle) -> Result<()> {
+    let library = app.state::<Library>();
+    library.access(|Session { db, .. }| {
+        let tx = db.transaction()?;
+        let mut layout = session::require(&tx, QUICK)?;
+        capture_geometry(app, &mut layout)?;
+        let removed = save_parked_quick(&tx, &mut layout)?;
+        tx.commit()?;
+        let manager = app.state::<WindowManager>();
+        for id in removed {
+            library.forget_version(id);
+            manager.forget_document(id);
+        }
+        hide_quick(app, &layout)?;
+        if !layout.tabs.is_empty() || layout.folder.is_some() {
+            manager.record(Closed::Quick);
+        }
+        Ok(())
+    })
+}
+
 pub fn save_layouts(app: &AppHandle) -> Result<()> {
     app.state::<Library>().access(|Session { db, .. }| {
         let tx = db.transaction()?;
         for mut layout in session::list(&tx)? {
-            if app.get_webview_window(&layout.id).is_some() {
+            if listed_window(app, &layout.id) {
                 capture_geometry(app, &mut layout)?;
+                remember_quick(&tx, &layout)?;
                 session::save(&tx, &layout)?;
             }
         }
@@ -743,7 +1028,6 @@ pub fn close_window(app: &AppHandle, id: &str) -> Result<()> {
         let tx = db.transaction()?;
         let mut layout = session::require(&tx, id)?;
         capture_geometry(app, &mut layout)?;
-        remember_quick(&tx, &layout)?;
         session::erase(&tx, id)?;
         let mut remove = Vec::new();
         if storage::pref::<bool>(&tx, "silent_empty_draft")? {
@@ -788,7 +1072,7 @@ pub fn reopen_last_closed(app: &AppHandle, into: &str) -> Result<Option<WindowSe
                 position,
                 tab,
             } => {
-                let id = if app.get_webview_window(window_id).is_some() {
+                let id = if listed_window(app, window_id) {
                     window_id
                 } else {
                     into
@@ -800,31 +1084,20 @@ pub fn reopen_last_closed(app: &AppHandle, into: &str) -> Result<Option<WindowSe
                 session::save(&tx, &layout)?;
                 tx.commit()?;
                 emit_session(app, &layout)?;
-                focus(&live(app, id)?)?;
+                focus(app, &live(app, id)?)?;
                 layout
             }
             Closed::Window(closed) => {
-                let mut layout = closed.clone();
+                let layout = closed.clone();
                 let tx = db.transaction()?;
                 for tab in &layout.tabs {
                     tracked.track(&tx, tab.doc_id)?;
                 }
-                if let Some(window) = app.get_webview_window(&layout.id) {
-                    // A new quick window may have been summoned since the old one closed.
-                    let mut current = session::require(&tx, &layout.id)?;
-                    session::merge_tabs(&mut current, &layout);
-                    current.active_doc = layout.active_doc.or(current.active_doc);
-                    session::save(&tx, &current)?;
-                    tx.commit()?;
-                    emit_session(app, &current)?;
-                    focus(&window)?;
-                    layout = current;
-                } else {
-                    session::save(&tx, &layout)?;
-                    focus(&commit_window(app, tx, &layout)?)?;
-                }
+                session::save(&tx, &layout)?;
+                focus(app, &commit_window(app, tx, &layout)?)?;
                 layout
             }
+            Closed::Quick => revive_quick(app, db, &live(app, QUICK)?)?,
         };
         Ok(Some(layout))
     });
@@ -885,13 +1158,16 @@ fn finish_transfer(
     close_source: bool,
 ) -> Result<()> {
     if close_source {
-        destroy(app, source)?;
+        match source.kind {
+            WindowKind::Quick => hide_quick(app, source)?,
+            WindowKind::Editor => destroy(app, source)?,
+        }
     } else {
         emit_session(app, source)?;
     }
     clear_preview(app, &source.id, None)?;
     emit_session(app, target)?;
-    focus(window)
+    focus(app, window)
 }
 
 fn move_tab_between_windows(
@@ -919,6 +1195,9 @@ pub fn transfer_tab(
     app.state::<lifecycle::Coordinator>().ensure_idle()?;
     if source_id == target_id {
         return Err("Source and target windows must differ".into());
+    }
+    if !listed_window(app, target_id) {
+        return Err(format!("Window {target_id} is unavailable for tab drops").into());
     }
     let window = live(app, target_id)?;
     app.state::<Library>().access(|Session { db, .. }| {
@@ -975,7 +1254,7 @@ pub fn merge_all_windows(app: &AppHandle, target_id: &str) -> Result<WindowSessi
             destroy(app, source)?;
         }
         emit_session(app, &target)?;
-        focus(&window)?;
+        focus(app, &window)?;
         Ok(target)
     })
 }
@@ -1054,6 +1333,135 @@ pub fn probe_tab_drop(app: &AppHandle, source_id: &str) -> Result<TabDropTarget>
 mod tests {
     use super::*;
     use storage::UiScale;
+
+    #[test]
+    fn bootstrap_packs_the_active_document_and_registers_only_a_valid_window() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        let manager = WindowManager::default();
+        let coordinator = lifecycle::Coordinator::default();
+        let capabilities = RuntimeCapabilities {
+            autostart: true,
+            file_association: true,
+            in_app_update: true,
+        };
+        library.access(|Session { db, .. }| {
+            let mut layout = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            let id = layout.add_scratch(db)?;
+            library.stage(
+                db,
+                &storage::StageDocument {
+                    doc_id: id,
+                    base_version: 0,
+                    token: "bootstrap".into(),
+                    utf16_length: 0,
+                    edits: vec![crate::chunks::Edit {
+                        from: 0,
+                        to: 0,
+                        insert: "首屏正文".into(),
+                    }],
+                    place: storage::Place {
+                        cursor_start: 1,
+                        cursor_end: 3,
+                        scroll_top: 40.0,
+                    },
+                },
+            )?;
+            session::save(db, &layout)?;
+            session::save(db, &WindowSession::new(QUICK.into(), WindowKind::Quick))?;
+            storage::set_pref(db, "ui_scale", &UiScale::Large)?;
+            assert!(manager
+                .bootstrap(&coordinator, &library, db, "editor-2", capabilities, |_| {
+                    true
+                })
+                .is_err());
+            assert!(!manager.is_ready("editor-2"));
+            let bootstrap =
+                manager.bootstrap(&coordinator, &library, db, &layout.id, capabilities, |id| {
+                    id != QUICK
+                })?;
+            assert!(manager.is_ready(&layout.id));
+            assert_eq!(bootstrap.layout.active_doc, Some(id));
+            assert_eq!(bootstrap.windows.len(), 1);
+            assert_eq!(bootstrap.documents[0].id, id);
+            assert_eq!(bootstrap.prefs["ui_scale"], "large");
+            assert_eq!(bootstrap.capabilities, capabilities);
+            let doc = bootstrap.active_document.expect("active document");
+            assert_eq!(doc.summary.id, id);
+            assert_eq!(doc.body, "首屏正文");
+            assert_eq!(doc.doc_version, 1);
+            assert_eq!(
+                (
+                    doc.place.cursor_start,
+                    doc.place.cursor_end,
+                    doc.place.scroll_top
+                ),
+                (1, 3, 40.0)
+            );
+            layout.remove_tab(id)?;
+            session::save(db, &layout)?;
+            let empty =
+                manager.bootstrap(&coordinator, &library, db, &layout.id, capabilities, |_| {
+                    true
+                })?;
+            assert!(empty.active_document.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn quick_parking_keeps_nonempty_and_shared_drafts_and_refills_after_promotion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        library.access(|Session { db, .. }| {
+            let mut quick = WindowSession::new(QUICK.into(), WindowKind::Quick);
+            let empty = quick.add_scratch(db)?;
+            let written = quick.add_scratch(db)?;
+            crate::chunks::apply(
+                db,
+                written,
+                0,
+                &[crate::chunks::Edit {
+                    from: 0,
+                    to: 0,
+                    insert: "captured".into(),
+                }],
+            )?;
+            let shared = quick.add_scratch(db)?;
+            let mut main = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            main.insert_tab(
+                WindowTab {
+                    doc_id: shared,
+                    read_only: false,
+                },
+                0,
+            );
+            session::save(db, &main)?;
+            session::save(db, &quick)?;
+            let tx = db.transaction()?;
+            assert_eq!(save_parked_quick(&tx, &mut quick)?, [empty]);
+            tx.commit()?;
+            assert_eq!(
+                quick.tabs.iter().map(|tab| tab.doc_id).collect::<Vec<_>>(),
+                [written, shared]
+            );
+            let (retained, refilled) = refill_parked_quick(db)?;
+            assert!(!refilled);
+            assert_eq!(retained.active_doc, Some(shared));
+            assert!(!session::move_tab(db, &mut quick, &mut main, shared, 0)?);
+            assert!(session::move_tab(db, &mut quick, &mut main, written, 1)?);
+            assert!(session::require(db, QUICK)?.tabs.is_empty());
+            let (revived, refilled) = refill_parked_quick(db)?;
+            assert!(refilled);
+            assert_eq!(revived.tabs.len(), 1);
+            let new_draft = revived.active_doc.expect("new active draft");
+            assert_ne!(new_draft, written);
+            assert!(crate::chunks::read_body(db, new_draft)?.is_empty());
+            assert_eq!(crate::chunks::read_body(db, written)?, "captured");
+            assert_eq!(session::require(db, &main.id)?.active_doc, Some(written));
+            Ok(())
+        })
+    }
 
     #[test]
     fn main_window_routing_uses_recent_live_editors_only() -> Result<()> {

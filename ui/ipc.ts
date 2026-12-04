@@ -73,6 +73,14 @@ export interface RuntimeInfo {
   default_folder: string;
   capabilities: { autostart: boolean; file_association: boolean; in_app_update: boolean };
 }
+export interface WindowBootstrap {
+  layout: WindowSession;
+  prefs: Record<string, Json>;
+  active_document: DocumentData | null;
+  windows: WindowSession[];
+  documents: DocumentSummary[];
+  capabilities: RuntimeInfo["capabilities"];
+}
 interface Binding { key: string; issue: string | null }
 export interface StandbySettings { bindings: { quick: Binding; main: Binding }; autostart: boolean }
 export type UpdateCheck = { status: "up-to-date"; version: string } |
@@ -123,7 +131,8 @@ export function listen<K extends keyof Events>(event: K, receive: (payload: Even
 }
 
 export const ipc = {
-  windowReady: () => invoke<WindowSession>("window_ready"),
+  windowBootstrap: () => invoke<WindowBootstrap>("window_bootstrap"),
+  windowFirstFrame: () => invoke<void>("window_first_frame"),
   listWindows: () => invoke<WindowSession[]>("list_windows"),
   newWindow: (target: NewWindow) => invoke<WindowSession>("new_standalone_window", { target }),
   focusDocument: (window_id: string, doc_id: number) => invoke<void>("focus_window_document", { window_id, doc_id }),

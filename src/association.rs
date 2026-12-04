@@ -104,7 +104,10 @@ pub async fn register_txt_handler(
     if !crate::windows::is_editor_window(window.label()) || !profile.capabilities.file_association {
         return Ok(());
     }
-    register().map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(register)
+        .await
+        .expect("TXT registration worker aborted")
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

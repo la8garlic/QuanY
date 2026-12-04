@@ -1,4 +1,7 @@
-use super::{is_editor_window, on_main, session, WindowManager, WindowSession, QUICK, SETTINGS};
+use super::{
+    is_editor_window, is_main_editor, on_main, session, WindowManager, WindowSession, QUICK,
+    SETTINGS,
+};
 use crate::{
     commands, files,
     files::Result,
@@ -9,7 +12,7 @@ use std::{
     collections::HashSet,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Mutex,
+        Mutex, MutexGuard,
     },
     time::Duration,
 };
@@ -82,16 +85,25 @@ impl Drop for FlushGuard {
 }
 
 impl Coordinator {
-    pub fn ensure_idle(&self) -> Result<()> {
-        if self
-            .round
-            .lock()
-            .expect("flush coordinator lock poisoned")
-            .is_some()
-            || self.exit_allowed()
-        {
+    fn idle_round(&self) -> Result<MutexGuard<'_, Option<Round>>> {
+        let round = self.round.lock().expect("flush coordinator lock poisoned");
+        if round.is_some() || self.exit_allowed() {
             return Err("Window changes are paused while QuanY saves its session".into());
         }
+        Ok(round)
+    }
+
+    pub fn ensure_idle(&self) -> Result<()> {
+        self.idle_round().map(|_| ())
+    }
+
+    pub(super) fn register_ready(&self, manager: &WindowManager, id: &str) -> Result<()> {
+        let _round = self.idle_round()?;
+        manager
+            .ready
+            .lock()
+            .expect("ready window lock poisoned")
+            .insert(id.to_owned());
         Ok(())
     }
 
@@ -137,12 +149,8 @@ async fn flush(
         let coordinator = app.state::<Coordinator>();
         coordinator.ensure_idle()?;
         let manager = app.state::<WindowManager>();
-        let windows = flush_targets(
-            &manager.ready.lock().expect("ready window lock poisoned"),
-            only.as_deref(),
-        );
         if let FlushReason::PromoteQuickTab { doc_id } = reason {
-            if windows.is_empty() {
+            if !manager.is_ready(QUICK) {
                 return Err("The quick capture window is not ready".into());
             }
             app.state::<Library>().access(|Session { db, .. }| {
@@ -156,14 +164,19 @@ async fn flush(
         }
         let id = coordinator.next_request.fetch_add(1, Ordering::Relaxed) + 1;
         let (send, receive) = mpsc::unbounded_channel();
-        *coordinator
-            .round
-            .lock()
-            .expect("flush coordinator lock poisoned") = Some(Round {
-            id,
-            pending: windows.iter().cloned().collect(),
-            send,
-        });
+        let windows = {
+            let mut round = coordinator.idle_round()?;
+            let windows = flush_targets(
+                &manager.ready.lock().expect("ready window lock poisoned"),
+                only.as_deref(),
+            );
+            *round = Some(Round {
+                id,
+                pending: windows.iter().cloned().collect(),
+                send,
+            });
+            windows
+        };
         let guard = FlushGuard {
             app: app.clone(),
             id,
@@ -233,19 +246,16 @@ async fn publish_pending(
 enum CloseAction {
     Destroy,
     Hide,
+    ParkQuick,
     Exit,
 }
 
 fn close_action(app: &AppHandle, id: &str) -> Result<CloseAction> {
-    if id == super::QUICK {
-        return Ok(CloseAction::Destroy);
+    if id == QUICK {
+        return Ok(CloseAction::ParkQuick);
     }
     for (other, window) in app.webview_windows() {
-        if other != id
-            && other != super::QUICK
-            && is_editor_window(&other)
-            && window.is_visible()?
-        {
+        if other != id && is_main_editor(&other) && window.is_visible()? {
             return Ok(CloseAction::Destroy);
         }
     }
@@ -269,9 +279,9 @@ pub async fn close(app: AppHandle, id: String) -> std::result::Result<(), String
     on_main(&app, move |app| match action {
         CloseAction::Hide => {
             super::save_layouts(app)?;
-            super::live(app, &id)?.hide()?;
-            Ok(())
+            super::hide(app, &super::live(app, &id)?)
         }
+        CloseAction::ParkQuick => super::park_quick(app),
         CloseAction::Destroy => super::close_window(app, &id),
         CloseAction::Exit => unreachable!("exit handled before closing"),
     })
@@ -300,6 +310,17 @@ async fn prepare(app: &AppHandle, reason: FlushReason) -> std::result::Result<Fl
     let guard = flush(app, reason, None).await?;
     publish_pending(app, None, None).await?;
     on_main(app, super::save_layouts).await?;
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let library = handle.state::<Library>();
+        library
+            .checkpoint_wal()
+            .map_err(|error| error.to_string())?;
+        // The Windows installer can exit the process without dropping the SQLite connection.
+        library.set_wal(false).map_err(|error| error.to_string())
+    })
+    .await
+    .expect("WAL checkpoint worker aborted")?;
     Ok(guard)
 }
 
@@ -307,6 +328,9 @@ pub async fn exit(app: AppHandle) -> std::result::Result<(), String> {
     let _guard = prepare(&app, FlushReason::Exit).await?;
     on_main(&app, |app| {
         if let Some(window) = app.get_webview_window(SETTINGS) {
+            window.destroy()?;
+        }
+        if let Some(window) = app.get_webview_window(QUICK) {
             window.destroy()?;
         }
         app.state::<Coordinator>()
@@ -323,7 +347,13 @@ pub async fn install_update(
     install: impl FnOnce() -> std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
     let _guard = prepare(app, FlushReason::Update).await?;
-    install()
+    let result = install();
+    if result.is_err() {
+        app.state::<Library>()
+            .set_wal(true)
+            .map_err(|error| error.to_string())?;
+    }
+    result
 }
 
 pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
@@ -402,6 +432,9 @@ mod tests {
         assert_eq!(targets, ["editor-1", "quick"]);
         assert!(flush_targets(&ready, Some(SETTINGS)).is_empty());
         assert!(!is_editor_window(SETTINGS));
+        assert!(is_main_editor("editor-1"));
+        assert!(!is_main_editor(QUICK));
+        assert!(!is_main_editor(SETTINGS));
     }
 
     #[test]

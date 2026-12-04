@@ -83,9 +83,12 @@ export function applyPreferences(prefs: Preferences) {
   setLanguage(prefs.language);
 }
 
-export async function loadPreferences() {
-  const stored = await ipc.listPrefs();
+export function parsePreferences(stored: Record<string, Json>) {
   return Object.entries(stored).reduce((prefs, [key, value]) => updatePreference(prefs, key, value), defaultPrefs);
+}
+
+export async function loadPreferences() {
+  return parsePreferences(await ipc.listPrefs());
 }
 
 export function usePreferences(onReceive?: (next: Preferences) => void) {

@@ -2,7 +2,7 @@
 //! ranges relative to base_version, ordered by offset. Filesystem paths are absolute
 //! unless named relative. Geometry and drop coordinates use physical screen pixels.
 //!
-//! Before window_ready, subscribe to window-session-changed, doc-patched,
+//! Before window_bootstrap, subscribe to window-session-changed, doc-patched,
 //! doc-reloaded, doc-meta-changed, prefs-changed, tab-merge-preview and the two
 //! window-flush events. Freeze editing on window-flush-request, await outstanding
 //! stage_document calls, then acknowledge_window_flush. Resume on the matching
@@ -19,7 +19,7 @@ use crate::{
     windows::{
         self, lifecycle,
         session::{self, WindowSession},
-        TabDropTarget, WindowManager,
+        TabDropTarget, WindowBootstrap, WindowManager,
     },
 };
 use rusqlite::Connection;
@@ -120,20 +120,30 @@ pub fn emit_pref(app: &AppHandle, key: String, value: Value) -> Result<()> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn window_ready(app: AppHandle, window: WebviewWindow) -> Ipc<WindowSession> {
+pub async fn window_bootstrap(app: AppHandle, window: WebviewWindow) -> Ipc<WindowBootstrap> {
     windows::require_editor(&window)?;
     let id = window.label().to_owned();
-    windows::on_main(&app, move |app| windows::ready(app, &id)).await
+    with_library(app, move |app, library, Session { db, .. }| {
+        windows::bootstrap(app, library, db, &id)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn window_first_frame(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+    windows::require_app_window(&window)?;
+    let id = window.label().to_owned();
+    windows::on_main(&app, move |app| {
+        windows::complete_first_frame(app, &id, None)
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn list_windows(app: AppHandle, window: WebviewWindow) -> Ipc<Vec<WindowSession>> {
     windows::require_editor(&window)?;
     with_library(app, |app, _, Session { db, .. }| {
-        Ok(session::list(db)?
-            .into_iter()
-            .filter(|layout| app.get_webview_window(&layout.id).is_some())
-            .collect())
+        windows::live_sessions(app, db)
     })
     .await
 }
@@ -238,7 +248,9 @@ pub async fn stage_document(
     with_library(app, move |app, library, Session { db, .. }| {
         app.state::<lifecycle::Coordinator>().ensure_editable(&id)?;
         if !app.state::<WindowManager>().is_ready(&id) {
-            return Err("Subscribe to editor events and invoke window_ready before editing".into());
+            return Err(
+                "Subscribe to editor events and invoke window_bootstrap before editing".into(),
+            );
         }
         let read_only: bool = db.query_row(
             "SELECT read_only FROM window_tabs WHERE window_id=?1 AND doc_id=?2",
