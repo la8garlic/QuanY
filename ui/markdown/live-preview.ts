@@ -6,23 +6,18 @@
  */
 
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { syntaxTree } from "@codemirror/language";
-import { EditorState, StateField, type Extension, type Range } from "@codemirror/state";
+import { TreeFragment } from "@lezer/common";
+import { EditorState, Facet, StateField, type Extension, type Range } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, WidgetType, type ViewUpdate } from "@codemirror/view";
 import { t } from "../i18n";
-import { ipc } from "../ipc";
+import { hydrateInline, imageSource, renderMarkdown } from "./reader";
+import { highlightCode } from "./highlight";
 import { mathSpans } from "./math";
-import { ICONS, contentKey, mountChart, renderMath, renderMermaid, type ChartLang, type ChartHandle } from "./renderers";
+import { ICONS, copyText, currentTheme, mountChart, renderMath, renderMermaid, watchTheme, type ChartLang } from "./renderers";
 
 /* ------------------------------------------------------------------ helpers */
 
-function isDark() {
-  return document.documentElement.dataset.theme === "night";
-}
-
-function escapeHtml(text: string) {
-  return text.replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]!));
-}
+const assetDocument = Facet.define<number | null, number | null>({ combine: values => values[0] ?? null });
 
 const hidden = Decoration.mark({ class: "md-mark-hidden" });
 const strongMark = Decoration.mark({ class: "md-strong" });
@@ -38,16 +33,6 @@ const headingClasses = [1, 2, 3, 4, 5, 6].map(level => lineClass("md-heading md-
 const quoteClass = lineClass("md-quote");
 const listClass = lineClass("md-list");
 const hrClass = lineClass("md-hr");
-
-/** `data:` and `http(s):` images render directly; anything else goes through the host IPC. */
-function isDirectImage(src: string) {
-  return /^(data:|https?:)/i.test(src);
-}
-
-function imageSource(docId: number | null, src: string) {
-  if (isDirectImage(src) || docId === null) return Promise.resolve(src);
-  return ipc.readDocumentAsset(docId, src.replace(/^\.\//, "")).catch(() => null);
-}
 
 /** Move the caret to a rendered block's source so it can be edited immediately. */
 function enterSource(view: EditorView, from: number) {
@@ -68,7 +53,11 @@ class MathWidget extends WidgetType {
     const host = document.createElement("span");
     host.className = this.display ? "md-widget md-math-block" : "md-widget-inline md-math-inline";
     host.addEventListener("mousedown", enterSource(view, this.from));
-    void renderMath(this.tex, this.display).then(html => { host.innerHTML = html; });
+    void renderMath(this.tex, this.display).then(html => {
+      if (!host.isConnected) return;
+      host.innerHTML = html;
+      view.requestMeasure();
+    });
     return host;
   }
   ignoreEvent() { return false; }
@@ -76,7 +65,7 @@ class MathWidget extends WidgetType {
 
 class ImageWidget extends WidgetType {
   constructor(readonly src: string, readonly alt: string, readonly docId: number | null, readonly from: number) { super(); }
-  eq(other: ImageWidget) { return other.src === this.src && other.alt === this.alt && other.from === this.from; }
+  eq(other: ImageWidget) { return other.src === this.src && other.alt === this.alt && other.docId === this.docId && other.from === this.from; }
   toDOM(view: EditorView) {
     const host = document.createElement("span");
     host.className = "md-widget";
@@ -85,14 +74,20 @@ class ImageWidget extends WidgetType {
     image.className = "md-image";
     image.alt = this.alt;
     image.loading = "lazy";
+    const showMissing = () => {
+      if (!host.isConnected) return;
+      const missing = document.createElement("span");
+      missing.className = "md-image-missing";
+      missing.textContent = this.alt || this.src;
+      host.replaceChildren(missing);
+      view.requestMeasure();
+    };
+    image.addEventListener("load", () => view.requestMeasure(), { once: true });
+    image.addEventListener("error", showMissing, { once: true });
     void imageSource(this.docId, this.src).then(resolved => {
+      if (!host.isConnected) return;
       if (resolved) image.src = resolved;
-      else {
-        const missing = document.createElement("span");
-        missing.className = "md-image-missing";
-        missing.textContent = this.alt || this.src;
-        host.replaceChildren(missing);
-      }
+      else showMissing();
     });
     host.append(image);
     return host;
@@ -142,58 +137,86 @@ class CodeBlockWidget extends WidgetType {
     copy.addEventListener("click", event => {
       event.preventDefault();
       event.stopPropagation();
-      void navigator.clipboard?.writeText(this.code);
+      void copyText(this.code).then(copied => {
+        if (!copied) return;
+        copy.textContent = t("已复制", "Copied");
+        window.setTimeout(() => { copy.textContent = t("复制", "Copy"); }, 1400);
+      });
     });
     bar.append(label, copy);
     const pre = document.createElement("pre");
     const code = document.createElement("code");
-    code.innerHTML = escapeHtml(this.code);
+    // Plain text first, so the very first frame is already complete and nothing flickers.
+    code.textContent = this.code;
     pre.append(code);
     card.append(bar, pre);
+    if (this.lang) {
+      void highlightCode(this.code, this.lang).then(html => {
+        if (!html || !code.isConnected) return;
+        code.classList.add("hljs");
+        code.innerHTML = html;
+      });
+    }
     return card;
   }
   ignoreEvent() { return false; }
 }
 
-/**
- * Mermaid / ECharts block. Both renderers cache by content hash, so unrelated edits
- * elsewhere in the document never cause a redraw.
- */
+class TableWidget extends WidgetType {
+  /** Per-DOM disposal tracking: CodeMirror may call toDOM/destroy out of order and
+   *  for several live elements at once, so a single shared flag would let one
+   *  element's destroy() cancel another's hydration. */
+  private readonly live = new WeakSet<HTMLElement>();
+  constructor(readonly source: string, readonly from: number, readonly docId: number | null) { super(); }
+  eq(other: TableWidget) { return other.source === this.source && other.from === this.from && other.docId === this.docId; }
+  toDOM(view: EditorView) {
+    const table = document.createElement("div");
+    table.className = "md-widget md-table-scroll";
+    table.append(renderMarkdown(this.source));
+    table.addEventListener("mousedown", enterSource(view, this.from));
+    this.live.add(table);
+    hydrateInline(table, this.docId, () => !this.live.has(table), () => view.requestMeasure());
+    return table;
+  }
+  destroy(dom: HTMLElement) { this.live.delete(dom); }
+  ignoreEvent() { return false; }
+}
+
 class ChartWidget extends WidgetType {
-  private handle: ChartHandle | null = null;
+  private release?: () => void;
   constructor(readonly code: string, readonly lang: ChartLang | "mermaid", readonly from: number) { super(); }
   eq(other: ChartWidget) { return other.code === this.code && other.lang === this.lang && other.from === this.from; }
   toDOM(view: EditorView) {
-    const card = document.createElement("span");
+    const card = document.createElement("div");
     card.className = "md-widget md-chart-card";
     card.addEventListener("mousedown", enterSource(view, this.from));
     const bar = document.createElement("span");
     bar.className = "md-codeblock-bar";
-    const label = document.createElement("span");
-    label.textContent = this.lang;
-    bar.append(label);
-    const body = document.createElement("span");
-    body.className = "md-chart-body";
-    body.style.display = "block";
+    bar.textContent = this.lang;
+    const body = document.createElement("div");
+    body.className = this.lang === "mermaid" ? "md-mermaid-body" : "md-echarts-body";
     card.append(bar, body);
     if (this.lang === "mermaid") {
-      const key = contentKey(this.code);
-      void renderMermaid(this.code, isDark()).then(svg => {
-        if (card.isConnected && card.dataset.key !== key) {
-          card.dataset.key = key;
+      let ticket = 0;
+      const redraw = (theme: string) => {
+        const current = ++ticket;
+        void renderMermaid(this.code, theme).then(svg => {
+          if (current !== ticket || !card.isConnected) return;
           body.innerHTML = svg;
-        }
-      });
+          view.requestMeasure();
+        });
+      };
+      redraw(currentTheme());
+      const stop = watchTheme(redraw);
+      this.release = () => { ticket++; stop(); };
     } else {
-      this.handle = mountChart(body, this.lang, this.code, isDark());
+      const handle = mountChart(body, this.lang, this.code, currentTheme(), () => view.requestMeasure());
+      const stop = watchTheme(theme => handle.update(this.code, theme));
+      this.release = () => { stop(); handle.dispose(); };
     }
     return card;
   }
-  /** CodeMirror calls this when the widget leaves the document, so the chart cannot leak. */
-  destroy() {
-    this.handle?.dispose();
-    this.handle = null;
-  }
+  destroy() { this.release?.(); this.release = undefined; }
   ignoreEvent() { return false; }
 }
 
@@ -212,8 +235,10 @@ function activeLineCheck(state: EditorState) {
   return (first: number, last = first) => lines.some(range => first <= range.last && last >= range.first);
 }
 
-function scanContent(state: EditorState) {
+function scanContent(state: EditorState, fragments: readonly TreeFragment[] = []) {
   const { doc } = state;
+  // Parse the document directly so block previews do not depend on CodeMirror’s viewport parse budget.
+  const tree = markdownLanguage.parser.parse(doc.toString(), fragments);
   const blocks: Range<Decoration>[] = [];
   const inlineMath: Range<Decoration>[] = [];
   let cursor = 0;
@@ -231,7 +256,7 @@ function scanContent(state: EditorState) {
     }
   };
 
-  syntaxTree(state).iterate({
+  tree.iterate({
     enter(node) {
       switch (node.name) {
         case "FencedCode": {
@@ -240,13 +265,28 @@ function scanContent(state: EditorState) {
           scanMath(first.from);
           cursor = last.to;
           const info = node.node.getChild("CodeInfo");
-          const lang = info ? doc.sliceString(info.from, info.to).trim().toLowerCase() : "";
+          const lang = info ? doc.sliceString(info.from, info.to).trim().split(/\s+/, 1)[0]!.toLowerCase() : "";
           const marks = node.node.getChildren("CodeMark");
           const end = marks.length > 1 ? last.from - 1 : node.to;
           const code = end > first.to ? doc.sliceString(first.to + 1, end) : "";
           const widget = lang === "mermaid" || lang === "echarts" || lang === "chart"
             ? new ChartWidget(code, lang, node.from)
             : new CodeBlockWidget(code, lang, node.from);
+          blocks.push(Decoration.replace({ widget, block: true }).range(first.from, last.to));
+          return false;
+        }
+        case "Table": {
+          const first = doc.lineAt(node.from);
+          const last = doc.lineAt(node.to);
+          scanMath(first.from);
+          cursor = last.to;
+          const rows = [];
+          for (let row = node.node.firstChild; row; row = row.nextSibling) {
+            if (row.name === "TableHeader" || row.name === "TableDelimiter" || row.name === "TableRow") {
+              rows.push(doc.sliceString(row.from, row.to));
+            }
+          }
+          const widget = new TableWidget(rows.join("\n"), node.from, state.facet(assetDocument));
           blocks.push(Decoration.replace({ widget, block: true }).range(first.from, last.to));
           return false;
         }
@@ -260,14 +300,19 @@ function scanContent(state: EditorState) {
     },
   });
   scanMath(doc.length);
-  return { blocks, inlineMath: Decoration.set(inlineMath) };
+  return { tree, fragments: TreeFragment.addTree(tree, fragments), blocks, inlineMath: Decoration.set(inlineMath) };
 }
 
 const content = StateField.define({
-  create: scanContent,
+  create: state => scanContent(state),
   update(value, transaction) {
-    return transaction.docChanged || syntaxTree(transaction.startState) !== syntaxTree(transaction.state)
-      ? scanContent(transaction.state) : value;
+    if (!transaction.docChanged) {
+      return transaction.startState.facet(assetDocument) === transaction.state.facet(assetDocument)
+        ? value : scanContent(transaction.state, value.fragments);
+    }
+    const changed: { fromA: number; toA: number; fromB: number; toB: number }[] = [];
+    transaction.changes.iterChangedRanges((fromA, toA, fromB, toB) => changed.push({ fromA, toA, fromB, toB }));
+    return scanContent(transaction.state, TreeFragment.applyChanges(value.fragments, changed));
   },
 });
 
@@ -281,7 +326,7 @@ const blockDecorations = StateField.define<DecorationSet>({
   create: buildBlockDecorations,
   update(value, transaction) {
     return transaction.docChanged || transaction.selection
-      || syntaxTree(transaction.startState) !== syntaxTree(transaction.state)
+      || transaction.startState.facet(assetDocument) !== transaction.state.facet(assetDocument)
       ? buildBlockDecorations(transaction.state) : value;
   },
   provide: field => EditorView.decorations.from(field),
@@ -294,7 +339,7 @@ function buildInlineDecorations(view: EditorView, docId: number | null): Decorat
   const ranges: Range<Decoration>[] = [];
   const quoted = new Set<number>();
   const mathStarts = new Set<number>();
-  const tree = syntaxTree(state);
+  const { tree, inlineMath } = state.field(content);
 
   for (const { from, to } of view.visibleRanges) {
     const firstVisible = doc.lineAt(from).number;
@@ -354,8 +399,11 @@ function buildInlineDecorations(view: EditorView, docId: number | null): Decorat
             if (editable) ranges.push(listMark.range(node.from, node.to));
             return false;
           }
-          case "QuoteMark": {
-            if (editable) ranges.push(hidden.range(node.from, node.to));
+          case "HeaderMark": case "QuoteMark": {
+            if (editable) {
+              const end = doc.sliceString(node.to, node.to + 1) === " " ? node.to + 1 : node.to;
+              ranges.push(hidden.range(node.from, end));
+            }
             return false;
           }
           case "StrongEmphasis": {
@@ -392,7 +440,7 @@ function buildInlineDecorations(view: EditorView, docId: number | null): Decorat
             }).range(node.from, node.to));
             return false;
           }
-          case "FencedCode": case "CodeBlock":
+          case "FencedCode": case "CodeBlock": case "Table":
             return false;
           default:
             if (MARK_NODES.has(name)) {
@@ -403,7 +451,7 @@ function buildInlineDecorations(view: EditorView, docId: number | null): Decorat
         }
       },
     });
-    state.field(content).inlineMath.between(from, to, (start, end, decoration) => {
+    inlineMath.between(from, to, (start, end, decoration) => {
       if (mathStarts.has(start) || active(doc.lineAt(start).number, doc.lineAt(end).number)) return;
       mathStarts.add(start);
       ranges.push(decoration.range(start, end));
@@ -418,8 +466,7 @@ function livePreview(docId: number | null) {
     decorations: DecorationSet;
     constructor(view: EditorView) { this.decorations = buildInlineDecorations(view, docId); }
     update(update: ViewUpdate) {
-      if (update.docChanged || update.selectionSet || update.viewportChanged
-        || syntaxTree(update.startState) !== syntaxTree(update.state)) {
+      if (update.docChanged || update.selectionSet || update.viewportChanged) {
         this.decorations = buildInlineDecorations(update.view, docId);
       }
     }
@@ -436,6 +483,7 @@ export function markdownExtension(docId: number | null): Extension {
   return [
     markdown({ base: markdownLanguage, addKeymap: false, completeHTMLTags: false, pasteURLAsLink: false }),
     EditorState.tabSize.of(4),
+    assetDocument.of(docId),
     content,
     blockDecorations,
     livePreview(docId),

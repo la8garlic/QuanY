@@ -1104,6 +1104,7 @@ pub async fn choose_document_path(
     window: WebviewWindow,
     save: bool,
     name: Option<String>,
+    preferred_format: Option<format::DocumentFormat>,
 ) -> Ipc<Option<PathBuf>> {
     windows::require_editor(&window)?;
     let dir: PathBuf = with_library(app, |_, _, Session { db, .. }| {
@@ -1111,7 +1112,11 @@ pub async fn choose_document_path(
     })
     .await?;
     let mut dialog = rfd::AsyncFileDialog::new().set_directory(dir);
-    for (label, extensions) in format::dialog_filters() {
+    let preferred = preferred_format.unwrap_or_default();
+    let open_filters = format::open_dialog_filters();
+    let save_filters = format::save_dialog_filters(preferred);
+    let filters: &[_] = if save { &save_filters } else { &open_filters };
+    for &(label, extensions) in filters {
         dialog = dialog.add_filter(label, extensions);
     }
     if let Some(name) = name {
@@ -1122,7 +1127,17 @@ pub async fn choose_document_path(
     } else {
         dialog.pick_file().await
     };
-    Ok(picked.map(|file| file.path().to_owned()))
+    Ok(picked.map(|file| {
+        let path = file.path();
+        if save && !format::is_supported_path(path) {
+            let mut suffixed = path.as_os_str().to_os_string();
+            suffixed.push(".");
+            suffixed.push(preferred.extension());
+            PathBuf::from(suffixed)
+        } else {
+            path.to_owned()
+        }
+    }))
 }
 
 fn explorer(path: &Path, select: bool) -> Result<()> {

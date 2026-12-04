@@ -283,7 +283,9 @@ export function Settings() {
           select={value => changeTo("autosave_ms", value)} /></Row>
         <Row label={t("自动识别文本编码", "Automatic text encoding")}
           help={t("支持 GB18030、GBK、UTF-8 和带 BOM 的 UTF-16，写盘保留原编码与换行。", "Supports GB18030, GBK, UTF-8 and BOM-marked UTF-16, preserving encoding and line endings when saving.")}><span /></Row>
-        <Row label={t("TXT 默认打开方式", "Default TXT app")} help={info && !info.capabilities.file_association ? needsInstall : undefined}>
+        <Row label={t("默认打开方式（TXT / MD）", "Default app (TXT / MD)")}
+          help={info && !info.capabilities.file_association ? needsInstall
+            : t("在 Windows 默认应用中可分别将 .txt 和 .md 设为由泉涌打开。", "Choose QuanY separately for .txt and .md in Windows Default apps.")}>
           <button className="panel-button" type="button" disabled={!info?.capabilities.file_association || busy}
             onClick={() => run(ipc.openDefaultApps)}>{t("在 Windows 中设置", "Choose in Windows")}</button>
         </Row>
