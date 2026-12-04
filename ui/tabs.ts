@@ -8,6 +8,7 @@ import { manuscriptStats } from "./statistics";
 import { remoteSync, writingConfiguration, writingState } from "./writing";
 
 const capacity = 8;
+const maxCachedChars = 6_000_000;
 const emptyPlace: Place = { cursor_start: 0, cursor_end: 0, scroll_top: 0 };
 type Remote = { kind: "patch"; record: DocPatched } | { kind: "reload"; record: DocReloaded };
 
@@ -166,13 +167,13 @@ export class TabPool implements ActiveBody {
   }
 
   private emptyState() {
-    return writingState("", emptyPlace, true, this.prefs.wrap, this.updates);
+    return writingState("", emptyPlace, true, this.prefs.wrap, this.prefs.paragraph_spacing !== "compact", this.updates);
   }
 
   private configure(session: TabSession, relabel = false) {
     const locked = session.readOnly || this.frozenTab(session.docId) || this.locks.has(session.docId)
       || (this.shown === session && this.layout?.active_doc !== session.docId);
-    const transaction = writingConfiguration(session.editorState, locked, this.prefs.wrap, relabel);
+    const transaction = writingConfiguration(session.editorState, locked, this.prefs.wrap, this.prefs.paragraph_spacing !== "compact", relabel);
     if (!transaction) return;
     if (this.shown === session) this.view.dispatch(transaction);
     else session.editorState = session.editorState.update(transaction).state;
@@ -271,7 +272,7 @@ export class TabPool implements ActiveBody {
     const doc = Text.of(data.body.split("\n"));
     return {
       docId: data.summary.id, docVersion: data.doc_version,
-      editorState: writingState(doc, data.place, readOnly, this.prefs.wrap, this.updates),
+      editorState: writingState(doc, data.place, readOnly, this.prefs.wrap, this.prefs.paragraph_spacing !== "compact", this.updates),
       savedBody: doc, pendingChanges: ChangeSet.empty(doc.length), sending: null, summary: data.summary,
       readOnly, scrollTop: data.place.scroll_top, lastUsedAt: performance.now(),
       work: Promise.resolve(), remote, timer: undefined,
@@ -302,16 +303,31 @@ export class TabPool implements ActiveBody {
     return promise;
   }
 
+  private backgroundChars() {
+    let total = 0;
+    for (const session of this.sessions.values()) {
+      if (session !== this.shown) total += session.editorState.doc.length;
+    }
+    return total;
+  }
+
   private async makeRoom() {
-    while (this.sessions.size >= capacity) {
-      const victim = [...this.sessions.values()].filter(session => session !== this.shown)
-        .sort((a, b) => a.lastUsedAt - b.lastUsedAt)[0]!;
+    for (;;) {
+      const victims = [...this.sessions.values()]
+        .filter(session => session !== this.shown)
+        .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+      if (!victims.length) return;
+      const overCount = this.sessions.size >= capacity;
+      const overBudget = victims.length > 1 && this.backgroundChars() > maxCachedChars;
+      if (!overCount && !overBudget) return;
+      const victim = victims[0]!;
       clearTimeout(victim.timer);
       await this.queue(victim, async () => {
         await this.stage(victim);
         await this.writeBack(victim, null, true).catch(error => this.report(error, victim.docId));
       });
-      if (victim !== this.shown && victim.pendingChanges.empty) this.sessions.delete(victim.docId);
+      if (victim === this.shown || !victim.pendingChanges.empty) return;
+      this.sessions.delete(victim.docId);
     }
   }
 

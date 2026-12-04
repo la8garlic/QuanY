@@ -707,13 +707,14 @@ fn refill_parked_quick(db: &mut rusqlite::Connection) -> Result<(WindowSession, 
     Ok((layout, refilled))
 }
 
-fn revive_quick(
+fn ensure_quick_on_screen(
     app: &AppHandle,
-    db: &mut rusqlite::Connection,
     window: &WebviewWindow,
-) -> Result<WindowSession> {
-    let (layout, refilled) = refill_parked_quick(db)?;
-    let geometry = layout.geometry.as_ref().expect("parked quick geometry");
+    layout: &WindowSession,
+) -> Result<()> {
+    let Some(geometry) = layout.geometry.as_ref() else {
+        return position_window(app, window, layout);
+    };
     let fits = app
         .monitor_from_point(f64::from(geometry.x), f64::from(geometry.y))?
         .is_some_and(|monitor| {
@@ -726,8 +727,18 @@ fn revive_quick(
                 && geometry.y >= area.position.y
         });
     if !fits {
-        position_window(app, window, &layout)?;
+        position_window(app, window, layout)?;
     }
+    Ok(())
+}
+
+fn revive_quick(
+    app: &AppHandle,
+    db: &mut rusqlite::Connection,
+    window: &WebviewWindow,
+) -> Result<WindowSession> {
+    let (layout, refilled) = refill_parked_quick(db)?;
+    ensure_quick_on_screen(app, window, &layout)?;
     if refilled {
         let doc_id = layout.active_doc.expect("refilled quick document");
         let document = app.state::<Library>().document(db, doc_id)?;
@@ -802,6 +813,21 @@ pub fn agent_windows(
         .collect())
 }
 
+fn prepare_quick_with_tab(db: &rusqlite::Connection, tab: WindowTab) -> Result<WindowSession> {
+    let mut layout = match session::find(db, QUICK)? {
+        Some(layout) => layout,
+        None => {
+            let mut layout = WindowSession::new(QUICK.into(), WindowKind::Quick);
+            layout.geometry = storage::pref(db, "quick_geometry")?;
+            layout
+        }
+    };
+    layout.insert_tab(tab, layout.tabs.len());
+    session::save(db, &layout)?;
+    session::raise(db, QUICK)?;
+    Ok(layout)
+}
+
 pub fn agent_draft(
     app: &AppHandle,
     quick: bool,
@@ -809,13 +835,60 @@ pub fn agent_draft(
     body: &str,
 ) -> Result<(i64, String)> {
     app.state::<lifecycle::Coordinator>().ensure_idle()?;
-    if quick {
-        summon_quick(app)?;
-    }
-    app.state::<Library>().access(|Session { db, .. }| {
-        let target = if quick {
-            Some(QUICK.to_owned())
-        } else if new_window {
+    app.state::<Library>().access(|Session { db, tracked }| {
+        if quick {
+            let manager = app.state::<WindowManager>();
+            let tx = db.transaction()?;
+            let doc_id = storage::insert_scratch_with_body(&tx, body)?;
+            let tab = WindowTab {
+                doc_id,
+                read_only: false,
+            };
+            match app.get_webview_window(QUICK) {
+                None => {
+                    let layout = prepare_quick_with_tab(&tx, tab)?;
+                    for open in &layout.tabs {
+                        if open.doc_id != doc_id {
+                            tracked.track(&tx, open.doc_id)?;
+                        }
+                    }
+                    let window = commit_window(app, tx, &layout)?;
+                    focus(app, &window)?;
+                    jump_to(app, QUICK, DocumentJump { doc_id, line: None })?;
+                    return Ok((doc_id, QUICK.to_owned()));
+                }
+                Some(window) if manager.quick_parked.load(Ordering::Acquire) => {
+                    let layout = prepare_quick_with_tab(&tx, tab)?;
+                    tx.commit()?;
+                    ensure_quick_on_screen(app, &window, &layout)?;
+                    let document = app.state::<Library>().document(db, doc_id)?;
+                    await_first_frame(app, &window, Some(doc_id));
+                    app.emit_to(
+                        EventTarget::webview_window(QUICK),
+                        "quick-refilled",
+                        (&layout, &document),
+                    )?;
+                    focus(app, &window)?;
+                    manager.quick_parked.store(false, Ordering::Release);
+                    manager
+                        .closed
+                        .lock()
+                        .expect("closed history lock poisoned")
+                        .retain(|entry| !matches!(entry, Closed::Quick));
+                    app.emit("windows-changed", ())?;
+                    return Ok((doc_id, QUICK.to_owned()));
+                }
+                Some(window) => {
+                    let layout = prepare_quick_with_tab(&tx, tab)?;
+                    tx.commit()?;
+                    emit_session(app, &layout)?;
+                    focus(app, &window)?;
+                    jump_to(app, QUICK, DocumentJump { doc_id, line: None })?;
+                    return Ok((doc_id, QUICK.to_owned()));
+                }
+            }
+        }
+        let target = if new_window {
             None
         } else {
             recent_main(db, |id| app.get_webview_window(id).is_some())?.map(|layout| layout.id)
@@ -1666,6 +1739,43 @@ mod tests {
             assert!(crate::chunks::read_body(db, new_draft)?.is_empty());
             assert_eq!(crate::chunks::read_body(db, written)?, "captured");
             assert_eq!(session::require(db, &main.id)?.active_doc, Some(written));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn quick_draft_never_leaves_an_extra_blank_scratch_tab() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        library.access(|Session { db, .. }| {
+            // Empty library: the quick window does not exist yet.
+            let doc_id = storage::insert_scratch_with_body(db, "草稿正文")?;
+            let layout = prepare_quick_with_tab(
+                db,
+                WindowTab {
+                    doc_id,
+                    read_only: false,
+                },
+            )?;
+            assert_eq!(layout.tabs.len(), 1);
+            assert_eq!(layout.tabs[0].doc_id, doc_id);
+            assert_eq!(layout.active_doc, Some(doc_id));
+            assert_eq!(session::require(db, QUICK)?.tabs.len(), 1);
+
+            // Parked quick window with an empty tab list.
+            let parked = WindowSession::new(QUICK.into(), WindowKind::Quick);
+            session::save(db, &parked)?;
+            let second = storage::insert_scratch_with_body(db, "第二条")?;
+            let layout = prepare_quick_with_tab(
+                db,
+                WindowTab {
+                    doc_id: second,
+                    read_only: false,
+                },
+            )?;
+            assert_eq!(layout.tabs.len(), 1);
+            assert_eq!(layout.tabs[0].doc_id, second);
+            assert_eq!(session::require(db, QUICK)?.tabs.len(), 1);
             Ok(())
         })
     }

@@ -369,6 +369,20 @@ pub enum DiskCheck {
     Conflict(ExternalConflict),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskStamp {
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+pub fn disk_stamp(path: &Path) -> io::Result<DiskStamp> {
+    let meta = fs::metadata(path)?;
+    Ok(DiskStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
 fn open_for_read(path: &Path) -> io::Result<File> {
     File::options().read(true).share_mode(1 | 4).open(path)
 }

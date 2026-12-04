@@ -152,10 +152,14 @@ svg { flex: none; width: 1rem; height: 1rem; stroke-width: 1.7; }
   scrollbar-color: var(--border) transparent; letter-spacing: .014em;
 }
 .writing .cm-content {
-  align-self: stretch; flex: 0 0 auto; min-width: 0; min-height: 100%;
+  flex: 0 0 auto; min-width: 0; min-height: 100%;
   width: min(var(--sheet-max), calc(100% - 2 * var(--gutter)));
   margin-inline: auto; padding: 31px 0 68px;
   caret-color: var(--accent); user-select: text;
+}
+.writing .cm-content:not(.cm-lineWrapping) {
+  width: max-content;
+  min-width: min(var(--sheet-max), calc(100% - 2 * var(--gutter)));
 }
 .writing .cm-line { padding-inline: 0; }
 .writing .cm-line.paragraph-start { padding-top: var(--paragraph-gap); }
@@ -236,6 +240,10 @@ svg { flex: none; width: 1rem; height: 1rem; stroke-width: 1.7; }
 .inline-create { margin: .25rem .25rem .1875rem; }
 .inline-create input { width: 100%; border: .0625rem solid var(--accent); border-radius: .375rem; padding: .3125rem .4375rem; background: var(--canvas); }
 .outline-item { display: block; width: 100%; text-align: left; border-radius: .4375rem; padding: .375rem .5rem; line-height: 1.45; color: var(--accent); overflow-wrap: anywhere; }
+.outline-item.virtual {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  padding-block: 0; line-height: 2rem;
+}
 .outline-item.level-2 { padding-left: 1.25rem; color: var(--muted); font-size: .75rem; }
 .outline-item:hover { background: var(--hover); }
 .drawer-empty { margin: .5rem; color: var(--subtle); font-size: .75rem; }

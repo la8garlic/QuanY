@@ -3,6 +3,7 @@
 param([switch]$InstallerOnly, [switch]$CliBuilt)
 
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
 $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $version = ($meta.packages | Where-Object name -eq 'quany').version

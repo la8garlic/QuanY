@@ -23,13 +23,24 @@ const LAUNCH: &str = r#"
 $ErrorActionPreference = 'Stop'
 $start = [Diagnostics.ProcessStartInfo]::new($env:QUANY_CLI_LAUNCH_EXE)
 $start.UseShellExecute = $true
-$start.Arguments = '--background'
-if ($env:QUANY_CLI_LAUNCH_WORKSPACE) {
-    $workspace = [regex]::Replace($env:QUANY_CLI_LAUNCH_WORKSPACE, '\+$', '$0$0')
-    $start.Arguments += ' --workspace ' + [char]34 + $workspace + [char]34
-}
+$start.Arguments = $env:QUANY_CLI_LAUNCH_ARGS
 [void][Diagnostics.Process]::Start($start)
 "#;
+
+fn format_launch_args(workspace: Option<&Path>) -> String {
+    let mut args = String::from("--background");
+    if let Some(dir) = workspace {
+        let raw = dir.to_string_lossy();
+        let trailing = raw.bytes().rev().take_while(|&b| b == b'\\').count();
+        args.push_str(" --workspace \"");
+        args.push_str(&raw);
+        for _ in 0..trailing {
+            args.push('\\');
+        }
+        args.push('"');
+    }
+    args
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Mode {
@@ -359,7 +370,10 @@ fn launch_gui(profile: &Profile, exe: &Path) -> Result<(), Failure> {
     launcher
         .args(["-NoProfile", "-NonInteractive", "-Command", LAUNCH])
         .env("QUANY_CLI_LAUNCH_EXE", exe)
-        .env_remove("QUANY_CLI_LAUNCH_WORKSPACE")
+        .env(
+            "QUANY_CLI_LAUNCH_ARGS",
+            format_launch_args((profile.mode == Mode::Workspace).then_some(profile.data.as_path())),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -419,5 +433,18 @@ mod tests {
                 (Mode::Installed, local.join(INSTALLED_ID)),
             ]
         );
+    }
+
+    #[test]
+    fn workspace_argument_escapes_trailing_backslashes_only() {
+        assert_eq!(
+            format_launch_args(Some(Path::new(r"C:\ws\"))),
+            r#"--background --workspace "C:\ws\\""#
+        );
+        assert_eq!(
+            format_launch_args(Some(Path::new(r"C:\notes\c++"))),
+            r#"--background --workspace "C:\notes\c++""#
+        );
+        assert_eq!(format_launch_args(None), "--background");
     }
 }
