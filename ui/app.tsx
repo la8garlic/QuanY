@@ -201,6 +201,20 @@ export function App() {
       listen("windows-changed", () => afterBootstrap(refreshInventory)),
       listen("doc-patched", patch => afterBootstrap(() => mounted.patched(patch))),
       listen("doc-reloaded", patch => afterBootstrap(() => mounted.reloaded(patch))),
+      listen("doc-external-conflict", conflict => afterBootstrap(() => mounted.externalConflict(conflict))),
+      listen("doc-external-cleared", id => afterBootstrap(() => mounted.clearConflict(id))),
+      listen("doc-jump", ({ doc_id, line }) => afterBootstrap(() => {
+        if (line === null) {
+          if (mounted.activeId === doc_id) mounted.focus(doc_id);
+          else focusTarget.current = doc_id;
+          return;
+        }
+        jumpTarget.current = { id: doc_id, line };
+        if (mounted.activeId === doc_id) {
+          jumpTarget.current = null;
+          requestAnimationFrame(() => { if (!disposed) moveToLine(mounted, doc_id, line); });
+        }
+      })),
       listen("doc-meta-changed", doc => afterBootstrap(() => mounted.updateMetadata(doc))),
       listen("document-deleted", id => afterBootstrap(() => {
         mounted.discardDeleted(id);
@@ -232,7 +246,10 @@ export function App() {
       setWindows(snapshot.windows);
       setDocuments(new Map(snapshot.documents.map(doc => [doc.id, doc])));
       windowState.current = snapshot.layout;
+      if (snapshot.jump?.line === null) focusTarget.current = snapshot.jump.doc_id;
+      else if (snapshot.jump) jumpTarget.current = { id: snapshot.jump.doc_id, line: snapshot.jump.line };
       mounted.setLayout(snapshot.layout, snapshot.active_document);
+      for (const conflict of snapshot.conflicts) mounted.externalConflict(conflict);
       setLayout(snapshot.layout);
       setCapabilities(snapshot.capabilities);
       bootstrapping = false;
@@ -326,7 +343,10 @@ export function App() {
         const chosen = await ipc.choosePath(true, doc?.name ?? t("未命名", "Untitled") + "." + defaultExtension);
         if (!chosen) return;
         await editor.save(id, chosen);
-      } else await editor.save(id);
+      } else {
+        await editor.save(id);
+        editor.showConflict(id);
+      }
       setNotice(previous => previous?.docId === id ? null : previous);
     }, id);
   }
@@ -349,7 +369,7 @@ export function App() {
       const editor = pool.current!;
       if (editor.frozen) return;
       await editor.withLockedTab(id, async () => {
-        await editor.save(id);
+        await editor.save(id, null, true, true);
         const next = await ipc.closeTab(id);
         if (next.tabs.length === 0 && !next.folder) {
           if (next.kind === "quick" || windows.some(window => window.id !== next.id && window.kind === "editor")) {
@@ -374,7 +394,7 @@ export function App() {
   async function dropTab(id: number, target: TabDropTarget) {
     const editor = pool.current!;
     await editor.withLockedTab(id, async () => {
-      await editor.save(id);
+      await editor.save(id, null, true, true);
       if (target.kind === "merge-into") {
         await ipc.transferTab(id, target.window_id, Number.MAX_SAFE_INTEGER);
       } else {
@@ -476,7 +496,7 @@ export function App() {
         await ipc.activateTab(id);
         for (const tab of others) {
           await pool.current!.withLockedTab(tab.doc_id, async () => {
-            await pool.current!.save(tab.doc_id);
+            await pool.current!.save(tab.doc_id, null, true, true);
             await ipc.closeTab(tab.doc_id);
           });
         }
@@ -527,6 +547,7 @@ export function App() {
   const activeId = layout?.active_doc ?? null;
   const activeSummary = activeId === null ? undefined : documents.get(activeId);
   const activeTab = layout?.tabs.find(tab => tab.doc_id === activeId);
+  const diskConflict = activeId === null ? undefined : pool.current?.conflict(activeId);
   const canMerge = windows.some(window => window.id !== desktop.label && window.kind === "editor");
   const quickMainCommands: (PaletteCommand & { disabled?: boolean })[] = layout?.kind === "quick" ? [
     { id: "main-window", title: trayActionName("main"), quick: true, run: () => run(ipc.summonMain) },
@@ -768,7 +789,23 @@ export function App() {
               }, id);
             }}>{t("转换", "Convert")}</button></div>
         </section>}
-        {notice && <div className="save-error" role="alert">
+        {diskConflict && <div className="save-error disk-conflict" role="status">
+          <span>{diskConflict.missing
+            ? t("磁盘上的原文件已找不到，你的本地内容已安全保留。", "The original file is missing. Your local copy is safe.")
+            : t("磁盘上的原文件已被外部程序修改，你的本地改动已安全保留。", "Another application changed the original file. Your local edits are safe.")}</span>
+          <div>
+            <button type="button" disabled={diskConflict.missing} onClick={() =>
+              run(() => pool.current!.resolveConflict(diskConflict.doc_id, false), diskConflict.doc_id)
+            }>{t("载入磁盘新版", "Load disk version")}</button>
+            <button type="button" disabled={diskConflict.missing} onClick={() =>
+              run(() => pool.current!.resolveConflict(diskConflict.doc_id, true), diskConflict.doc_id)
+            }>{t("保留我的并覆盖磁盘", "Keep mine and overwrite")}</button>
+            <button type="button" onClick={() => save(diskConflict.doc_id, true)}>{t("另存为", "Save as")}</button>
+          </div>
+          <button type="button" className="icon-button" aria-label={t("关闭提示", "Dismiss message")}
+            onClick={() => pool.current!.dismissConflict(diskConflict.doc_id)}><X /></button>
+        </div>}
+        {notice && !diskConflict && <div className="save-error" role="alert">
           <span>{notice.message}</span>
           {notice.docId !== null && <div>
             <button type="button" onClick={() => {

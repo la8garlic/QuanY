@@ -40,3 +40,5 @@ npm run distribute
 - [参与开发](CONTRIBUTING.md) · [社区行为准则](CODE_OF_CONDUCT.md)
 - [私密报告漏洞](SECURITY.md) · [仓库管理与发版](docs/maintaining.zh-CN.md)
 - [发行记录](https://github.com/la8garlic/QuanY/releases) · [Apache-2.0 许可证](LICENSE)
+
+[Agent CLI 使用说明](docs/cli.zh-CN.md)

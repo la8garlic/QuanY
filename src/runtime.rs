@@ -22,6 +22,15 @@ pub enum RuntimeMode {
 }
 
 impl RuntimeMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Workspace(_) => "workspace",
+            Self::Dev => "dev",
+            Self::Installed => "installed",
+            Self::Portable => "portable",
+        }
+    }
+
     fn resolve(
         workspace: Option<PathBuf>,
         identifier: &str,
@@ -202,13 +211,7 @@ pub fn runtime_info(
         .access(|session| crate::storage::pref(&session.db, "default_folder"))
         .map_err(|error| error.to_string())?;
     Ok(RuntimeInfo {
-        mode: match profile.mode {
-            RuntimeMode::Workspace(_) => "workspace",
-            RuntimeMode::Dev => "dev",
-            RuntimeMode::Installed => "installed",
-            RuntimeMode::Portable => "portable",
-        }
-        .to_owned(),
+        mode: profile.mode.as_str().into(),
         version: window.package_info().version.to_string(),
         data_dir: profile.data_dir.clone(),
         default_folder,

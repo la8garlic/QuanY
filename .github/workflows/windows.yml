@@ -34,11 +34,12 @@ jobs:
       - run: npm ci
       - run: cargo fmt --check
       - run: npm run build:ui
-      - run: cargo clippy --release --locked --features custom-protocol -- -D warnings
-      - run: cargo test --locked --features custom-protocol
+      - run: cargo clippy --workspace --release --locked --features custom-protocol -- -D warnings
+      - run: cargo test --workspace --locked --features custom-protocol
       - run: cargo build --release --locked --features custom-protocol
+      - run: cargo build -p quany-cli --release --locked
       - name: Assemble installer and portable distribution
-        run: ./scripts/distribution.ps1
+        run: ./scripts/distribution.ps1 -CliBuilt
       - name: Keep the trusted main build for release
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

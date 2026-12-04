@@ -1,6 +1,25 @@
+!define QUANY_PATH_SCRIPT "${__FILEDIR__}\user-path.ps1"
+
+!macro QuanYUserPath Action
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\quany-user-path.ps1" "${QUANY_PATH_SCRIPT}"
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\quany-user-path.ps1" -Bin "$INSTDIR\bin" -Action "${Action}"'
+  Pop $0
+  ${If} $0 == "0"
+    System::Call 'user32::SendMessageTimeoutW(p 0xffff, i 0x001a, p 0, w "Environment", i 2, i 5000, *p .r1) p.r1'
+  ${Else}
+    DetailPrint "QuanY could not update the user PATH ($0)."
+  ${EndIf}
+!macroend
+
+!macro NSIS_HOOK_POSTINSTALL
+  !insertmacro QuanYUserPath "install"
+!macroend
+
 ; 仅在完全卸载（而非覆盖升级）且注册表指向当前安装目录时，清理泉涌写入的用户级启动项和 TXT 关联。
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
+    !insertmacro QuanYUserPath "uninstall"
     ClearErrors
     ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "QuanY"
     ${IfNot} ${Errors}

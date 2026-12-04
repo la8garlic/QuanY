@@ -1,0 +1,450 @@
+use quany_protocol::{
+    AgentCommand, Failure, Manifest, Request, Response, FRAME_LIMIT, MANIFEST, PIPE_PREFIX, VERSION,
+};
+use serde_json::Value;
+use std::{
+    env,
+    ffi::OsStr,
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Write},
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+const INSTALLED_ID: &str = "cn.quany.writer";
+const BACKOFF: Duration = Duration::from_millis(35);
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+// ShellExecute starts the GUI without the calling terminal's inheritable capture handles.
+const LAUNCH: &str = r#"
+$ErrorActionPreference = 'Stop'
+$start = [Diagnostics.ProcessStartInfo]::new($env:QUANY_CLI_LAUNCH_EXE)
+$start.UseShellExecute = $true
+$start.Arguments = $env:QUANY_CLI_LAUNCH_ARGS
+[void][Diagnostics.Process]::Start($start)
+"#;
+
+fn format_launch_args(workspace: Option<&Path>) -> String {
+    let mut args = String::from("--background");
+    if let Some(dir) = workspace {
+        let raw = dir.to_string_lossy();
+        let trailing = raw.bytes().rev().take_while(|&b| b == b'\\').count();
+        args.push_str(" --workspace \"");
+        args.push_str(&raw);
+        for _ in 0..trailing {
+            args.push('\\');
+        }
+        args.push('"');
+    }
+    args
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Mode {
+    Workspace,
+    Portable,
+    Installed,
+    Dev,
+}
+
+impl Mode {
+    fn name(&self) -> &str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Portable => "portable",
+            Self::Installed => "installed",
+            Self::Dev => "dev",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Profile {
+    mode: Mode,
+    data: PathBuf,
+    gui: Option<PathBuf>,
+}
+
+struct Discovery {
+    profiles: Vec<Profile>,
+    launch: Option<usize>,
+}
+
+fn not_running() -> Failure {
+    Failure::new(
+        "not_running",
+        "QuanY is not running for the selected profile",
+    )
+}
+
+fn timeout() -> Failure {
+    Failure::new("timeout", "Timed out waiting for the QuanY bridge")
+}
+
+fn io_error(error: io::Error) -> Failure {
+    Failure::new("io_error", error.to_string())
+}
+
+fn repo_root(cwd: &Path) -> Option<&Path> {
+    cwd.ancestors().find(|path| {
+        path.join(".git").exists()
+            && path.join("Cargo.toml").is_file()
+            && path.join("tauri.conf.json").is_file()
+            && path.join("ui/index.html").is_file()
+    })
+}
+
+fn gui_at(dir: &Path, cli: &Path) -> Option<PathBuf> {
+    let gui = dir.join("QuanY.exe");
+    (gui.is_file() && fs::canonicalize(&gui).ok().as_deref() != Some(cli)).then_some(gui)
+}
+
+fn profiles(
+    workspace: Option<PathBuf>,
+    dev: bool,
+    cwd: &Path,
+    cli: &Path,
+    local: Option<PathBuf>,
+) -> Discovery {
+    let bin = cli.parent().expect("running executable has a directory");
+    let parent = bin.parent();
+    let repo = repo_root(cwd);
+    let installed_layout = bin
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("bin"));
+    let build_layout = parent
+        .and_then(Path::file_name)
+        .is_some_and(|name| name.eq_ignore_ascii_case("target"));
+    let installed_gui = installed_layout
+        .then(|| parent.and_then(|dir| gui_at(dir, cli)))
+        .flatten();
+    let portable_gui = (!installed_layout && !build_layout)
+        .then(|| gui_at(bin, cli))
+        .flatten();
+    let dev_gui = repo.and_then(|repo| {
+        gui_at(&repo.join("target/debug"), cli)
+            .or_else(|| gui_at(&repo.join("target/release"), cli))
+    });
+    if let Some(data) = workspace {
+        let gui = installed_gui
+            .or(portable_gui)
+            .or_else(|| gui_at(bin, cli))
+            .or(dev_gui);
+        return Discovery {
+            profiles: vec![Profile {
+                mode: Mode::Workspace,
+                data,
+                gui,
+            }],
+            launch: Some(0),
+        };
+    }
+
+    let mut profiles = Vec::new();
+    let mut portable_launch = None;
+    for dir in std::iter::once(bin).chain(parent) {
+        let data = dir.join("QuanY-Data");
+        let gui = if dir == bin {
+            portable_gui.clone()
+        } else if !installed_layout && !build_layout {
+            gui_at(dir, cli)
+        } else {
+            None
+        };
+        if portable_launch.is_none() && gui.is_some() {
+            portable_launch = Some(profiles.len());
+        }
+        profiles.push(Profile {
+            mode: Mode::Portable,
+            data,
+            gui,
+        });
+    }
+    let installed_launch = local
+        .map(|local| {
+            let index = profiles.len();
+            profiles.push(Profile {
+                mode: Mode::Installed,
+                data: local.join(INSTALLED_ID),
+                gui: installed_gui,
+            });
+            index
+        })
+        .filter(|&index| profiles[index].gui.is_some());
+    let dev_launch = repo
+        .filter(|_| dev)
+        .map(|repo| {
+            let index = profiles.len();
+            profiles.push(Profile {
+                mode: Mode::Dev,
+                data: repo.join(".quany-dev/data"),
+                gui: dev_gui,
+            });
+            index
+        })
+        .filter(|&index| profiles[index].gui.is_some());
+    Discovery {
+        profiles,
+        launch: dev_launch.or(portable_launch).or(installed_launch),
+    }
+}
+
+fn valid_hex(value: &str, size: usize) -> bool {
+    value.len() == size && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn connect(
+    profile: &Profile,
+    started: Instant,
+    limit: Duration,
+) -> Result<Option<(File, Manifest)>, Failure> {
+    let path = profile.data.join(MANIFEST);
+    let mut bytes = Vec::new();
+    match File::open(path) {
+        Ok(file) => file.take(65537).read_to_end(&mut bytes).map_err(io_error)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(error)),
+    };
+    if bytes.len() > 65536 {
+        return Err(Failure::new(
+            "invalid_manifest",
+            "The QuanY bridge manifest is too large",
+        ));
+    }
+    let info: Manifest = serde_json::from_slice(&bytes)
+        .map_err(|error| Failure::new("invalid_manifest", error.to_string()))?;
+    if info.mode != profile.mode.name()
+        || fs::canonicalize(&info.data_dir).map_err(io_error)?
+            != fs::canonicalize(&profile.data).map_err(io_error)?
+    {
+        return Ok(None);
+    }
+    if !info
+        .pipe
+        .strip_prefix(PIPE_PREFIX)
+        .is_some_and(|suffix| valid_hex(suffix, 16))
+        || !valid_hex(&info.token, 64)
+    {
+        return Err(Failure::new(
+            "invalid_manifest",
+            "Invalid QuanY bridge pipe name or token",
+        ));
+    }
+    loop {
+        match OpenOptions::new().read(true).write(true).open(&info.pipe) {
+            Ok(pipe) if info.protocol_version == VERSION => return Ok(Some((pipe, info))),
+            Ok(_) => {
+                return Err(Failure::new(
+                    "protocol_mismatch",
+                    "QuanY and the CLI use different bridge versions",
+                ))
+            }
+            Err(error) if error.raw_os_error() == Some(231) => pause(started, limit)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+}
+
+fn pause(started: Instant, limit: Duration) -> Result<(), Failure> {
+    let remaining = limit.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(timeout());
+    }
+    thread::sleep(remaining.min(BACKOFF));
+    Ok(())
+}
+
+fn send(pipe: File, info: Manifest, command: AgentCommand) -> Result<Value, Failure> {
+    let request = Request {
+        token: info.token,
+        command,
+    };
+    let bytes = serde_json::to_vec(&request)
+        .map_err(|error| Failure::new("invalid_request", error.to_string()))?;
+    if bytes.len() >= FRAME_LIMIT {
+        return Err(Failure::new(
+            "invalid_request",
+            "Request exceeds the bridge frame limit",
+        ));
+    }
+    let mut pipe = pipe;
+    pipe.write_all(&bytes).map_err(io_error)?;
+    pipe.write_all(b"\n").map_err(io_error)?;
+    let mut response = Vec::new();
+    BufReader::new(pipe)
+        .take(FRAME_LIMIT as u64 + 1)
+        .read_until(b'\n', &mut response)
+        .map_err(io_error)?;
+    if response.len() > FRAME_LIMIT || response.last() != Some(&b'\n') {
+        return Err(Failure::new(
+            "invalid_response",
+            "Expected a bounded newline-terminated bridge response",
+        ));
+    }
+    match serde_json::from_slice(&response)
+        .map_err(|error| Failure::new("invalid_response", error.to_string()))?
+    {
+        Response::Ok { result } => Ok(result),
+        Response::Err { error } => Err(error),
+    }
+}
+
+pub fn request(
+    workspace: Option<PathBuf>,
+    dev: bool,
+    limit: Duration,
+    command: AgentCommand,
+) -> Result<Value, Failure> {
+    let started = Instant::now();
+    let workspace = workspace
+        .or_else(|| env::var_os("QUANY_DATA_DIR").map(PathBuf::from))
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(io_error)?;
+    let cli = fs::canonicalize(env::current_exe().map_err(io_error)?).map_err(io_error)?;
+    let cwd = env::current_dir().map_err(io_error)?;
+    let discovery = profiles(
+        workspace,
+        dev || env::var_os("QUANY_ENV").as_deref() == Some(OsStr::new("dev")),
+        &cwd,
+        &cli,
+        env::var_os("LOCALAPPDATA").map(PathBuf::from),
+    );
+    for profile in &discovery.profiles {
+        if let Some((pipe, manifest)) = connect(profile, started, limit)? {
+            return send(pipe, manifest, command);
+        }
+    }
+    if !matches!(
+        command,
+        AgentCommand::Open { .. } | AgentCommand::Draft { .. }
+    ) {
+        return Err(not_running());
+    }
+    let profile = discovery
+        .launch
+        .map(|index| &discovery.profiles[index])
+        .ok_or_else(not_running)?;
+    let exe = profile
+        .gui
+        .as_ref()
+        .ok_or_else(|| Failure::new("not_running", "QuanY.exe was not found beside the CLI"))?;
+    fs::create_dir_all(&profile.data).map_err(io_error)?;
+    let gate = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(profile.data.join("agent-launch.lock"))
+        .map_err(io_error)?;
+    loop {
+        match gate.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => pause(started, limit)?,
+            Err(fs::TryLockError::Error(error)) => return Err(io_error(error)),
+        }
+    }
+    if let Some((pipe, manifest)) = connect(profile, started, limit)? {
+        drop(gate);
+        return send(pipe, manifest, command);
+    }
+    launch_gui(profile, exe)?;
+    loop {
+        if let Some((pipe, manifest)) = connect(profile, started, limit)? {
+            drop(gate);
+            return send(pipe, manifest, command);
+        }
+        pause(started, limit)?;
+    }
+}
+
+fn launch_gui(profile: &Profile, exe: &Path) -> Result<(), Failure> {
+    let windows = env::var_os("SystemRoot")
+        .ok_or_else(|| Failure::new("io_error", "SystemRoot is not set"))?;
+    let shell = PathBuf::from(windows).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut launcher = Command::new(shell);
+    launcher
+        .args(["-NoProfile", "-NonInteractive", "-Command", LAUNCH])
+        .env("QUANY_CLI_LAUNCH_EXE", exe)
+        .env(
+            "QUANY_CLI_LAUNCH_ARGS",
+            format_launch_args((profile.mode == Mode::Workspace).then_some(profile.data.as_path())),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    match profile.mode {
+        Mode::Workspace => {
+            launcher.env("QUANY_CLI_LAUNCH_WORKSPACE", &profile.data);
+        }
+        Mode::Dev => {
+            launcher.env("QUANY_ENV", "dev");
+        }
+        Mode::Installed | Mode::Portable => {
+            launcher.env_remove("QUANY_ENV");
+        }
+    }
+    let status = launcher.status().map_err(io_error)?;
+    if !status.success() {
+        return Err(Failure::new(
+            "not_running",
+            format!("Could not launch QuanY ({status})"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_workspace_excludes_every_implicit_profile() {
+        let cli = Path::new(r"C:\install\bin\quany.exe");
+        let workspace = PathBuf::from(r"C:\隔离");
+        let local = PathBuf::from(r"C:\LocalAppData");
+        let discovery = profiles(
+            Some(workspace.clone()),
+            true,
+            Path::new(r"C:\"),
+            cli,
+            Some(local.clone()),
+        );
+        assert_eq!(discovery.profiles.len(), 1);
+        assert_eq!(discovery.profiles[0].mode, Mode::Workspace);
+        assert_eq!(discovery.profiles[0].data, workspace);
+
+        let discovery = profiles(None, true, Path::new(r"C:\"), cli, Some(local.clone()));
+        let locations: Vec<_> = discovery
+            .profiles
+            .into_iter()
+            .map(|profile| (profile.mode, profile.data))
+            .collect();
+        assert_eq!(
+            locations,
+            [
+                (Mode::Portable, PathBuf::from(r"C:\install\bin\QuanY-Data")),
+                (Mode::Portable, PathBuf::from(r"C:\install\QuanY-Data")),
+                (Mode::Installed, local.join(INSTALLED_ID)),
+            ]
+        );
+    }
+
+    #[test]
+    fn workspace_argument_escapes_trailing_backslashes_only() {
+        assert_eq!(
+            format_launch_args(Some(Path::new(r"C:\ws\"))),
+            r#"--background --workspace "C:\ws\\""#
+        );
+        assert_eq!(
+            format_launch_args(Some(Path::new(r"C:\notes\c++"))),
+            r#"--background --workspace "C:\notes\c++""#
+        );
+        assert_eq!(format_launch_args(None), "--background");
+    }
+}

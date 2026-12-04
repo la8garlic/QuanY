@@ -14,6 +14,10 @@ pub fn checkpoint(db: &Connection, id: i64, force: bool) -> Result<()> {
     if body.is_empty() && !force {
         return Ok(());
     }
+    save_body(db, id, &body)
+}
+
+pub fn save_body(db: &Connection, id: i64, body: &str) -> Result<()> {
     let inserted = db.execute(
         "INSERT INTO revisions(doc_id,body,written)
         SELECT id,?2,modified FROM documents WHERE id=?1

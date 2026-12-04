@@ -2,8 +2,10 @@
 
 mod archive;
 mod association;
+mod bridge;
 mod chunks;
 mod commands;
+mod document_watch;
 mod files;
 mod folders;
 mod format;
@@ -63,7 +65,13 @@ fn main() {
                     Ok(request) if !request.paths.is_empty() => {
                         let app = app.clone();
                         tauri::async_runtime::spawn(async move {
-                            if let Err(error) = windows::open_paths(&app, request.paths).await {
+                            if let Err(error) = windows::open_paths(
+                                &app,
+                                request.paths,
+                                windows::OpenOptions::default(),
+                            )
+                            .await
+                            {
                                 show_error(&error);
                             }
                         });
@@ -91,6 +99,8 @@ fn main() {
             app.manage(updater::PendingUpdate::default());
             app.manage(windows::WindowManager::default());
             app.manage(windows::lifecycle::Coordinator::default());
+            document_watch::DocumentWatch::start(app.handle())
+                .unwrap_or_else(|error| startup_error(error.as_ref()));
             let restore = || -> files::Result<()> {
                 standby::install(app)?;
                 windows::restore(app.handle(), visible)?;
@@ -99,9 +109,14 @@ fn main() {
             if let Err(error) = restore() {
                 startup_error(error.as_ref());
             }
+            bridge::Bridge::start(app.handle(), &profile)
+                .unwrap_or_else(|error| startup_error(error.as_ref()));
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(error) = windows::open_paths(&handle, launch.paths).await {
+                if let Err(error) =
+                    windows::open_paths(&handle, launch.paths, windows::OpenOptions::default())
+                        .await
+                {
                     show_error(&error);
                 }
             });
@@ -130,6 +145,8 @@ fn main() {
             commands::stage_document,
             commands::bookmark_document,
             commands::publish_document,
+            commands::reload_document_from_disk,
+            commands::overwrite_document_to_disk,
             commands::rename_document_file,
             commands::convert_document_utf8,
             commands::follow_document_path,
@@ -177,6 +194,9 @@ fn main() {
         .build(context);
     match built {
         Ok(app) => app.run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<bridge::Bridge>().shutdown();
+            }
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
                 if !app
                     .state::<windows::lifecycle::Coordinator>()

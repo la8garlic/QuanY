@@ -3126,12 +3126,14 @@ dependencies = [
 
 [[package]]
 name = "quany"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "dirs",
  "dunce",
  "encoding_rs",
+ "getrandom 0.4.3",
  "notify",
+ "quany-protocol",
  "regex",
  "rfd",
  "rusqlite",
@@ -3148,6 +3150,22 @@ dependencies = [
  "windows-namespace-request-sys",
  "winreg",
  "winsafe",
+]
+
+[[package]]
+name = "quany-cli"
+version = "2.1.0"
+dependencies = [
+ "quany-protocol",
+ "serde_json",
+]
+
+[[package]]
+name = "quany-protocol"
+version = "2.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

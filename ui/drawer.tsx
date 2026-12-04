@@ -1,6 +1,6 @@
 
 import { ChevronDown, FolderOpen, Plus, RefreshCw, Search, Settings, X } from "lucide-react";
-import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode, type RefObject } from "react";
 import { fileName, joinPath, parentPath, parseOutline, pathKey, stripExtension, suggestNextSequentialName, type OutlineItem } from "./formats";
 import { t, type locale } from "./i18n";
 import { ipc, type DocumentSummary, type FolderView, type WindowSession } from "./ipc";
@@ -31,13 +31,47 @@ interface Props {
   report(error: unknown): void;
 }
 
-function DrawerOutline({ body, activePath, jump }: Pick<Props, "body" | "activePath" | "jump">) {
+function DrawerOutline({ body, activePath, jump, scrollRef }: Pick<Props, "body" | "activePath" | "jump"> & { scrollRef: RefObject<HTMLDivElement | null> }) {
   const doc = useSyncExternalStore(body.subscribeBody, body.getBody);
   const outline = useMemo(() => doc ? parseOutline(doc, activePath) : [], [doc, activePath]);
-  return outline.length ? outline.map(item => (
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(0);
+
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (!element || outline.length <= 120) return;
+    const sync = () => {
+      setScrollTop(element.scrollTop);
+      setViewportHeight(element.clientHeight);
+    };
+    sync();
+    element.addEventListener("scroll", sync, { passive: true });
+    const observer = new ResizeObserver(sync);
+    observer.observe(element);
+    return () => {
+      element.removeEventListener("scroll", sync);
+      observer.disconnect();
+    };
+  }, [scrollRef, outline.length]);
+
+  if (!outline.length) return <p className="drawer-empty">{t("章节标题会出现在这里。", "Chapter headings will appear here.")}</p>;
+  if (outline.length <= 120) return <>{outline.map(item => (
     <button type="button" key={item.pos} className={"outline-item level-" + item.level}
       onClick={() => jump(item)}>{item.title}</button>
-  )) : <p className="drawer-empty">{t("章节标题会出现在这里。", "Chapter headings will appear here.")}</p>;
+  ))}</>;
+
+  const rowHeight = Math.round(parseFloat(getComputedStyle(document.documentElement).fontSize) * 2);
+  const start = Math.max(0, Math.floor(scrollTop / rowHeight) - 15);
+  const end = Math.min(outline.length, Math.ceil((scrollTop + viewportHeight) / rowHeight) + 15);
+  return (
+    <div style={{ position: "relative", height: outline.length * rowHeight }}>
+      {outline.slice(start, end).map((item, index) => (
+        <button type="button" key={item.pos} className={"outline-item virtual level-" + item.level} title={item.title}
+          onClick={() => jump(item)}
+          style={{ position: "absolute", top: (start + index) * rowHeight, left: 0, right: 0, height: rowHeight }}>{item.title}</button>
+      ))}
+    </div>
+  );
 }
 
 export const Drawer = memo(function Drawer(props: Props) {
@@ -49,6 +83,7 @@ export const Drawer = memo(function Drawer(props: Props) {
   const [creating, setCreating] = useState(false);
   const [revision, setRevision] = useState(0);
   const field = useRef<HTMLInputElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const folder = props.layout.folder;
   const report = props.report;
 
@@ -168,7 +203,7 @@ export const Drawer = memo(function Drawer(props: Props) {
 
   let contents: ReactNode;
   if (view === "outline") {
-    contents = <DrawerOutline body={props.body} activePath={props.activePath} jump={props.jump} />;
+    contents = <DrawerOutline body={props.body} activePath={props.activePath} jump={props.jump} scrollRef={scrollRef} />;
   } else {
     contents = <>
       {folder ? (
@@ -197,7 +232,7 @@ export const Drawer = memo(function Drawer(props: Props) {
           <button className="icon-button" type="button" aria-label={t("关闭文件夹", "Unbind folder")} title={t("关闭文件夹", "Unbind folder")} onClick={props.unbind}><X /></button>
         </div>
         : <button type="button" className="folder-open" onClick={props.bindParent}><FolderOpen />{t("打开所在文件夹", "Open containing folder")}</button>)}
-      <div className="drawer-scroll">{contents}</div>
+      <div className="drawer-scroll" ref={scrollRef}>{contents}</div>
       <footer className="drawer-footer">
         <button type="button" onClick={props.palette}><Search />{t("总控面板", "Commands")}</button>
         <button type="button" onClick={props.settings}><Settings />{t("设置", "Settings")}</button>

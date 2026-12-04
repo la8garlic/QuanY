@@ -3,7 +3,7 @@ use super::{
     SETTINGS,
 };
 use crate::{
-    commands, files,
+    commands,
     files::Result,
     storage::{Library, Session},
 };
@@ -29,6 +29,7 @@ pub struct Coordinator {
 struct Round {
     id: u64,
     pending: HashSet<String>,
+    agent_targets: Option<(i64, HashSet<String>)>,
     send: mpsc::UnboundedSender<std::result::Result<(), String>>,
 }
 
@@ -40,6 +41,7 @@ pub enum FlushReason {
     Exit,
     Update,
     PromoteQuickTab { doc_id: i64 },
+    AgentDocument { doc_id: i64 },
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -55,7 +57,7 @@ pub struct FlushResult {
     pub error: Option<String>,
 }
 
-struct FlushGuard {
+pub struct FlushGuard {
     app: AppHandle,
     id: u64,
     windows: Vec<String>,
@@ -98,7 +100,14 @@ impl Coordinator {
     }
 
     pub(super) fn register_ready(&self, manager: &WindowManager, id: &str) -> Result<()> {
-        let _round = self.idle_round()?;
+        let round = self.round.lock().expect("flush coordinator lock poisoned");
+        if self.exit_allowed()
+            || round
+                .as_ref()
+                .is_some_and(|round| round.agent_targets.is_none())
+        {
+            return Err("Window changes are paused while QuanY saves its session".into());
+        }
         manager
             .ready
             .lock()
@@ -107,12 +116,15 @@ impl Coordinator {
         Ok(())
     }
 
-    pub fn ensure_editable(&self, window_id: &str) -> Result<()> {
+    pub fn ensure_editable(&self, window_id: &str, doc_id: i64) -> Result<()> {
         let round = self.round.lock().expect("flush coordinator lock poisoned");
         if self.exit_allowed()
-            || round
-                .as_ref()
-                .is_some_and(|round| !round.pending.contains(window_id))
+            || round.as_ref().is_some_and(|round| {
+                !round.pending.contains(window_id)
+                    && round.agent_targets.as_ref().is_none_or(|(target, owners)| {
+                        *target == doc_id && owners.contains(window_id)
+                    })
+            })
         {
             return Err("This editor has finished flushing and is temporarily frozen".into());
         }
@@ -164,15 +176,31 @@ async fn flush(
         }
         let id = coordinator.next_request.fetch_add(1, Ordering::Relaxed) + 1;
         let (send, receive) = mpsc::unbounded_channel();
+        let agent_owners = if let FlushReason::AgentDocument { doc_id } = reason {
+            Some((
+                doc_id,
+                app.state::<Library>()
+                    .access(|Session { db, .. }| Ok(session::recipients(db, doc_id)?))?,
+            ))
+        } else {
+            None
+        };
         let windows = {
             let mut round = coordinator.idle_round()?;
-            let windows = flush_targets(
+            let mut windows = flush_targets(
                 &manager.ready.lock().expect("ready window lock poisoned"),
                 only.as_deref(),
             );
+            let agent_targets = if let Some((doc_id, owners)) = agent_owners {
+                windows.retain(|id| owners.contains(id));
+                Some((doc_id, owners.into_iter().collect()))
+            } else {
+                None
+            };
             *round = Some(Round {
                 id,
                 pending: windows.iter().cloned().collect(),
+                agent_targets,
                 send,
             });
             windows
@@ -209,6 +237,13 @@ async fn flush(
     Ok(guard)
 }
 
+pub async fn flush_document(
+    app: &AppHandle,
+    doc_id: i64,
+) -> std::result::Result<FlushGuard, String> {
+    flush(app, FlushReason::AgentDocument { doc_id }, None).await
+}
+
 fn flush_targets(ready: &HashSet<String>, only: Option<&str>) -> Vec<String> {
     ready
         .iter()
@@ -235,8 +270,7 @@ async fn publish_pending(
             ids
         };
         for id in ids {
-            let summary = files::publish(db, tracked, id, None)?;
-            commands::emit_metadata(app, db, &summary)?;
+            commands::publish_with_events(app, db, tracked, id, None, true)?;
         }
         Ok(())
     })
@@ -381,6 +415,8 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             }
         }
         tauri::WindowEvent::Focused(true) => {
+            app.state::<crate::document_watch::DocumentWatch>()
+                .focus(id.clone());
             // A show/focus call can trigger this while a session transaction is in progress.
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = on_main(&app, move |app| {
@@ -443,11 +479,12 @@ mod tests {
         let (send, mut receive) = mpsc::unbounded_channel();
         *coordinator.round.lock().expect("round") = Some(Round {
             id: 4,
+            agent_targets: None,
             pending: HashSet::from(["editor-1".into(), "quick".into()]),
             send,
         });
         assert!(coordinator.ensure_idle().is_err());
-        assert!(coordinator.ensure_editable("quick").is_ok());
+        assert!(coordinator.ensure_editable("quick", 42).is_ok());
         assert!(coordinator
             .acknowledge(
                 "quick",
@@ -474,7 +511,7 @@ mod tests {
             },
         )?;
         assert!(receive.try_recv()?.is_ok());
-        assert!(coordinator.ensure_editable("quick").is_err());
+        assert!(coordinator.ensure_editable("quick", 42).is_err());
         assert!(coordinator
             .acknowledge(
                 "quick",

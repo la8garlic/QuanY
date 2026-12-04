@@ -40,3 +40,5 @@ The installer, portable executable and `SHA256SUMS.txt` are written to `release/
 - [Contributing](CONTRIBUTING.en.md) · [Code of conduct](CODE_OF_CONDUCT.en.md)
 - [Report a vulnerability privately](SECURITY.en.md) · [Repository and release operations](docs/maintaining.en.md)
 - [Release history](https://github.com/la8garlic/QuanY/releases) · [Apache-2.0 license](LICENSE)
+
+[Agent CLI guide](docs/cli.en.md)

@@ -66,7 +66,7 @@ pub fn apply(db: &Connection, id: i64, expected: usize, edits: &[Edit]) -> Resul
         [id],
         |r| r.get(0),
     )? {
-        consolidate(db, id, &read_body(db, id)?)?;
+        replace_body(db, id, &read_body(db, id)?)?;
     }
     let mut source = db.prepare("SELECT body FROM documents WHERE id=?1")?;
     let mut rows = source.query([id])?;
@@ -106,9 +106,9 @@ pub fn apply(db: &Connection, id: i64, expected: usize, edits: &[Edit]) -> Resul
 }
 
 /// 将重建的正文设为新基稿，在同一事务中清除已合并的片段。
-pub fn consolidate(db: &Connection, id: i64, body: &str) -> rusqlite::Result<()> {
+pub fn replace_body(db: &Connection, id: i64, body: &str) -> rusqlite::Result<()> {
     db.execute(
-        "UPDATE documents SET body=?2 WHERE id=?1 AND EXISTS(SELECT 1 FROM draft_pieces WHERE doc_id=?1)",
+        "UPDATE documents SET body=?2 WHERE id=?1",
         params![id, body],
     )?;
     db.execute("DELETE FROM draft_pieces WHERE doc_id=?1", [id])?;
