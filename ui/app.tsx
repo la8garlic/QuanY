@@ -17,6 +17,7 @@ import type { DeleteFileTarget } from "./delete-file";
 import { shortcutAction, shortcutLabel, type ShortcutAction } from "./shortcuts";
 import { detailedStats, type DetailedStats } from "./statistics";
 import { formatChineseProse } from "./text-tools";
+import { currentMode, installedThemes, loadThemes, watchThemes } from "./themes";
 
 const Palette = lazy(() => import("./palette").then(module => ({ default: module.Palette })));
 const FolderSearch = lazy(() => import("./folder-search").then(module => ({ default: module.FolderSearch })));
@@ -333,8 +334,7 @@ export function App() {
         });
       })),
       listen("prefs-changed", pref => afterBootstrap(() => syncPref(pref))),
-      listen("tab-merge-preview", ({ active }) => setMergePreview(active)),
-      listen("window-flush-request", request => { void mounted.prepareExit(request).catch(report); }),
+      listen("tab-merge-preview", ({ active }) => setMergePreview(active)),      listen("window-flush-request", request => { void mounted.prepareExit(request).catch(report); }),
       listen("window-flush-finished", id => mounted.finishExit(id)),
       listen("window-action-error", message => report(message)),
       desktop.onDragDropEvent(({ payload }) => {
@@ -382,6 +382,13 @@ export function App() {
       pool.current = null;
     };
   }, [currentPrefs, metadata, receiveLayout, receivePrefs, refreshInventory, report, syncPref]);
+
+  // The host resolves every theme; the stylesheet already painted the first frame, so this
+  // only fills in the full token set. A reload from any window re-applies it here too.
+  useEffect(() => {
+    void loadThemes().catch(report);
+    return watchThemes();
+  }, [report]);
 
   const zoom = useRef<(delta: number | "reset") => void>(() => {});
   zoom.current = delta => {
@@ -775,8 +782,14 @@ export function App() {
       { id: "quick", title: t("呼出置顶速记窗", "Summon quick capture"), run: () => run(ipc.summonQuick) },
       { id: "pin", title: layout!.pinned ? t("取消窗口置顶", "Unpin window") : t("置顶当前窗口", "Pin window"),
         run: () => run(() => ipc.pin(!layout!.pinned)) },
-      { id: "theme", title: prefs.theme === "night" ? t("切换为宣纸白", "Switch to Rice paper") : t("切换为深夜黑", "Switch to Midnight"),
-        keywords: "theme 主题", run: () => run(() => changePreference("theme", prefs.theme === "night" ? "paper" : "night")) },
+      { id: "theme", title: currentMode() === "dark" ? t("切换为宣纸白", "Switch to Rice paper") : t("切换为深夜黑", "Switch to Midnight"),
+        keywords: "theme 主题 明暗 light dark", run: () => run(() => changePreference("theme", currentMode() === "dark" ? "paper" : "night")) },
+      ...installedThemes().map(theme => ({
+        id: "theme-" + theme.id,
+        title: t("主题：", "Theme: ") + t(theme.name.zh, theme.name.en),
+        keywords: "theme 主题 " + theme.id + " " + theme.name.zh + " " + theme.name.en,
+        run: () => run(() => changePreference("theme", theme.id)),
+      })),
       { id: "font-sans", title: t("切换无衬线字体", "Use sans-serif font"), run: () => run(() => changePreference("font", "sans")) },
       { id: "font-serif", title: t("切换宋体", "Use serif font"), run: () => run(() => changePreference("font", "serif")) },
       { id: "font-mono", title: t("切换等宽字体", "Use monospace font"), run: () => run(() => changePreference("font", "mono")) },

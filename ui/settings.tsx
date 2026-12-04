@@ -1,10 +1,12 @@
 
-import { FolderOpen, Info, Keyboard, Palette, PanelTop, X } from "lucide-react";
-import { useEffect, useLayoutEffect, useState, type KeyboardEvent, type ReactNode } from "react";
+import { FolderOpen, Info, Keyboard, Palette, PanelTop, RefreshCw, X } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
+import { FontPicker, type FontGroup } from "./font-picker";
 import { errorText, interfaceSizeName, runtimeName, t, trayActionName } from "./i18n";
-import { desktop, ipc, listen, type RuntimeInfo, type StandbySettings, type UpdateCheck } from "./ipc";
+import { desktop, ipc, listen, type ResolvedTheme, type RuntimeInfo, type StandbySettings, type SystemFont, type ThemeListing, type UpdateCheck } from "./ipc";
 import { defaultPrefs, loadPreferences, usePreferences, type Preferences, type UiScale } from "./preferences";
 import { defaultShortcuts, isAssignable, physicalChord, shortcutActions, shortcutLabel, type ShortcutAction } from "./shortcuts";
+import { loadThemes, reloadThemes, watchThemes } from "./themes";
 
 type Section = "appearance" | "windows" | "shortcuts" | "about";
 const interfaceSizes: readonly UiScale[] = ["compact", "standard", "comfortable", "large"];
@@ -16,6 +18,28 @@ type ReleaseState = { phase: "available" | "verified"; release: Extract<UpdateCh
 function Row({ label, help, children }: { label: string; help?: string; children: ReactNode }) {
   return <div className="settings-row">
     <span><strong>{label}</strong>{help && <small>{help}</small>}</span><div>{children}</div>
+  </div>;
+}
+
+/** Three dots that preview a theme's paper, text and accent colours. */
+function ThemeSwatch({ theme }: { theme: ResolvedTheme }) {
+  return <span className="theme-dots" aria-hidden="true">
+    {["canvas", "ink", "accent"].map(token => <i key={token} style={{ background: theme.colors[token] ?? "transparent" }} />)}
+  </span>;
+}
+
+function ThemeGrid({ themes, value, select }: {
+  themes: ResolvedTheme[];
+  value: string;
+  select(id: string): void;
+}) {
+  return <div className="theme-grid" role="group" aria-label={t("纸张主题", "Paper theme")}>
+    {themes.map(theme => <button type="button" key={theme.id} aria-pressed={theme.id === value}
+      className={theme.builtin ? "theme-card" : "theme-card custom"} onClick={() => select(theme.id)}>
+      <ThemeSwatch theme={theme} />
+      <span>{t(theme.name.zh, theme.name.en)}</span>
+      {!theme.builtin && <small>{t("自定义", "Custom")}</small>}
+    </button>)}
   </div>;
 }
 
@@ -99,6 +123,30 @@ export function Settings() {
   const [release, setRelease] = useState<ReleaseState>(null);
   const [licenses, setLicenses] = useState<string[] | null>(null);
   const [showLicenses, setShowLicenses] = useState(false);
+  const [themes, setThemes] = useState<ThemeListing | null>(null);
+  const [fonts, setFonts] = useState<SystemFont[]>([]);
+  const [fontsLoading, setFontsLoading] = useState(false);
+  const [themeNotice, setThemeNotice] = useState("");
+
+  const readFonts = (refresh = false) => {
+    setFontsLoading(true);
+    void ipc.listSystemFonts(refresh)
+      .then(list => { setFonts(list); setFontsLoading(false); })
+      .catch(error => { setFontsLoading(false); setError(errorText(error)); });
+  };
+
+  useEffect(() => {
+    let active = true;
+    void loadThemes().then(listing => { if (active) setThemes(listing); }).catch(error => { if (active) setError(errorText(error)); });
+    const stop = watchThemes(listing => { if (active) setThemes(listing); });
+    return () => { active = false; stop(); };
+  }, []);
+
+  // Font enumeration walks the whole machine, so it only starts once this section is open.
+  useEffect(() => {
+    if (section !== "appearance" || fonts.length || fontsLoading) return;
+    readFonts();
+  }, [section]);
 
   useEffect(() => { setFolder(prefs.default_folder ?? ""); }, [prefs.default_folder]);
   useEffect(() => {
@@ -217,6 +265,22 @@ export function Settings() {
   const typewriter = t("打字机居中滚动", "Typewriter scrolling");
   const interfaceSize = t("界面尺寸", "Interface size");
   const leading = t("行距", "Line spacing"), paragraphs = t("视觉段间距", "Paragraph spacing");
+  const uiFontLabel = t("界面字体", "Interface font");
+  const writingFontLabel = t("正文字体", "Writing font");
+  const codeFontLabel = t("代码字体", "Code font");
+  const followSystem = t("跟随系统默认", "Follow the system default");
+  const followPreset = t("跟随预设", "Follow the preset");
+  const smartDefault = t("智能默认", "Smart default");
+  const fontGroups = useMemo<FontGroup[]>(() => {
+    const sorted = [...fonts].sort((left, right) => left.family.localeCompare(right.family, "zh-Hans-CN"));
+    const mono = sorted.filter(font => font.monospace);
+    const rest = sorted.filter(font => !font.monospace);
+    return [
+      { label: t("等宽字体（推荐）", "Monospace (recommended)"), fonts: mono },
+      { label: t("其他本机字体", "Other installed fonts"), fonts: rest },
+    ];
+  }, [fonts]);
+  const flatFontGroups = useMemo<FontGroup[]>(() => [{ label: t("本机字体", "Installed fonts"), fonts: fontGroups.flatMap(group => group.fonts) }], [fontGroups]);
   const tight = t("紧凑", "Compact"), loose = t("宽松", "Loose");
   const restore = t("启动时恢复窗口会话", "Restore window sessions at startup");
   const tray = t("关闭最后一个编辑窗时在托盘待命", "Keep the app in the tray when closing the last editor");
@@ -234,11 +298,47 @@ export function Settings() {
           <Options label={t("界面语言", "Interface language")} value={prefs.language}
             choices={[["zh", "简体中文"], ["en", "English"]]} select={value => changeTo("language", value)} />
         </Row>
-        <Row label={skin}><Options label={skin} value={prefs.theme}
-          choices={[["night", t("深夜黑", "Midnight")], ["paper", t("宣纸白", "Rice paper")],
-            ["mist", t("暖灰护眼", "Warm mist")], ["sage", t("松烟青纸", "Sage paper")]]} select={value => changeTo("theme", value)} /></Row>
+        <Row label={skin} help={t("内置主题之外，可把 JSON 主题文件放进主题目录后重新加载。", "Beyond the built-ins, drop JSON theme files into the theme folder and reload.")}>
+          <div className="theme-actions">
+            <button type="button" className="panel-button" disabled={busy} onClick={() => run(ipc.openThemesDir)}>
+              <FolderOpen />{t("打开主题目录", "Open theme folder")}
+            </button>
+            <button type="button" className="panel-button" disabled={busy} onClick={() => run(async () => {
+              const path = await ipc.exportThemeTemplate(prefs.theme);
+              setThemeNotice(t("已生成模板：", "Template written to: ") + path);
+            })}>{t("导出当前主题模板", "Export current theme as template")}</button>
+            <button type="button" className="panel-button" disabled={busy} onClick={() => run(async () => {
+              setThemeNotice("");
+              setThemes(await reloadThemes());
+            })}><RefreshCw />{t("重新加载", "Reload")}</button>
+          </div>
+        </Row>
+        <div className="settings-block">
+          <ThemeGrid themes={themes?.themes ?? []} value={prefs.theme} select={value => changeTo("theme", value)} />
+          {themeNotice && <p className="settings-help" role="status">{themeNotice}</p>}
+          {themes?.issues.map(issue => <p className="settings-help theme-issue" role="status" key={issue.file}>
+            <strong>{issue.file}</strong>{issue.message}
+          </p>)}
+          {themes && <p className="settings-help">{themes.dir}</p>}
+        </div>
+        <h3 className="settings-heading">{t("字体", "Fonts")}</h3>
+        <Row label={uiFontLabel} help={t("软件界面与按钮、标签栏等全部文字。", "Every label in the app chrome, tabs and buttons.")}>
+          <FontPicker label={uiFontLabel} value={prefs.ui_font} fallbackLabel={followSystem}
+            groups={flatFontGroups} loading={fontsLoading}
+            select={value => changeTo("ui_font", value)} refresh={() => readFonts(true)} />
+        </Row>
+        <Row label={writingFontLabel} help={t("非空时优先使用该本机字体，否则沿用下方预设。", "When set, this family wins over the preset below.")}>
+          <FontPicker label={writingFontLabel} value={prefs.writing_font} fallbackLabel={followPreset}
+            groups={flatFontGroups} loading={fontsLoading}
+            select={value => changeTo("writing_font", value)} refresh={() => readFonts(true)} />
+        </Row>
         <Row label={font}><Options label={font} value={prefs.font}
           choices={[["sans", t("无衬线", "Sans")], ["serif", t("宋体", "Serif")], ["mono", t("等宽", "Mono")]]} select={value => changeTo("font", value)} /></Row>
+        <Row label={codeFontLabel} help={t("代码块与行内代码；推荐等宽字体。", "Code blocks and inline code; a monospace family is recommended.")}>
+          <FontPicker label={codeFontLabel} value={prefs.code_font} fallbackLabel={smartDefault}
+            groups={fontGroups} loading={fontsLoading}
+            select={value => changeTo("code_font", value)} refresh={() => readFonts(true)} />
+        </Row>
         <Row label={interfaceSize}><Options label={interfaceSize} value={prefs.ui_scale}
           choices={interfaceSizes.map(value => [value, interfaceSizeName(value)])} select={value => changeTo("ui_scale", value)} /></Row>
         <Row label={size}><div className="size-control">

@@ -7,7 +7,21 @@
  * trigger a redraw.
  */
 
-export function currentTheme() { return document.documentElement.dataset.theme ?? "paper"; }
+/**
+ * A cache key that changes whenever the palette does: the theme id, the light/dark mode
+ * and the hot-reload revision. `data-theme-rev` is what lets an edited JSON file of the
+ * same id invalidate cached Mermaid and ECharts output.
+ */
+export function currentTheme() {
+  const root = document.documentElement;
+  return [root.dataset.theme ?? "paper", root.dataset.themeMode ?? "", root.dataset.themeRev ?? ""].join("|");
+}
+
+/** Dark is a mode, not a theme name, so a custom dark JSON theme renders correctly. */
+export function isDarkMode() {
+  const root = document.documentElement;
+  return root.dataset.themeMode ? root.dataset.themeMode === "dark" : root.dataset.theme === "night";
+}
 
 export function watchTheme(receive: (theme: string) => void) {
   let theme = currentTheme();
@@ -17,7 +31,10 @@ export function watchTheme(receive: (theme: string) => void) {
     theme = next;
     receive(next);
   });
-  observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  observer.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-theme", "data-theme-mode", "data-theme-rev"],
+  });
   return () => observer.disconnect();
 }
 
@@ -26,8 +43,8 @@ function cssVar(name: string, fallback: string) {
   return value || fallback;
 }
 
-function palette(theme: string) {
-  const dark = theme === "night";
+function palette(_theme: string) {
+  const dark = isDarkMode();
   return {
     ink: cssVar("--ink", dark ? "#e7e3db" : "#292620"),
     muted: cssVar("--muted", dark ? "#aaa299" : "#70685d"),
@@ -113,7 +130,7 @@ async function loadMermaid(theme: string, colors: ReturnType<typeof palette>) {
       securityLevel: "strict",
       theme: "base",
       themeVariables: {
-        darkMode: theme === "night", background: colors.canvas, primaryColor: colors.canvas,
+        darkMode: isDarkMode(), background: colors.canvas, primaryColor: colors.canvas,
         primaryTextColor: colors.ink, primaryBorderColor: colors.muted, lineColor: colors.muted,
         secondaryColor: colors.canvas, tertiaryColor: colors.canvas, textColor: colors.ink,
         edgeLabelBackground: colors.canvas, noteBkgColor: colors.canvas, noteTextColor: colors.ink,
@@ -194,7 +211,12 @@ interface SimpleChart {
   unit?: string;
 }
 
-const CHART_COLORS = ["#9e4c33", "#4e9061", "#3f7cac", "#ae6e1c", "#7a5ea8", "#b5495b", "#2f8f83", "#8a6d3b"];
+const DEFAULT_CHART_COLORS = ["#9e4c33", "#4e9061", "#3f7cac", "#ae6e1c", "#7a5ea8", "#b5495b", "#2f8f83", "#8a6d3b"];
+
+/** The theme injects `--chart-1..8`; the built-in eight are the fallback. */
+function chartColors(): string[] {
+  return DEFAULT_CHART_COLORS.map((fallback, index) => cssVar("--chart-" + (index + 1), fallback));
+}
 
 function asArray(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
@@ -206,6 +228,7 @@ function asArray(value: unknown): unknown[] {
  */
 export function simpleChartToOption(input: SimpleChart, theme: string): Record<string, unknown> {
   const colors = palette(theme);
+  const palette8 = chartColors();
   const type = input.type === "bar" || input.type === "pie" || input.type === "scatter" ? input.type : "line";
   const raw = asArray(input.series).length ? asArray(input.series) : asArray(input.datasets);
   const categories = asArray(input.labels).length ? asArray(input.labels) : asArray(input.x);
@@ -214,7 +237,7 @@ export function simpleChartToOption(input: SimpleChart, theme: string): Record<s
     const item = (entry ?? {}) as SimpleSeries;
     const name = item.label ?? item.name ?? "系列 " + (index + 1);
     const data = asArray(item.data);
-    const color = CHART_COLORS[index % CHART_COLORS.length]!;
+    const color = palette8[index % palette8.length]!;
     if (type === "pie") {
       return { name, type: "pie", radius: ["34%", "58%"], center: ["50%", input.title ? "60%" : "55%"], itemStyle: { borderColor: colors.canvas, borderWidth: 2 }, label: { color: colors.ink }, data };
     }
@@ -234,7 +257,7 @@ export function simpleChartToOption(input: SimpleChart, theme: string): Record<s
   });
   return {
     backgroundColor: "transparent",
-    color: CHART_COLORS,
+    color: palette8,
     title: input.title
       ? { text: input.title, left: "center", textStyle: { color: colors.ink, fontSize: 14, fontWeight: 600 } }
       : undefined,
@@ -278,7 +301,7 @@ function themeEChartsOption(option: Record<string, unknown>, theme: string) {
     axisLabel: style(entry.axisLabel, colors.muted), axisLine: line(entry.axisLine), splitLine: line(entry.splitLine),
   });
   return {
-    backgroundColor: "transparent", color: CHART_COLORS, ...option,
+    backgroundColor: "transparent", color: chartColors(), ...option,
     textStyle: style(option.textStyle, colors.ink),
     title: each(option.title, entry => ({
       padding: 3, ...entry, textStyle: { fontSize: 14, ...style(entry.textStyle, colors.ink) },

@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "id": "night",
+  "name": { "zh": "深夜黑", "en": "Midnight" },
+  "mode": "dark",
+  "colors": {
+    "canvas": "#1f1f1f",
+    "chrome": "#181818",
+    "ink": "#e7e3db",
+    "muted": "#aaa299",
+    "subtle": "#8e877e",
+    "line": "#ffffff13",
+    "border": "#ffffff1c",
+    "hover": "#ffffff10",
+    "tab": "#2b2a28",
+    "panel": "#262524f6",
+    "accent": "#e0a686",
+    "accent_soft": "#e0a68625",
+    "draft": "#e2ad58",
+    "saved": "#75a783",
+    "error": "#efa592",
+    "format_md_ink": "#9ec4ff",
+    "format_md_bg": "#75a6ff29",
+    "format_txt_ink": "#f5ad98",
+    "format_txt_bg": "#f6836629"
+  },
+  "syntax": {
+    "keyword": "#c586c0",
+    "keyword_decl": "#569cd6",
+    "string": "#ce9178",
+    "number": "#b5cea8",
+    "function": "#dcdcaa",
+    "type": "#4ec9b0",
+    "variable": "#9cdcfe",
+    "tag": "#569cd6",
+    "meta": "#569cd6",
+    "comment": "#7d8790",
+    "addition": "#89d185",
+    "deletion": "#f48771"
+  },
+  "chart": [
+    "#9e4c33",
+    "#4e9061",
+    "#3f7cac",
+    "#ae6e1c",
+    "#7a5ea8",
+    "#b5495b",
+    "#2f8f83",
+    "#8a6d3b"
+  ]
+}

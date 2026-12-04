@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "id": "paper",
+  "name": { "zh": "宣纸白", "en": "Rice paper" },
+  "mode": "light",
+  "colors": {
+    "canvas": "#fffdf9",
+    "chrome": "#f6f2ea",
+    "ink": "#292620",
+    "muted": "#70685d",
+    "subtle": "#80776a",
+    "line": "#4136241a",
+    "border": "#3a2d1e29",
+    "hover": "#493c2411",
+    "tab": "#fffdf9",
+    "panel": "#faf6eff8",
+    "accent": "#9e4c33",
+    "accent_soft": "#a650361b",
+    "draft": "#ae6e1c",
+    "saved": "#4e9061",
+    "error": "#9d3c30",
+    "format_md_ink": "#194e99",
+    "format_md_bg": "#2563eb22",
+    "format_txt_ink": "#943824",
+    "format_txt_bg": "#ae41221c"
+  },
+  "syntax": {
+    "keyword": "#cf222e",
+    "keyword_decl": "#0550ae",
+    "string": "#0a3069",
+    "number": "#0550ae",
+    "function": "#8250df",
+    "type": "#953800",
+    "variable": "#953800",
+    "tag": "#116329",
+    "meta": "#0550ae",
+    "comment": "#80776a",
+    "addition": "#116329",
+    "deletion": "#cf222e"
+  },
+  "chart": [
+    "#9e4c33",
+    "#4e9061",
+    "#3f7cac",
+    "#ae6e1c",
+    "#7a5ea8",
+    "#b5495b",
+    "#2f8f83",
+    "#8a6d3b"
+  ]
+}
