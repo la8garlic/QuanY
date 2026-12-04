@@ -1,9 +1,9 @@
-import { lazy, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
 
-const Window = window.location.hash === "#settings"
-  ? lazy(() => import("./settings").then(module => ({ default: module.Settings })))
-  : lazy(() => import("./app").then(module => ({ default: module.App })));
+const entry = window.location.hash === "#settings"
+  ? import("./settings").then(module => module.Settings)
+  : import("./app").then(module => module.App);
 
-createRoot(document.getElementById("root")!).render(<Suspense fallback={null}><Window /></Suspense>);
+// Resolve the entry before mounting so the initial commit has no Suspense fallback.
+void entry.then(Window => createRoot(document.getElementById("root")!).render(<Window />));

@@ -122,17 +122,6 @@ export class TabPool implements ActiveBody {
 
   readonly getBody = () => this.active?.editorState.doc ?? null;
 
-  initialize(layout: WindowSession, data: DocumentData | null) {
-    if (data) {
-      const tab = layout.tabs.find(tab => tab.doc_id === data.summary.id)!;
-      const session = this.createSession(data, tab.read_only, []);
-      this.sessions.set(session.docId, session);
-      this.summaries.set(session.docId, session.summary);
-      if (session.summary.pending && session.summary.path) this.schedule(session);
-    }
-    this.setLayout(layout);
-  }
-
   dirty(id: number) {
     const session = this.sessions.get(id);
     return session !== undefined && !session.pendingChanges.empty;
@@ -169,9 +158,15 @@ export class TabPool implements ActiveBody {
     if (layoutChanged || relabel) this.view.requestMeasure();
   }
 
-  setLayout(layout: WindowSession) {
+  setLayout(layout: WindowSession, data?: DocumentData | null) {
     this.layout = layout;
     const tabs = new Map(layout.tabs.map(tab => [tab.doc_id, tab.read_only]));
+    if (data) {
+      const session = this.createSession(data, tabs.get(data.summary.id)!, []);
+      this.sessions.set(session.docId, session);
+      this.summaries.set(session.docId, session.summary);
+      if (session.summary.pending && session.summary.path) this.schedule(session);
+    }
     for (const [id, session] of this.sessions) {
       const readOnly = tabs.get(id);
       if (readOnly === undefined) {

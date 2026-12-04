@@ -2,7 +2,7 @@
 import { ChevronDown, FolderOpen, Plus, RefreshCw, Search, Settings, X } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { fileName, joinPath, parentPath, parseOutline, pathKey, stripExtension, suggestNextSequentialName, type OutlineItem } from "./formats";
-import { locale, t } from "./i18n";
+import { t, type locale } from "./i18n";
 import { ipc, type DocumentSummary, type FolderView, type WindowSession } from "./ipc";
 import type { ActiveBody } from "./tabs";
 
@@ -18,6 +18,7 @@ interface Props {
   documents: ReadonlyMap<number, DocumentSummary>;
   activePath: string | null;
   body: ActiveBody;
+  locale: typeof locale;
   chooseFolder(): void;
   bindParent(): void;
   unbind(): void;
@@ -75,7 +76,7 @@ export const Drawer = memo(function Drawer(props: Props) {
     input.setSelectionRange(input.value.length, input.value.length);
   }, [createIn]);
 
-  const natural = useMemo(() => new Intl.Collator(locale, { numeric: true, sensitivity: "base" }), [locale]);
+  const natural = useMemo(() => new Intl.Collator(props.locale, { numeric: true, sensitivity: "base" }), [props.locale]);
   const activeListing = folder && folderView && pathKey(folder) === pathKey(folderView.root) ? folderView : null;
   const openIds = new Set(props.windows.flatMap(window => window.tabs.map(tab => tab.doc_id)));
   const byPath = new Map([...props.documents.values()].flatMap(doc => doc.path ? [[pathKey(doc.path), doc] as const] : []));

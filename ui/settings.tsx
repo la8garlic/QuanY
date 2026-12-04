@@ -125,10 +125,10 @@ export function Settings() {
 
   useLayoutEffect(() => {
     if (!loaded) return;
-    const frame = requestAnimationFrame(() => {
+    const frame = window.setTimeout(() => {
       void ipc.windowFirstFrame().catch(error => setError(errorText(error)));
-    });
-    return () => cancelAnimationFrame(frame);
+    }, 0);
+    return () => clearTimeout(frame);
   }, [loaded]);
 
   useEffect(() => {

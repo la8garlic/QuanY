@@ -35,7 +35,7 @@ pub struct WindowManager {
     next_editor: AtomicU64,
     closed: Mutex<Vec<Closed>>,
     ready: Mutex<HashSet<String>>,
-    first_frames: Mutex<HashMap<String, Option<ShowRequest>>>,
+    first_frames: Mutex<HashMap<String, FirstFrame>>,
     next_show: AtomicU64,
     quick_parked: AtomicBool,
     searches: Mutex<HashMap<String, Arc<AtomicU64>>>,
@@ -46,6 +46,16 @@ pub struct WindowManager {
 struct ShowRequest {
     ticket: u64,
     focus: bool,
+}
+
+struct FirstFrame {
+    doc_id: Option<i64>,
+    request: Option<ShowRequest>,
+}
+
+pub enum FirstFrameSignal {
+    Rendered(Option<i64>),
+    Timeout(u64),
 }
 
 enum Closed {
@@ -264,7 +274,7 @@ pub fn open_settings(app: &AppHandle, source: &WebviewWindow) -> Result<()> {
         window.destroy()?;
         return Err(error);
     }
-    await_first_frame(app, &window);
+    await_first_frame(app, &window, None);
     focus(app, &window)
 }
 
@@ -294,7 +304,7 @@ fn construct(app: &AppHandle, layout: &WindowSession) -> Result<WebviewWindow> {
         window.destroy()?;
         return Err(error);
     }
-    await_first_frame(app, &window);
+    await_first_frame(app, &window, None);
     Ok(window)
 }
 
@@ -348,12 +358,18 @@ fn reveal(window: &WebviewWindow, focus: bool) -> Result<()> {
     Ok(())
 }
 
-fn await_first_frame(app: &AppHandle, window: &WebviewWindow) {
+fn await_first_frame(app: &AppHandle, window: &WebviewWindow, doc_id: Option<i64>) {
     app.state::<WindowManager>()
         .first_frames
         .lock()
         .expect("first frame lock poisoned")
-        .insert(window.label().to_owned(), None);
+        .insert(
+            window.label().to_owned(),
+            FirstFrame {
+                doc_id,
+                request: None,
+            },
+        );
 }
 
 fn show_when_ready(app: &AppHandle, window: &WebviewWindow, focus: bool) -> Result<()> {
@@ -366,18 +382,18 @@ fn show_when_ready(app: &AppHandle, window: &WebviewWindow, focus: bool) -> Resu
         drop(frames);
         return reveal(window, focus);
     };
-    if let Some(request) = pending {
+    if let Some(request) = &mut pending.request {
         request.focus |= focus;
         return Ok(());
     }
     let ticket = manager.next_show.fetch_add(1, Ordering::Relaxed);
-    *pending = Some(ShowRequest { ticket, focus });
+    pending.request = Some(ShowRequest { ticket, focus });
     let app = app.clone();
     let id = window.label().to_owned();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(350)).await;
         if let Err(error) = on_main(&app, move |app| {
-            complete_first_frame(app, &id, Some(ticket))
+            complete_first_frame(app, &id, FirstFrameSignal::Timeout(ticket))
         })
         .await
         {
@@ -387,23 +403,26 @@ fn show_when_ready(app: &AppHandle, window: &WebviewWindow, focus: bool) -> Resu
     Ok(())
 }
 
-pub fn complete_first_frame(app: &AppHandle, id: &str, timeout_ticket: Option<u64>) -> Result<()> {
+pub fn complete_first_frame(app: &AppHandle, id: &str, signal: FirstFrameSignal) -> Result<()> {
     let manager = app.state::<WindowManager>();
     let mut frames = manager
         .first_frames
         .lock()
         .expect("first frame lock poisoned");
-    if let Some(ticket) = timeout_ticket {
-        if !frames
-            .get(id)
-            .copied()
-            .flatten()
-            .is_some_and(|request| request.ticket == ticket)
-        {
-            return Ok(());
-        }
+    let Some(frame) = frames.get(id) else {
+        return Ok(());
+    };
+    let matches = match signal {
+        FirstFrameSignal::Rendered(doc_id) => frame.doc_id == doc_id,
+        FirstFrameSignal::Timeout(ticket) => frame
+            .request
+            .is_some_and(|request| request.ticket == ticket),
+    };
+    if !matches {
+        return Ok(());
     }
-    let request = frames.remove(id).flatten();
+    let request = frame.request;
+    frames.remove(id);
     drop(frames);
     if let (Some(request), Some(window)) = (request, app.get_webview_window(id)) {
         reveal(&window, request.focus)?;
@@ -424,7 +443,7 @@ fn hide(app: &AppHandle, window: &WebviewWindow) -> Result<()> {
         .expect("first frame lock poisoned")
         .get_mut(window.label())
     {
-        *pending = None;
+        pending.request = None;
     }
     Ok(())
 }
@@ -677,6 +696,16 @@ fn revive_quick(
     if !fits {
         position_window(app, window, &layout)?;
     }
+    if refilled {
+        let doc_id = layout.active_doc.expect("refilled quick document");
+        let document = app.state::<Library>().document(db, doc_id)?;
+        await_first_frame(app, window, Some(doc_id));
+        app.emit_to(
+            EventTarget::webview_window(QUICK),
+            "quick-refilled",
+            (&layout, &document),
+        )?;
+    }
     focus(app, window)?;
     let manager = app.state::<WindowManager>();
     manager.quick_parked.store(false, Ordering::Release);
@@ -685,11 +714,7 @@ fn revive_quick(
         .lock()
         .expect("closed history lock poisoned")
         .retain(|entry| !matches!(entry, Closed::Quick));
-    if refilled {
-        emit_session(app, &layout)?;
-    } else {
-        app.emit("windows-changed", ())?;
-    }
+    app.emit("windows-changed", ())?;
     Ok(layout)
 }
 

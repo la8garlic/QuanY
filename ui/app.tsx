@@ -1,13 +1,13 @@
 
 import { isolateHistory } from "@codemirror/commands";
 import { FileText, LockKeyhole, X } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { Drawer, type DrawerFile } from "./drawer";
 import type { FindRequest } from "./find-bar";
 import { useFloatingPosition } from "./floating-position";
 import { defaultExtension, parentPath, type OutlineItem } from "./formats";
 import { encodingName, errorText, locale, promoteQuickTabName, t, trayActionName } from "./i18n";
-import { desktop, ipc, listen, type DocumentSummary, type RuntimeInfo, type SearchHit, type TabDropTarget, type WindowSession } from "./ipc";
+import { desktop, ipc, listen, type DocumentData, type DocumentSummary, type RuntimeInfo, type SearchHit, type TabDropTarget, type WindowSession } from "./ipc";
 import { defaultPrefs, parsePreferences, usePreferences, type Preferences } from "./preferences";
 import { TabPool } from "./tabs";
 import { Titlebar, type TabLabel } from "./titlebar";
@@ -26,6 +26,12 @@ type Control = "commands" | "folder-search" | "snapshots";
 interface MenuItem { label: string; run(): void; shortcut?: string; disabled?: boolean }
 interface Menu { x: number; y: number; items: (MenuItem | null)[]; kind?: "more" }
 interface Failure { message: string; docId: number | null }
+
+function useEvent<Args extends unknown[], Result>(handler: (...args: Args) => Result) {
+  const committed = useRef(handler);
+  useLayoutEffect(() => { committed.current = handler; });
+  return useCallback((...args: Args) => committed.current(...args), []);
+}
 
 function Popup({ menu, close }: { menu: Menu; close(): void }) {
   const node = useFloatingPosition(menu.x, menu.y, menu.kind === "more" ? "right-aligned" : "pointer");
@@ -67,6 +73,7 @@ export function App() {
   const [layout, setLayout] = useState<WindowSession | null>(null);
   const [capabilities, setCapabilities] = useState<RuntimeInfo["capabilities"] | null>(null);
   const firstFrameSent = useRef(false);
+  const [quickRefill, setQuickRefill] = useState<number | null>(null);
   const [windows, setWindows] = useState<WindowSession[]>([]);
   const [documents, setDocuments] = useState<ReadonlyMap<number, DocumentSummary>>(new Map());
   const applyEditorPrefs = useCallback((next: Preferences) => pool.current!.setPreferences(next), []);
@@ -82,7 +89,7 @@ export function App() {
   const [convert, setConvert] = useState<number | null>(null);
   const [control, setControl] = useState<Control | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteFileTarget | null>(null);
-  const [, redraw] = useState(0);
+  const [structureVersion, redraw] = useState(0);
 
   const toastTimer = useRef<number | undefined>(undefined);
   const zoomTimer = useRef<number | undefined>(undefined);
@@ -151,10 +158,10 @@ export function App() {
     }, 40);
   }, [report]);
 
-  const receiveLayout = useCallback((snapshot: WindowSession) => {
+  const receiveLayout = useCallback((snapshot: WindowSession, documentData?: DocumentData) => {
     const changed = windowState.current?.active_doc !== snapshot.active_doc;
     windowState.current = snapshot;
-    pool.current!.setLayout(snapshot);
+    pool.current!.setLayout(snapshot, documentData);
     setLayout(snapshot);
 
     if (snapshot.active_doc === null) setFind(null);
@@ -186,6 +193,11 @@ export function App() {
     pool.current = mounted;
     const listening = [
       listen("window-session-changed", layout => afterBootstrap(() => receiveLayout(layout))),
+      listen("quick-refilled", ([layout, doc]) => afterBootstrap(() => {
+        metadata(doc.summary);
+        receiveLayout(layout, doc);
+        setQuickRefill(doc.summary.id);
+      })),
       listen("windows-changed", () => afterBootstrap(refreshInventory)),
       listen("doc-patched", patch => afterBootstrap(() => mounted.patched(patch))),
       listen("doc-reloaded", patch => afterBootstrap(() => mounted.reloaded(patch))),
@@ -220,7 +232,7 @@ export function App() {
       setWindows(snapshot.windows);
       setDocuments(new Map(snapshot.documents.map(doc => [doc.id, doc])));
       windowState.current = snapshot.layout;
-      mounted.initialize(snapshot.layout, snapshot.active_document);
+      mounted.setLayout(snapshot.layout, snapshot.active_document);
       setLayout(snapshot.layout);
       setCapabilities(snapshot.capabilities);
       bootstrapping = false;
@@ -650,28 +662,71 @@ export function App() {
   };
   const editor = pool.current;
   const active = editor?.active;
-  const bodyMounted = layout !== null && (layout.active_doc === null || active?.docId === layout.active_doc);
+  const mountedDoc = active?.docId ?? null;
+  const quick = layout?.kind === "quick";
+  const bodyMounted = layout !== null && mountedDoc === layout.active_doc;
   useLayoutEffect(() => {
     if (!capabilities || !bodyMounted || firstFrameSent.current) return;
-    const frame = requestAnimationFrame(() => {
+    const frame = window.setTimeout(() => {
+      if (quick && mountedDoc !== null) editor!.focus(mountedDoc);
       firstFrameSent.current = true;
       void ipc.windowFirstFrame().then(() => {
         if (capabilities.file_association) {
           window.setTimeout(() => { void ipc.registerTxtHandler().catch(report); }, 0);
         }
       }).catch(report);
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [bodyMounted, capabilities, report]);
-  const currentWindows = layout ? [...windows.filter(window => window.id !== layout.id), layout] : windows;
-  const tabs: TabLabel[] = layout?.tabs.map(tab => {
+    }, 0);
+    return () => clearTimeout(frame);
+  }, [bodyMounted, capabilities, editor, mountedDoc, quick, report]);
+  useLayoutEffect(() => {
+    if (quickRefill === null || quickRefill !== mountedDoc) return;
+    editor!.focus(quickRefill);
+    setQuickRefill(null);
+    void ipc.windowFirstFrame(quickRefill).catch(report);
+  }, [editor, mountedDoc, quickRefill, report]);
+
+  const currentWindows = useMemo(
+    () => layout ? [...windows.filter(window => window.id !== layout.id), layout] : windows,
+    [layout, windows],
+  );
+  const layoutTabs = layout?.tabs;
+  const tabs = useMemo<TabLabel[]>(() => layoutTabs?.map(tab => {
     const doc = documents.get(tab.doc_id);
     return {
       id: tab.doc_id, name: doc?.name ?? (doc?.is_draft ? t("未命名草稿", "Untitled draft") : t("正在读取…", "Loading…")),
       path: doc?.path ?? null, draft: doc?.is_draft ?? false,
       dirty: Boolean(doc?.pending || editor?.dirty(tab.doc_id)), readOnly: tab.read_only,
     };
-  }) ?? [];
+  }) ?? [], [layoutTabs, documents, editor, structureVersion, prefs.language]);
+  const titlebarActions = {
+    activate: useEvent(activate),
+    closeTab: useEvent(closeTab),
+    create: useEvent(create),
+    toggleDrawer: useEvent(() => setDrawer(value => !value)),
+    palette: useEvent(actions.palette),
+    togglePinned: useEvent(() => run(() => ipc.pin(!layout!.pinned))),
+    more: useEvent(more),
+    tabMenu: useEvent(tabMenu),
+    beginRename: setRenaming,
+    cancelRename: useEvent(() => setRenaming(null)),
+    rename: useEvent(rename),
+    reorder: useEvent(async (id: number, position: number) => { await ipc.moveTab(id, position); }),
+    drop: useEvent(dropTab),
+    closeWindow: useEvent(() => run(ipc.closeWindow)),
+    report,
+  };
+  const drawerActions = {
+    chooseFolder: useEvent(() => run(chooseFolder)),
+    bindParent: useEvent(() => run(bindParent)),
+    unbind: useEvent(() => run(async () => { await ipc.setFolder(null); setDrawer(true); })),
+    open: useEvent((file: DrawerFile) => run(() => openFromDrawer(file, false), file.document?.id ?? null)),
+    openNew: useEvent((file: DrawerFile) => run(() => openFromDrawer(file, true), file.document?.id ?? null)),
+    create: useEvent(async (name: string, relative: string | null) => { focus(await ipc.createFile(name, relative)); setDrawer(false); }),
+    jump: useEvent(jump),
+    palette: titlebarActions.palette,
+    settings: useEvent(actions.settings),
+    report,
+  };
   const syncCount = active ? currentWindows.filter(window => window.tabs.some(tab => tab.doc_id === active.docId)).length : 0;
   const dirty = active && (active.summary.pending || editor!.dirty(active.docId));
   const pathLabel = active?.summary.path ?? (active?.summary.is_draft ? t("临时草稿", "Draft") : "");
@@ -682,23 +737,13 @@ export function App() {
       onPointerDown={event => { if (menu && !(event.target as Element).closest(".popup,.title-actions")) setMenu(null); }}>
       {layout ? <Titlebar tabs={tabs} active={layout.active_doc} pinned={layout.pinned}
         drawerOpen={drawer} shortcuts={prefs.shortcuts} frozen={editor!.frozen} mergePreview={mergePreview} renaming={renaming}
-        activate={activate} closeTab={closeTab} create={create} toggleDrawer={() => setDrawer(value => !value)}
-        palette={actions.palette} togglePinned={() => run(() => ipc.pin(!layout.pinned))}
-        more={more} tabMenu={tabMenu} beginRename={id => setRenaming(id)} cancelRename={() => setRenaming(null)}
-        rename={rename} reorder={async (id, position) => { await ipc.moveTab(id, position); }} drop={dropTab}
-        closeWindow={() => run(ipc.closeWindow)} report={report} />
+        {...titlebarActions} />
         : <header className="titlebar starting" data-tauri-drag-region>{t("泉涌", "QuanY")}</header>}
       <section className="workspace">
         <div className={"writing" + (!active ? " writing-empty" : "")} ref={host} onPointerDown={() => { if (drawer) setDrawer(false); }} />
         {layout && !layout.tabs.length && <button className="empty-editor" type="button" onClick={create}><FileText />{t("新建草稿", "New draft")}</button>}
         {layout && drawer && <Drawer key={layout.folder ?? ""} layout={layout} windows={currentWindows} documents={documents}
-          body={editor!} activePath={active?.summary.path ?? null}
-          chooseFolder={() => run(chooseFolder)} bindParent={() => run(bindParent)}
-          unbind={() => run(async () => { await ipc.setFolder(null); setDrawer(true); })}
-          open={file => run(() => openFromDrawer(file, false), file.document?.id ?? null)}
-          openNew={file => run(() => openFromDrawer(file, true), file.document?.id ?? null)}
-          create={async (name, relative) => { focus(await ipc.createFile(name, relative)); setDrawer(false); }}
-          jump={jump} palette={actions.palette} settings={actions.settings} report={report} />}
+          body={editor!} activePath={active?.summary.path ?? null} locale={locale} {...drawerActions} />}
         <Suspense fallback={null}>
           {control === "snapshots" && active && <Snapshots key={active.docId} docId={active.docId}
             body={editor!} readOnly={editor!.view.state.readOnly}

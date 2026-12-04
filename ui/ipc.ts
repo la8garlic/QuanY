@@ -91,6 +91,7 @@ interface Events {
   "doc-meta-changed": DocumentSummary;
   "document-deleted": number;
   "window-session-changed": WindowSession;
+  "quick-refilled": [WindowSession, DocumentData];
   "windows-changed": null;
   "tab-merge-preview": { source_window: string; active: boolean };
   "prefs-changed": { key: string; value: Json };
@@ -132,7 +133,7 @@ export function listen<K extends keyof Events>(event: K, receive: (payload: Even
 
 export const ipc = {
   windowBootstrap: () => invoke<WindowBootstrap>("window_bootstrap"),
-  windowFirstFrame: () => invoke<void>("window_first_frame"),
+  windowFirstFrame: (doc_id: number | null = null) => invoke<void>("window_first_frame", { doc_id }),
   listWindows: () => invoke<WindowSession[]>("list_windows"),
   newWindow: (target: NewWindow) => invoke<WindowSession>("new_standalone_window", { target }),
   focusDocument: (window_id: string, doc_id: number) => invoke<void>("focus_window_document", { window_id, doc_id }),

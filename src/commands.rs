@@ -130,11 +130,15 @@ pub async fn window_bootstrap(app: AppHandle, window: WebviewWindow) -> Ipc<Wind
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn window_first_frame(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+pub async fn window_first_frame(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: Option<i64>,
+) -> Ipc<()> {
     windows::require_app_window(&window)?;
     let id = window.label().to_owned();
     windows::on_main(&app, move |app| {
-        windows::complete_first_frame(app, &id, None)
+        windows::complete_first_frame(app, &id, windows::FirstFrameSignal::Rendered(doc_id))
     })
     .await
 }
