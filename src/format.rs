@@ -4,23 +4,26 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DocumentFormat {
     PlainText,
+    Markdown,
 }
 
 impl DocumentFormat {
     fn extension(self) -> &'static str {
         match self {
             Self::PlainText => "txt",
+            Self::Markdown => "md",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
             Self::PlainText => tr("纯文本", "Plain text"),
+            Self::Markdown => tr("Markdown 文档", "Markdown"),
         }
     }
 }
 
-const ENABLED: [DocumentFormat; 1] = [DocumentFormat::PlainText];
+const ENABLED: [DocumentFormat; 2] = [DocumentFormat::PlainText, DocumentFormat::Markdown];
 
 pub fn from_path(path: &Path) -> Option<DocumentFormat> {
     let extension = path.extension()?;
@@ -37,10 +40,16 @@ pub fn default_extension() -> &'static str {
     DocumentFormat::PlainText.extension()
 }
 
-pub fn dialog_filters() -> impl Iterator<Item = (&'static str, [&'static str; 1])> {
-    ENABLED
-        .into_iter()
-        .map(|format| (format.label(), [format.extension()]))
+pub fn dialog_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+    let combined: &'static [&'static str] = &["txt", "md"];
+    let single: &'static [&'static str] = &["txt"];
+    let markdown: &'static [&'static str] = &["md"];
+    [
+        (tr("所有支持文档", "All supported documents"), combined),
+        (DocumentFormat::PlainText.label(), single),
+        (DocumentFormat::Markdown.label(), markdown),
+    ]
+    .into_iter()
 }
 
 pub fn ensure_supported_extension(path: &Path) -> Result<()> {
@@ -108,14 +117,26 @@ mod tests {
             from_path(Path::new("卷一.TxT")),
             Some(DocumentFormat::PlainText)
         );
-        assert!(!is_supported_path(Path::new("卷一.md")));
+        assert_eq!(
+            from_path(Path::new("卷一.MD")),
+            Some(DocumentFormat::Markdown)
+        );
+        assert!(is_supported_path(Path::new("卷一.md")));
+        assert!(!is_supported_path(Path::new("卷一.exe")));
+        assert!(!is_supported_path(Path::new("卷一.pdf")));
+        assert!(!is_supported_path(Path::new("卷一")));
+        assert_eq!(default_extension(), "txt");
         assert_eq!(
             validate_filename("卷一", default_extension()).expect("name"),
             "卷一.txt"
         );
+        assert_eq!(
+            validate_filename("卷一.md", default_extension()).expect("name"),
+            "卷一.md"
+        );
         for name in [
             "", ".", "a.", "a ", "a/b", "a\\b", "a:b", "a\u{7f}", "a?.txt", "con.txt", "PRN",
-            "aux", "NUL", "COM1", "LPT9", "COM¹", "con .txt", "a.md",
+            "aux", "NUL", "COM1", "LPT9", "COM¹", "con .txt", "a.exe", "a.pdf",
         ] {
             assert!(
                 validate_filename(name, default_extension()).is_err(),
@@ -124,5 +145,14 @@ mod tests {
         }
         assert!(validate_filename(&"a".repeat(60), default_extension()).is_ok());
         assert!(validate_filename(&"a".repeat(61), default_extension()).is_err());
+    }
+
+    #[test]
+    fn dialog_filters_offer_combined_and_per_format_entries() {
+        let filters: Vec<_> = dialog_filters().collect();
+        assert_eq!(filters.len(), 3);
+        assert_eq!(filters[0].1, ["txt", "md"]);
+        assert_eq!(filters[1].1, ["txt"]);
+        assert_eq!(filters[2].1, ["md"]);
     }
 }

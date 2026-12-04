@@ -1112,7 +1112,7 @@ pub async fn choose_document_path(
     .await?;
     let mut dialog = rfd::AsyncFileDialog::new().set_directory(dir);
     for (label, extensions) in format::dialog_filters() {
-        dialog = dialog.add_filter(label, &extensions);
+        dialog = dialog.add_filter(label, extensions);
     }
     if let Some(name) = name {
         dialog = dialog.set_file_name(name);
@@ -1156,6 +1156,63 @@ pub async fn open_document_location(app: AppHandle, window: WebviewWindow, doc_i
             .save_path(db, doc_id)?
             .ok_or("Save this scratch document first")?;
         explorer(&path, true)
+    })
+    .await
+}
+
+/// Markdown images are resolved against the folder of a document that is open in this window.
+/// The path never leaves that folder, so a crafted `.md` cannot read arbitrary files.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn read_document_asset(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    relative_path: String,
+) -> Ipc<String> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    with_library(app, move |_, _, Session { db, tracked }| {
+        session::require(db, &id)?.tab_position(doc_id)?;
+        let path = tracked
+            .save_path(db, doc_id)?
+            .ok_or("Save this scratch document first")?;
+        let base_dir = path
+            .parent()
+            .ok_or("The document has no parent directory")?
+            .to_owned();
+        files::read_document_asset(&base_dir, &relative_path)
+    })
+    .await
+}
+
+/// Store a pasted screenshot beside a linked, writable document and return `assets/<name>`.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn save_document_image(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    bytes: Vec<u8>,
+) -> Ipc<String> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    with_library(app, move |_, _, Session { db, tracked }| {
+        session::require(db, &id)?.tab_position(doc_id)?;
+        let read_only: bool = db.query_row(
+            "SELECT read_only FROM window_tabs WHERE window_id=?1 AND doc_id=?2",
+            rusqlite::params![id, doc_id],
+            |row| row.get(0),
+        )?;
+        if read_only {
+            return Err("Cannot add images to a read-only tab".into());
+        }
+        let path = tracked
+            .save_path(db, doc_id)?
+            .ok_or("Save this scratch document first")?;
+        let base_dir = path
+            .parent()
+            .ok_or("The document has no parent directory")?
+            .to_owned();
+        files::save_document_image(&base_dir, &bytes)
     })
     .await
 }

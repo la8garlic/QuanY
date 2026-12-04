@@ -1,6 +1,6 @@
 {
   "name": "quany",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -17,17 +17,29 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.13.0",
+    "@types/dompurify": "3.0.5",
+    "@types/katex": "0.16.8",
     "@types/react": "19.3.1",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "5.2.0",
+    "type-fest": "6.0.3",
     "typescript": "5.9.3",
     "vite": "6.4.6"
   },
   "dependencies": {
     "@codemirror/commands": "6.11.2",
+    "@codemirror/lang-markdown": "6.5.3",
+    "@codemirror/language": "6.11.3",
     "@codemirror/state": "6.7.6",
     "@codemirror/view": "6.44.2",
+    "@lezer/common": "1.5.7",
+    "@lezer/markdown": "1.8.3",
+    "dompurify": "3.5.1",
+    "echarts": "6.1.0",
+    "katex": "0.19.1",
     "lucide-react": "0.577.0",
+    "marked": "18.4.0",
+    "mermaid": "12.4.1",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   }

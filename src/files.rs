@@ -14,7 +14,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     os::windows::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
@@ -620,6 +620,171 @@ pub fn delete_document_permanently(
     Ok(())
 }
 
+/// Markdown image assets are limited to a whitelist and a hard size ceiling. Anything that
+/// could execute is refused, and SVG is only ever handed out as an inert `image/svg+xml`
+/// data URL, which the WebView renders inside `<img>` where scripts cannot run.
+const ASSET_LIMIT: u64 = 10 * 1024 * 1024;
+
+fn asset_mime(extension: &str) -> Option<&'static str> {
+    Some(match extension.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        _ => return None,
+    })
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let triple = (u32::from(chunk[0]) << 16)
+            | (u32::from(chunk.get(1).copied().unwrap_or(0)) << 8)
+            | u32::from(chunk.get(2).copied().unwrap_or(0));
+        out.push(TABLE[(triple >> 18) as usize & 63] as char);
+        out.push(TABLE[(triple >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(triple >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[triple as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Resolve a document-relative asset path. Rejects drive letters, absolute paths, UNC prefixes
+/// and any `..` segment before the path ever touches the filesystem, then re-checks the
+/// canonical result so symlinks cannot escape the document folder either.
+pub fn resolve_asset_path(base_dir: &Path, relative: &str) -> Result<PathBuf> {
+    let candidate = Path::new(relative);
+    if relative.is_empty() || candidate.is_absolute() {
+        return Err(tr("图片路径无效。", "Invalid image path.").into());
+    }
+    if candidate
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(tr("图片路径无效。", "Invalid image path.").into());
+    }
+    let extension = candidate
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .ok_or(tr("图片路径无效。", "Invalid image path."))?;
+    if asset_mime(extension).is_none() {
+        return Err(tr("不支持的图片格式。", "Unsupported image format.").into());
+    }
+    let base = dunce::canonicalize(base_dir)?;
+    let resolved = dunce::canonicalize(base.join(candidate))?;
+    if !resolved.starts_with(&base) {
+        return Err(tr("图片路径无效。", "Invalid image path.").into());
+    }
+    Ok(resolved)
+}
+
+pub fn read_document_asset(base_dir: &Path, relative: &str) -> Result<String> {
+    let path = resolve_asset_path(base_dir, relative)?;
+    let metadata = fs::metadata(&path)?;
+    if !metadata.is_file() {
+        return Err(tr("图片不存在。", "The image does not exist.").into());
+    }
+    if metadata.len() > ASSET_LIMIT {
+        return Err(tr(
+            "图片超过 10 MiB 上限。",
+            "The image exceeds the 10 MiB limit.",
+        )
+        .into());
+    }
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .ok_or(tr("图片路径无效。", "Invalid image path."))?;
+    let mime =
+        asset_mime(extension).ok_or(tr("不支持的图片格式。", "Unsupported image format."))?;
+    let mut bytes = Vec::new();
+    File::options()
+        .read(true)
+        .share_mode(1 | 4)
+        .open(&path)?
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > ASSET_LIMIT {
+        return Err(tr(
+            "图片超过 10 MiB 上限。",
+            "The image exceeds the 10 MiB limit.",
+        )
+        .into());
+    }
+    Ok(format!("data:{mime};base64,{}", base64(&bytes)))
+}
+
+fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("jpg")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+/// Store a pasted screenshot next to the document and return its `assets/<name>` reference.
+pub fn save_document_image(base_dir: &Path, bytes: &[u8]) -> Result<String> {
+    if bytes.is_empty() || bytes.len() as u64 > ASSET_LIMIT {
+        return Err(tr(
+            "图片超过 10 MiB 上限。",
+            "The image exceeds the 10 MiB limit.",
+        )
+        .into());
+    }
+    let extension = sniff_image(bytes).ok_or(tr(
+        "仅支持粘贴 PNG、JPEG 或 WebP 图片。",
+        "Only PNG, JPEG or WebP images can be pasted.",
+    ))?;
+    let base = dunce::canonicalize(base_dir)?;
+    let directory = base.join("assets");
+    fs::create_dir_all(&directory)?;
+    let mut random = [0u8; 4];
+    getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default();
+    let short: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let name = format!("img-{stamp}-{short}.{extension}");
+    // create_new refuses to overwrite an existing asset, so retry with a fresh suffix.
+    for attempt in 0..8u32 {
+        let candidate = if attempt == 0 {
+            name.clone()
+        } else {
+            format!("img-{stamp}-{short}{attempt}.{extension}")
+        };
+        let path = directory.join(&candidate);
+        match File::options().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                let written = file.write_all(bytes).and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(error) = written {
+                    let _ = fs::remove_file(&path);
+                    return Err(error.into());
+                }
+                return Ok(format!("assets/{candidate}"));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(tr("无法保存图片。", "The image could not be saved.").into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,6 +923,107 @@ mod tests {
             assert_eq!(chunks::read_body(db, id)?, "local");
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod asset_tests {
+    use super::*;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+
+    #[test]
+    fn rejects_traversal_absolute_paths_and_unknown_extensions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let base = root.path().join("notes");
+        fs::create_dir(&base)?;
+        fs::write(base.join("outside.png"), PNG)?;
+        for relative in [
+            "",
+            "../notes/outside.png",
+            "..\\notes\\outside.png",
+            "assets/../../notes/outside.png",
+            "C:\\Windows\\win.png",
+            "\\\\server\\share\\a.png",
+            "/etc/a.png",
+            "assets/a.txt",
+            "assets/a.html",
+            "assets/a",
+        ] {
+            assert!(
+                resolve_asset_path(&base, relative).is_err(),
+                "{relative:?} must be refused"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_symlinked_escape_and_oversized_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let base = root.path().join("notes");
+        let outside = root.path().join("outside");
+        fs::create_dir(&base)?;
+        fs::create_dir(&outside)?;
+        fs::write(outside.join("secret.png"), PNG)?;
+        fs::write(base.join("small.png"), PNG)?;
+        // A junction inside the document folder must not widen the readable area.
+        if std::os::windows::fs::symlink_dir(&outside, base.join("link")).is_ok() {
+            assert!(resolve_asset_path(&base, "link/secret.png").is_err());
+        }
+        assert!(read_document_asset(&base, "small.png")?.starts_with("data:image/png;base64,"));
+        let large = base.join("large.png");
+        fs::File::create(&large)?.set_len(ASSET_LIMIT + 1)?;
+        assert!(read_document_asset(&base, "large.png").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn serves_every_whitelisted_extension_with_its_mime() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for (name, mime) in [
+            ("a.png", "image/png"),
+            ("a.jpg", "image/jpeg"),
+            ("a.jpeg", "image/jpeg"),
+            ("a.webp", "image/webp"),
+            ("a.gif", "image/gif"),
+            ("a.bmp", "image/bmp"),
+            ("a.svg", "image/svg+xml"),
+        ] {
+            fs::write(root.path().join(name), b"bytes")?;
+            assert!(
+                read_document_asset(root.path(), name)?
+                    .starts_with(&format!("data:{mime};base64,")),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn saves_pasted_images_into_a_sibling_assets_folder() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for bytes in [
+            &b""[..],
+            &b"not an image"[..],
+            &vec![0u8; ASSET_LIMIT as usize + 1][..],
+        ] {
+            assert!(save_document_image(root.path(), bytes).is_err());
+        }
+        let relative = save_document_image(root.path(), PNG)?;
+        assert!(relative.starts_with("assets/img-") && relative.ends_with(".png"));
+        assert_eq!(fs::read(root.path().join(&relative))?, PNG);
+        let jpeg = save_document_image(root.path(), b"\xff\xd8\xff\xe0payload")?;
+        assert!(jpeg.ends_with(".jpg"));
+        let webp = save_document_image(root.path(), b"RIFF\x00\x00\x00\x00WEBPVP8 ")?;
+        assert!(webp.ends_with(".webp"));
+        // Two pastes in the same millisecond must not collide.
+        assert_ne!(
+            save_document_image(root.path(), PNG)?,
+            save_document_image(root.path(), PNG)?
+        );
+        assert!(read_document_asset(root.path(), &relative)?.starts_with("data:image/png;base64,"));
+        Ok(())
     }
 }
 

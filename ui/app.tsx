@@ -1,11 +1,11 @@
 
 import { isolateHistory } from "@codemirror/commands";
-import { FileText, LockKeyhole, X } from "lucide-react";
+import { BookOpen, FileText, LockKeyhole, PencilLine, X } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { Drawer, type DrawerFile } from "./drawer";
 import type { FindRequest } from "./find-bar";
 import { useFloatingPosition } from "./floating-position";
-import { defaultExtension, parentPath, type OutlineItem } from "./formats";
+import { defaultExtension, isMarkdownPath, parentPath, type OutlineItem } from "./formats";
 import { encodingName, errorText, locale, promoteQuickTabName, t, trayActionName } from "./i18n";
 import { desktop, ipc, listen, type DocumentData, type DocumentSummary, type RuntimeInfo, type SearchHit, type TabDropTarget, type WindowSession } from "./ipc";
 import { defaultPrefs, parsePreferences, usePreferences, type Preferences } from "./preferences";
@@ -22,6 +22,8 @@ const FolderSearch = lazy(() => import("./folder-search").then(module => ({ defa
 const Snapshots = lazy(() => import("./snapshots").then(module => ({ default: module.Snapshots })));
 const DeleteFile = lazy(() => import("./delete-file").then(module => ({ default: module.DeleteFile })));
 const FindBar = lazy(() => import("./find-bar").then(module => ({ default: module.FindBar })));
+// The reader pulls in marked and DOMPurify, so it is only fetched when Ctrl+E is pressed.
+const MarkdownReader = lazy(() => import("./markdown").then(module => ({ default: module.MarkdownReader })));
 
 type Control = "commands" | "folder-search" | "snapshots";
 interface MenuItem { label: string; run(): void; shortcut?: string; disabled?: boolean }
@@ -92,6 +94,9 @@ export function App() {
   const [deleteTarget, setDeleteTarget] = useState<DeleteFileTarget | null>(null);
   const [focusMode, setFocusMode] = useState(false);
   const [structureVersion, redraw] = useState(0);
+  /** Pure reading view for the active `.md` document. */
+  const [reading, setReading] = useState(false);
+  const readerScroll = useRef(0);
 
   const toastTimer = useRef<number | undefined>(undefined);
   const zoomTimer = useRef<number | undefined>(undefined);
@@ -488,6 +493,31 @@ export function App() {
     pool.current?.view.focus();
   }
 
+  /** Ctrl+E: swap the hybrid editor for the pure reading view and back. */
+  function toggleReading() {
+    const editor = pool.current;
+    if (!editor || !markdownActive) return;
+    if (!reading) {
+      const scroller = editor.view.scrollDOM;
+      const span = scroller.scrollHeight - scroller.clientHeight;
+      readerScroll.current = span > 0 ? scroller.scrollTop / span : 0;
+      setFind(null);
+      setReading(true);
+      return;
+    }
+    const reader = document.querySelector<HTMLElement>(".md-reader");
+    if (reader) {
+      const span = reader.scrollHeight - reader.clientHeight;
+      readerScroll.current = span > 0 ? reader.scrollTop / span : 0;
+    }
+    setReading(false);
+    requestAnimationFrame(() => {
+      const scroller = editor.view.scrollDOM;
+      scroller.scrollTop = readerScroll.current * Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      editor.view.focus();
+    });
+  }
+
   function jump(item: OutlineItem) {
     const view = pool.current!.view;
     if (item.pos > view.state.doc.length) return;
@@ -618,6 +648,9 @@ export function App() {
 
   const activeId = layout?.active_doc ?? null;
   const activeSummary = activeId === null ? undefined : documents.get(activeId);
+  const markdownActive = isMarkdownPath(activeSummary?.path ?? null);
+  // Leaving a `.md` tab must never strand the reader overlay over a plain-text document.
+  useEffect(() => { if (!markdownActive) setReading(false); }, [markdownActive]);
   const activeTab = layout?.tabs.find(tab => tab.doc_id === activeId);
   const diskConflict = activeId === null ? undefined : pool.current?.conflict(activeId);
   const canMerge = windows.some(window => window.id !== desktop.label && window.kind === "editor");
@@ -684,6 +717,11 @@ export function App() {
         { id: "format-chinese-space", title: t("中文规范排版（含中英间距）", "Normalize Chinese prose (with CJK–Latin spacing)"),
           keywords: "format chinese spacing 排版 中文 间距", run: () => formatProse(true) });
       if (layout!.tabs.length > 1) commands.push({ id: "detach", title: t("当前标签独立成窗", "Detach current tab"), run: () => run(() => detach(id), id) });
+      if (markdownActive) commands.push({
+        id: "reading-view", shortcut: "Ctrl+E",
+        title: reading ? t("返回 Markdown 源码编辑", "Back to Markdown source") : t("纯净阅读视图", "Pure reading view"),
+        keywords: "markdown md 阅读 预览 reader preview", run: toggleReading,
+      });
       if (activeSummary?.path) {
         commands.push(
           { id: "reveal", title: t("在资源管理器中显示", "Show in Explorer"), run: () => run(() => ipc.reveal(id), id) },
@@ -765,6 +803,10 @@ export function App() {
       run(() => openAdjacent(event.key === "ArrowLeft" ? -1 : 1));
       return;
     }
+    if (key === "e" && event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
+      if (markdownActive) { event.preventDefault(); toggleReading(); }
+      return;
+    }
     if (!event.ctrlKey || event.altKey || event.metaKey) {
       if (key === " " && host.current!.contains(event.target as Node) && page(pool.current!.view, event.shiftKey)) event.preventDefault();
       return;
@@ -806,6 +848,17 @@ export function App() {
   const currentWindows = useMemo(
     () => layout ? [...windows.filter(window => window.id !== layout.id), layout] : windows,
     [layout, windows],
+  );
+  // Only the reader needs the whole body as a string, so it is subscribed lazily and the
+  // string is memoised on the Text identity to keep useSyncExternalStore cheap.
+  const bodyCache = useRef<{ source: unknown; text: string }>({ source: null, text: "" });
+  const readerBody = useSyncExternalStore(
+    useCallback((receive: () => void) => (editor ? editor.subscribeBody(receive) : () => {}), [editor]),
+    useCallback(() => {
+      const source = reading && editor ? editor.getBody() : null;
+      if (bodyCache.current.source !== source) bodyCache.current = { source, text: source ? String(source) : "" };
+      return bodyCache.current.text;
+    }, [editor, reading]),
   );
   const layoutTabs = layout?.tabs;
   const tabs = useMemo<TabLabel[]>(() => layoutTabs?.map(tab => {
@@ -862,6 +915,11 @@ export function App() {
       <section className="workspace">
         <div className={"writing" + (!active ? " writing-empty" : "")} ref={host} onPointerDown={() => { if (drawer) setDrawer(false); }} />
         {layout && !layout.tabs.length && <button className="empty-editor" type="button" onClick={create}><FileText />{t("新建草稿", "New draft")}</button>}
+        {reading && markdownActive && active && (
+          <Suspense fallback={null}>
+            <MarkdownReader body={readerBody} docId={active.docId} scrollFraction={readerScroll.current} exit={toggleReading} />
+          </Suspense>
+        )}
         {layout && drawer && <Drawer key={layout.folder ?? ""} layout={layout} windows={currentWindows} documents={documents}
           body={editor!} activePath={active?.summary.path ?? null} locale={locale} {...drawerActions} />}
         <Suspense fallback={null}>
@@ -872,7 +930,7 @@ export function App() {
               const view = editor!.view;
               view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: body }, annotations: isolateHistory.of("full"), userEvent: "input.restore" });
             }} close={closeControl} />}
-          {find && active && <FindBar view={editor!.view} request={find} close={closeFind} />}
+          {find && active && !reading && <FindBar view={editor!.view} request={find} close={closeFind} />}
         </Suspense>
         {convert !== null && <section className="confirm-card" role="dialog" aria-label={t("转换为 UTF-8", "Convert to UTF-8")}>
           <span>{t("转换为 UTF-8 保存？", "Save this file as UTF-8?")}</span>
@@ -921,6 +979,10 @@ export function App() {
         <div className="status-left">
           {active && <i className={"status-dot" + (active.summary.is_draft ? " draft" : dirty ? " dirty" : "")} />}
           {pathLabel && <span className="status-path" title={pathLabel}>{pathLabel}</span>}
+          {markdownActive && <button type="button" className={"status-chip md-mode" + (reading ? " on" : "")}
+            title={t("Ctrl+E 切换阅读视图与源码编辑", "Ctrl+E toggles the reading view and source editing")}
+            onClick={toggleReading}>{reading ? <PencilLine /> : <BookOpen />}
+            {reading ? t("编辑源码", "Edit source") : t("阅读视图", "Reading view")}</button>}
           {active?.readOnly && <button type="button" className="status-chip locked" title={t("点击恢复编辑", "Click to resume editing")}
             onClick={() => readOnly(active.docId, false)}><LockKeyhole />{t("只读阅读", "Read only")}</button>}
           {syncCount > 1 && <span className="sync-chip">· {syncCount}{t(" 窗同步", " windows synced")}</span>}

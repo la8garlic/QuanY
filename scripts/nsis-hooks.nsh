@@ -37,6 +37,7 @@
         DeleteRegKey HKCU "Software\QuanY"
         DeleteRegValue HKCU "Software\RegisteredApplications" "泉涌 QuanY"
         DeleteRegValue HKCU "Software\Classes\.txt\OpenWithProgids" "QuanY.Text"
+        DeleteRegValue HKCU "Software\Classes\.md\OpenWithProgids" "QuanY.Text"
         System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x1000, p 0, p 0)'
       ${EndIf}
     ${EndIf}

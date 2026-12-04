@@ -1,0 +1,423 @@
+/*
+ * Markdown rendering for QuanY. Every rule lives here so the parallel branch that owns
+ * ui/style.css never has to merge with this feature. Colours come from the shared :root
+ * tokens, so light / night / eye-care themes all work without extra selectors.
+ *
+ * Two surfaces share these rules:
+ *   1. Live Preview decorations inside CodeMirror (`.cm-line.md-*`, `.md-widget-*`)
+ *   2. The pure reader view (`.md-reader`)
+ */
+
+/* ---------- Live Preview: line level ---------- */
+
+.writing .cm-line.md-heading {
+  font-weight: 650;
+  letter-spacing: 0;
+  line-height: 1.34;
+  padding-top: .5em;
+  padding-bottom: .12em;
+}
+.writing .cm-line.md-h1 { font-size: 1.7em; }
+.writing .cm-line.md-h2 { font-size: 1.42em; }
+.writing .cm-line.md-h3 { font-size: 1.22em; }
+.writing .cm-line.md-h4 { font-size: 1.1em; }
+.writing .cm-line.md-h5 { font-size: 1em; text-transform: none; }
+.writing .cm-line.md-h6 { font-size: .94em; color: var(--muted); }
+.writing .cm-line.md-heading:first-child { padding-top: 0; }
+
+.writing .cm-line.md-quote {
+  padding-left: .95em;
+  border-left: .14rem solid var(--border);
+  color: var(--muted);
+}
+.writing .cm-line.md-list { padding-left: .1em; }
+.writing .cm-line.md-list .md-list-mark { color: var(--muted); }
+.writing .cm-line.md-hr {
+  position: relative;
+  color: transparent;
+}
+.writing .cm-line.md-hr::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  top: 50%;
+  height: 1px;
+  background: var(--line);
+}
+
+/* Hidden syntax markers. Collapsed to zero width rather than removed so the caret and
+   selection offsets keep matching the untouched source. */
+.writing .md-mark-hidden {
+  display: inline-block;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  font-size: 0;
+  line-height: 0;
+  vertical-align: baseline;
+}
+
+/* ---------- Live Preview: inline spans ---------- */
+
+.writing .md-strong { font-weight: 680; }
+.writing .md-em { font-style: italic; }
+.writing .md-strike { text-decoration: line-through; color: var(--muted); }
+.writing .md-code {
+  padding: .1em .36em;
+  border-radius: .32em;
+  background: var(--hover);
+  font-family: "Cascadia Mono", Consolas, "Microsoft YaHei", monospace;
+  font-size: .9em;
+}
+.writing .md-link { color: var(--accent); text-decoration: underline; text-decoration-color: var(--border); text-underline-offset: .18em; }
+.writing .md-url-hidden { display: none; }
+
+/* ---------- Live Preview: widgets ---------- */
+
+.writing .md-widget {
+  display: block;
+  margin: .55em 0;
+  user-select: none;
+  cursor: pointer;
+}
+.writing .md-widget-inline {
+  display: inline-block;
+  margin: 0 .1em;
+  vertical-align: middle;
+}
+.writing .md-math-block { text-align: center; overflow-x: auto; padding: .2em 0; }
+.writing .md-math-inline { display: inline-block; }
+.writing .md-math-error, .md-render-error {
+  display: block;
+  padding: .5em .7em;
+  border: 1px solid var(--border);
+  border-radius: .5rem;
+  background: var(--hover);
+  color: var(--error);
+  font-size: .86em;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.writing .md-image {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-inline: auto;
+  border-radius: .6rem;
+  border: 1px solid var(--line);
+  background: var(--chrome);
+}
+.writing .md-image-missing {
+  display: inline-block;
+  padding: .2em .55em;
+  border: 1px dashed var(--border);
+  border-radius: .4rem;
+  color: var(--subtle);
+  font-size: .86em;
+}
+.writing .md-task {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.05em;
+  height: 1.05em;
+  margin-right: .34em;
+  border: 1px solid var(--border);
+  border-radius: .28em;
+  background: var(--canvas);
+  color: var(--accent);
+  vertical-align: -0.14em;
+  cursor: pointer;
+}
+.writing .md-task.checked { background: var(--accent-soft); border-color: var(--accent); }
+.writing .md-task svg { width: .78em; height: .78em; stroke-width: 2.6; }
+
+.writing .md-codeblock {
+  display: block;
+  margin: .6em 0;
+  border: 1px solid var(--line);
+  border-radius: .6rem;
+  background: var(--chrome);
+  overflow: hidden;
+  cursor: pointer;
+}
+.writing .md-codeblock-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  padding: .28rem .6rem;
+  border-bottom: 1px solid var(--line);
+  color: var(--subtle);
+  font: .72rem var(--ui-font);
+  letter-spacing: .02em;
+}
+.writing .md-codeblock pre {
+  margin: 0;
+  padding: .6rem .75rem;
+  overflow-x: auto;
+  font: .86em/1.62 "Cascadia Mono", Consolas, "Microsoft YaHei", monospace;
+  white-space: pre;
+}
+
+.writing .md-chart-card {
+  display: block;
+  margin: .7em 0;
+  border: 1px solid var(--line);
+  border-radius: .6rem;
+  background: var(--canvas);
+  overflow: hidden;
+  cursor: pointer;
+}
+.writing .md-chart-body { height: 300px; }
+.writing .md-chart-body svg { width: 100%; height: auto; max-width: 100%; }
+.writing .md-chart-card .md-codeblock-bar { border-bottom: 1px solid var(--line); }
+
+/* ---------- Reader view ---------- */
+
+.md-reader {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  overflow-y: auto;
+  background: var(--canvas);
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+.md-reader-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  justify-content: flex-end;
+  padding: .5rem .75rem;
+  background: linear-gradient(var(--canvas) 72%, transparent);
+  pointer-events: none;
+}
+.md-reader-toolbar button { pointer-events: auto; }
+.md-reader-exit {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  padding: .22rem .6rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--chrome);
+  color: var(--muted);
+  font-size: .78rem;
+}
+.md-reader-exit:hover { color: var(--ink); background: var(--hover); }
+.md-reader-exit svg { width: .85rem; height: .85rem; }
+
+.md-reader-sheet {
+  width: min(var(--sheet-max), calc(100% - 2 * var(--gutter)));
+  margin-inline: auto;
+  padding: 8px 0 96px;
+  color: var(--ink);
+  font: var(--text-size)/var(--leading) var(--writing-font);
+  letter-spacing: .014em;
+  user-select: text;
+}
+
+/* Reader typography: a clear size ladder with generous air between blocks. */
+.md-reader-sheet > :first-child { margin-top: 0; }
+.md-reader-sheet h1, .md-reader-sheet h2, .md-reader-sheet h3,
+.md-reader-sheet h4, .md-reader-sheet h5, .md-reader-sheet h6 {
+  margin: 1.5em 0 .5em;
+  font-weight: 650;
+  line-height: 1.34;
+  letter-spacing: 0;
+}
+.md-reader-sheet h1 { font-size: 1.72em; }
+.md-reader-sheet h2 { font-size: 1.44em; }
+.md-reader-sheet h3 { font-size: 1.22em; }
+.md-reader-sheet h4 { font-size: 1.1em; }
+.md-reader-sheet h5 { font-size: 1em; }
+.md-reader-sheet h6 { font-size: .94em; color: var(--muted); }
+.md-reader-sheet p { margin: 0 0 var(--paragraph-gap); }
+.md-reader-sheet a { color: var(--accent); text-underline-offset: .18em; }
+.md-reader-sheet strong { font-weight: 680; }
+.md-reader-sheet del { color: var(--muted); }
+
+.md-reader-sheet ul, .md-reader-sheet ol { margin: 0 0 var(--paragraph-gap); padding-left: 1.35em; }
+.md-reader-sheet li { margin: .14em 0; }
+.md-reader-sheet li::marker { color: var(--muted); }
+.md-reader-sheet ul.md-task-list { list-style: none; padding-left: .2em; }
+.md-reader-sheet li.md-task-item { display: flex; align-items: baseline; gap: .45em; }
+.md-reader-sheet li.md-task-item > input { accent-color: var(--accent); transform: translateY(.12em); }
+
+.md-reader-sheet hr {
+  height: 1px;
+  margin: 1.7em 0;
+  border: 0;
+  background: var(--line);
+}
+.md-reader-sheet blockquote {
+  margin: 0 0 var(--paragraph-gap);
+  padding: .1em 0 .1em .95em;
+  border-left: .14rem solid var(--border);
+  color: var(--muted);
+}
+.md-reader-sheet blockquote > :last-child { margin-bottom: 0; }
+
+.md-reader-sheet code {
+  padding: .1em .36em;
+  border-radius: .32em;
+  background: var(--hover);
+  font-family: "Cascadia Mono", Consolas, "Microsoft YaHei", monospace;
+  font-size: .9em;
+}
+.md-reader-sheet .md-code {
+  margin: .9em 0;
+  border: 1px solid var(--line);
+  border-radius: .6rem;
+  background: var(--chrome);
+  overflow: hidden;
+}
+.md-reader-sheet .md-code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  padding: .3rem .6rem;
+  border-bottom: 1px solid var(--line);
+  color: var(--subtle);
+  font: .72rem var(--ui-font);
+  letter-spacing: .02em;
+}
+.md-reader-sheet .md-code pre {
+  margin: 0;
+  padding: .7rem .8rem;
+  overflow-x: auto;
+  background: transparent;
+  font: .86em/1.62 "Cascadia Mono", Consolas, "Microsoft YaHei", monospace;
+}
+.md-reader-sheet .md-code pre code { padding: 0; background: transparent; font-size: 1em; }
+
+.md-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: .25rem;
+  padding: .1rem .4rem;
+  border-radius: .35rem;
+  color: var(--muted);
+  font: .72rem var(--ui-font);
+}
+.md-copy:hover { background: var(--hover); color: var(--ink); }
+.md-copy svg { width: .8rem; height: .8rem; }
+
+.md-reader-sheet .md-table-scroll { margin: .9em 0; overflow-x: auto; }
+.md-reader-sheet table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+  overflow: hidden;
+  font-size: .94em;
+}
+.md-reader-sheet th, .md-reader-sheet td {
+  padding: .42em .7em;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+}
+.md-reader-sheet th { background: var(--chrome); font-weight: 620; }
+.md-reader-sheet tr:last-child td { border-bottom: 0; }
+.md-reader-sheet td + td, .md-reader-sheet th + th { border-left: 1px solid var(--line); }
+
+.md-reader-sheet img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: .9em auto;
+  border: 1px solid var(--line);
+  border-radius: .6rem;
+  background: var(--chrome);
+  cursor: zoom-in;
+}
+.md-reader-sheet .md-image-missing {
+  display: inline-block;
+  margin: .4em 0;
+  padding: .25em .6em;
+  border: 1px dashed var(--border);
+  border-radius: .4rem;
+  color: var(--subtle);
+  font-size: .86em;
+  cursor: default;
+}
+
+.md-reader-sheet .md-math-block { margin: 1em 0; text-align: center; overflow-x: auto; }
+.md-reader-sheet .md-figure {
+  position: relative;
+  margin: 1em 0;
+  border: 1px solid var(--line);
+  border-radius: .6rem;
+  background: var(--canvas);
+  overflow: hidden;
+}
+.md-reader-sheet .md-figure-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  padding: .3rem .6rem;
+  border-bottom: 1px solid var(--line);
+  color: var(--subtle);
+  font: .72rem var(--ui-font);
+}
+.md-reader-sheet .md-figure-body { padding: .6rem; }
+.md-reader-sheet .md-figure-body svg { display: block; width: 100%; height: auto; max-width: 100%; margin-inline: auto; }
+.md-reader-sheet .md-figure-body .md-echarts { width: 100%; height: 320px; }
+.md-reader-sheet .md-figure-source {
+  margin: 0;
+  padding: .6rem .8rem;
+  border-top: 1px solid var(--line);
+  background: var(--chrome);
+  color: var(--muted);
+  font: .8em/1.6 "Cascadia Mono", Consolas, "Microsoft YaHei", monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.md-reader-sheet .md-figure-actions { display: flex; gap: .2rem; }
+.md-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.35rem;
+  height: 1.35rem;
+  border-radius: .3rem;
+  color: var(--muted);
+}
+.md-icon-button:hover { background: var(--hover); color: var(--ink); }
+.md-icon-button svg { width: .82rem; height: .82rem; }
+
+/* ---------- Lightbox ---------- */
+
+.md-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  padding: 4vh 4vw;
+  background: #000000cc;
+  cursor: zoom-out;
+}
+.md-lightbox img, .md-lightbox svg {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: .5rem;
+  background: var(--canvas);
+}
+.md-lightbox .md-echarts { width: min(92vw, 1100px); height: min(82vh, 680px); }
+
+@media print {
+  .workspace:has(> .md-reader) > .writing, .md-reader-toolbar { display: none; }
+  .md-reader { position: static; overflow: visible; background: #fff; }
+  .md-reader-sheet { width: auto; padding: 0; color: #000; }
+}
+
+/* ---------- Status bar toggle ---------- */
+
+.status-chip.md-mode { gap: .25rem; }
+.status-chip.md-mode.on { background: var(--accent-soft); color: var(--accent); }

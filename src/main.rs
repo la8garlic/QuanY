@@ -191,6 +191,8 @@ fn main() {
             commands::choose_document_path,
             commands::open_data_dir,
             commands::open_document_location,
+            commands::read_document_asset,
+            commands::save_document_image,
         ])
         .build(context);
     match built {

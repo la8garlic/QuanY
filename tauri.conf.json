@@ -1,6 +1,6 @@
 {
   "productName": "泉涌",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "identifier": "cn.quany.writer",
   "build": { "frontendDist": "dist", "beforeBuildCommand": "npm run build:ui" },
   "app": {

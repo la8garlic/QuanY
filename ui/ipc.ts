@@ -217,4 +217,8 @@ export const ipc = {
   openReleases: () => invoke<void>("open_releases"),
   registerTxtHandler: () => invoke<void>("register_txt_handler"),
   openDefaultApps: () => invoke<void>("open_default_apps"),
+  /** Read a document-relative image as a `data:` URL. The host confines it to the document folder. */
+  readDocumentAsset: (doc_id: number, relative_path: string) => invoke<string>("read_document_asset", { doc_id, relative_path }),
+  /** Store a pasted screenshot beside the document and return its `assets/<name>` reference. */
+  saveDocumentImage: (doc_id: number, bytes: number[]) => invoke<string>("save_document_image", { doc_id, bytes }),
 };

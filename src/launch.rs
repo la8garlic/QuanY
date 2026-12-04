@@ -58,6 +58,7 @@ mod tests {
                 "--background",
                 "folder.md",
                 "document.TxT",
+                "notes.md",
             ]
             .into_iter()
             .map(OsString::from),
@@ -69,10 +70,14 @@ mod tests {
             launch.paths,
             [
                 root.path().join("folder.md"),
-                root.path().join("document.TxT")
+                root.path().join("document.TxT"),
+                root.path().join("notes.md")
             ]
         );
-        assert!(Launch::parse([OsString::from("file.md")].into_iter(), root.path()).is_err());
+        // Markdown documents are supported; executables and PDFs are still refused.
+        assert!(Launch::parse([OsString::from("file.md")].into_iter(), root.path()).is_ok());
+        assert!(Launch::parse([OsString::from("file.exe")].into_iter(), root.path()).is_err());
+        assert!(Launch::parse([OsString::from("file.pdf")].into_iter(), root.path()).is_err());
         Ok(())
     }
 }
