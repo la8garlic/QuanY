@@ -174,7 +174,10 @@ export class TabPool implements ActiveBody {
     if (state !== this.statsState) {
       this.statsState = state;
       const stats = state && manuscriptStats(state);
-      if (stats?.字数 !== this.stats?.字数 || stats?.选区 !== this.stats?.选区) this.stats = stats;
+      // The snapshot must keep its identity while nothing visible changed, so every figure the
+      // status bar can show has to take part in the comparison.
+      if (stats?.字数 !== this.stats?.字数 || stats?.选区 !== this.stats?.选区
+        || stats?.词数 !== this.stats?.词数 || stats?.选区词数 !== this.stats?.选区词数) this.stats = stats;
     }
     return this.stats;
   };

@@ -22,7 +22,12 @@
   --saved: #4e9061;
   --error: #9d3c30;
   --ui-font: "Segoe UI Variable Text", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
-  --writing-font: "Segoe UI Variable Text", "Microsoft YaHei", "PingFang SC", sans-serif;
+  /* Code never inherits a CJK-first stack: Chromium's `monospace` fallback resolves to NSimSun
+     (新宋体) on Chinese Windows, so every code surface names its fonts explicitly. */
+  --code-font: "Cascadia Code", "Cascadia Mono", "JetBrains Mono", "Fira Code", "Maple Mono",
+    "Sarasa Mono SC", Consolas, "Microsoft YaHei UI", "PingFang SC", monospace;
+  --writing-font: "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Segoe UI Variable Text",
+    "Microsoft YaHei UI", system-ui, sans-serif;
   --text-size: 16px;
   --leading: 1.88;
   --paragraph-gap: .35em;
@@ -93,8 +98,10 @@
   --error: #8f4034;
 }
 
-:root[data-font="serif"] { --writing-font: "Noto Serif SC", "Songti SC", SimSun, Georgia, serif; }
-:root[data-font="mono"] { --writing-font: "Cascadia Mono", Consolas, "Microsoft YaHei", monospace; }
+:root[data-font="serif"] {
+  --writing-font: "Source Han Serif SC", "Noto Serif SC", "LXGW WenKai", "Songti SC", "STSong", Georgia, serif;
+}
+:root[data-font="mono"] { --writing-font: var(--code-font); }
 :root[data-width="full"] { --sheet-max: 100%; }
 :root[data-paragraphs="compact"] { --paragraph-gap: 0em; }
 :root[data-paragraphs="loose"] { --paragraph-gap: .7em; }
@@ -384,6 +391,32 @@ svg { flex: none; width: 1rem; height: 1rem; stroke-width: 1.7; }
 .popup kbd { flex: none; color: var(--subtle); font: .625rem var(--ui-font); }
 .menu-rule { height: .0625rem; margin: .25rem; background: var(--line); }
 
+/* Word-count breakdown: anchored to the status bar, opens upward. */
+.stats-popup {
+  right: .5rem; bottom: 2.1875rem; width: min(18.5rem, calc(100% - 1rem));
+  padding: .5rem; border-radius: .625rem; animation: stats-in 140ms ease-out;
+}
+@keyframes stats-in { from { opacity: 0; transform: translateY(.25rem); } to { opacity: 1; transform: none; } }
+.stats-grid { display: grid; grid-template-columns: 1fr auto; gap: .1875rem .875rem; align-items: baseline; font-size: .75rem; }
+.stats-grid.has-selection { grid-template-columns: 1fr auto auto; }
+.stats-head { padding-bottom: .125rem; color: var(--subtle); font-size: .6875rem; text-align: right; }
+.stats-head.selection { color: var(--accent); }
+.stats-label { color: var(--muted); }
+.stats-value { color: var(--ink); font-variant-numeric: tabular-nums; text-align: right; }
+.stats-value.selection { color: var(--accent); font-weight: 620; }
+.stats-note { margin: .4375rem 0 0; padding-top: .375rem; border-top: .0625rem solid var(--line); color: var(--subtle); font-size: .6875rem; }
+.stats-empty { margin: 0; padding: .25rem 0; color: var(--subtle); font-size: .75rem; }
+.stats-footer {
+  display: flex; align-items: center; gap: .25rem; margin-top: .4375rem; padding-top: .4375rem;
+  border-top: .0625rem solid var(--line); color: var(--subtle); font-size: .6875rem;
+}
+.stats-footer > span { margin-right: auto; }
+.stats-footer button { padding: .125rem .4375rem; border-radius: .625rem; color: var(--muted); }
+.stats-footer button:hover { background: var(--hover); color: var(--ink); }
+.stats-footer button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+.stats-footer .stats-close { display: inline-flex; align-items: center; justify-content: center; width: 1.25rem; height: 1.25rem; padding: 0; }
+.stats-footer .stats-close svg { width: .75rem; height: .75rem; }
+
 .statusbar {
   flex: 0 0 1.875rem; display: flex; justify-content: space-between; align-items: center; gap: .5625rem;
   padding: 0 .8125rem; border-top: .0625rem solid var(--line); color: var(--subtle); font-size: .78125rem;
@@ -398,7 +431,8 @@ svg { flex: none; width: 1rem; height: 1rem; stroke-width: 1.7; }
 .status-chip:hover, .status-chip.locked, .sync-chip { color: var(--accent); }
 .sync-chip { font-size: .71875rem; }
 .status-chip svg { width: .75rem; height: .75rem; }
-.word-count { font-variant-numeric: tabular-nums; }
+.word-count { padding: .0625rem .375rem; border-radius: .625rem; font-variant-numeric: tabular-nums; }
+.word-count:hover, .word-count[aria-expanded="true"] { background: var(--hover); color: var(--ink); }
 @media (max-width: 420px) {
   .status-path { display: none; }
 }

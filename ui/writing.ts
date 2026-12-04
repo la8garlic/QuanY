@@ -3,7 +3,7 @@ import { Annotation, Compartment, EditorSelection, EditorState, type Extension, 
 import { history, historyKeymap, insertNewline, standardKeymap } from "@codemirror/commands";
 import { Decoration, drawSelection, EditorView, keymap, placeholder, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import { t } from "./i18n";
-import { characters } from "./statistics";
+import { documentCounts } from "./statistics";
 import type { Place } from "./ipc";
 
 export const remoteSync = Annotation.define<boolean>();
@@ -78,7 +78,7 @@ export function writingState(doc: string | Text, place: Place, readOnly: boolean
     doc,
     selection: EditorSelection.single(Math.min(doc.length, place.cursor_start), Math.min(doc.length, place.cursor_end)),
     extensions: [
-      characters, keys, history(), drawSelection(), spacing.of(spaced ? paragraphSpacing : []), updates,
+      documentCounts, keys, history(), drawSelection(), spacing.of(spaced ? paragraphSpacing : []), updates,
       typewriter.of(typewriterMode ? typewriterScroll : []),
       labels.of(labelRules()), access.of(readRules(readOnly)), wrapping.of(wrap ? EditorView.lineWrapping : []),
       markdown.of(markdownExt),

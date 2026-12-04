@@ -233,7 +233,14 @@ function openLightbox(content: HTMLElement, onClose: () => void) {
     window.removeEventListener("keydown", key, true);
     onClose();
   };
-  const key = (event: KeyboardEvent) => { if (event.key === "Escape") finish(); };
+  const key = (event: KeyboardEvent) => {
+    if (event.key !== "Escape") return;
+    // Keep the key away from the app-level handler, which would otherwise read the very next
+    // Escape as "leave the reading view" and close the page behind the overlay.
+    event.preventDefault();
+    event.stopPropagation();
+    finish();
+  };
   overlay.addEventListener("click", event => { if (event.target === overlay) finish(); });
   window.addEventListener("keydown", key, true);
   document.body.append(overlay);
@@ -332,10 +339,20 @@ export interface MarkdownReaderProps {
   docId: number | null;
   /** Scroll fraction (0..1) to restore when the reader opens. */
   scrollFraction?: number;
+  /** Chord shown next to the exit button, so the way back is discoverable. */
+  shortcut?: string;
   exit(): void;
 }
 
-export function MarkdownReader({ body, docId, scrollFraction = 0, exit }: MarkdownReaderProps) {
+/**
+ * Double-clicking prose or blank paper returns to the editor. Anything the reader makes
+ * interactive keeps its own behaviour: links, buttons, images (which open the lightbox), the
+ * code-block copy button and the chart/diagram bodies.
+ */
+const INTERACTIVE = "a,button,input,label,img,.md-copy,.md-icon-button,.md-lightbox,"
+  + ".md-echarts-body,.md-mermaid-body,.md-figure-actions,.md-reader-toolbar";
+
+export function MarkdownReader({ body, docId, scrollFraction = 0, shortcut, exit }: MarkdownReaderProps) {
   const host = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const [theme, setTheme] = useState(currentTheme);
@@ -379,10 +396,11 @@ export function MarkdownReader({ body, docId, scrollFraction = 0, exit }: Markdo
   }, []);
 
   return (
-    <div className="md-reader" ref={scroller}>
+    <div className="md-reader" ref={scroller}
+      onDoubleClick={event => { if (!(event.target as Element).closest(INTERACTIVE)) exit(); }}>
       <div className="md-reader-toolbar">
         <button type="button" className="md-reader-exit" onClick={exit}>
-          <ArrowLeft />{t("返回编辑", "Back to editing")}
+          <ArrowLeft />{t("返回编辑", "Back to editing")}{shortcut && <kbd>{shortcut}</kbd>}
         </button>
       </div>
       <article className="md-reader-sheet" ref={host} />

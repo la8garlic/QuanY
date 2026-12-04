@@ -1,7 +1,7 @@
 
 import { isolateHistory } from "@codemirror/commands";
 import { BookOpen, FileText, LockKeyhole, PencilLine, X } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
+import { Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { Drawer, type DrawerFile } from "./drawer";
 import type { FindRequest } from "./find-bar";
 import { useFloatingPosition } from "./floating-position";
@@ -15,6 +15,7 @@ import { page, selectText } from "./writing";
 import type { PaletteCommand } from "./palette";
 import type { DeleteFileTarget } from "./delete-file";
 import { shortcutAction, shortcutLabel, type ShortcutAction } from "./shortcuts";
+import { detailedStats, type DetailedStats } from "./statistics";
 import { formatChineseProse } from "./text-tools";
 
 const Palette = lazy(() => import("./palette").then(module => ({ default: module.Palette })));
@@ -22,7 +23,7 @@ const FolderSearch = lazy(() => import("./folder-search").then(module => ({ defa
 const Snapshots = lazy(() => import("./snapshots").then(module => ({ default: module.Snapshots })));
 const DeleteFile = lazy(() => import("./delete-file").then(module => ({ default: module.DeleteFile })));
 const FindBar = lazy(() => import("./find-bar").then(module => ({ default: module.FindBar })));
-// The reader pulls in marked and DOMPurify, so it is only fetched when Ctrl+E is pressed.
+// The reader pulls in marked and DOMPurify, so it is only fetched when the reading view opens.
 const MarkdownReader = lazy(() => import("./markdown").then(module => ({ default: module.MarkdownReader })));
 
 type Control = "commands" | "folder-search" | "snapshots";
@@ -62,11 +63,87 @@ function Popup({ menu, close }: { menu: Menu; close(): void }) {
   );
 }
 
-function WordCount({ editor }: { editor: TabPool }) {
+function WordCount({ editor, metric, open, toggle }: {
+  editor: TabPool; metric: StatusMetric; open: boolean; toggle(): void;
+}) {
   const stats = useSyncExternalStore(editor.subscribeStats, editor.getStats);
-  return stats && <output className="word-count" aria-label={t("字数", "Character count")}>
-    {stats.选区 > 0 ? stats.选区.toLocaleString(locale) + " / " : ""}{stats.字数.toLocaleString(locale)}{t(" 字", " chars")}
-  </output>;
+  if (!stats) return null;
+  const words = metric === "words";
+  const selected = words ? stats.选区词数 : stats.选区;
+  const total = words ? stats.词数 : stats.字数;
+  return <button type="button" className="word-count" aria-expanded={open} aria-haspopup="dialog"
+    aria-label={t("字数统计", "Word count")} onClick={toggle}>
+    {selected > 0 ? selected.toLocaleString(locale) + " / " : ""}{total.toLocaleString(locale)}
+    {words ? t(" 字", " words") : t(" 字符", " chars")}
+  </button>;
+}
+
+/** Which figure the status bar shows. Remembered across sessions. */
+type StatusMetric = "words" | "characters";
+const METRIC_KEY = "quany.status-metric";
+
+function readMetric(): StatusMetric {
+  try { return localStorage.getItem(METRIC_KEY) === "characters" ? "characters" : "words"; }
+  catch { return "words"; }
+}
+
+function StatsPopup({ editor, metric, chooseMetric, close }: {
+  editor: TabPool; metric: StatusMetric; chooseMetric(next: StatusMetric): void; close(): void;
+}) {
+  const stats = useSyncExternalStore(editor.subscribeStats, editor.getStats);
+  // The breakdown walks the whole document, so it is computed when the popover opens and then
+  // refreshed on a short delay — never on the typing path.
+  const [detail, setDetail] = useState(() => {
+    const state = editor.active?.editorState ?? null;
+    return state ? detailedStats(state) : null;
+  });
+  const seen = useRef(stats);
+  useEffect(() => {
+    if (seen.current === stats) return;
+    seen.current = stats;
+    const state = editor.active?.editorState ?? null;
+    if (!state) return;
+    const timer = window.setTimeout(() => setDetail(detailedStats(state)), 300);
+    return () => clearTimeout(timer);
+  }, [editor, stats]);
+
+  const rows: [string, (entry: DetailedStats) => number][] = [
+    [t("写作字数", "Writing words"), entry => entry.words],
+    [t("中文 / CJK", "Chinese / CJK"), entry => entry.cjk],
+    [t("英文 / 数字词", "Latin / digit words"), entry => entry.latinWords],
+    [t("字符（不含空白）", "Characters (no spaces)"), entry => entry.charsNoSpace],
+    [t("字符（含空白）", "Characters (with spaces)"), entry => entry.charsWithSpace],
+    [t("行数", "Lines"), entry => entry.lines],
+    [t("段落", "Paragraphs"), entry => entry.paragraphs],
+  ];
+  const number = (value: number) => value.toLocaleString(locale);
+
+  return (
+    <div className="popup stats-popup" role="dialog" aria-label={t("字数统计", "Word count")}>
+      {!detail ? <p className="stats-empty">{t("暂无内容", "Nothing to count")}</p> : <>
+        <div className={"stats-grid" + (detail.selection ? " has-selection" : "")}>
+          <span className="stats-head" />
+          {detail.selection && <span className="stats-head selection">{t("选区", "Selection")}</span>}
+          <span className="stats-head">{t("全文", "Document")}</span>
+          {rows.map(([label, read]) => <Fragment key={label}>
+            <span className="stats-label">{label}</span>
+            {detail.selection && <span className="stats-value selection">{number(read(detail.selection))}</span>}
+            <span className="stats-value">{number(read(detail.document))}</span>
+          </Fragment>)}
+        </div>
+        <p className="stats-note">
+          {t("预计阅读", "About")} {detail.document.readingMinutes} {t("分钟", "min read")}
+          {detail.selection ? ` · ${t("选区约", "selection about")} ${detail.selection.readingMinutes} ${t("分钟", "min")}` : ""}
+        </p>
+      </>}
+      <div className="stats-footer" role="group" aria-label={t("状态栏显示口径", "Status bar metric")}>
+        <span>{t("状态栏显示", "Status bar shows")}</span>
+        <button type="button" aria-pressed={metric === "words"} onClick={() => chooseMetric("words")}>{t("写作字数", "Words")}</button>
+        <button type="button" aria-pressed={metric === "characters"} onClick={() => chooseMetric("characters")}>{t("非空字符", "Characters")}</button>
+        <button type="button" className="stats-close" aria-label={t("关闭", "Close")} onClick={close}><X /></button>
+      </div>
+    </div>
+  );
 }
 
 export function App() {
@@ -97,6 +174,13 @@ export function App() {
   /** Pure reading view for the active `.md` document. */
   const [reading, setReading] = useState(false);
   const readerScroll = useRef(0);
+  /** Word-count breakdown popover, opened from the status bar. */
+  const [statsOpen, setStatsOpen] = useState(false);
+  const [metric, setMetric] = useState<StatusMetric>(readMetric);
+  function chooseMetric(next: StatusMetric) {
+    setMetric(next);
+    try { localStorage.setItem(METRIC_KEY, next); } catch { /* storage unavailable: keep in memory */ }
+  }
 
   const toastTimer = useRef<number | undefined>(undefined);
   const zoomTimer = useRef<number | undefined>(undefined);
@@ -497,7 +581,7 @@ export function App() {
     pool.current?.view.focus();
   }
 
-  /** Ctrl+E: swap the hybrid editor for the pure reading view and back. */
+  /** Swap the hybrid editor for the pure reading view and back. */
   function toggleReading() {
     const editor = pool.current;
     if (!editor || !markdownActive) return;
@@ -674,6 +758,7 @@ export function App() {
     save: () => { if (activeId !== null) save(activeId); },
     saveAs: () => { if (activeId !== null) save(activeId, true); },
     rename: () => { if (activeId !== null) setRenaming(activeId); },
+    toggleReading,
   };
 
   function shortcutCommand(action: ShortcutAction, quick = false): PaletteCommand {
@@ -723,7 +808,7 @@ export function App() {
           keywords: "format chinese spacing 排版 中文 间距", run: () => formatProse(true) });
       if (layout!.tabs.length > 1) commands.push({ id: "detach", title: t("当前标签独立成窗", "Detach current tab"), run: () => run(() => detach(id), id) });
       if (markdownActive) commands.push({
-        id: "reading-view", shortcut: "Ctrl+E",
+        id: "reading-view", shortcut: prefs.shortcuts.toggleReading,
         title: reading ? t("返回 Markdown 源码编辑", "Back to Markdown source") : t("纯净阅读视图", "Pure reading view"),
         keywords: "markdown md 阅读 预览 reader preview", run: toggleReading,
       });
@@ -799,6 +884,10 @@ export function App() {
       else if (control === "snapshots") closeControl();
       else if (drawer) setDrawer(false);
       else if (find) closeFind();
+      else if (statsOpen) setStatsOpen(false);
+      // The reader's lightbox closes itself on Esc and stops the event, so reaching here means
+      // no overlay is open and leaving the reading view is what the key should do.
+      else if (reading) toggleReading();
       return;
     }
     if (action) { event.preventDefault(); actions[action](); return; }
@@ -806,10 +895,6 @@ export function App() {
       && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
       event.preventDefault();
       run(() => openAdjacent(event.key === "ArrowLeft" ? -1 : 1));
-      return;
-    }
-    if (key === "e" && event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
-      if (markdownActive) { event.preventDefault(); toggleReading(); }
       return;
     }
     if (!event.ctrlKey || event.altKey || event.metaKey) {
@@ -911,7 +996,11 @@ export function App() {
 
   return (
     <main className={"shell" + (externalDrag ? " os-drop" : "") + (layout?.kind === "quick" ? " quick" : "") + (focusMode ? " focus-mode" : "")}
-      onPointerDown={event => { if (menu && !(event.target as Element).closest(".popup,.title-actions")) setMenu(null); }}>
+      onPointerDown={event => {
+        const target = event.target as Element;
+        if (menu && !target.closest(".popup,.title-actions")) setMenu(null);
+        if (statsOpen && !target.closest(".stats-popup,.word-count")) setStatsOpen(false);
+      }}>
       {focusMode && <button type="button" className="focus-exit" onClick={toggleFocusMode}
         aria-label={t("退出专注（F11）", "Exit focus (F11)")}>{t("退出专注（F11）", "Exit focus (F11)")}</button>}
       {layout ? <Titlebar tabs={tabs} active={layout.active_doc} pinned={layout.pinned}
@@ -923,7 +1012,8 @@ export function App() {
         {layout && !layout.tabs.length && <button className="empty-editor" type="button" onClick={create}><FileText />{t("新建草稿", "New draft")}</button>}
         {reading && markdownActive && active && (
           <Suspense fallback={null}>
-            <MarkdownReader body={readerBody} docId={active.summary.is_draft ? null : active.docId} scrollFraction={readerScroll.current} exit={toggleReading} />
+            <MarkdownReader body={readerBody} docId={active.summary.is_draft ? null : active.docId} scrollFraction={readerScroll.current}
+              shortcut={prefs.shortcuts.toggleReading} exit={toggleReading} />
           </Suspense>
         )}
         {layout && drawer && <Drawer key={layout.folder ?? ""} layout={layout} windows={currentWindows} documents={documents}
@@ -989,7 +1079,7 @@ export function App() {
             aria-pressed={markdownActive} title={t("切换草稿 TXT / Markdown 模式", "Toggle draft TXT / Markdown mode")}
             onClick={() => editor!.toggleDraftFormat(active.docId)}>{activeFormat.toUpperCase()}</button>}
           {markdownActive && <button type="button" className={"status-chip md-mode" + (reading ? " on" : "")}
-            title={t("Ctrl+E 切换阅读视图与源码编辑", "Ctrl+E toggles the reading view and source editing")}
+            title={t(`切换阅读视图与源码编辑（${prefs.shortcuts.toggleReading}）`, `Toggle the reading view and source editing (${prefs.shortcuts.toggleReading})`)}
             onClick={toggleReading}>{reading ? <PencilLine /> : <BookOpen />}
             {reading ? t("编辑源码", "Edit source") : t("阅读视图", "Reading view")}</button>}
           {active?.readOnly && <button type="button" className="status-chip locked" title={t("点击恢复编辑", "Click to resume editing")}
@@ -998,8 +1088,9 @@ export function App() {
           {showEncoding && <button type="button" className="status-chip encoding" title={t("转换为 UTF-8", "Convert to UTF-8")}
             onClick={() => setConvert(active.docId)}>{encodingName(active.summary.encoding)}</button>}
         </div>
-        {editor && <WordCount editor={editor} />}
+        {editor && <WordCount editor={editor} metric={metric} open={statsOpen} toggle={() => setStatsOpen(value => !value)} />}
       </footer>
+      {statsOpen && editor && <StatsPopup editor={editor} metric={metric} chooseMetric={chooseMetric} close={() => setStatsOpen(false)} />}
       {menu && <Popup menu={menu} close={() => setMenu(null)} />}
       <Suspense fallback={null}>
         {layout && control === "commands" && <Palette layout={layout} windows={currentWindows} documents={documents}

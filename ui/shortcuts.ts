@@ -7,6 +7,7 @@ export const defaultShortcuts = {
   window: "Ctrl+N", close: "Ctrl+W", reopen: "Ctrl+Shift+T", open: "Ctrl+O",
   find: "Ctrl+F", replace: "Ctrl+H", folderSearch: "Ctrl+Shift+F",
   save: "Ctrl+S", saveAs: "Ctrl+Shift+S", rename: "F2",
+  toggleReading: "Ctrl+E",
 };
 
 export type ShortcutAction = keyof typeof defaultShortcuts;
@@ -22,6 +23,7 @@ export function shortcutLabel(action: ShortcutAction) {
     find: t("在当前稿件中查找", "Find in document"), replace: t("查找替换", "Find and replace"),
     folderSearch: t("文件夹正文全文搜索", "Search folder contents"),
     save: t("保存", "Save"), saveAs: t("另存为", "Save as"), rename: t("重命名当前文件", "Rename current file"),
+    toggleReading: t("切换阅读视图与源码编辑", "Toggle reading view and source editing"),
   }[action];
 }
 
@@ -33,29 +35,43 @@ const reserved = new Set([
 
 export function physicalChord(event: KeyboardEvent) {
   const code = event.code.replace(/^Key(?=[A-Z]$)|^Digit(?=\d$)/, "");
-  if (!/^(?:[A-Z0-9]|F(?:[1-9]|1[0-9]|2[0-4])|Comma|Space)$/.test(code)) return "";
+  if (!/^(?:[A-Z0-9]|F(?:[1-9]|1[0-9]|2[0-4])|Comma|Slash|Space)$/.test(code)) return "";
   return [
     event.ctrlKey && "Ctrl", event.altKey && "Alt", event.shiftKey && "Shift",
-    event.metaKey && "Super", code === "Comma" ? "," : code,
+    event.metaKey && "Super", code === "Comma" ? "," : code === "Slash" ? "/" : code,
   ].filter(Boolean).join("+");
 }
 
 export function isAssignable(chord: string, global = false) {
-  const match = /^(Ctrl\+)?(Alt\+)?(Shift\+)?([A-Z0-9]|,|Space|F(?:[1-9]|1[0-9]|2[0-4]))$/.exec(chord);
+  const match = /^(Ctrl\+)?(Alt\+)?(Shift\+)?([A-Z0-9]|,|\/|Space|F(?:[1-9]|1[0-9]|2[0-4]))$/.exec(chord);
   if (!match || reserved.has(chord)) return false;
   const commandModifier = Boolean(match[1] || match[2]);
   const functionKey = /^F\d+$/.test(match[4]!);
   return commandModifier || (functionKey && (!global || Boolean(match[3])));
 }
 
+/**
+ * Merge stored bindings over the defaults one action at a time.
+ *
+ * A stored configuration written before an action existed simply lacks that key, so it falls
+ * back to its default instead of invalidating the whole set. When two actions want the same
+ * chord the earlier one keeps it — a freshly added default must never steal a key the user
+ * already assigned — and the loser takes its own default if that is still free, or stays
+ * unbound (an empty chord never matches a physical key) rather than resetting everything.
+ */
 export function readShortcuts(value: Json): Shortcuts {
   if (!value || typeof value !== "object" || Array.isArray(value)) return defaultShortcuts;
-  const bindings = { ...defaultShortcuts };
+  const bindings = {} as Shortcuts;
+  const taken = new Set<string>();
   for (const action of shortcutActions) {
-    const chord = value[action];
-    if (typeof chord === "string" && isAssignable(chord)) bindings[action] = chord;
+    const saved = value[action];
+    const preferred = typeof saved === "string" && isAssignable(saved) ? saved : defaultShortcuts[action];
+    if (!taken.has(preferred)) { bindings[action] = preferred; taken.add(preferred); continue; }
+    const fallback = defaultShortcuts[action];
+    if (!taken.has(fallback)) { bindings[action] = fallback; taken.add(fallback); continue; }
+    bindings[action] = "";
   }
-  return new Set(Object.values(bindings)).size === shortcutActions.length ? bindings : defaultShortcuts;
+  return bindings;
 }
 
 export function shortcutAction(event: KeyboardEvent, bindings: Shortcuts) {
