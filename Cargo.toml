@@ -1,5 +1,10 @@
+[workspace]
+members = ["crates/quany-cli", "crates/quany-protocol"]
+resolver = "2"
+
 [package]
 name = "quany"
+default-run = "quany"
 version = "2.0.1"
 edition = "2021"
 description = "泉涌（QuanY）· 本地写作记事本"
@@ -14,6 +19,7 @@ tauri-build = { version = "2", features = [] }
 custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
+quany-protocol = { path = "crates/quany-protocol" }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
@@ -26,13 +32,14 @@ rfd = { version = "0.18", default-features = false }
 tempfile = "3"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case"] }
 notify = { version = "8", default-features = false }
-tokio = { version = "1.54.1", default-features = false, features = ["sync", "time"] }
+tokio = { version = "1.54.1", default-features = false, features = ["sync", "time", "net", "io-util"] }
 winsafe = { version = "0.0.29", features = ["kernel", "user"] }
 windows-namespace-request-sys = "0.5.4"
 encoding_rs = "0.8"
 dunce = "1"
 dirs = "7"
 sha2 = "0.11"
+getrandom = "0.4"
 
 [profile.release]
 opt-level = "s"

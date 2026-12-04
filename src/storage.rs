@@ -8,7 +8,7 @@ use crate::{
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fs::{self, File},
     path::Path,
     sync::Mutex,
@@ -16,7 +16,6 @@ use std::{
 
 pub struct Library {
     session: Mutex<Session>,
-    doc_versions: Mutex<HashMap<i64, u64>>,
     _writer: File,
 }
 
@@ -78,6 +77,7 @@ pub struct Document {
     pub body: String,
     pub place: Place,
     pub doc_version: u64,
+    pub external_version: Option<u64>,
     pub encoding_label: Option<String>,
 }
 
@@ -129,7 +129,6 @@ impl Library {
                 db,
                 tracked: TrackedFiles::default(),
             }),
-            doc_versions: Mutex::new(HashMap::new()),
             _writer: writer,
         })
     }
@@ -159,33 +158,14 @@ impl Library {
         })
     }
 
-    // The session lock also orders reads, version increments and event enqueueing.
-    pub fn version(&self, id: i64) -> u64 {
-        self.doc_versions
-            .lock()
-            .expect("version lock poisoned")
-            .get(&id)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    pub fn advance_version(&self, id: i64) -> u64 {
-        let mut versions = self.doc_versions.lock().expect("version lock poisoned");
-        let version = versions.entry(id).or_default();
-        *version += 1;
-        *version
-    }
-
-    pub fn forget_version(&self, id: i64) {
-        self.doc_versions
-            .lock()
-            .expect("version lock poisoned")
-            .remove(&id);
-    }
-
-    pub fn stage(&self, db: &mut Connection, patch: &StageDocument) -> Result<StageResult> {
+    pub fn stage(
+        &self,
+        db: &mut Connection,
+        patch: &StageDocument,
+        external_hold: bool,
+    ) -> Result<StageResult> {
         let id = patch.doc_id;
-        let version = self.version(id);
+        let version = document_version(db, id)?;
         let receipt: Option<String> = db
             .query_row(
                 "SELECT token FROM stage_receipts WHERE doc_id=?1",
@@ -210,6 +190,9 @@ impl Library {
         }
         let tx = db.transaction()?;
         bookmark(&tx, id, &patch.place)?;
+        if external_hold {
+            crate::files::hold_external(&tx, id)?;
+        }
         if patch.edits.is_empty() {
             tx.commit()?;
             return Ok(StageResult {
@@ -228,9 +211,14 @@ impl Library {
             ON CONFLICT(doc_id) DO UPDATE SET token=excluded.token",
             params![id, patch.token],
         )?;
+        tx.execute(
+            "UPDATE document_sync SET agent_hold=0 WHERE doc_id=?1",
+            [id],
+        )?;
+        let doc_version = advance_version(&tx, id, false)?;
         tx.commit()?;
         Ok(StageResult {
-            doc_version: self.advance_version(id),
+            doc_version,
             changed: true,
         })
     }
@@ -248,13 +236,22 @@ impl Library {
                 })
             },
         )?;
+        let (doc_version, external_version) = db
+            .query_row(
+                "SELECT version,external_version FROM document_sync WHERE doc_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
         Ok(Document {
             encoding_label: (!summary.encoding.is_utf8())
                 .then(|| summary.encoding.label().to_owned()),
             summary,
             body: chunks::read_body(db, id)?,
             place,
-            doc_version: self.version(id),
+            doc_version,
+            external_version,
         })
     }
 }
@@ -314,6 +311,15 @@ fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
         1 => (),
         _ => return Err(format!("Unsupported QuanY database version {version}").into()),
     }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS document_sync (
+        doc_id INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL DEFAULT 0,
+        external_version INTEGER,
+        external_hold INTEGER NOT NULL DEFAULT 0,
+        agent_hold INTEGER NOT NULL DEFAULT 0
+    )",
+    )?;
     for (key, value) in [
         ("default_folder", serde_json::to_value(default_folder)?),
         ("language", serde_json::json!("zh")),
@@ -501,6 +507,57 @@ pub fn list_documents(db: &Connection) -> rusqlite::Result<Vec<DocumentSummary>>
     documents
 }
 
+pub fn document_version(db: &Connection, id: i64) -> rusqlite::Result<u64> {
+    db.query_row(
+        "SELECT coalesce((SELECT version FROM document_sync WHERE doc_id=?1),0)",
+        [id],
+        |row| row.get(0),
+    )
+}
+
+pub fn advance_version(db: &Connection, id: i64, external: bool) -> rusqlite::Result<u64> {
+    db.query_row(
+        "INSERT INTO document_sync(doc_id,version,external_version) VALUES(?1,1,CASE WHEN ?2 THEN 1 END)
+         ON CONFLICT(doc_id) DO UPDATE SET version=version+1,
+         external_version=CASE WHEN ?2 THEN version+1 ELSE external_version END RETURNING version",
+        params![id, external], |row| row.get(0),
+    )
+}
+
+pub fn hold_agent_write(db: &Connection, id: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE document_sync SET agent_hold=1 WHERE doc_id=?1",
+        [id],
+    )?;
+    Ok(())
+}
+
+pub fn agent_write_held(db: &Connection, id: i64) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM document_sync WHERE doc_id=?1 AND agent_hold=1)",
+        [id],
+        |r| r.get(0),
+    )
+}
+
+pub fn replace_content(db: &Connection, id: i64, body: &str) -> Result<()> {
+    chunks::replace_body(db, id, body)?;
+    db.execute("DELETE FROM stage_receipts WHERE doc_id=?1", [id])?;
+    db.execute(
+        "UPDATE documents SET pending=1,modified=unixepoch() WHERE id=?1",
+        [id],
+    )?;
+    Ok(())
+}
+
+pub fn insert_scratch_with_body(db: &Connection, body: &str) -> Result<i64> {
+    let id = insert_scratch(db)?;
+    if !body.is_empty() {
+        replace_content(db, id, body)?;
+    }
+    Ok(id)
+}
+
 pub fn insert_scratch(db: &Connection) -> rusqlite::Result<i64> {
     db.execute(
         "INSERT INTO documents(body,modified) VALUES('',unixepoch())",
@@ -632,7 +689,7 @@ mod tests {
         library.access(|Session { db, .. }| {
             let mut query = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?;
             let names = query.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            assert_eq!(names, ["documents", "draft_pieces", "prefs", "revisions", "stage_receipts", "window_tabs", "windows"]);
+            assert_eq!(names, ["document_sync", "documents", "draft_pieces", "prefs", "revisions", "stage_receipts", "window_tabs", "windows"]);
             assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?, 1);
             assert_eq!(db.query_row("PRAGMA synchronous", [], |r| r.get::<_, u32>(0))?, 1);
             assert_eq!(db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, u32>(0))?, 1);
@@ -658,10 +715,10 @@ mod tests {
                 }],
                 place: Place::default(),
             };
-            assert_eq!(library.stage(db, &patch)?.doc_version, 1);
-            assert!(!library.stage(db, &patch)?.changed);
+            assert_eq!(library.stage(db, &patch, false)?.doc_version, 1);
+            assert!(!library.stage(db, &patch, false)?.changed);
             patch.token = "second".to_owned();
-            assert!(library.stage(db, &patch).is_err());
+            assert!(library.stage(db, &patch, false).is_err());
             patch.base_version = 1;
             patch.utf16_length = 4;
             patch.edits[0] = Edit {
@@ -669,10 +726,10 @@ mod tests {
                 to: 3,
                 insert: "错".to_owned(),
             };
-            assert!(library.stage(db, &patch).is_err());
+            assert!(library.stage(db, &patch, false).is_err());
             assert_eq!(library.document(db, doc_id)?.body, "甲😀乙");
             patch.edits[0].from = 1;
-            assert_eq!(library.stage(db, &patch)?.doc_version, 2);
+            assert_eq!(library.stage(db, &patch, false)?.doc_version, 2);
             assert_eq!(library.document(db, doc_id)?.body, "甲错乙");
             assert_eq!(archive::list(db, doc_id)?.len(), 1);
             archive::checkpoint(db, doc_id, true)?;

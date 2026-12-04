@@ -16,6 +16,7 @@ export interface DocumentData {
   body: string;
   place: Place;
   doc_version: number;
+  external_version: number | null;
   encoding_label: string | null;
 }
 export interface Edit { from: number; to: number; insert: string }
@@ -38,6 +39,12 @@ export interface DocReloaded {
   doc_id: number;
   doc_version: number;
   summary: DocumentSummary;
+}
+export interface ExternalConflict {
+  doc_id: number;
+  path: string;
+  disk_modified: number | null;
+  missing: boolean;
 }
 export interface Point { x: number; y: number }
 export interface Geometry extends Point { width: number; height: number; maximized: boolean }
@@ -63,7 +70,7 @@ export interface Revision { seq: number; written: number; created: number }
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type FlushRequest = { request_id: number } & (
   { reason: "close-window" | "merge-windows" | "exit" | "update" } |
-  { reason: "promote-quick-tab"; doc_id: number }
+  { reason: "promote-quick-tab" | "agent-document"; doc_id: number }
 );
 export interface FlushResult { request_id: number; error: string | null }
 export interface RuntimeInfo {
@@ -80,6 +87,8 @@ export interface WindowBootstrap {
   windows: WindowSession[];
   documents: DocumentSummary[];
   capabilities: RuntimeInfo["capabilities"];
+  conflicts: ExternalConflict[];
+  jump: { doc_id: number; line: number | null } | null;
 }
 interface Binding { key: string; issue: string | null }
 export interface StandbySettings { bindings: { quick: Binding; main: Binding }; autostart: boolean }
@@ -88,6 +97,9 @@ export type UpdateCheck = { status: "up-to-date"; version: string } |
 interface Events {
   "doc-patched": DocPatched;
   "doc-reloaded": DocReloaded;
+  "doc-external-conflict": ExternalConflict;
+  "doc-external-cleared": number;
+  "doc-jump": { doc_id: number; line: number | null };
   "doc-meta-changed": DocumentSummary;
   "document-deleted": number;
   "window-session-changed": WindowSession;
@@ -164,8 +176,12 @@ export const ipc = {
   exit: () => invoke<void>("request_app_exit"),
   listDocuments: () => invoke<DocumentSummary[]>("list_documents"),
   readDocument: (doc_id: number) => invoke<DocumentData>("read_document", { doc_id }),
-  stage: (patch: StageDocument) => invoke<{ doc_version: number }>("stage_document", { patch }),
-  publish: (doc_id: number, destination: string | null = null) => invoke<DocumentSummary>("publish_document", { doc_id, destination }),
+  stage: (patch: StageDocument, external_hold: boolean) =>
+    invoke<{ doc_version: number }>("stage_document", { patch, external_hold }),
+  reloadDisk: (doc_id: number) => invoke<void>("reload_document_from_disk", { doc_id }),
+  overwriteDisk: (doc_id: number) => invoke<DocumentSummary>("overwrite_document_to_disk", { doc_id }),
+  publish: (doc_id: number, destination: string | null, automatic: boolean) =>
+    invoke<DocumentSummary>("publish_document", { doc_id, destination, automatic }),
   nameDraft: (doc_id: number, name: string) => invoke<DocumentSummary>("publish_named_draft", { doc_id, name }),
   rename: (doc_id: number, new_name: string) => invoke<DocumentSummary>("rename_document_file", { doc_id, new_name }),
   toUtf8: (doc_id: number) => invoke<DocumentSummary>("convert_document_utf8", { doc_id }),

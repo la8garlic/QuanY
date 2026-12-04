@@ -1,11 +1,13 @@
 use crate::{
-    chunks, format,
+    archive, chunks, format,
     language::tr,
     storage,
     text::{Encoding, Text},
     tracking::{self, TrackedFiles},
 };
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     error::Error,
@@ -13,6 +15,7 @@ use std::{
     io::{self, Read, Write},
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    time::{Duration, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
 
@@ -20,7 +23,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 pub struct OpenedFile {
     pub id: i64,
-    pub refreshed: bool,
+    pub reloaded_version: Option<u64>,
 }
 
 pub fn open_disk_file(
@@ -42,21 +45,14 @@ pub fn open_disk_file(
         )
         .optional()?;
     let tx = db.transaction()?;
-    let (id, refreshed) = match existing {
-        Some((id, false, baseline)) if baseline != raw => {
-            let text = Text::read(&raw)?;
-            crate::archive::checkpoint(&tx, id, false)?;
-            tx.execute("UPDATE documents SET body=?2,baseline=?3,encoding=?4,modified=unixepoch() WHERE id=?1",
-                params![id, text.body, raw, text.encoding.as_str()])?;
-            tx.execute("DELETE FROM stage_receipts WHERE doc_id=?1", [id])?;
-            (id, true)
-        }
-        Some((id, _, _)) => (id, false),
+    let (id, reloaded_version) = match existing {
+        Some((id, false, baseline)) if baseline != raw => (id, Some(reload(&tx, id, &raw, false)?)),
+        Some((id, _, _)) => (id, None),
         None => {
             let text = Text::read(&raw)?;
             tx.execute("INSERT INTO documents(path,baseline,encoding,body,modified) VALUES(?1,?2,?3,?4,unixepoch())",
                 params![path.to_string_lossy(), raw, text.encoding.as_str(), text.body])?;
-            (tx.last_insert_rowid(), false)
+            (tx.last_insert_rowid(), None)
         }
     };
     tx.commit()?;
@@ -66,7 +62,10 @@ pub fn open_disk_file(
     } else {
         tracked.track(db, id)?;
     }
-    Ok(OpenedFile { id, refreshed })
+    Ok(OpenedFile {
+        id,
+        reloaded_version,
+    })
 }
 
 fn existing_pending(db: &Connection, id: i64) -> rusqlite::Result<bool> {
@@ -114,11 +113,12 @@ fn bind(
     encoding: Encoding,
 ) -> Result<()> {
     let tx = db.transaction()?;
-    chunks::consolidate(&tx, id, body)?;
+    chunks::replace_body(&tx, id, body)?;
     tx.execute(
         "UPDATE documents SET path=?2,baseline=?3,encoding=?4,pending=0 WHERE id=?1",
         params![id, path.to_string_lossy(), bytes, encoding.as_str()],
     )?;
+    clear_publish_holds(&tx, id)?;
     tx.commit()?;
     Ok(())
 }
@@ -144,7 +144,7 @@ pub fn publish(
     id: i64,
     destination: Option<&Path>,
 ) -> Result<storage::DocumentSummary> {
-    write_document(db, tracked, id, destination, false)
+    write_document(db, tracked, id, destination, false, false)
 }
 
 pub fn convert_to_utf8(
@@ -152,7 +152,7 @@ pub fn convert_to_utf8(
     tracked: &mut TrackedFiles,
     id: i64,
 ) -> Result<storage::DocumentSummary> {
-    write_document(db, tracked, id, None, true)
+    write_document(db, tracked, id, None, true, false)
 }
 
 fn write_document(
@@ -161,14 +161,12 @@ fn write_document(
     id: i64,
     destination: Option<&Path>,
     convert: bool,
+    overwrite: bool,
 ) -> Result<storage::DocumentSummary> {
     let destination = destination.map(canonical_destination).transpose()?;
-    let linked = if destination.is_some() {
-        tracked.resolve(db, id)?
-    } else {
-        tracked.save_path(db, id)?
-    };
+    let resolved = tracked.resolve(db, id)?;
     let summary = storage::document_summary(db, id)?;
+    let linked = resolved.or_else(|| summary.path.as_ref().map(PathBuf::from));
     let chosen = destination.as_deref().or(linked.as_deref()).ok_or(tr(
         "请先为临时草稿选择保存路径。",
         "Choose a save location for this scratch document first.",
@@ -221,24 +219,41 @@ fn write_document(
     };
 
     if same_link {
+        if !overwrite && has_external_hold(db, id)? {
+            return Err(Box::new(ExternalChange));
+        }
         let baseline = base.as_deref().expect("linked document has a baseline");
         let temp = stage(target, &bytes)?;
         // Allow replacement by this process while preventing in-place writes during validation.
-        let mut original = File::options().read(true).share_mode(1 | 4).open(target)?;
+        let mut original = match open_for_read(target) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(Box::new(ExternalChange));
+            }
+            result => result?,
+        };
         let mut disk = Vec::new();
         original.read_to_end(&mut disk)?;
         if tracked
-            .save_path(db, id)?
+            .resolve(db, id)?
             .as_deref()
             .is_some_and(|path| !same_path(path, target))
         {
             return Err(io::Error::from(io::ErrorKind::Interrupted).into());
         }
-        if disk != baseline && disk != bytes.as_ref() {
-            return Err(external_change());
+        if !overwrite && disk != baseline && disk != bytes.as_ref() {
+            return Err(Box::new(ExternalChange));
+        }
+        if overwrite {
+            let tx = db.transaction()?;
+            archive::checkpoint(&tx, id, true)?;
+            if let Ok(text) = Text::read(&disk) {
+                archive::save_body(&tx, id, &text.body)?;
+            }
+            tx.commit()?;
         }
         if disk == bytes.as_ref() {
             bind(db, id, target, &bytes, &body, encoding)?;
+            tracked.track_file(id, target, original)?;
         } else {
             let staged_path = temp.into_temp_path();
             let new_identity = tracking::metadata_handle(&staged_path)?;
@@ -264,7 +279,7 @@ fn write_document(
             }
             let commit = (|| -> Result<()> {
                 if fs::read(&backup)? != disk {
-                    return Err(external_change());
+                    return Err(Box::new(ExternalChange));
                 }
                 bind(db, id, target, &bytes, &body, encoding)
             })();
@@ -287,12 +302,170 @@ fn write_document(
     Ok(storage::document_summary(db, id)?)
 }
 
-fn external_change() -> Box<dyn Error + Send + Sync> {
-    tr(
-        "原文件已被其他程序修改，恢复稿已保留。请另存为。",
-        "Another application changed the file. Your recovery copy is kept. Use Save as.",
+#[derive(Debug)]
+pub struct ExternalChange;
+
+impl std::fmt::Display for ExternalChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(tr(
+            "磁盘上的原文件已变化，恢复稿已保留。",
+            "The original file on disk changed. Your recovery copy is kept.",
+        ))
+    }
+}
+
+impl Error for ExternalChange {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ExternalConflict {
+    pub doc_id: i64,
+    pub path: PathBuf,
+    pub disk_modified: Option<u64>,
+    pub missing: bool,
+    #[serde(skip)]
+    fingerprint: Option<[u8; 32]>,
+}
+
+impl ExternalConflict {
+    pub fn changed(doc_id: i64, path: PathBuf) -> Self {
+        Self {
+            doc_id,
+            path,
+            disk_modified: None,
+            missing: false,
+            fingerprint: None,
+        }
+    }
+}
+
+pub fn has_external_hold(db: &Connection, id: i64) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM document_sync WHERE doc_id=?1 AND external_hold=1)",
+        [id],
+        |r| r.get(0),
     )
-    .into()
+}
+
+pub fn hold_external(db: &Connection, id: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO document_sync(doc_id,external_hold) VALUES(?1,1)
+         ON CONFLICT(doc_id) DO UPDATE SET external_hold=1",
+        [id],
+    )?;
+    Ok(())
+}
+
+fn clear_publish_holds(db: &Connection, id: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE document_sync SET external_hold=0,agent_hold=0 WHERE doc_id=?1",
+        [id],
+    )?;
+    Ok(())
+}
+
+pub enum DiskCheck {
+    Unchanged,
+    Reloaded(u64),
+    Conflict(ExternalConflict),
+}
+
+fn open_for_read(path: &Path) -> io::Result<File> {
+    File::options().read(true).share_mode(1 | 4).open(path)
+}
+
+fn read_disk(path: &Path) -> io::Result<(File, Vec<u8>)> {
+    let read = || -> io::Result<(File, Vec<u8>)> {
+        let mut file = open_for_read(path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok((file, bytes))
+    };
+    match read() {
+        Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
+            std::thread::sleep(Duration::from_millis(50));
+            read()
+        }
+        result => result,
+    }
+}
+
+fn reload(db: &Connection, id: i64, bytes: &[u8], force_checkpoint: bool) -> Result<u64> {
+    let text = Text::read(bytes)?;
+    archive::checkpoint(db, id, force_checkpoint)?;
+    if !force_checkpoint {
+        // Autosave checkpoints are throttled. Preserve the exact prior body on disk reloads.
+        let previous = chunks::read_body(db, id)?;
+        archive::save_body(db, id, &previous)?;
+    }
+    chunks::replace_body(db, id, &text.body)?;
+    db.execute(
+        "UPDATE documents SET baseline=?2,encoding=?3,modified=unixepoch(),pending=0 WHERE id=?1",
+        params![id, bytes, text.encoding.as_str()],
+    )?;
+    db.execute("DELETE FROM stage_receipts WHERE doc_id=?1", [id])?;
+    clear_publish_holds(db, id)?;
+    Ok(storage::advance_version(db, id, !force_checkpoint)?)
+}
+
+pub fn check_disk(
+    db: &mut Connection,
+    tracked: &mut TrackedFiles,
+    id: i64,
+    force: bool,
+) -> Result<DiskCheck> {
+    let resolved = tracked.resolve(db, id)?;
+    let needs_identity = resolved.is_none();
+    let summary = storage::document_summary(db, id)?;
+    let path = resolved
+        .or_else(|| summary.path.map(PathBuf::from))
+        .ok_or("Document has no disk path")?;
+    let (file, bytes) = match read_disk(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !force => {
+            return Ok(DiskCheck::Conflict(ExternalConflict {
+                missing: true,
+                ..ExternalConflict::changed(id, path)
+            }));
+        }
+        result => result?,
+    };
+    let baseline: Vec<u8> =
+        db.query_row("SELECT baseline FROM documents WHERE id=?1", [id], |r| {
+            r.get(0)
+        })?;
+    if !force && bytes == baseline {
+        if needs_identity {
+            tracked.track_file(id, &path, file)?;
+        }
+        return Ok(DiskCheck::Unchanged);
+    }
+    if !force && (summary.pending || Text::read(&bytes).is_err()) {
+        let disk_modified = file
+            .metadata()?
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs());
+        return Ok(DiskCheck::Conflict(ExternalConflict {
+            doc_id: id,
+            path,
+            disk_modified,
+            missing: false,
+            fingerprint: Some(Sha256::digest(&bytes).into()),
+        }));
+    }
+    let tx = db.transaction()?;
+    let version = reload(&tx, id, &bytes, force)?;
+    tx.commit()?;
+    tracked.track_file(id, &path, file)?;
+    Ok(DiskCheck::Reloaded(version))
+}
+
+pub fn overwrite_disk(
+    db: &mut Connection,
+    tracked: &mut TrackedFiles,
+    id: i64,
+) -> Result<storage::DocumentSummary> {
+    write_document(db, tracked, id, None, false, true)
 }
 
 fn rollback_replacement(
@@ -319,6 +492,15 @@ fn rollback<E: std::fmt::Display>(
     match recovery {
         Ok(()) => Err(error),
         Err(rollback) => Err(format!("{error} · Rollback failed: {rollback}").into()),
+    }
+}
+
+pub fn create_empty(path: &Path) -> Result<()> {
+    let path = canonical_destination(path)?;
+    match File::options().write(true).create_new(true).open(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -456,6 +638,7 @@ mod tests {
                     }],
                     place: Place::default(),
                 },
+                false,
             )?;
             assert_eq!(publish(db, tracked, id, None)?.encoding, Encoding::Gb18030);
             assert_eq!(fs::read(&path)?, b"\xd6\xd0\xce\xc4\n\xd0\xc2");
@@ -532,13 +715,14 @@ mod tests {
             fs::write(&path, "refresh")?;
             let reopened = open_disk_file(db, tracked, &path)?;
             assert_eq!(reopened.id, id);
-            assert!(reopened.refreshed);
+            let reloaded_version = reopened.reloaded_version.expect("reload version");
+            assert_eq!(reloaded_version, 1);
             assert_eq!(chunks::read_body(db, id)?, "refresh");
             library.stage(
                 db,
                 &StageDocument {
                     doc_id: id,
-                    base_version: 0,
+                    base_version: reloaded_version,
                     token: "edit".into(),
                     utf16_length: 7,
                     edits: vec![Edit {
@@ -548,13 +732,119 @@ mod tests {
                     }],
                     place: Place::default(),
                 },
+                false,
             )?;
             fs::write(&path, "external")?;
-            assert!(!open_disk_file(db, tracked, &path)?.refreshed);
+            assert!(open_disk_file(db, tracked, &path)?
+                .reloaded_version
+                .is_none());
             assert!(publish(db, tracked, id, None).is_err());
             assert!(convert_to_utf8(db, tracked, id).is_err());
             assert_eq!(fs::read(&path)?, b"external");
             assert_eq!(chunks::read_body(db, id)?, "local");
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod external_tests {
+    use super::*;
+    use crate::storage::{Library, Session};
+
+    #[test]
+    fn external_reload_and_both_resolution_paths_keep_revisions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        let path = root.path().join("manuscript.txt");
+        fs::write(&path, "first")?;
+        library.access(|Session { db, tracked }| {
+            let id = open_disk_file(db, tracked, &path)?.id;
+            assert!(matches!(
+                check_disk(db, tracked, id, false)?,
+                DiskCheck::Unchanged
+            ));
+
+            // Atomic replacements are common with editors and Git.
+            let replacement = root.path().join("replacement.tmp");
+            fs::write(&replacement, "second")?;
+            fs::rename(replacement, &path)?;
+            assert!(matches!(
+                check_disk(db, tracked, id, false)?,
+                DiskCheck::Reloaded(_)
+            ));
+            assert_eq!(library.document(db, id)?.body, "second");
+            let baseline: Vec<u8> =
+                db.query_row("SELECT baseline FROM documents WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(baseline, b"second");
+            assert_eq!(archive::read(db, id, 1)?, "first");
+
+            storage::replace_content(db, id, "local")?;
+            fs::write(&path, "external")?;
+            let DiskCheck::Conflict(conflict) = check_disk(db, tracked, id, false)? else {
+                panic!("expected an external conflict");
+            };
+            assert_eq!(conflict.doc_id, id);
+            assert!(conflict.disk_modified.is_some());
+            assert_eq!(library.document(db, id)?.body, "local");
+            assert!(publish(db, tracked, id, None)
+                .expect_err("publish conflict")
+                .is::<ExternalChange>());
+
+            assert!(matches!(
+                check_disk(db, tracked, id, true)?,
+                DiskCheck::Reloaded(_)
+            ));
+            assert_eq!(library.document(db, id)?.body, "external");
+            assert!(!storage::document_summary(db, id)?.pending);
+            assert_eq!(archive::read(db, id, 2)?, "local");
+
+            storage::replace_content(db, id, "mine")?;
+            fs::write(&path, "theirs")?;
+            assert!(!overwrite_disk(db, tracked, id)?.pending);
+            assert_eq!(fs::read(&path)?, b"mine");
+            assert_eq!(archive::read(db, id, 3)?, "mine");
+            assert_eq!(archive::read(db, id, 4)?, "theirs");
+            assert!(matches!(
+                check_disk(db, tracked, id, false)?,
+                DiskCheck::Unchanged
+            ));
+
+            fs::remove_file(&path)?;
+            assert!(matches!(
+                check_disk(db, tracked, id, false)?,
+                DiskCheck::Conflict(ExternalConflict { missing: true, .. })
+            ));
+            assert_eq!(library.document(db, id)?.body, "mine");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn local_race_hold_survives_reopen_and_blocks_implicit_publish() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("manuscript.txt");
+        fs::write(&path, "disk")?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        let id = library.access(|Session { db, tracked }| {
+            let id = open_disk_file(db, tracked, &path)?.id;
+            storage::replace_content(db, id, "mine")?;
+            hold_external(db, id)?;
+            Ok(id)
+        })?;
+        drop(library);
+        let library = Library::open(root.path(), root.path(), false)?;
+        library.access(|Session { db, tracked }| {
+            assert!(has_external_hold(db, id)?);
+            assert!(publish(db, tracked, id, None)
+                .expect_err("publish held")
+                .is::<ExternalChange>());
+            assert_eq!(fs::read(&path)?, b"disk");
+            overwrite_disk(db, tracked, id)?;
+            assert!(!has_external_hold(db, id)?);
+            assert_eq!(fs::read(&path)?, b"mine");
             Ok(())
         })
     }

@@ -50,7 +50,7 @@ pub async fn with_library<T: Send + 'static>(
     .expect("library worker aborted")
 }
 
-fn emit_document<T: Clone + Serialize>(
+pub fn emit_document<T: Clone + Serialize>(
     app: &AppHandle,
     db: &Connection,
     doc_id: i64,
@@ -67,6 +67,7 @@ fn emit_document<T: Clone + Serialize>(
 }
 
 pub fn emit_metadata(app: &AppHandle, db: &Connection, summary: &DocumentSummary) -> Result<()> {
+    app.state::<crate::document_watch::DocumentWatch>().sync();
     emit_document(app, db, summary.id, None, "doc-meta-changed", summary)
 }
 
@@ -77,21 +78,25 @@ pub struct DocReloaded {
     summary: DocumentSummary,
 }
 
-pub fn emit_reload(
-    app: &AppHandle,
-    library: &Library,
-    db: &Connection,
-    file: &OpenedFile,
-) -> Result<()> {
-    if file.refreshed {
-        let payload = DocReloaded {
-            doc_id: file.id,
-            doc_version: library.advance_version(file.id),
-            summary: storage::document_summary(db, file.id)?,
-        };
-        emit_document(app, db, file.id, None, "doc-reloaded", payload)?;
+pub fn emit_reload(app: &AppHandle, db: &Connection, file: &OpenedFile) -> Result<()> {
+    if let Some(version) = file.reloaded_version {
+        emit_document_reload(app, db, file.id, version)?;
     }
     Ok(())
+}
+
+pub fn emit_document_reload(
+    app: &AppHandle,
+    db: &Connection,
+    id: i64,
+    doc_version: u64,
+) -> Result<()> {
+    let payload = DocReloaded {
+        doc_id: id,
+        doc_version,
+        summary: storage::document_summary(db, id)?,
+    };
+    emit_document(app, db, id, None, "doc-reloaded", payload)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -246,11 +251,13 @@ pub async fn stage_document(
     app: AppHandle,
     window: WebviewWindow,
     patch: StageDocument,
+    external_hold: Option<bool>,
 ) -> Ipc<StagedDocument> {
     windows::require_editor(&window)?;
     let id = window.label().to_owned();
     with_library(app, move |app, library, Session { db, .. }| {
-        app.state::<lifecycle::Coordinator>().ensure_editable(&id)?;
+        app.state::<lifecycle::Coordinator>()
+            .ensure_editable(&id, patch.doc_id)?;
         if !app.state::<WindowManager>().is_ready(&id) {
             return Err(
                 "Subscribe to editor events and invoke window_bootstrap before editing".into(),
@@ -264,7 +271,11 @@ pub async fn stage_document(
         if read_only && !patch.edits.is_empty() {
             return Err("Cannot edit a read-only tab".into());
         }
-        let result = library.stage(db, &patch)?;
+        let result = library.stage(db, &patch, external_hold == Some(true))?;
+        if external_hold == Some(true) {
+            app.state::<crate::document_watch::DocumentWatch>()
+                .focus_recheck(db, patch.doc_id)?;
+        }
         if result.changed {
             let summary = storage::document_summary(db, patch.doc_id)?;
             emit_document(
@@ -309,10 +320,92 @@ pub async fn publish_document(
     window: WebviewWindow,
     doc_id: i64,
     destination: Option<PathBuf>,
+    automatic: bool,
 ) -> Ipc<DocumentSummary> {
     windows::require_editor(&window)?;
     with_library(app, move |app, _, Session { db, tracked }| {
-        let summary = files::publish(db, tracked, doc_id, destination.as_deref())?;
+        publish_with_events(app, db, tracked, doc_id, destination.as_deref(), automatic)
+    })
+    .await
+}
+
+pub fn publish_with_events(
+    app: &AppHandle,
+    db: &mut Connection,
+    tracked: &mut crate::tracking::TrackedFiles,
+    id: i64,
+    destination: Option<&Path>,
+    automatic: bool,
+) -> Result<DocumentSummary> {
+    if automatic && storage::agent_write_held(db, id)? {
+        return Ok(storage::document_summary(db, id)?);
+    }
+    let watches = app.state::<crate::document_watch::DocumentWatch>();
+    match files::publish(db, tracked, id, destination) {
+        Ok(summary) => {
+            watches.clear(app, db, id)?;
+            emit_metadata(app, db, &summary)?;
+            Ok(summary)
+        }
+        Err(error) if error.is::<files::ExternalChange>() => {
+            let summary = storage::document_summary(db, id)?;
+            if watches.conflict(id).is_none() {
+                watches.set(
+                    app,
+                    db,
+                    files::ExternalConflict::changed(
+                        id,
+                        summary.path.as_ref().expect("linked path").into(),
+                    ),
+                )?;
+            }
+            watches.focus_recheck(db, id)?;
+            if destination.is_some() {
+                return Err(error);
+            }
+            Ok(summary)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn reload_document_from_disk(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    with_library(app, move |app, _, Session { db, tracked }| {
+        app.state::<lifecycle::Coordinator>().ensure_idle()?;
+        session::require(db, &id)?.tab_position(doc_id)?;
+        let files::DiskCheck::Reloaded(version) = files::check_disk(db, tracked, doc_id, true)?
+        else {
+            unreachable!("forced disk check must reload or return a disk error");
+        };
+        let watches = app.state::<crate::document_watch::DocumentWatch>();
+        watches.clear(app, db, doc_id)?;
+        watches.sync();
+        emit_document_reload(app, db, doc_id, version)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn overwrite_document_to_disk(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+) -> Ipc<DocumentSummary> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    with_library(app, move |app, _, Session { db, tracked }| {
+        app.state::<lifecycle::Coordinator>().ensure_idle()?;
+        session::require(db, &id)?.tab_position(doc_id)?;
+        let summary = files::overwrite_disk(db, tracked, doc_id)?;
+        app.state::<crate::document_watch::DocumentWatch>()
+            .clear(app, db, doc_id)?;
         emit_metadata(app, db, &summary)?;
         Ok(summary)
     })
@@ -377,11 +470,11 @@ pub async fn delete_document_permanently(
     expected_path: PathBuf,
 ) -> Ipc<()> {
     windows::require_editor(&window)?;
-    with_library(app, move |app, library, Session { db, tracked }| {
+    with_library(app, move |app, _, Session { db, tracked }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         let affected = session::recipients(db, doc_id)?;
         files::delete_document_permanently(db, tracked, doc_id, &expected_path)?;
-        library.forget_version(doc_id);
+
         app.state::<WindowManager>().forget_document(doc_id);
         app.emit("document-deleted", doc_id)?;
         for id in affected {
@@ -394,7 +487,6 @@ pub async fn delete_document_permanently(
 
 fn edit_window(
     app: &AppHandle,
-    library: &Library,
     state: &mut Session,
     id: &str,
     path: &Path,
@@ -403,7 +495,7 @@ fn edit_window(
     app.state::<lifecycle::Coordinator>().ensure_idle()?;
     session::require(&state.db, id)?;
     let file = files::open_disk_file(&mut state.db, &mut state.tracked, path)?;
-    emit_reload(app, library, &state.db, &file)?;
+    emit_reload(app, &state.db, &file)?;
     windows::attach_document(app, &mut state.db, id, file.id, read_only)?;
     Ok(file.id)
 }
@@ -417,8 +509,8 @@ pub async fn open_document(
 ) -> Ipc<i64> {
     windows::require_editor(&window)?;
     let id = window.label().to_owned();
-    with_library(app, move |app, library, state| {
-        edit_window(app, library, state, &id, &path, read_only)
+    with_library(app, move |app, _, state| {
+        edit_window(app, state, &id, &path, read_only)
     })
     .await
 }
@@ -455,7 +547,7 @@ pub async fn new_standalone_window(
     target: NewWindow,
 ) -> Ipc<WindowSession> {
     windows::require_editor(&window)?;
-    let (folder, tab) = with_library(app.clone(), move |app, library, Session { db, tracked }| {
+    let (folder, tab) = with_library(app.clone(), move |app, _, Session { db, tracked }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         match target {
             NewWindow::Empty => Ok((None, None)),
@@ -469,7 +561,7 @@ pub async fn new_standalone_window(
                     Ok((Some(path), None))
                 } else {
                     let file = files::open_disk_file(db, tracked, &path)?;
-                    emit_reload(app, library, db, &file)?;
+                    emit_reload(app, db, &file)?;
                     Ok((
                         None,
                         Some(session::WindowTab {
@@ -576,7 +668,9 @@ pub async fn open_paths(
     paths: Vec<PathBuf>,
 ) -> Ipc<Vec<String>> {
     windows::require_editor(&window)?;
-    windows::open_paths(&app, paths).await
+    windows::open_paths(&app, paths, windows::OpenOptions::default())
+        .await
+        .map(|opened| opened.into_iter().map(|path| path.window_id).collect())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -628,9 +722,9 @@ pub async fn open_workspace_document(
 ) -> Ipc<i64> {
     windows::require_editor(&window)?;
     let id = window.label().to_owned();
-    with_library(app, move |app, library, state| {
+    with_library(app, move |app, _, state| {
         let path = folders::document_in_folder(&workspace(&state.db, &id)?, &relative)?;
-        edit_window(app, library, state, &id, &path, read_only)
+        edit_window(app, state, &id, &path, read_only)
     })
     .await
 }

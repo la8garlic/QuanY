@@ -50,6 +50,7 @@
     "active": true,
     "targets": ["nsis"],
     "icon": ["assets/icon.ico"],
+    "resources": {},
     "license": "Apache-2.0",
     "publisher": "la8garlic",
     "copyright": "Copyright 2026 la8garlic and QuanY contributors",

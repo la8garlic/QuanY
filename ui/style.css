@@ -270,6 +270,7 @@ svg { flex: none; width: 1rem; height: 1rem; stroke-width: 1.7; }
 .save-error { position: absolute; left: .75rem; right: .75rem; bottom: .5625rem; z-index: 30; max-height: calc(100% - 1rem); overflow: auto; border-radius: .5rem; padding: .25rem .4375rem .25rem .625rem; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
 .save-error > span { flex: 1 1 8rem; min-width: 0; color: var(--error); padding-block: .25rem; overflow-wrap: anywhere; user-select: text; }
 .save-error > div { display: flex; flex-wrap: wrap; gap: .3125rem; }
+.disk-conflict > span { color: inherit; }
 .toast {
   position: absolute; z-index: 26; left: 50%; bottom: .8125rem; transform: translateX(-50%); max-width: calc(100% - 1.5rem);
   border-radius: 1.25rem; padding: .375rem .75rem; background: var(--ink); color: var(--canvas); pointer-events: none; font-size: .75rem;

@@ -2,7 +2,7 @@
 import { ChangeSet, EditorState, Text, Transaction } from "@codemirror/state";
 import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { errorText, t } from "./i18n";
-import { ipc, type DocPatched, type DocReloaded, type DocumentData, type DocumentSummary, type Edit, type FlushRequest, type Place, type WindowSession } from "./ipc";
+import { ipc, type DocPatched, type DocReloaded, type DocumentData, type DocumentSummary, type Edit, type ExternalConflict, type FlushRequest, type Place, type WindowSession } from "./ipc";
 import type { Preferences } from "./preferences";
 import { manuscriptStats } from "./statistics";
 import { remoteSync, writingConfiguration, writingState } from "./writing";
@@ -78,7 +78,10 @@ export class TabPool implements ActiveBody {
   private stats: ReturnType<typeof manuscriptStats> | null = null;
   private layout: WindowSession | null = null;
   private shown: TabSession | null = null;
-  private freezeRequest: number | null = null;
+  private freezeRequest: { id: number; doc: number | null } | null = null;
+  private readonly conflicts = new Map<number, ExternalConflict>();
+  private readonly dismissed = new Set<number>();
+  private readonly externalHolds = new Set<number>();
   private activation = 0;
   private bookmarkTimer: number | undefined;
   private bodyTimer: number | undefined;
@@ -98,7 +101,38 @@ export class TabPool implements ActiveBody {
 
   get activeId() { return this.shown?.docId ?? null; }
   get active() { return this.shown?.docId === this.layout?.active_doc ? this.shown : null; }
-  get frozen() { return this.freezeRequest !== null; }
+  get frozen() { return this.freezeRequest?.doc === null; }
+
+  private frozenTab(id: number) {
+    return this.frozen || this.freezeRequest?.doc === id;
+  }
+
+  conflict(id: number) {
+    return this.dismissed.has(id) ? undefined : this.conflicts.get(id);
+  }
+
+  externalConflict(conflict: ExternalConflict) {
+    const previous = this.conflicts.get(conflict.doc_id);
+    this.conflicts.set(conflict.doc_id, conflict);
+    if (previous?.path !== conflict.path || previous.disk_modified !== conflict.disk_modified
+      || previous.missing !== conflict.missing) this.dismissed.delete(conflict.doc_id);
+    this.structureChanged();
+  }
+
+  showConflict(id: number) {
+    if (this.dismissed.delete(id)) this.structureChanged();
+  }
+
+  dismissConflict(id: number) {
+    this.dismissed.add(id);
+    this.structureChanged();
+  }
+
+  clearConflict(id: number) {
+    this.externalHolds.delete(id);
+    this.dismissed.delete(id);
+    if (this.conflicts.delete(id)) this.structureChanged();
+  }
 
   readonly subscribeStats = (receive: () => void) => {
     this.statsListeners.add(receive);
@@ -136,7 +170,7 @@ export class TabPool implements ActiveBody {
   }
 
   private configure(session: TabSession, relabel = false) {
-    const locked = session.readOnly || this.frozen || this.locks.has(session.docId)
+    const locked = session.readOnly || this.frozenTab(session.docId) || this.locks.has(session.docId)
       || (this.shown === session && this.layout?.active_doc !== session.docId);
     const transaction = writingConfiguration(session.editorState, locked, this.prefs.wrap, relabel);
     if (!transaction) return;
@@ -161,6 +195,9 @@ export class TabPool implements ActiveBody {
   setLayout(layout: WindowSession, data?: DocumentData | null) {
     this.layout = layout;
     const tabs = new Map(layout.tabs.map(tab => [tab.doc_id, tab.read_only]));
+    for (const id of this.conflicts.keys()) {
+      if (!tabs.has(id)) this.clearConflict(id);
+    }
     if (data) {
       const session = this.createSession(data, tabs.get(data.summary.id)!, []);
       this.sessions.set(session.docId, session);
@@ -272,7 +309,7 @@ export class TabPool implements ActiveBody {
       clearTimeout(victim.timer);
       await this.queue(victim, async () => {
         await this.stage(victim);
-        await this.writeBack(victim, null).catch(error => this.report(error, victim.docId));
+        await this.writeBack(victim, null, true).catch(error => this.report(error, victim.docId));
       });
       if (victim !== this.shown && victim.pendingChanges.empty) this.sessions.delete(victim.docId);
     }
@@ -316,10 +353,10 @@ export class TabPool implements ActiveBody {
   }
 
   private scheduleBookmark(session: TabSession) {
-    if (this.frozen) return;
+    if (this.frozenTab(session.docId)) return;
     clearTimeout(this.bookmarkTimer);
     this.bookmarkTimer = window.setTimeout(() => {
-      if (this.shown !== session || this.frozen) return;
+      if (this.shown !== session || this.frozenTab(session.docId)) return;
       void this.queue(session, () => ipc.bookmark(session.docId, this.place(session)))
         .catch(error => this.report(error, session.docId));
     }, 500);
@@ -327,10 +364,10 @@ export class TabPool implements ActiveBody {
 
   private schedule(session: TabSession) {
     clearTimeout(session.timer);
-    if (this.frozen || this.disposed) return;
+    if (this.frozenTab(session.docId) || this.disposed) return;
     session.timer = window.setTimeout(() => {
       session.timer = undefined;
-      void this.save(session.docId).catch(error => this.report(error, session.docId));
+      void this.save(session.docId, null, true, true).catch(error => this.report(error, session.docId));
     }, this.prefs.autosave_ms);
   }
 
@@ -348,6 +385,7 @@ export class TabPool implements ActiveBody {
   }
 
   discardDeleted(id: number) {
+    this.clearConflict(id);
     const session = this.sessions.get(id);
     if (session) clearTimeout(session.timer);
     this.sessions.delete(id);
@@ -392,7 +430,36 @@ export class TabPool implements ActiveBody {
   private async refresh(session: TabSession) {
     const current = await ipc.readDocument(session.docId);
     if (current.doc_version < session.docVersion) return;
-    this.applyRemote(session, snapshotDiff(session.savedBody, Text.of(current.body.split("\n"))), current.doc_version);
+    const external = current.external_version !== null && current.external_version > session.docVersion;
+    const body = Text.of(current.body.split("\n"));
+    if (external && !session.pendingChanges.empty) {
+      // Keep the entire local draft when the disk reload raced unsent keystrokes.
+      session.pendingChanges = snapshotDiff(body, session.editorState.doc);
+      session.savedBody = body;
+      session.docVersion = current.doc_version;
+      this.externalHolds.add(session.docId);
+      this.externalConflict({ doc_id: session.docId, path: current.summary.path!, disk_modified: null, missing: false });
+      void this.save(session.docId, null, false).catch(error => this.report(error, session.docId));
+    } else {
+      const changes = snapshotDiff(session.savedBody, body);
+      if (external) {
+        const place = this.place(session);
+        const transaction = {
+          changes,
+          selection: { anchor: Math.min(place.cursor_start, body.length), head: Math.min(place.cursor_end, body.length) },
+          annotations: [remoteSync.of(true), Transaction.addToHistory.of(false)],
+        };
+        session.savedBody = body;
+        session.pendingChanges = ChangeSet.empty(body.length);
+        session.docVersion = current.doc_version;
+        if (this.shown === session) {
+          this.view.dispatch(transaction);
+          this.view.requestMeasure({ read: () => place.scroll_top, write: top => {
+            if (this.shown === session) this.view.scrollDOM.scrollTop = top;
+          } });
+        } else session.editorState = session.editorState.update(transaction).state;
+      } else this.applyRemote(session, changes, current.doc_version);
+    }
     this.updateMetadata(current.summary);
   }
 
@@ -431,7 +498,7 @@ export class TabPool implements ActiveBody {
         const result = await ipc.stage({
           doc_id: session.docId, base_version: batch.baseVersion, token: batch.token,
           utf16_length: batch.changes.length, edits: toEdits(batch.changes), place: this.place(session),
-        });
+        }, this.externalHolds.has(session.docId));
         session.savedBody = batch.changes.apply(session.savedBody);
         session.pendingChanges = batch.tail;
         session.docVersion = result.doc_version;
@@ -448,12 +515,14 @@ export class TabPool implements ActiveBody {
     }
   }
 
-  async save(id: number, destination: string | null = null, publish = true) {
+  async save(id: number, destination: string | null = null, publish = true, automatic = false) {
     const session = this.sessions.get(id);
     if (!session) {
+      if (destination === null && this.conflicts.has(id)) return;
       const summary = this.summaries.get(id);
       if (publish && (destination !== null || (summary?.path && summary.pending))) {
-        this.updateMetadata(await ipc.publish(id, destination));
+        this.updateMetadata(await ipc.publish(id, destination, automatic));
+        if (destination !== null) this.clearConflict(id);
       }
       return;
     }
@@ -461,17 +530,27 @@ export class TabPool implements ActiveBody {
     session.timer = undefined;
     await this.queue(session, async () => {
       await this.stage(session);
-      if (publish) await this.writeBack(session, destination);
+      if (publish) await this.writeBack(session, destination, automatic);
       await ipc.bookmark(id, this.place(session));
     });
     if (!publish && session.summary.path && session.summary.pending) this.schedule(session);
   }
 
-  private async writeBack(session: TabSession, destination: string | null) {
-    if (destination === null && (!session.summary.path || !session.summary.pending)) return;
+  private async writeBack(session: TabSession, destination: string | null, automatic: boolean) {
+    if (destination === null && (this.conflicts.has(session.docId) || !session.summary.path || !session.summary.pending)) return;
     const version = session.docVersion;
-    const saved = await ipc.publish(session.docId, destination);
+    const saved = await ipc.publish(session.docId, destination, automatic);
     if (version === session.docVersion) this.updateMetadata(saved);
+    if (destination !== null && !saved.pending) this.clearConflict(session.docId);
+  }
+
+  async resolveConflict(id: number, overwrite: boolean) {
+    await this.withLockedTab(id, async () => {
+      await this.save(id, null, false);
+      if (overwrite) this.updateMetadata(await ipc.overwriteDisk(id));
+      else await ipc.reloadDisk(id);
+      this.clearConflict(id);
+    });
   }
 
   async withLockedTab<T>(id: number, action: () => Promise<T>) {
@@ -490,16 +569,18 @@ export class TabPool implements ActiveBody {
   }
 
   async prepareExit(request: FlushRequest) {
-    this.freezeRequest = request.request_id;
-    clearTimeout(this.bookmarkTimer);
-    for (const session of this.sessions.values()) {
+    const agent = request.reason === "agent-document";
+    this.freezeRequest = { id: request.request_id, doc: agent ? request.doc_id : null };
+    if (!agent || this.activeId === request.doc_id) clearTimeout(this.bookmarkTimer);
+    const targets = [...this.sessions.values()].filter(session =>
+      (request.reason !== "promote-quick-tab" && request.reason !== "agent-document") || session.docId === request.doc_id);
+    for (const session of agent ? targets : this.sessions.values()) {
       clearTimeout(session.timer);
       session.timer = undefined;
       this.configure(session);
     }
     this.structureChanged();
-    const targets = [...this.sessions.values()].filter(session => request.reason !== "promote-quick-tab" || session.docId === request.doc_id);
-    const results = await Promise.allSettled(targets.map(session => this.save(session.docId)));
+    const results = await Promise.allSettled(targets.map(session => this.save(session.docId, null, !agent, true)));
     const failed = results.findIndex(result => result.status === "rejected");
     const result = results[failed];
     const error = result?.status === "rejected" ? errorText(result.reason) : null;
@@ -508,9 +589,11 @@ export class TabPool implements ActiveBody {
   }
 
   finishExit(requestId: number) {
-    if (this.freezeRequest !== requestId) return;
+    if (this.freezeRequest?.id !== requestId) return;
+    const target = this.freezeRequest.doc;
     this.freezeRequest = null;
     for (const session of this.sessions.values()) {
+      if (target !== null && session.docId !== target) continue;
       this.configure(session);
       if (!session.pendingChanges.empty || (session.summary.path && session.summary.pending)) this.schedule(session);
     }
