@@ -13,6 +13,7 @@ import { ArrowLeft } from "lucide-react";
 import { ipc } from "../ipc";
 import { t } from "../i18n";
 import { mathSpans } from "./math";
+import { highlightCode } from "./highlight";
 import { ICONS, contentKey, copyText, currentTheme, iconButton, mountChart, renderMath, renderMermaid, watchTheme, type ChartLang } from "./renderers";
 
 /* ------------------------------------------------------------------ sanitising */
@@ -143,11 +144,16 @@ export function renderMarkdown(source: string) {
 
 /* ------------------------------------------------------------------ DOM post-processing */
 
+/** Fence label as marked writes it into the class list. `#`, `+` and `.` appear in real labels. */
+const LANGUAGE_CLASS = /language-([\w+#.-]+)/;
+
 function decorateCodeBlocks(root: DocumentFragment) {
   for (const pre of [...root.querySelectorAll("pre")]) {
     const code = pre.querySelector("code");
     if (!code) continue;
-    const language = /language-([\w+-]+)/.exec(code.className)?.[1] ?? "";
+    const language = LANGUAGE_CLASS.exec(code.className)?.[1] ?? "";
+    // Captured before any highlighting runs, so the copy button always yields the source text.
+    const rawCode = code.textContent ?? "";
     const card = document.createElement("div");
     card.className = "md-code";
     const bar = document.createElement("div");
@@ -159,7 +165,7 @@ function decorateCodeBlocks(root: DocumentFragment) {
     copy.className = "md-copy";
     copy.textContent = t("复制", "Copy");
     copy.addEventListener("click", () => {
-      void copyText(code.textContent ?? "").then(() => {
+      void copyText(rawCode).then(() => {
         copy.textContent = t("已复制", "Copied");
         window.setTimeout(() => { copy.textContent = t("复制", "Copy"); }, 1400);
       });
@@ -284,6 +290,18 @@ function hydrate(root: HTMLElement, docId: number | null, theme: string, live: L
   };
   hydrateInline(root, docId, cancelled, undefined,
     image => { if (image.complete && image.naturalWidth) showOverlay(image.cloneNode(true) as HTMLImageElement, () => {}); });
+  // Plain code blocks keep the text marked produced; colouring is layered on afterwards so a
+  // document without code, or with an unknown language, never waits for highlight.js.
+  for (const code of root.querySelectorAll<HTMLElement>(".md-code pre code")) {
+    const language = LANGUAGE_CLASS.exec(code.className)?.[1] ?? "";
+    if (!language) continue;
+    const rawCode = code.textContent ?? "";
+    void highlightCode(rawCode, language).then(html => {
+      if (!html || cancelled() || !code.isConnected) return;
+      code.classList.add("hljs");
+      code.innerHTML = html;
+    });
+  }
   for (const node of root.querySelectorAll<HTMLElement>("[data-md-block]")) {
     const lang = node.dataset.mdBlock!;
     const code = node.textContent!;

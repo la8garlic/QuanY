@@ -11,6 +11,7 @@ import { EditorState, Facet, StateField, type Extension, type Range } from "@cod
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, WidgetType, type ViewUpdate } from "@codemirror/view";
 import { t } from "../i18n";
 import { hydrateInline, imageSource, renderMarkdown } from "./reader";
+import { highlightCode } from "./highlight";
 import { mathSpans } from "./math";
 import { ICONS, copyText, currentTheme, mountChart, renderMath, renderMermaid, watchTheme, type ChartLang } from "./renderers";
 
@@ -145,9 +146,17 @@ class CodeBlockWidget extends WidgetType {
     bar.append(label, copy);
     const pre = document.createElement("pre");
     const code = document.createElement("code");
+    // Plain text first, so the very first frame is already complete and nothing flickers.
     code.textContent = this.code;
     pre.append(code);
     card.append(bar, pre);
+    if (this.lang) {
+      void highlightCode(this.code, this.lang).then(html => {
+        if (!html || !code.isConnected) return;
+        code.classList.add("hljs");
+        code.innerHTML = html;
+      });
+    }
     return card;
   }
   ignoreEvent() { return false; }

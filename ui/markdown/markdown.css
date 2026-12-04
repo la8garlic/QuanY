@@ -418,10 +418,89 @@
 .md-lightbox .md-mermaid-body { max-width: 92vw; max-height: 90vh; overflow: auto; border-radius: .5rem; background: var(--canvas); }
 .md-lightbox .md-mermaid-body svg { max-height: 82vh; }
 
+/* ---------- Syntax highlighting ---------- */
+
+/* Semantic tokens only. One light palette (GitHub Light) covers the three paper themes, one
+   dark palette (VS Code Dark+) covers night, and the .hljs-* rules below never mention a
+   colour — so a new theme is a token block, never a rewrite of the class map. */
+:root {
+  --hl-keyword: #cf222e;
+  --hl-keyword-decl: #0550ae;
+  --hl-string: #0a3069;
+  --hl-number: #0550ae;
+  --hl-function: #8250df;
+  --hl-type: #953800;
+  --hl-variable: #953800;
+  --hl-tag: #116329;
+  --hl-meta: #0550ae;
+  --hl-comment: var(--subtle);
+  --hl-addition: #116329;
+  --hl-deletion: #cf222e;
+}
+
+:root[data-theme="night"] {
+  --hl-keyword: #c586c0;
+  --hl-keyword-decl: #569cd6;
+  --hl-string: #ce9178;
+  --hl-number: #b5cea8;
+  --hl-function: #dcdcaa;
+  --hl-type: #4ec9b0;
+  --hl-variable: #9cdcfe;
+  --hl-tag: #569cd6;
+  --hl-meta: #569cd6;
+  --hl-comment: #7d8790;
+  --hl-addition: #89d185;
+  --hl-deletion: #f48771;
+}
+
+/* Shared by the Live Preview card (.md-codeblock) and the reader view (.md-code), so both
+   surfaces colour a block identically. */
+:is(.md-codeblock, .md-code) .hljs-comment,
+:is(.md-codeblock, .md-code) .hljs-quote { color: var(--hl-comment); font-style: italic; }
+:is(.md-codeblock, .md-code) :is(.hljs-code, .hljs-formula) { color: var(--hl-comment); }
+
+:is(.md-codeblock, .md-code) :is(.hljs-keyword, .hljs-doctag, .hljs-template-tag, .hljs-variable.language_) { color: var(--hl-keyword); }
+:is(.md-codeblock, .md-code) :is(.hljs-literal, .hljs-symbol, .hljs-variable.constant_) { color: var(--hl-keyword-decl); }
+:is(.md-codeblock, .md-code) :is(.hljs-string, .hljs-regexp, .hljs-char.escape_) { color: var(--hl-string); }
+:is(.md-codeblock, .md-code) .hljs-number { color: var(--hl-number); }
+:is(.md-codeblock, .md-code) :is(.hljs-title, .hljs-title.function_, .hljs-section) { color: var(--hl-function); }
+:is(.md-codeblock, .md-code) :is(.hljs-type, .hljs-built_in, .hljs-title.class_, .hljs-title.class_.inherited__) { color: var(--hl-type); }
+:is(.md-codeblock, .md-code) :is(.hljs-variable, .hljs-template-variable, .hljs-params, .hljs-attr,
+  .hljs-attribute, .hljs-property, .hljs-selector-attr, .hljs-selector-class, .hljs-selector-id,
+  .hljs-selector-pseudo) { color: var(--hl-variable); }
+:is(.md-codeblock, .md-code) :is(.hljs-name, .hljs-tag, .hljs-selector-tag) { color: var(--hl-tag); }
+:is(.md-codeblock, .md-code) :is(.hljs-meta, .hljs-meta.prompt_) { color: var(--hl-meta); }
+:is(.md-codeblock, .md-code) .hljs-addition {
+  color: var(--hl-addition);
+  background: color-mix(in srgb, var(--hl-addition) 14%, transparent);
+}
+:is(.md-codeblock, .md-code) .hljs-deletion {
+  color: var(--hl-deletion);
+  background: color-mix(in srgb, var(--hl-deletion) 14%, transparent);
+}
+:is(.md-codeblock, .md-code) .hljs-emphasis { font-style: italic; }
+:is(.md-codeblock, .md-code) .hljs-strong { font-weight: 700; }
+:is(.md-codeblock, .md-code) .hljs-link { text-decoration: underline; }
+
 @media print {
   .workspace:has(> .md-reader) > .writing, .md-reader-toolbar { display: none; }
   .md-reader { position: static; overflow: visible; background: #fff; }
   .md-reader-sheet { width: auto; padding: 0; color: #000; }
+  /* Printing always uses the light palette: night tokens on white paper are unreadable. */
+  :root, :root[data-theme="night"] {
+    --hl-keyword: #cf222e;
+    --hl-keyword-decl: #0550ae;
+    --hl-string: #0a3069;
+    --hl-number: #0550ae;
+    --hl-function: #8250df;
+    --hl-type: #953800;
+    --hl-variable: #953800;
+    --hl-tag: #116329;
+    --hl-meta: #0550ae;
+    --hl-comment: #57606a;
+    --hl-addition: #116329;
+    --hl-deletion: #cf222e;
+  }
 }
 
 /* ---------- Status bar toggle ---------- */

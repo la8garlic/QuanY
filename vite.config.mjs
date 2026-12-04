@@ -43,6 +43,11 @@ export default defineConfig({
           // prose-only .md tab never downloads them.
           if (id.includes("/node_modules/katex/")) return "katex";
           if (id.includes("/node_modules/echarts/") || id.includes("/node_modules/zrender/")) return "echarts";
+          // highlight.js is reached only through the dynamic import() in ui/markdown/highlight.ts,
+          // and only once a document actually contains a fenced block in a language we know.
+          // Pinning it to its own chunk keeps it out of the entry, the editor and the Markdown
+          // chunk, so a plain .txt tab or a prose-only .md never downloads it.
+          if (id.includes("/node_modules/highlight.js/")) return "highlight";
           // Mermaid pulls one module per diagram type through import(). Folding those into the
           // manual chunk would turn them into eager imports of the entry bundle, so they are
           // left to Rollup and stay asynchronous.
