@@ -11,11 +11,13 @@ use winreg::{
 };
 
 const APP_NAME: &str = "泉涌 QuanY";
-const PROG_ID: &str = "QuanY.Text";
 const CAPABILITIES: &str = r"Software\QuanY\Capabilities";
 // `.md` is offered as a candidate only. Windows keeps owning the user's default choice.
-const CANDIDATE_EXTENSIONS: [&str; 2] = [".txt", ".md"];
-static TXT_REGISTERED: Mutex<bool> = Mutex::new(false);
+const CANDIDATES: [(&str, &str, &str, u16); 2] = [
+    (".txt", "QuanY.Text", "QuanY TXT", 32513),
+    (".md", "QuanY.Markdown", "QuanY Markdown", 32514),
+];
+static REGISTERED: Mutex<bool> = Mutex::new(false);
 
 fn update(key: &RegKey, name: &str, value: RegValue<'_>) -> io::Result<bool> {
     match key.get_raw_value(name) {
@@ -36,29 +38,20 @@ fn windows_dir() -> io::Result<PathBuf> {
 fn register() -> io::Result<()> {
     let exe = env::current_exe()?;
     let user = RegKey::predef(HKEY_CURRENT_USER);
-    let prog = user.create_subkey(r"Software\Classes\QuanY.Text")?.0;
-    let app = prog.create_subkey("Application")?.0;
     let caps = user.create_subkey(CAPABILITIES)?.0;
     let icon = format!("\"{}\",0", exe.display());
-    let txt_icon = format!("\"{}\",-32513", exe.display());
     let command = format!("\"{}\" \"%1\"", exe.display());
     let mut changed = false;
     for (key, name, value) in [
-        (&prog, "", "QuanY TXT"),
-        (&prog.create_subkey("DefaultIcon")?.0, "", txt_icon.as_str()),
-        (
-            &prog.create_subkey(r"shell\open\command")?.0,
-            "",
-            command.as_str(),
-        ),
-        (&app, "ApplicationName", APP_NAME),
-        (&app, "ApplicationIcon", &icon),
         (&caps, "ApplicationName", APP_NAME),
         (&caps, "ApplicationIcon", &icon),
         (
             &caps,
             "ApplicationDescription",
-            "泉涌 · QuanY plain-text editor",
+            tr(
+                "泉涌 · TXT 与 Markdown 写作阅读",
+                "QuanY · Read and write TXT and Markdown",
+            ),
         ),
         (
             &user.create_subkey(r"Software\RegisteredApplications")?.0,
@@ -68,22 +61,47 @@ fn register() -> io::Result<()> {
     ] {
         changed |= update(key, name, value.to_reg_value())?;
     }
-    for extension in CANDIDATE_EXTENSIONS {
+    let associations = caps.create_subkey("FileAssociations")?.0;
+    for (extension, id, name, resource) in CANDIDATES {
+        let prog = user.create_subkey(format!(r"Software\Classes\{id}"))?.0;
+        let application = prog.create_subkey("Application")?.0;
+        let document_icon = format!("\"{}\",-{resource}", exe.display());
+        for (key, field, value) in [
+            (&prog, "", name),
+            (
+                &prog.create_subkey("DefaultIcon")?.0,
+                "",
+                document_icon.as_str(),
+            ),
+            (
+                &prog.create_subkey(r"shell\open\command")?.0,
+                "",
+                command.as_str(),
+            ),
+            (&application, "ApplicationName", APP_NAME),
+            (&application, "ApplicationIcon", &icon),
+        ] {
+            changed |= update(key, field, value.to_reg_value())?;
+        }
+        changed |= update(&associations, extension, id.to_reg_value())?;
+        let open_with = user
+            .create_subkey(format!(r"Software\Classes\{extension}\OpenWithProgids"))?
+            .0;
         changed |= update(
-            &caps.create_subkey("FileAssociations")?.0,
-            extension,
-            PROG_ID.to_reg_value(),
-        )?;
-        changed |= update(
-            &user
-                .create_subkey(format!(r"Software\Classes\{extension}\OpenWithProgids"))?
-                .0,
-            PROG_ID,
+            &open_with,
+            id,
             RegValue {
                 vtype: REG_NONE,
                 bytes: (&[][..]).into(),
             },
         )?;
+        if extension == ".md" {
+            match open_with.delete_value("QuanY.Text") {
+                Ok(()) => changed = true,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
     }
     if changed {
         // Notify Explorer only when the registration changes, including after moving the EXE.
@@ -107,9 +125,9 @@ fn register() -> io::Result<()> {
 }
 
 fn register_once() -> io::Result<()> {
-    let mut registered = TXT_REGISTERED
+    let mut registered = REGISTERED
         .lock()
-        .expect("TXT registration lock poisoned");
+        .expect("File association registration lock poisoned");
     if !*registered {
         register()?;
         *registered = true;
@@ -127,7 +145,7 @@ pub async fn register_txt_handler(
     }
     tauri::async_runtime::spawn_blocking(register_once)
         .await
-        .expect("TXT registration worker aborted")
+        .expect("File association registration worker aborted")
         .map_err(|e| e.to_string())
 }
 
@@ -139,8 +157,8 @@ pub async fn open_default_apps(
     crate::windows::require_app_window(&window)?;
     if !profile.capabilities.file_association {
         return Err(tr(
-            "仅安装版支持设置 TXT 默认打开方式。",
-            "Only the installed edition can set the default TXT app.",
+            "仅安装版支持设置 TXT 和 Markdown 默认打开方式。",
+            "Only the installed edition supports choosing QuanY as the default app for TXT and Markdown.",
         )
         .into());
     }

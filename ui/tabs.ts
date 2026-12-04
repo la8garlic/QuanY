@@ -2,7 +2,7 @@
 import { ChangeSet, EditorState, Text, Transaction, type Extension } from "@codemirror/state";
 import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { errorText, t } from "./i18n";
-import { isMarkdownPath } from "./formats";
+import { documentExtension, type DocumentExtension } from "./formats";
 import { ipc, type DocPatched, type DocReloaded, type DocumentData, type DocumentSummary, type Edit, type ExternalConflict, type FlushRequest, type Place, type WindowSession } from "./ipc";
 import type { Preferences } from "./preferences";
 import { manuscriptStats } from "./statistics";
@@ -39,6 +39,7 @@ interface TabSession {
   remote: Remote[];
   /** The Markdown live preview extension for this document, or `noMarkdown` for `.txt`. */
   markdownExt: Extension;
+  markdownAssetId?: number | null;
 }
 
 interface LoadingTab { promise: Promise<TabSession>; remote: Remote[] }
@@ -46,6 +47,7 @@ interface LoadingTab { promise: Promise<TabSession>; remote: Remote[] }
 export interface ActiveBody {
   subscribeBody(receive: () => void): () => void;
   getBody(): Text | null;
+  getFormat(id: number): DocumentExtension;
   subscribeCursor(receive: () => void): () => void;
   getCursorPos(): number;
 }
@@ -78,6 +80,7 @@ export class TabPool implements ActiveBody {
   readonly view: EditorView;
   private readonly sessions = new Map<number, TabSession>();
   private readonly summaries = new Map<number, DocumentSummary>();
+  private readonly draftFormats = new Map<number, DocumentExtension>();
   private readonly loading = new Map<number, LoadingTab>();
   private readonly locks = new Map<number, number>();
   private readonly updates = EditorView.updateListener.of(update => this.onUpdate(update));
@@ -87,7 +90,7 @@ export class TabPool implements ActiveBody {
   private cursorLine = 0;
   /** The Markdown engine is loaded on first use; a `.txt`-only session never fetches it. */
   private markdownModule: MarkdownModule | null = null;
-  private markdownLoading: Promise<void> | null = null;
+  private markdownLoading: Promise<MarkdownModule> | null = null;
   private statsState: EditorState | null = null;
   private stats: ReturnType<typeof manuscriptStats> | null = null;
   private layout: WindowSession | null = null;
@@ -118,7 +121,7 @@ export class TabPool implements ActiveBody {
   /** A pasted screenshot is stored beside a linked, writable `.md` and inserted as `![](…)`. */
   private readonly onPaste = (event: ClipboardEvent) => {
     const session = this.shown;
-    if (!session || !this.markdownModule || !isMarkdownPath(session.summary.path)) return;
+    if (!session || !this.markdownModule || this.getFormat(session.docId) !== "md") return;
     if (!event.clipboardData?.items.length) return;
     const canWrite = !session.readOnly && !this.frozenTab(session.docId)
       && !this.locks.has(session.docId) && session.summary.path !== null;
@@ -183,6 +186,23 @@ export class TabPool implements ActiveBody {
 
   readonly getBody = () => this.active?.editorState.doc ?? null;
 
+  bodyFor(id: number) { return this.sessions.get(id)?.editorState.doc; }
+
+  getFormat(id: number): DocumentExtension {
+    const summary = this.summaries.get(id);
+    return summary?.is_draft ? this.draftFormats.get(id) ?? "txt" : documentExtension(summary?.path ?? null);
+  }
+
+  draftFormat(id: number) { return this.draftFormats.get(id); }
+
+  toggleDraftFormat(id: number) {
+    const session = this.sessions.get(id)!;
+    if (!session.summary.is_draft) return;
+    this.draftFormats.set(id, this.getFormat(id) === "md" ? "txt" : "md");
+    this.refreshMarkdown(session);
+    this.structureChanged();
+  }
+
   readonly subscribeCursor = (receive: () => void) => {
     this.cursorListeners.add(receive);
     return () => { this.cursorListeners.delete(receive); };
@@ -204,27 +224,28 @@ export class TabPool implements ActiveBody {
       this.prefs.typewriter, this.updates, noMarkdown);
   }
 
-  /** Resolve the Markdown extension for a document, loading the module only when needed. */
-  private async markdownExtension(summary: DocumentSummary): Promise<Extension> {
-    if (!isMarkdownPath(summary.path)) return noMarkdown;
-    this.markdownLoading ??= import("./markdown").then(module => {
-      this.markdownModule = module;
-    }).catch(error => {
+  /** Reconcile the extension against the latest tab metadata after the lazy import. */
+  private refreshMarkdown(session: TabSession) {
+    const id = session.docId;
+    if (this.getFormat(id) !== "md") {
+      if (session.markdownExt === noMarkdown) return;
+      session.markdownExt = noMarkdown;
+      session.markdownAssetId = undefined;
+      this.configure(session);
+      return;
+    }
+    this.markdownLoading ??= import("./markdown").then(module => this.markdownModule = module).catch(error => {
       this.markdownLoading = null;
       throw error;
     });
-    await this.markdownLoading;
-    return this.markdownModule!.markdownExtension(summary.id);
-  }
-
-  /** Re-apply the Markdown extension after an async load or a rename that changed the path. */
-  private refreshMarkdown(session: TabSession) {
-    void this.markdownExtension(session.summary).then(extension => {
-      if (this.disposed || this.sessions.get(session.docId) !== session) return;
-      if (extension === session.markdownExt) return;
-      session.markdownExt = extension;
+    void this.markdownLoading.then(module => {
+      if (this.disposed || this.sessions.get(id) !== session || this.getFormat(id) !== "md") return;
+      const assetId = session.summary.is_draft ? null : id;
+      if (assetId === session.markdownAssetId) return;
+      session.markdownExt = module.markdownExtension(assetId);
+      session.markdownAssetId = assetId;
       this.configure(session);
-    }).catch(error => this.report(error, session.docId));
+    }).catch(error => this.report(error, id));
   }
 
   private configure(session: TabSession, relabel = false) {
@@ -469,13 +490,14 @@ export class TabPool implements ActiveBody {
   }
 
   updateMetadata(summary: DocumentSummary) {
+    const oldFormat = this.getFormat(summary.id);
     this.summaries.set(summary.id, summary);
+    if (!summary.is_draft) this.draftFormats.delete(summary.id);
     const session = this.sessions.get(summary.id);
     if (session) {
-      // A rename or Save As can turn a draft into `.md` (or back), so re-resolve the extension.
-      const wasMarkdown = session.markdownExt !== noMarkdown;
+      const wasDraft = session.summary.is_draft;
       session.summary = summary;
-      if (wasMarkdown !== isMarkdownPath(summary.path)) this.refreshMarkdown(session);
+      if (wasDraft !== summary.is_draft || oldFormat !== this.getFormat(summary.id)) this.refreshMarkdown(session);
     }
     this.metadata(summary);
   }
@@ -486,6 +508,7 @@ export class TabPool implements ActiveBody {
     if (session) clearTimeout(session.timer);
     this.sessions.delete(id);
     this.summaries.delete(id);
+    this.draftFormats.delete(id);
     if (this.shown?.docId === id) {
       clearTimeout(this.bookmarkTimer);
       this.shown = null;

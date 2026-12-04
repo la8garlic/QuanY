@@ -6,19 +6,20 @@
  */
 
 import DOMPurify from "dompurify";
+import { markdownLanguage } from "@codemirror/lang-markdown";
 import { marked } from "marked";
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft } from "lucide-react";
 import { ipc } from "../ipc";
 import { t } from "../i18n";
 import { mathSpans } from "./math";
-import { ICONS, contentKey, copyText, iconButton, mountChart, renderMath, renderMermaid, type ChartHandle, type ChartLang } from "./renderers";
+import { ICONS, contentKey, copyText, currentTheme, iconButton, mountChart, renderMath, renderMermaid, watchTheme, type ChartLang } from "./renderers";
 
 /* ------------------------------------------------------------------ sanitising */
 
 const PURIFY_CONFIG = {
   FORBID_TAGS: ["script", "style", "iframe", "object", "embed", "form", "button", "link", "meta", "base"],
-  FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "onfocus", "formaction", "srcdoc"],
+  FORBID_ATTR: ["srcset", "onerror", "onload", "onclick", "onmouseover", "onfocus", "formaction", "srcdoc"],
   ALLOW_DATA_ATTR: false,
   RETURN_DOM_FRAGMENT: true as const,
 };
@@ -44,47 +45,26 @@ function sanitize(html: string) {
 /** Fenced blocks we render ourselves. Everything else falls through to marked. */
 const RICH_LANGS = new Set(["mermaid", "echarts", "chart"]);
 
-interface Segment { kind: "markdown" | "rich"; text: string; lang?: string }
+type Segment = { kind: "markdown"; text: string } | { kind: "rich"; text: string; lang: string };
 
 function splitRichBlocks(source: string): Segment[] {
-  const segments: Segment[] = [];
-  const lines = source.split("\n");
-  let buffer: string[] = [];
-  let fence: string | null = null;
-  let lang = "";
-  let body: string[] = [];
-  const flush = () => {
-    if (buffer.length) segments.push({ kind: "markdown", text: buffer.join("\n") });
-    buffer = [];
-  };
-  for (const line of lines) {
-    const open = /^\s{0,3}(`{3,}|~{3,})\s*([\w+-]*)/.exec(line);
-    if (fence === null && open) {
-      const candidate = open[2]!.toLowerCase();
-      if (RICH_LANGS.has(candidate)) {
-        flush();
-        fence = open[1]![0]!;
-        lang = candidate;
-        body = [];
-        continue;
-      }
-      buffer.push(line);
-      continue;
-    }
-    if (fence !== null) {
-      if (/^\s{0,3}(`{3,}|~{3,})\s*$/.test(line) && line.trim()[0] === fence) {
-        segments.push({ kind: "rich", text: body.join("\n"), lang });
-        fence = null;
-        continue;
-      }
-      body.push(line);
-      continue;
-    }
-    buffer.push(line);
+  const result: Segment[] = [];
+  let copied = 0;
+  const tree = markdownLanguage.parser.parse(source);
+  for (let node = tree.topNode.firstChild; node; node = node.nextSibling) {
+    if (node.name !== "FencedCode") continue;
+    const info = node.getChild("CodeInfo");
+    if (!info) continue;
+    const lang = source.slice(info.from, info.to).trim().split(/\s+/, 1)[0]!.toLowerCase();
+    if (!RICH_LANGS.has(lang)) continue;
+    result.push({ kind: "markdown", text: source.slice(copied, node.from) });
+    const lines = source.slice(node.from, node.to).split("\n");
+    const closingFence = node.getChildren("CodeMark").length > 1;
+    result.push({ kind: "rich", lang, text: lines.slice(1, closingFence ? -1 : undefined).join("\n") });
+    copied = node.to;
   }
-  if (fence !== null) segments.push({ kind: "rich", text: body.join("\n"), lang });
-  flush();
-  return segments;
+  result.push({ kind: "markdown", text: source.slice(copied) });
+  return result;
 }
 
 /** Replace `$...$` / `$$...$$` with placeholders so marked never sees the TeX. */
@@ -99,12 +79,23 @@ const MATH_TOKEN = /\u0001md-math-(\d+)\u0001/g;
 function extractMath(source: string) {
   const slots: MathSlot[] = [];
   const parts: string[] = [];
-  let copied = 0;
-  for (const { from, to, tex, display } of mathSpans(source, true)) {
-    parts.push(source.slice(copied, from), `\u0001md-math-${slots.length}\u0001`);
-    slots.push({ tex, display });
-    copied = to;
-  }
+  let copied = 0, cursor = 0;
+  const extractBefore = (end: number) => {
+    for (const { from, to, tex, display } of mathSpans(source.slice(cursor, end))) {
+      parts.push(source.slice(copied, cursor + from), "\u0001md-math-" + slots.length + "\u0001");
+      slots.push({ tex, display });
+      copied = cursor + to;
+    }
+  };
+  markdownLanguage.parser.parse(source).iterate({
+    enter(node) {
+      if (node.name !== "FencedCode" && node.name !== "CodeBlock" && node.name !== "InlineCode" && node.name !== "Image") return;
+      extractBefore(node.from);
+      cursor = node.to;
+      return false;
+    },
+  });
+  extractBefore(source.length);
   parts.push(source.slice(copied));
   return { source: parts.join(""), slots };
 }
@@ -136,10 +127,18 @@ function restoreMath(fragment: DocumentFragment, slots: MathSlot[]) {
   return fragment;
 }
 
-function renderMarkdown(source: string) {
+export function renderMarkdown(source: string) {
   const { source: guarded, slots } = extractMath(source);
   const html = marked.parse(guarded, { async: false, gfm: true, breaks: false }) as string;
-  return restoreMath(sanitize(html), slots);
+  const cleaned = sanitize(html);
+  for (const image of cleaned.querySelectorAll("img")) {
+    const source = image.getAttribute("src");
+    if (source && !/^(data:|https?:)/i.test(source)) {
+      image.removeAttribute("src");
+      image.dataset.mdSrc = source;
+    }
+  }
+  return restoreMath(cleaned, slots);
 }
 
 /* ------------------------------------------------------------------ DOM post-processing */
@@ -223,81 +222,87 @@ function openLightbox(content: HTMLElement, onClose: () => void) {
   const overlay = document.createElement("div");
   overlay.className = "md-lightbox";
   overlay.append(content);
-  const close = (event: Event) => {
-    if (event.target !== overlay && !(event.target as HTMLElement).classList.contains("md-lightbox")) return;
-    overlay.remove();
-    onClose();
-  };
-  overlay.addEventListener("click", close);
-  const key = (event: KeyboardEvent) => {
-    if (event.key !== "Escape") return;
+  const finish = () => {
     overlay.remove();
     window.removeEventListener("keydown", key, true);
     onClose();
   };
+  const key = (event: KeyboardEvent) => { if (event.key === "Escape") finish(); };
+  overlay.addEventListener("click", event => { if (event.target === overlay) finish(); });
   window.addEventListener("keydown", key, true);
   document.body.append(overlay);
-  return () => {
-    overlay.remove();
-    window.removeEventListener("keydown", key, true);
-  };
+  return finish;
 }
 
 interface Live { dispose(): void }
 
-function hydrate(root: HTMLElement, docId: number | null, dark: boolean, live: Live[]) {
-  // Math placeholders left by restoreMath().
-  for (const node of [...root.querySelectorAll<HTMLElement>("[data-math]")]) {
-    const tex = decodeURIComponent(node.dataset.math!);
-    const display = node.dataset.display === "1";
-    void renderMath(tex, display).then(html => { node.innerHTML = html; });
+export function imageSource(docId: number | null, src: string) {
+  if (/^(data:|https?:)/i.test(src)) return Promise.resolve(src);
+  if (docId === null) return Promise.resolve(null);
+  return ipc.readDocumentAsset(docId, src.replace(/^\.\//, "")).catch(() => null);
+}
+
+export function hydrateInline(root: HTMLElement, docId: number | null, cancelled: () => boolean,
+  measure = () => {}, openImage?: (image: HTMLImageElement) => void) {
+  for (const node of root.querySelectorAll<HTMLElement>("[data-math]")) {
+    void renderMath(decodeURIComponent(node.dataset.math!), node.dataset.display === "1").then(html => {
+      if (cancelled()) return;
+      node.innerHTML = html;
+      measure();
+    });
   }
 
-  for (const image of [...root.querySelectorAll<HTMLImageElement>("img")]) {
-    const src = image.getAttribute("src") ?? "";
-    if (src && !/^(data:|https?:)/i.test(src)) {
-      image.loading = "lazy";
-      const showMissing = () => {
-        const missing = document.createElement("span");
-        missing.className = "md-image-missing";
-        missing.textContent = image.alt || src;
-        image.replaceWith(missing);
-      };
-      if (docId === null) {
-        showMissing();
-        continue;
-      }
-      void ipc.readDocumentAsset(docId, src.replace(/^\.\//, "")).then(resolved => {
-        image.src = resolved;
-      }).catch(showMissing);
-    }
-    image.addEventListener("click", () => openLightbox(image.cloneNode(true) as HTMLImageElement, () => {}));
+  for (const image of root.querySelectorAll("img")) {
+    const src = image.dataset.mdSrc;
+    image.loading = "lazy";
+    image.addEventListener("load", () => { if (!cancelled()) measure(); }, { once: true });
+    const showMissing = () => {
+      if (cancelled()) return;
+      const missing = document.createElement("span");
+      missing.className = "md-image-missing";
+      missing.textContent = image.alt || src || "";
+      image.replaceWith(missing);
+      measure();
+    };
+    image.addEventListener("error", showMissing, { once: true });
+    if (src) {
+      delete image.dataset.mdSrc;
+      void imageSource(docId, src).then(resolved => {
+        if (cancelled()) return;
+        if (resolved) image.src = resolved;
+        else showMissing();
+      });
+    } else if (!image.hasAttribute("src")) showMissing();
+    if (openImage) image.addEventListener("click", () => openImage(image));
   }
+}
 
-  // Diagram / chart placeholders emitted by marked for fenced blocks.
-  for (const node of [...root.querySelectorAll<HTMLElement>("[data-md-block]")]) {
+function hydrate(root: HTMLElement, docId: number | null, theme: string, live: Live[], cancelled: () => boolean) {
+  const showOverlay = (content: HTMLElement, onClose: () => void) => {
+    const close = openLightbox(content, onClose);
+    live.push({ dispose: () => { if (content.isConnected) close(); } });
+  };
+  hydrateInline(root, docId, cancelled, undefined,
+    image => { if (image.complete && image.naturalWidth) showOverlay(image.cloneNode(true) as HTMLImageElement, () => {}); });
+  for (const node of root.querySelectorAll<HTMLElement>("[data-md-block]")) {
     const lang = node.dataset.mdBlock!;
-    const code = node.textContent ?? "";
+    const code = node.textContent!;
     const holder = document.createElement("div");
     if (lang === "mermaid") {
-      void renderMermaid(code, dark).then(svg => { holder.innerHTML = svg; });
+      holder.className = "md-mermaid-body";
+      void renderMermaid(code, theme).then(svg => { if (!cancelled()) holder.innerHTML = svg; });
       node.replaceWith(figureCard("mermaid", holder, code, expandButton(() => {
-        const clone = holder.cloneNode(true) as HTMLElement;
-        openLightbox(clone, () => {});
+        if (holder.querySelector("svg")) showOverlay(holder.cloneNode(true) as HTMLElement, () => {});
       })));
     } else {
-      holder.className = "md-echarts";
-      const handle: ChartHandle = mountChart(holder, lang as ChartLang, code, dark);
-      live.push(handle);
-      let zoomed: (() => void) | null = null;
-      const zoom = expandButton(() => {
-        if (zoomed) { zoomed(); zoomed = null; return; }
+      holder.className = "md-echarts-body";
+      live.push(mountChart(holder, lang as ChartLang, code, theme));
+      node.replaceWith(figureCard(lang, holder, code, expandButton(() => {
         const clone = document.createElement("div");
-        clone.className = "md-echarts";
-        const zoomHandle = mountChart(clone, lang as ChartLang, code, dark);
-        zoomed = openLightbox(clone, () => { zoomHandle.dispose(); zoomed = null; });
-      });
-      node.replaceWith(figureCard(lang, holder, code, zoom));
+        clone.className = "md-echarts-body";
+        showOverlay(clone, () => zoom.dispose());
+        const zoom = mountChart(clone, lang as ChartLang, code, theme);
+      })));
     }
   }
 }
@@ -315,19 +320,14 @@ export interface MarkdownReaderProps {
 export function MarkdownReader({ body, docId, scrollFraction = 0, exit }: MarkdownReaderProps) {
   const host = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
-  const [dark, setDark] = useState(() => document.documentElement.dataset.theme === "night");
-
-  // Follow theme switches made in settings while the reader is open.
-  useEffect(() => {
-    const observer = new MutationObserver(() => setDark(document.documentElement.dataset.theme === "night"));
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-    return () => observer.disconnect();
-  }, []);
+  const [theme, setTheme] = useState(currentTheme);
+  useEffect(() => watchTheme(setTheme), []);
 
   useEffect(() => {
     const node = host.current;
     if (!node) return;
     const live: Live[] = [];
+    let cancelled = false;
     const segments = splitRichBlocks(body);
     node.textContent = "";
     for (const segment of segments) {
@@ -339,15 +339,18 @@ export function MarkdownReader({ body, docId, scrollFraction = 0, exit }: Markdo
         node.append(holder);
       } else {
         const placeholder = document.createElement("div");
-        placeholder.dataset.mdBlock = segment.lang!;
+        placeholder.dataset.mdBlock = segment.lang;
         placeholder.hidden = true;
         placeholder.textContent = segment.text;
         node.append(placeholder);
       }
     }
-    hydrate(node, docId, dark, live);
-    return () => { for (const item of live) item.dispose(); };
-  }, [body, docId, dark]);
+    hydrate(node, docId, theme, live, () => cancelled);
+    return () => {
+      cancelled = true;
+      for (const item of live) item.dispose();
+    };
+  }, [body, docId, theme]);
 
   useEffect(() => {
     const view = scroller.current;

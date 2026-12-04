@@ -7,12 +7,18 @@
  * trigger a redraw.
  */
 
-type Dark = boolean;
+export function currentTheme() { return document.documentElement.dataset.theme ?? "paper"; }
 
-/* ------------------------------------------------------------------ theme */
-
-function isDark(): Dark {
-  return document.documentElement.dataset.theme === "night";
+export function watchTheme(receive: (theme: string) => void) {
+  let theme = currentTheme();
+  const observer = new MutationObserver(() => {
+    const next = currentTheme();
+    if (next === theme) return;
+    theme = next;
+    receive(next);
+  });
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  return () => observer.disconnect();
 }
 
 function cssVar(name: string, fallback: string) {
@@ -20,7 +26,8 @@ function cssVar(name: string, fallback: string) {
   return value || fallback;
 }
 
-function palette(dark: Dark) {
+function palette(theme: string) {
+  const dark = theme === "night";
   return {
     ink: cssVar("--ink", dark ? "#e7e3db" : "#292620"),
     muted: cssVar("--muted", dark ? "#aaa299" : "#70685d"),
@@ -72,7 +79,7 @@ export async function renderMath(tex: string, displayMode: boolean): Promise<str
       throwOnError: false,
       strict: "ignore",
       trust: false,
-      output: "htmlAndMathml",
+      output: "html",
     });
   } catch (error) {
     html = `<span class="md-render-error">${escapeHtml(String((error as Error)?.message ?? error))}</span>`;
@@ -85,7 +92,8 @@ export async function renderMath(tex: string, displayMode: boolean): Promise<str
 /* ------------------------------------------------------------------ Mermaid */
 
 let mermaidPromise: Promise<MermaidApi> | null = null;
-let mermaidTheme: Dark | null = null;
+let mermaidTheme: string | null = null;
+let mermaidQueue: Promise<unknown> = Promise.resolve();
 let mermaidSerial = 0;
 const mermaidCache = new Map<string, string>();
 
@@ -95,41 +103,54 @@ interface MermaidApi {
   render(id: string, code: string): Promise<{ svg: string }>;
 }
 
-async function loadMermaid(dark: Dark) {
+async function loadMermaid(theme: string, colors: ReturnType<typeof palette>) {
   mermaidPromise ??= import("mermaid").then(module => (module.default ?? module) as unknown as MermaidApi);
   const mermaid = await mermaidPromise;
-  if (mermaidTheme !== dark) {
+  if (mermaidTheme !== theme) {
     mermaid.initialize({
       startOnLoad: false,
       // Never let diagram text become script. Links and HTML labels are neutralised.
       securityLevel: "strict",
-      theme: dark ? "dark" : "neutral",
+      theme: "base",
+      themeVariables: {
+        darkMode: theme === "night", background: colors.canvas, primaryColor: colors.canvas,
+        primaryTextColor: colors.ink, primaryBorderColor: colors.muted, lineColor: colors.muted,
+        secondaryColor: colors.canvas, tertiaryColor: colors.canvas, textColor: colors.ink,
+        edgeLabelBackground: colors.canvas, noteBkgColor: colors.canvas, noteTextColor: colors.ink,
+      },
       fontFamily: cssVar("--writing-font", "Segoe UI Variable Text, sans-serif"),
       flowchart: { htmlLabels: false, useMaxWidth: true },
       sequence: { useMaxWidth: true },
     });
-    mermaidTheme = dark;
+    mermaidTheme = theme;
   }
   return mermaid;
 }
 
 /** Render a Mermaid diagram to an SVG string, cached by (code, theme). */
-export async function renderMermaid(code: string, dark: Dark = isDark()): Promise<string> {
-  const key = (dark ? "d:" : "l:") + code;
-  const cached = mermaidCache.get(key);
-  if (cached !== undefined) return cached;
-  let svg: string;
-  try {
-    const mermaid = await loadMermaid(dark);
+export function renderMermaid(code: string, theme = currentTheme()): Promise<string> {
+  const key = theme + "\0" + code;
+  const colors = palette(theme);
+  const render = mermaidQueue.then(async () => {
+    const cached = mermaidCache.get(key);
+    if (cached !== undefined) return cached;
     const id = "md-mermaid-" + (++mermaidSerial);
-    const { svg: rendered } = await mermaid.render(id, code);
-    svg = rendered;
-  } catch (error) {
-    svg = `<span class="md-render-error">${escapeHtml(String((error as Error)?.message ?? error).split("\n")[0] ?? "Mermaid error")}</span>`;
-  }
-  if (mermaidCache.size > 200) mermaidCache.clear();
-  mermaidCache.set(key, svg);
-  return svg;
+    let svg: string;
+    try {
+      const mermaid = await loadMermaid(theme, colors);
+      svg = (await mermaid.render(id, code)).svg;
+    } catch (error) {
+      const message = String(error instanceof Error ? error.message : error).split("\n")[0]!;
+      svg = '<span class="md-render-error">' + escapeHtml(message) + "</span>";
+    } finally {
+      for (const temporaryId of [id, "d" + id, "i" + id]) document.getElementById(temporaryId)?.remove();
+    }
+    if (mermaidCache.size > 200) mermaidCache.clear();
+    mermaidCache.set(key, svg);
+    return svg;
+  });
+  mermaidQueue = render.then(() => undefined, () => undefined);
+  return render;
 }
 
 /* ------------------------------------------------------------------ ECharts */
@@ -183,8 +204,8 @@ function asArray(value: unknown): unknown[] {
  * Translate the simplified `{ type, title, labels/x, series|datasets }` shape that AI tools
  * tend to emit into a full ECharts option with smooth curves and a hover tooltip.
  */
-export function simpleChartToOption(input: SimpleChart, dark: Dark): Record<string, unknown> {
-  const colors = palette(dark);
+export function simpleChartToOption(input: SimpleChart, theme: string): Record<string, unknown> {
+  const colors = palette(theme);
   const type = input.type === "bar" || input.type === "pie" || input.type === "scatter" ? input.type : "line";
   const raw = asArray(input.series).length ? asArray(input.series) : asArray(input.datasets);
   const categories = asArray(input.labels).length ? asArray(input.labels) : asArray(input.x);
@@ -195,7 +216,7 @@ export function simpleChartToOption(input: SimpleChart, dark: Dark): Record<stri
     const data = asArray(item.data);
     const color = CHART_COLORS[index % CHART_COLORS.length]!;
     if (type === "pie") {
-      return { name, type: "pie", radius: ["42%", "68%"], center: ["50%", "54%"], itemStyle: { borderColor: colors.canvas, borderWidth: 2 }, label: { color: colors.ink }, data };
+      return { name, type: "pie", radius: ["34%", "58%"], center: ["50%", input.title ? "60%" : "55%"], itemStyle: { borderColor: colors.canvas, borderWidth: 2 }, label: { color: colors.ink }, data };
     }
     if (type === "scatter") {
       return { name, type: "scatter", symbolSize: 9, itemStyle: { color, opacity: .85 }, data };
@@ -224,10 +245,12 @@ export function simpleChartToOption(input: SimpleChart, dark: Dark): Record<stri
       textStyle: { color: colors.ink, fontSize: 12 },
       valueFormatter: unit ? (value: unknown) => `${value}${unit}` : undefined,
     },
-    legend: { top: input.title ? 30 : 6, textStyle: { color: colors.muted, fontSize: 12 }, type: "scroll" },
+    legend: { top: input.title ? 36 : 8, textStyle: { color: colors.muted, fontSize: 12 }, type: "scroll" },
     grid: { left: 12, right: 16, top: input.title ? 62 : 38, bottom: 12, containLabel: true },
     xAxis: type === "pie" ? undefined : {
-      type: "category", data: categories, boundaryGap: type === "bar",
+      type: type === "scatter" && !categories.length ? "value" : "category",
+      data: categories.length ? categories : undefined, boundaryGap: type === "bar",
+      splitLine: { lineStyle: { color: colors.line } },
       axisLine: { lineStyle: { color: colors.line } },
       axisLabel: { color: colors.muted, fontSize: 11 },
       axisTick: { show: false },
@@ -242,25 +265,36 @@ export function simpleChartToOption(input: SimpleChart, dark: Dark): Record<stri
 }
 
 /** Merge the theme into a raw `echarts` block so it blends with the paper background. */
-function themeEChartsOption(option: Record<string, unknown>, dark: Dark) {
-  const colors = palette(dark);
+function themeEChartsOption(option: Record<string, unknown>, theme: string) {
+  const colors = palette(theme);
+  const record = (value: unknown): Record<string, unknown> =>
+    value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const each = (value: unknown, apply: (entry: Record<string, unknown>) => unknown) =>
+    Array.isArray(value) ? value.map(item => apply(record(item))) : value == null ? value : apply(record(value));
+  const style = (value: unknown, color: string) => ({ color, ...record(value) });
+  const line = (value: unknown) => ({ ...record(value), lineStyle: style(record(value).lineStyle, colors.line) });
+  const axis = (entry: Record<string, unknown>) => ({
+    ...entry, nameTextStyle: style(entry.nameTextStyle, colors.muted),
+    axisLabel: style(entry.axisLabel, colors.muted), axisLine: line(entry.axisLine), splitLine: line(entry.splitLine),
+  });
   return {
-    backgroundColor: "transparent",
-    color: CHART_COLORS,
-    textStyle: { color: colors.ink },
-    ...option,
-    tooltip: {
-      backgroundColor: colors.canvas,
-      borderColor: colors.line,
-      textStyle: { color: colors.ink, fontSize: 12 },
-      ...(option.tooltip as object | undefined),
-    },
+    backgroundColor: "transparent", color: CHART_COLORS, ...option,
+    textStyle: style(option.textStyle, colors.ink),
+    title: each(option.title, entry => ({
+      padding: 3, ...entry, textStyle: { fontSize: 14, ...style(entry.textStyle, colors.ink) },
+      subtextStyle: style(entry.subtextStyle, colors.muted),
+    })),
+    legend: each(option.legend, entry => ({ ...entry, textStyle: style(entry.textStyle, colors.muted),
+      pageTextStyle: style(entry.pageTextStyle, colors.muted) })),
+    xAxis: each(option.xAxis, axis), yAxis: each(option.yAxis, axis),
+    tooltip: { backgroundColor: colors.canvas, borderColor: colors.line, ...record(option.tooltip),
+      textStyle: style(record(option.tooltip).textStyle, colors.ink) },
   };
 }
 
 export interface ChartHandle {
   /** Re-render when the code or theme changes. */
-  update(code: string, dark: Dark): void;
+  update(code: string, theme: string): void;
   dispose(): void;
 }
 
@@ -268,56 +302,76 @@ export interface ChartHandle {
  * Mount a chart into `container`. Returns a handle that owns the instance, the ResizeObserver
  * and the pending render, so callers can dispose everything in one call.
  */
-export function mountChart(container: HTMLElement, lang: ChartLang, code: string, dark: Dark = isDark()): ChartHandle {
-  let instance: { setOption(option: unknown, notMerge?: boolean): void; resize(): void; dispose(): void } | null = null;
+export function mountChart(container: HTMLElement, lang: ChartLang, code: string,
+  theme = currentTheme(), measure = () => {}): ChartHandle {
+  let instance: ReturnType<EChartsModule["init"]> | undefined;
   let disposed = false;
   let generation = 0;
-  const observer = new ResizeObserver(() => instance?.resize());
+  let pending: (() => void) | undefined;
+  const fit = () => {
+    if (disposed || !container.clientWidth || !container.clientHeight) return;
+    if (pending) {
+      const draw = pending;
+      pending = undefined;
+      draw();
+    } else instance?.resize();
+  };
+  const observer = new ResizeObserver(fit);
   observer.observe(container);
 
   const fail = (message: string) => {
-    container.textContent = "";
+    instance?.dispose();
+    instance = undefined;
     const box = document.createElement("span");
     box.className = "md-render-error";
     box.textContent = message;
-    container.append(box);
+    container.replaceChildren(box);
+    measure();
   };
 
-  const update = (next: string, nextDark: Dark) => {
+  const update = (next: string, nextTheme: string) => {
+    pending = undefined;
     const ticket = ++generation;
     let option: Record<string, unknown>;
     try {
       const parsed: unknown = JSON.parse(next);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("expected a JSON object");
       option = lang === "chart"
-        ? simpleChartToOption(parsed as SimpleChart, nextDark)
-        : themeEChartsOption(parsed as Record<string, unknown>, nextDark);
+        ? simpleChartToOption(parsed as SimpleChart, nextTheme)
+        : themeEChartsOption(parsed as Record<string, unknown>, nextTheme);
     } catch (error) {
-      fail("图表配置解析失败：" + String((error as Error)?.message ?? error));
+      fail("图表配置解析失败：" + String(error instanceof Error ? error.message : error));
       return;
     }
     void loadECharts().then(echarts => {
       if (disposed || ticket !== generation) return;
-      instance ??= echarts.init(container, undefined, { renderer: "canvas" });
-      instance.setOption(option, true);
-      instance.resize();
+      pending = () => {
+        try {
+          if (!instance) {
+            container.replaceChildren();
+            instance = echarts.init(container, undefined, { renderer: "canvas" });
+          }
+          instance.setOption(option, true);
+          measure();
+        } catch (error) {
+          fail("图表渲染失败：" + String(error instanceof Error ? error.message : error));
+        }
+      };
+      fit();
     }).catch(error => {
-      if (!disposed && ticket === generation) fail("图表库加载失败：" + String((error as Error)?.message ?? error));
+      if (!disposed && ticket === generation) fail("图表库加载失败：" + String(error instanceof Error ? error.message : error));
     });
   };
 
-  update(code, dark);
-
+  update(code, theme);
   return {
-    update(next: string, nextDark: Dark) {
-      if (disposed) return;
-      update(next, nextDark);
-    },
+    update,
     dispose() {
       disposed = true;
       observer.disconnect();
+      pending = undefined;
       instance?.dispose();
-      instance = null;
+      instance = undefined;
     },
   };
 }

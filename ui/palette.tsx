@@ -119,8 +119,7 @@ export function Palette({ layout, windows, documents, recent, body: source, comm
     }
     let candidates: Item[];
     if (prefix === "@") {
-      const doc = layout.active_doc === null ? undefined : documents.get(layout.active_doc);
-      candidates = body ? parseOutline(body, doc?.path ?? null).map(item => ({
+      candidates = body ? parseOutline(body, layout.active_doc === null ? "txt" : source.getFormat(layout.active_doc)).map(item => ({
         id: "outline:" + item.pos, kind: "outline", title: item.title,
         detail: t("第 " + item.line + " 行", "Line " + item.line), run: () => goto(item.line),
       })) : [];

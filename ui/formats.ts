@@ -1,13 +1,16 @@
 
 import type { Text } from "@codemirror/state";
+import { closesFence, openFence, type Fence } from "./markdown-syntax";
 
 export interface OutlineItem { level: 1 | 2; title: string; pos: number; line: number }
+export type DocumentExtension = "txt" | "md";
 interface DocumentFormat {
-  extension: string;
+  extension: DocumentExtension;
   parseOutline(doc: Text): readonly OutlineItem[];
 }
 
 const outlineBlocks = new WeakMap<Text, readonly OutlineItem[]>();
+const markdownOutlines = new WeakMap<Text, readonly OutlineItem[]>();
 const chineseNumber = "[\\d０-９〇零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+";
 const chapter = new RegExp("^第\\s*" + chineseNumber + "\\s*[章节回卷幕]");
 const section = new RegExp("^" + chineseNumber + "、");
@@ -48,39 +51,28 @@ function plainOutline(doc: Text): readonly OutlineItem[] {
  * visual levels, so h1/h2 keep their level and h3–h6 fold into level 2.
  */
 function markdownOutline(doc: Text): readonly OutlineItem[] {
-  const existing = outlineBlocks.get(doc);
+  const existing = markdownOutlines.get(doc);
   if (existing) return existing;
   const items: OutlineItem[] = [];
-  if (doc.children) {
-    let pos = 0, lines = 0;
-    for (const child of doc.children) {
-      for (const item of markdownOutline(child)) {
-        items.push({ ...item, pos: item.pos + pos, line: item.line + lines });
-      }
-      pos += child.length + 1;
-      lines += child.lines;
-    }
-  } else {
-    let pos = 0, line = 1;
-    let fence: string | null = null;
-    for (const raw of doc.iterLines()) {
-      const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(raw);
-      if (fenceMatch) {
-        // A fenced block toggles; headings inside it are literal code, not structure.
-        if (fence === null) fence = fenceMatch[1]![0]!;
-        else if (fenceMatch[1]![0] === fence) fence = null;
-      } else if (fence === null) {
-        const heading = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(raw);
+  let pos = 0, line = 1;
+  let fence: Fence | null = null;
+  for (const raw of doc.iterLines()) {
+    if (fence) {
+      if (closesFence(raw, fence)) fence = null;
+    } else {
+      fence = openFence(raw);
+      if (!fence) {
+        const heading = /^ {0,3}(#{1,6})[ \t]+(.+)$/.exec(raw);
         if (heading) {
-          const depth = heading[1]!.length;
-          items.push({ level: depth === 1 ? 1 : 2, title: heading[2]!, pos, line });
+          const title = heading[2]!.replace(/[ \t]+#+[ \t]*$/, "").trim();
+          if (title) items.push({ level: heading[1] === "#" ? 1 : 2, title, pos, line });
         }
       }
-      pos += raw.length + 1;
-      line++;
     }
+    pos += raw.length + 1;
+    line++;
   }
-  outlineBlocks.set(doc, items);
+  markdownOutlines.set(doc, items);
   return items;
 }
 
@@ -112,9 +104,22 @@ function formatOf(path: string) {
   return formats.find(format => name.length > format.extension.length + 1 && name.endsWith("." + format.extension));
 }
 
-/** True for `.md` documents, which get the Markdown live preview and reader view. */
-export function isMarkdownPath(path: string | null) {
-  return path !== null && formatOf(path) === markdown;
+export function documentExtension(path: string | null): DocumentExtension {
+  return path === null ? defaultExtension : formatOf(path)?.extension ?? defaultExtension;
+}
+
+export function inferDraftFormat(body: string): DocumentExtension {
+  for (const line of body.split("\n")) {
+    if (openFence(line) || /^ {0,3}(?:#{1,6}[ \t]+\S|\$\$(?:[^$]|$))/.test(line)
+      || /^ {0,3}\|?[ \t]*:?-+:?[ \t]*\|[ \t]*:?-+:?(?:[ \t]*\|[ \t]*:?-+:?)*[ \t]*\|?[ \t]*$/.test(line)) return "md";
+  }
+  return "txt";
+}
+
+export function draftSaveName(firstLine: string) {
+  const name = firstLine.trim().replace(/^#{1,6}[ \t]+/, "").replace(/[<>:"/\\|?*\p{Cc}]/gu, "")
+    .trim().slice(0, 56).replace(/[\uD800-\uDBFF]$/, "").replace(/[. ]+$/, "");
+  return /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])(?:\.|$)/i.test(name) ? "" : name;
 }
 
 export function isSupportedPath(path: string) {
@@ -126,8 +131,8 @@ export function stripExtension(name: string) {
   return format ? name.slice(0, -format.extension.length - 1) : name;
 }
 
-export function parseOutline(doc: Text, path: string | null = null) {
-  return (path === null ? plainText : formatOf(path) ?? plainText).parseOutline(doc);
+export function parseOutline(doc: Text, format: DocumentExtension) {
+  return (format === "md" ? markdown : plainText).parseOutline(doc);
 }
 
 export function suggestNextSequentialName(existingFiles: string[]) {

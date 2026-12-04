@@ -5,23 +5,21 @@ interface MathSpan {
   display: boolean;
 }
 
-export function* mathSpans(source: string, skipCode = false): Iterable<MathSpan> {
-  const delimiter = skipCode ? /[$`]|~{3}/g : /\$/g;
-  const code = /(?:```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`)/y;
-  const math = /\$\$([\s\S]+?)\$\$|\$([^\n$]+)\$/y;
-  // A failed display scan has no later closing pair to rescan from, apart from
-  // overlapping dollars at the opener. Other failures stop at the next delimiter or newline.
+export function* mathSpans(source: string): Iterable<MathSpan> {
+  const delimiter = /\\+|\$+/g;
+  const math = /\$\$((?:\\[\s\S]|[^\\$]|\$(?!\$))+?)\$\$|\$(?![\s$])((?:\\[^\n]|[^\\\n$])+?)(?<!\s)\$(?![\d$])/y;
   for (let token = delimiter.exec(source); token; token = delimiter.exec(source)) {
     const from = token.index;
-    if (token[0] !== "$") {
-      code.lastIndex = from;
-      if (code.test(source)) delimiter.lastIndex = code.lastIndex;
+    if (token[0][0] === "\\") {
+      if (token[0].length % 2 && source[delimiter.lastIndex] === "$") delimiter.lastIndex++;
       continue;
     }
+    if (token[0].length > 2) continue;
     math.lastIndex = from;
     const match = math.exec(source);
     if (!match) continue;
     delimiter.lastIndex = math.lastIndex;
-    yield { from, to: math.lastIndex, tex: (match[1] ?? match[2]!).trim(), display: match[1] !== undefined };
+    const tex = (match[1] ?? match[2]!).trim();
+    if (tex) yield { from, to: math.lastIndex, tex, display: match[1] !== undefined };
   }
 }

@@ -5,7 +5,7 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { Drawer, type DrawerFile } from "./drawer";
 import type { FindRequest } from "./find-bar";
 import { useFloatingPosition } from "./floating-position";
-import { defaultExtension, isMarkdownPath, parentPath, type OutlineItem } from "./formats";
+import { documentExtension, draftSaveName, inferDraftFormat, parentPath, stripExtension, type OutlineItem } from "./formats";
 import { encodingName, errorText, locale, promoteQuickTabName, t, trayActionName } from "./i18n";
 import { desktop, ipc, listen, type DocumentData, type DocumentSummary, type RuntimeInfo, type SearchHit, type TabDropTarget, type WindowSession } from "./ipc";
 import { defaultPrefs, parsePreferences, usePreferences, type Preferences } from "./preferences";
@@ -363,7 +363,11 @@ export function App() {
       const editor = pool.current!;
       const doc = documents.get(id);
       if (as || doc?.is_draft) {
-        const chosen = await ipc.choosePath(true, doc?.name ?? t("未命名", "Untitled") + "." + defaultExtension);
+        const body = doc?.is_draft ? editor.bodyFor(id) : undefined;
+        const draftText = doc?.is_draft ? body?.toString() ?? (await ipc.readDocument(id)).body : "";
+        const preferred = doc?.is_draft ? editor.draftFormat(id) ?? inferDraftFormat(draftText) : documentExtension(doc?.path ?? null);
+        const stem = doc?.name ? stripExtension(doc.name) : draftSaveName(draftText.split("\n", 1)[0]!);
+        const chosen = await ipc.choosePath(true, stem || t("未命名", "Untitled"), preferred);
         if (!chosen) return;
         await editor.save(id, chosen);
       } else {
@@ -648,7 +652,8 @@ export function App() {
 
   const activeId = layout?.active_doc ?? null;
   const activeSummary = activeId === null ? undefined : documents.get(activeId);
-  const markdownActive = isMarkdownPath(activeSummary?.path ?? null);
+  const activeFormat = activeId === null ? "txt" : pool.current!.getFormat(activeId);
+  const markdownActive = activeFormat === "md";
   // Leaving a `.md` tab must never strand the reader overlay over a plain-text document.
   useEffect(() => { if (!markdownActive) setReading(false); }, [markdownActive]);
   const activeTab = layout?.tabs.find(tab => tab.doc_id === activeId);
@@ -866,6 +871,7 @@ export function App() {
     return {
       id: tab.doc_id, name: doc?.name ?? (doc?.is_draft ? t("未命名草稿", "Untitled draft") : t("正在读取…", "Loading…")),
       path: doc?.path ?? null, draft: doc?.is_draft ?? false,
+      format: doc ? editor?.getFormat(doc.id) ?? documentExtension(doc.path) : null,
       dirty: Boolean(doc?.pending || editor?.dirty(tab.doc_id)), readOnly: tab.read_only,
     };
   }) ?? [], [layoutTabs, documents, editor, structureVersion, prefs.language]);
@@ -917,11 +923,11 @@ export function App() {
         {layout && !layout.tabs.length && <button className="empty-editor" type="button" onClick={create}><FileText />{t("新建草稿", "New draft")}</button>}
         {reading && markdownActive && active && (
           <Suspense fallback={null}>
-            <MarkdownReader body={readerBody} docId={active.docId} scrollFraction={readerScroll.current} exit={toggleReading} />
+            <MarkdownReader body={readerBody} docId={active.summary.is_draft ? null : active.docId} scrollFraction={readerScroll.current} exit={toggleReading} />
           </Suspense>
         )}
         {layout && drawer && <Drawer key={layout.folder ?? ""} layout={layout} windows={currentWindows} documents={documents}
-          body={editor!} activePath={active?.summary.path ?? null} locale={locale} {...drawerActions} />}
+          body={editor!} activeFormat={activeFormat} locale={locale} {...drawerActions} />}
         <Suspense fallback={null}>
           {control === "snapshots" && active && <Snapshots key={active.docId} docId={active.docId}
             body={editor!} readOnly={editor!.view.state.readOnly}
@@ -979,6 +985,9 @@ export function App() {
         <div className="status-left">
           {active && <i className={"status-dot" + (active.summary.is_draft ? " draft" : dirty ? " dirty" : "")} />}
           {pathLabel && <span className="status-path" title={pathLabel}>{pathLabel}</span>}
+          {active?.summary.is_draft && <button type="button" className={"status-chip draft-format format-" + activeFormat}
+            aria-pressed={markdownActive} title={t("切换草稿 TXT / Markdown 模式", "Toggle draft TXT / Markdown mode")}
+            onClick={() => editor!.toggleDraftFormat(active.docId)}>{activeFormat.toUpperCase()}</button>}
           {markdownActive && <button type="button" className={"status-chip md-mode" + (reading ? " on" : "")}
             title={t("Ctrl+E 切换阅读视图与源码编辑", "Ctrl+E toggles the reading view and source editing")}
             onClick={toggleReading}>{reading ? <PencilLine /> : <BookOpen />}

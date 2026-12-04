@@ -2,7 +2,7 @@
 import { Ellipsis, PanelLeft, Pin, Plus, Search, X } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useFloatingPosition } from "./floating-position";
-import { stripExtension } from "./formats";
+import { stripExtension, type DocumentExtension } from "./formats";
 import { t } from "./i18n";
 import { ipc, type TabDropTarget } from "./ipc";
 import type { Shortcuts } from "./shortcuts";
@@ -13,6 +13,7 @@ export interface TabLabel {
   name: string;
   path: string | null;
   draft: boolean;
+  format: DocumentExtension | null;
   dirty: boolean;
   readOnly: boolean;
 }
@@ -222,12 +223,13 @@ export const Titlebar = memo(function Titlebar(props: Props) {
         <div className="tab-list" role="tablist" aria-label={t("文档标签", "Document tabs")}>
           {props.tabs.map(tab => (
             <div key={tab.id} data-doc={tab.id}
-              className={["tab", props.active === tab.id && "active", props.tabs.length === 1 && "single", tab.draft && "scratch", ghost?.before === tab.id && "drop-before"].filter(Boolean).join(" ")}
+              className={["tab", tab.dirty && "is-dirty", props.active === tab.id && "active", props.tabs.length === 1 && "single", tab.draft && "scratch", ghost?.before === tab.id && "drop-before"].filter(Boolean).join(" ")}
               onPointerDown={event => start(event, tab)}
               onAuxClick={event => { if (event.button === 1) { event.preventDefault(); props.closeTab(tab.id); } }}
               onDoubleClick={event => { if (!(event.target as Element).closest("input,.tab-close")) props.beginRename(tab.id); }}
               onContextMenu={event => props.tabMenu(event, tab)}>
-              {(tab.draft || tab.dirty) && <i className={"tab-dot " + (tab.draft ? "draft" : "dirty")} />}
+              {tab.format && <span className={"tab-format format-" + tab.format}>{tab.format.toUpperCase()}</span>}
+              {tab.draft && <i className="tab-dot draft" aria-label={t("草稿", "Draft")} />}
               {props.renaming === tab.id
                 ? <RenameField tab={tab} commit={name => props.rename(tab.id, name)} cancel={props.cancelRename} report={props.report} />
                 : <button type="button" role="tab" aria-selected={props.active === tab.id} title={tab.path ?? tab.name}

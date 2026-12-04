@@ -1,14 +1,17 @@
 use crate::{files::Result, language::tr};
 use std::path::Path;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
 pub enum DocumentFormat {
+    #[default]
+    #[serde(rename = "txt")]
     PlainText,
+    #[serde(rename = "md")]
     Markdown,
 }
 
 impl DocumentFormat {
-    fn extension(self) -> &'static str {
+    pub fn extension(self) -> &'static str {
         match self {
             Self::PlainText => "txt",
             Self::Markdown => "md",
@@ -40,16 +43,33 @@ pub fn default_extension() -> &'static str {
     DocumentFormat::PlainText.extension()
 }
 
-pub fn dialog_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    let combined: &'static [&'static str] = &["txt", "md"];
-    let single: &'static [&'static str] = &["txt"];
-    let markdown: &'static [&'static str] = &["md"];
+type DialogFilter = (&'static str, &'static [&'static str]);
+
+fn format_filter(format: DocumentFormat) -> DialogFilter {
+    let extensions: &[_] = match format {
+        DocumentFormat::PlainText => &["txt"],
+        DocumentFormat::Markdown => &["md"],
+    };
+    (format.label(), extensions)
+}
+
+pub fn open_dialog_filters() -> [DialogFilter; 3] {
     [
-        (tr("所有支持文档", "All supported documents"), combined),
-        (DocumentFormat::PlainText.label(), single),
-        (DocumentFormat::Markdown.label(), markdown),
+        (
+            tr("所有支持文档", "All supported documents"),
+            &["txt", "md"],
+        ),
+        format_filter(DocumentFormat::PlainText),
+        format_filter(DocumentFormat::Markdown),
     ]
-    .into_iter()
+}
+
+pub fn save_dialog_filters(preferred: DocumentFormat) -> [DialogFilter; 2] {
+    let other = match preferred {
+        DocumentFormat::PlainText => DocumentFormat::Markdown,
+        DocumentFormat::Markdown => DocumentFormat::PlainText,
+    };
+    [format_filter(preferred), format_filter(other)]
 }
 
 pub fn ensure_supported_extension(path: &Path) -> Result<()> {
@@ -148,11 +168,24 @@ mod tests {
     }
 
     #[test]
-    fn dialog_filters_offer_combined_and_per_format_entries() {
-        let filters: Vec<_> = dialog_filters().collect();
+    fn open_filters_offer_combined_and_per_format_entries() {
+        let filters = open_dialog_filters();
         assert_eq!(filters.len(), 3);
         assert_eq!(filters[0].1, ["txt", "md"]);
         assert_eq!(filters[1].1, ["txt"]);
         assert_eq!(filters[2].1, ["md"]);
+    }
+
+    #[test]
+    fn save_filters_offer_single_formats_preferred_first() {
+        let extensions = |format| save_dialog_filters(format).map(|(_, ext)| ext);
+        assert_eq!(
+            extensions(DocumentFormat::Markdown),
+            [&["md"][..], &["txt"][..]]
+        );
+        assert_eq!(
+            extensions(DocumentFormat::PlainText),
+            [&["txt"][..], &["md"][..]]
+        );
     }
 }

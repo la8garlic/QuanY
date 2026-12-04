@@ -193,7 +193,8 @@ export const ipc = {
   deleteDocument: (doc_id: number, expected_path: string) => invoke<void>("delete_document_permanently", { doc_id, expected_path }),
   bookmark: (doc_id: number, place: Place) => invoke<void>("bookmark_document", { doc_id, place }),
   chooseFolder: (directory: string | null = null) => invoke<string | null>("choose_folder", { directory }),
-  choosePath: (save: boolean, name: string | null = null) => invoke<string | null>("choose_document_path", { save, name }),
+  choosePath: (save: boolean, name: string | null = null, preferred_format: import("./formats").DocumentExtension | null = null) =>
+    invoke<string | null>("choose_document_path", { save, name, preferred_format }),
   createFile: (name: string, relative_dir: string | null) => invoke<number>("create_file_in_folder", { name, relative_dir }),
   openWorkspaceDocument: (relative: string, read_only = false) => invoke<number>("open_workspace_document", { relative, read_only }),
   scanFolder: () => invoke<FolderView>("scan_folder"),

@@ -1,7 +1,7 @@
 
 import { ChevronDown, FolderOpen, Plus, RefreshCw, Search, Settings, X } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode, type RefObject } from "react";
-import { fileName, joinPath, parentPath, parseOutline, pathKey, stripExtension, suggestNextSequentialName, type OutlineItem } from "./formats";
+import { fileName, joinPath, parentPath, parseOutline, pathKey, stripExtension, suggestNextSequentialName, type DocumentExtension, type OutlineItem } from "./formats";
 import { t, type locale } from "./i18n";
 import { ipc, type DocumentSummary, type FolderView, type WindowSession } from "./ipc";
 import type { ActiveBody } from "./tabs";
@@ -16,7 +16,7 @@ interface Props {
   layout: WindowSession;
   windows: WindowSession[];
   documents: ReadonlyMap<number, DocumentSummary>;
-  activePath: string | null;
+  activeFormat: DocumentExtension;
   body: ActiveBody;
   locale: typeof locale;
   chooseFolder(): void;
@@ -31,10 +31,10 @@ interface Props {
   report(error: unknown): void;
 }
 
-function DrawerOutline({ body, activePath, jump, scrollRef }: Pick<Props, "body" | "activePath" | "jump"> & { scrollRef: RefObject<HTMLDivElement | null> }) {
+function DrawerOutline({ body, activeFormat, jump, scrollRef }: Pick<Props, "body" | "activeFormat" | "jump"> & { scrollRef: RefObject<HTMLDivElement | null> }) {
   const doc = useSyncExternalStore(body.subscribeBody, body.getBody);
   const cursorPos = useSyncExternalStore(body.subscribeCursor, body.getCursorPos);
-  const outline = useMemo(() => doc ? parseOutline(doc, activePath) : [], [doc, activePath]);
+  const outline = useMemo(() => doc ? parseOutline(doc, activeFormat) : [], [doc, activeFormat]);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
   // Binary search for the last heading at or before the caret.
@@ -234,7 +234,7 @@ export const Drawer = memo(function Drawer(props: Props) {
 
   let contents: ReactNode;
   if (view === "outline") {
-    contents = <DrawerOutline body={props.body} activePath={props.activePath} jump={props.jump} scrollRef={scrollRef} />;
+    contents = <DrawerOutline body={props.body} activeFormat={props.activeFormat} jump={props.jump} scrollRef={scrollRef} />;
   } else {
     contents = <>
       {folder ? (
