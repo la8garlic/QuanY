@@ -1,5 +1,5 @@
 
-const cjk = "\\u2e80-\\u2fdf\\u3000-\\u303f\\u3040-\\u30ff\\u3100-\\u312f\\u3200-\\u4dbf\\u4e00-\\u9fff\\uac00-\\ud7af\\uf900-\\ufaff\\ufe30-\\ufe4f";
+const cjk = "\\u2e80-\\u2fdf\\u3040-\\u30ff\\u3100-\\u312f\\u3200-\\u4dbf\\u4e00-\\u9fff\\uac00-\\ud7af\\uf900-\\ufaff\\ufe30-\\ufe4f";
 const halfWidth = "A-Za-z0-9";
 const cjkBeforeLatin = new RegExp("([" + cjk + "])([" + halfWidth + "])", "g");
 const latinBeforeCjk = new RegExp("([" + halfWidth + "])([" + cjk + "])", "g");
