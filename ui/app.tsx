@@ -7,10 +7,11 @@ import type { FindRequest } from "./find-bar";
 import { useFloatingPosition } from "./floating-position";
 import { documentExtension, draftSaveName, inferDraftFormat, parentPath, stripExtension, type OutlineItem } from "./formats";
 import { encodingName, errorText, locale, promoteQuickTabName, t, trayActionName } from "./i18n";
-import { desktop, ipc, listen, type DocumentData, type DocumentSummary, type RuntimeInfo, type SearchHit, type TabDropTarget, type WindowSession } from "./ipc";
+import { desktop, ipc, listen, type DocumentData, type DocumentSummary, type LayerColor, type MarginKind, type MarginNote, type RuntimeInfo, type SearchHit, type TabDropTarget, type WindowSession } from "./ipc";
 import { defaultPrefs, parsePreferences, usePreferences, type FontPreset, type Preferences } from "./preferences";
 import { TabPool } from "./tabs";
 import { Titlebar, type TabLabel } from "./titlebar";
+import { MarginTabs, noteKey, useMarginNotes } from "./margin-tabs";
 import { page, selectText } from "./writing";
 import type { PaletteCommand } from "./palette";
 import type { DeleteFileTarget } from "./delete-file";
@@ -24,8 +25,22 @@ const FolderSearch = lazy(() => import("./folder-search").then(module => ({ defa
 const Snapshots = lazy(() => import("./snapshots").then(module => ({ default: module.Snapshots })));
 const DeleteFile = lazy(() => import("./delete-file").then(module => ({ default: module.DeleteFile })));
 const FindBar = lazy(() => import("./find-bar").then(module => ({ default: module.FindBar })));
+// The layer chrome only exists once a window has layers, so it never enters the first bundle.
+const LayersPanel = lazy(() => import("./layers-panel").then(module => ({ default: module.LayersPanel })));
+const ReferenceDeck = lazy(() => import("./reference-deck").then(module => ({ default: module.ReferenceDeck })));
 // The reader pulls in marked and DOMPurify, so it is only fetched when the reading view opens.
 const MarkdownReader = lazy(() => import("./markdown").then(module => ({ default: module.MarkdownReader })));
+
+const DECK_WIDTH_KEY = "quany.deck-width";
+const JUMP_STACK_LIMIT = 20;
+
+function readDeckWidth() {
+  try {
+    const stored = Number(localStorage.getItem(DECK_WIDTH_KEY));
+    if (Number.isFinite(stored) && stored >= 260 && stored <= 900) return stored;
+  } catch { /* storage unavailable: fall through to the default */ }
+  return 340;
+}
 
 type Control = "commands" | "folder-search" | "snapshots";
 interface MenuItem { label: string; run(): void; shortcut?: string; disabled?: boolean }
@@ -178,6 +193,17 @@ export function App() {
   /** Word-count breakdown popover, opened from the status bar. */
   const [statsOpen, setStatsOpen] = useState(false);
   const [metric, setMetric] = useState<StatusMetric>(readMetric);
+  /** The PS-style layer panel: a popup, or a pinned narrow column. */
+  const [layersOpen, setLayersOpen] = useState(false);
+  const [layersPinned, setLayersPinned] = useState(false);
+  /** Margin tabs the user sent to the reference deck, by key. */
+  const [deckKeys, setDeckKeys] = useState<string[]>([]);
+  const [focusedCard, setFocusedCard] = useState<string | null>(null);
+  const [deckWidth, setDeckWidth] = useState(readDeckWidth);
+  const [viewport, setViewport] = useState<{ from: number; to: number } | null>(null);
+  /** Positions to return to after a bookmark or outline jump, newest last. */
+  const jumpStack = useRef<{ docId: number; pos: number; scrollTop: number }[]>([]);
+  const restoreTarget = useRef<{ docId: number; pos: number; scrollTop: number } | null>(null);
   function chooseMetric(next: StatusMetric) {
     setMetric(next);
     try { localStorage.setItem(METRIC_KEY, next); } catch { /* storage unavailable: keep in memory */ }
@@ -292,6 +318,17 @@ export function App() {
     };
     const mounted = new TabPool(host.current!, currentPrefs.current, () => {
       redraw(value => value + 1);
+      const restore = restoreTarget.current;
+      if (restore && mounted.active?.docId === restore.docId) {
+        restoreTarget.current = null;
+        requestAnimationFrame(() => {
+          if (disposed) return;
+          const view = mounted.view;
+          const pos = Math.min(restore.pos, view.state.doc.length);
+          view.dispatch({ selection: { anchor: pos } });
+          view.scrollDOM.scrollTop = restore.scrollTop;
+        });
+      }
       const jump = jumpTarget.current;
       if (jump && mounted.active?.docId === jump.id) {
         jumpTarget.current = null;
@@ -340,6 +377,7 @@ export function App() {
         });
       })),
       listen("prefs-changed", pref => afterBootstrap(() => syncPref(pref))),
+      listen("layout-changed", snapshot => afterBootstrap(() => receiveLayout(snapshot))),
       listen("tab-merge-preview", ({ active }) => setMergePreview(active)),
       listen("window-flush-request", request => { void mounted.prepareExit(request).catch(report); }),
       listen("window-flush-finished", id => mounted.finishExit(id)),
@@ -624,21 +662,147 @@ export function App() {
     const view = pool.current!.view;
     if (item.pos > view.state.doc.length) return;
     setDrawer(false);
+    pushJump();
     const top = Math.max(0, view.lineBlockAt(item.pos).top - view.scrollDOM.clientHeight * 0.28);
     view.dispatch({ selection: { anchor: item.pos } });
     view.focus();
     view.scrollDOM.scrollTo({ top, behavior: "smooth" });
   }
 
+  /** Remember where the caret is, so a long jump can be undone with Alt+Backspace. */
+  function pushJump() {
+    const editor = pool.current;
+    if (!editor?.active) return;
+    jumpStack.current.push({
+      docId: editor.active.docId,
+      pos: editor.view.state.selection.main.head,
+      scrollTop: editor.view.scrollDOM.scrollTop,
+    });
+    if (jumpStack.current.length > JUMP_STACK_LIMIT) jumpStack.current.shift();
+  }
+
+  function jumpBack() {
+    const entry = jumpStack.current.pop();
+    if (!entry) {
+      notify(t("没有可返回的位置", "Nowhere to go back to"));
+      return;
+    }
+    restoreTarget.current = entry;
+    if (windowState.current!.active_doc === entry.docId) {
+      // The document is already mounted, so the restore has to run here.
+      restoreTarget.current = null;
+      const view = pool.current!.view;
+      view.dispatch({ selection: { anchor: Math.min(entry.pos, view.state.doc.length) } });
+      view.scrollDOM.scrollTop = entry.scrollTop;
+      view.focus();
+    } else run(() => openInCanvas(entry.docId, null));
+  }
+
+  /** Bring a document onto the main canvas, making its layer the primary one when needed. */
+  async function openInCanvas(docId: number, line: number | null) {
+    const here = windowState.current!;
+    const layerId = here.tabs.find(tab => tab.doc_id === docId)?.layer_id ?? null;
+    const primary = here.layers.find(layer => layer.is_primary);
+    if (layerId && primary && layerId !== primary.id) await ipc.updateLayer(layerId, { is_primary: true });
+    if (!windowState.current!.tabs.some(tab => tab.doc_id === docId)) await ipc.openExisting(docId, false);
+    if (line !== null) jumpTarget.current = { id: docId, line };
+    else focusTarget.current = docId;
+    await ipc.activateTab(docId);
+  }
+
+  function layerOf(docId: number) {
+    return windowState.current?.tabs.find(tab => tab.doc_id === docId)?.layer_id ?? null;
+  }
+
+  async function addMarginNote(kind: MarginKind, targetDocId: number | null = null) {
+    const active = pool.current?.active;
+    if (!active) return;
+    const state = pool.current!.view.state;
+    const pos = state.selection.main.head;
+    const line = state.doc.lineAt(pos);
+    const body = line.text.trim();
+    const title = kind === "sticky" ? t("旁白", "Narration")
+      : kind === "pin" ? (documents.get(targetDocId!)?.name ?? t("引用", "Reference"))
+        : body.slice(0, 24) || t("书签", "Bookmark");
+    await ipc.createMarginNote({
+      doc_id: active.docId,
+      kind,
+      title,
+      line_number: line.number,
+      char_offset: pos,
+      excerpt: kind === "anchor" ? line.text.slice(0, 160) : "",
+      note_body: kind === "sticky" ? "" : undefined,
+      layer_id: layerOf(active.docId),
+      target_doc_id: targetDocId,
+    });
+  }
+
+  function pinMenu() {
+    const active = pool.current?.active;
+    if (!active) return;
+    const candidates = [...documents.values()]
+      .filter(doc => doc.id !== active.docId)
+      .slice(0, 14)
+      .map(doc => ({
+        label: doc.name ?? (doc.is_draft ? t("未命名草稿", "Untitled draft") : String(doc.id)),
+        run: () => run(() => addMarginNote("pin", doc.id), active.docId),
+      }));
+    if (!candidates.length) {
+      notify(t("没有可引用的其他文档", "No other document to reference"));
+      return;
+    }
+    setMenu({ x: Math.round(window.innerWidth / 2), y: 120, items: candidates });
+  }
+
+  function compareNote(note: MarginNote) {
+    const key = noteKey(note);
+    const layer = note.layer_id ? layout?.layers.find(entry => entry.id === note.layer_id) : undefined;
+    if (layer && !layer.visible) run(() => ipc.updateLayer(layer.id, { visible: true }));
+    setDeckKeys(keys => keys.includes(key) ? keys : [...keys, key]);
+    setFocusedCard(key);
+  }
+
+  function jumpToNote(note: MarginNote) {
+    const target = note.kind === "pin" ? note.target_doc_id : note.doc_id;
+    if (target === null) return;
+    pushJump();
+    if (note.kind === "anchor" && pool.current?.active?.docId === target) {
+      moveToLine(pool.current, target, note.line_number);
+      return;
+    }
+    run(() => openInCanvas(target, note.kind === "anchor" ? note.line_number : null), target);
+  }
+
+  function tearOff(docId: number) {
+    run(async () => {
+      await pool.current!.save(docId, null, false);
+      await ipc.newWindow({ kind: "document", doc_id: docId, read_only: false });
+    }, docId);
+  }
+
   function tabMenu(event: MouseEvent<HTMLDivElement>, tab: TabLabel) {
     event.preventDefault();
     const id = tab.id;
+    const layerItems = [
+      { label: t("新建图层…", "New layer…"), run: () => run(async () => {
+        const created = await ipc.createLayer(t("图层", "Layer") + " " + (layout!.layers.length + 1), null, id);
+        const layer = created.layers[created.layers.length - 1];
+        if (layer) await ipc.updateLayer(layer.id, { is_primary: true });
+      }, id) },
+      ...layout!.layers
+        .filter(layer => layer.id !== layerOf(id))
+        .map(layer => ({ label: t("移入图层：", "Move to layer: ") + layer.name,
+          run: () => run(() => ipc.assignTabLayer(id, layer.id), id) })),
+      ...(layerOf(id) ? [{ label: t("移出图层", "Remove from its layer"), run: () => run(() => ipc.assignTabLayer(id, null), id) }] : []),
+    ];
     setMenu({ x: event.clientX, y: event.clientY, items: [
       { label: t("重命名", "Rename"), shortcut: prefs.shortcuts.rename, run: () => setRenaming(id) },
       { label: t("独立成窗", "Detach to window"), disabled: layout!.tabs.length < 2, run: () => run(() => detach(id), id) },
       { label: t("在新窗口同步打开", "Open a synced copy"), run: () => openElsewhere(id, tab.readOnly) },
       { label: tab.readOnly ? t("恢复编辑", "Resume editing") : t("只读阅读", "Read-only reading"), run: () => readOnly(id, !tab.readOnly) },
       { label: t("在资源管理器中显示", "Show in Explorer"), disabled: !tab.path, run: () => run(() => ipc.reveal(id), id) },
+      null,
+      ...layerItems,
       null,
       { label: t("关闭标签", "Close tab"), shortcut: prefs.shortcuts.close, run: () => closeTab(id) },
       { label: t("关闭其他标签", "Close other tabs"), disabled: layout!.tabs.length < 2, run: () => run(async () => {
@@ -773,6 +937,8 @@ export function App() {
     saveAs: () => { if (activeId !== null) save(activeId, true); },
     rename: () => { if (activeId !== null) setRenaming(activeId); },
     toggleReading,
+    toggleLayers: () => setLayersOpen(value => !value),
+    addBookmark: () => { if (activeId !== null) run(() => addMarginNote("anchor"), activeId); },
   };
 
   function shortcutCommand(action: ShortcutAction, quick = false): PaletteCommand {
@@ -808,6 +974,14 @@ export function App() {
         keywords: "typewriter 打字机 居中", run: () => run(() => changePreference("typewriter", !prefs.typewriter)) },
       { id: "print", title: t("打印 / 导出 PDF", "Print / export PDF"),
         keywords: "print pdf 打印 导出", run: () => window.print() },
+      shortcutCommand("toggleLayers"),
+      shortcutCommand("addBookmark"),
+      { id: "new-sticky", title: t("新建旁白便签", "New narration note"), keywords: "sticky note 便签 旁白",
+        run: () => { if (activeId !== null) run(() => addMarginNote("sticky"), activeId); } },
+      { id: "pin-document", title: t("将当前文档钉为跨文档引用签…", "Pin a document as a cross-reference…"),
+        keywords: "pin reference 引用 钉", run: pinMenu },
+      { id: "jump-back", title: t("返回跳转前位置", "Return to the position before the last jump"), shortcut: "Alt+Backspace",
+        keywords: "back return 返回 跳转", run: jumpBack },
     ];
     if (layout!.folder) commands.push({ id: "unbind", title: t("关闭当前文件夹", "Unbind current folder"), run: unbind });
     if (canMerge) commands.push({ id: "merge", title: t("合并全部编辑窗口到此窗", "Merge editor windows into this window"), run: () => run(ipc.mergeWindows) });
@@ -911,6 +1085,22 @@ export function App() {
       return;
     }
     if (action) { event.preventDefault(); actions[action](); return; }
+    // Layer flow: Alt+N focuses a layer, Alt+Shift+N overlays or hides it, like clicking its eye.
+    if (event.altKey && !event.ctrlKey && !event.metaKey && layout.layers.length && /^[1-9]$/.test(key)) {
+      const layer = layout.layers[Number(key) - 1];
+      if (!layer) return;
+      event.preventDefault();
+      if (event.shiftKey) run(() => ipc.updateLayer(layer.id, { visible: !layer.visible }));
+      else if (!layer.is_primary) run(() => ipc.updateLayer(layer.id, { is_primary: true }));
+      return;
+    }
+    // Only intercept Alt+Backspace while there is somewhere to go back to, so an unlayered
+    // window keeps whatever the platform does with that chord.
+    if (event.altKey && !event.ctrlKey && !event.metaKey && key === "backspace" && jumpStack.current.length) {
+      event.preventDefault();
+      jumpBack();
+      return;
+    }
     if (event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey && !control && !menu && !find
       && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
       event.preventDefault();
@@ -923,8 +1113,8 @@ export function App() {
     }
     if (/^[1-9]$/.test(key)) {
       event.preventDefault();
-      const tab = layout.tabs[Number(key) - 1];
-      if (tab) activate(tab.doc_id);
+      const tab = tabs[Number(key) - 1];
+      if (tab) activate(tab.id);
     } else if (key === "+" || key === "=" || key === "-" || key === "0") {
       event.preventDefault();
       zoom.current(key === "0" ? "reset" : key === "-" ? -1 : 1);
@@ -971,28 +1161,48 @@ export function App() {
     }, [editor, reading]),
   );
   const layoutTabs = layout?.tabs;
-  const tabs = useMemo<TabLabel[]>(() => layoutTabs?.map(tab => {
-    const doc = documents.get(tab.doc_id);
-    return {
-      id: tab.doc_id, name: doc?.name ?? (doc?.is_draft ? t("未命名草稿", "Untitled draft") : t("正在读取…", "Loading…")),
-      path: doc?.path ?? null, draft: doc?.is_draft ?? false,
-      format: doc ? editor?.getFormat(doc.id) ?? documentExtension(doc.path) : null,
-      dirty: Boolean(doc?.pending || editor?.dirty(tab.doc_id)), readOnly: tab.read_only,
-    };
-  }) ?? [], [layoutTabs, documents, editor, structureVersion, prefs.language]);
+  const layoutLayers = layout?.layers;
+  /** With layers the ribbon only carries the main canvas layer, so stacked documents stay out of the way. */
+  const primaryLayer = layoutLayers?.find(layer => layer.is_primary) ?? null;
+  const tabs = useMemo<TabLabel[]>(() => {
+    const colors = new Map((layoutLayers ?? []).map(layer => [layer.id, layer.color as LayerColor]));
+    const shown = primaryLayer
+      ? (layoutTabs ?? []).filter(tab => !tab.layer_id || tab.layer_id === primaryLayer.id)
+      : layoutTabs ?? [];
+    return shown.map(tab => {
+      const doc = documents.get(tab.doc_id);
+      return {
+        id: tab.doc_id, name: doc?.name ?? (doc?.is_draft ? t("未命名草稿", "Untitled draft") : t("正在读取…", "Loading…")),
+        path: doc?.path ?? null, draft: doc?.is_draft ?? false,
+        format: doc ? editor?.getFormat(doc.id) ?? documentExtension(doc.path) : null,
+        dirty: Boolean(doc?.pending || editor?.dirty(tab.doc_id)), readOnly: tab.read_only,
+        layerColor: layoutLayers?.length ? colors.get(tab.layer_id ?? primaryLayer?.id ?? "") ?? null : null,
+      };
+    });
+  }, [layoutTabs, layoutLayers, primaryLayer, documents, editor, structureVersion, prefs.language]);
   const titlebarActions = {
     activate: useEvent(activate),
     closeTab: useEvent(closeTab),
     create: useEvent(create),
     toggleDrawer: useEvent(() => setDrawer(value => !value)),
     palette: useEvent(actions.palette),
+    toggleLayers: useEvent(() => setLayersOpen(value => !value)),
     togglePinned: useEvent(() => run(() => ipc.pin(!layout!.pinned))),
     more: useEvent(more),
     tabMenu: useEvent(tabMenu),
     beginRename: setRenaming,
     cancelRename: useEvent(() => setRenaming(null)),
     rename: useEvent(rename),
-    reorder: useEvent(async (id: number, position: number) => { await ipc.moveTab(id, position); }),
+    reorder: useEvent(async (id: number, position: number) => {
+      // The ribbon may only show the main layer, so the drop index has to be translated
+      // back into a position inside the window's full tab list.
+      const all = windowState.current!.tabs;
+      const primary = windowState.current!.layers.find(layer => layer.is_primary);
+      const shown = primary ? all.filter(tab => !tab.layer_id || tab.layer_id === primary.id) : all;
+      const others = shown.filter(tab => tab.doc_id !== id);
+      const before = position >= others.length ? null : others[position];
+      await ipc.moveTab(id, before ? all.findIndex(tab => tab.doc_id === before.doc_id) : all.length);
+    }),
     drop: useEvent(dropTab),
     closeWindow: useEvent(() => run(ipc.closeWindow)),
     report,
@@ -1010,6 +1220,48 @@ export function App() {
     report,
   };
   const syncCount = active ? currentWindows.filter(window => window.tabs.some(tab => tab.doc_id === active.docId)).length : 0;
+  const { notes: marginNotes } = useMarginNotes(editor ?? null, activeId, report);
+  const overlayLayers = useMemo(
+    () => (layout?.layers ?? []).filter(layer => layer.visible && !layer.is_primary),
+    [layout?.layers],
+  );
+  const deckCards = useMemo(() => deckKeys.flatMap(key => {
+    const note = marginNotes.find(entry => noteKey(entry) === key);
+    return note ? [{ key, note }] : [];
+  }), [deckKeys, marginNotes]);
+  const deckOpen = overlayLayers.length > 0 || deckCards.length > 0;
+  const openKeys = useMemo(() => new Set(deckKeys), [deckKeys]);
+  const layerDot = overlayLayers[0]?.color ?? null;
+
+  // Which lines the canvas is showing drives the "this bookmark is on screen" nudge.
+  useEffect(() => {
+    const view = editor?.view;
+    if (!view) return;
+    let timer: number | undefined;
+    const measure = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (!view.state.doc.length) { setViewport(null); return; }
+        const top = view.scrollDOM.scrollTop;
+        const bottom = top + view.scrollDOM.clientHeight;
+        const from = view.state.doc.lineAt(Math.min(view.lineBlockAtHeight(top).from, view.state.doc.length)).number;
+        const to = view.state.doc.lineAt(Math.min(view.lineBlockAtHeight(bottom).to, view.state.doc.length)).number;
+        setViewport(previous => previous && previous.from === from && previous.to === to ? previous : { from, to });
+      }, 160);
+    };
+    view.scrollDOM.addEventListener("scroll", measure, { passive: true });
+    measure();
+    return () => {
+      window.clearTimeout(timer);
+      view.scrollDOM.removeEventListener("scroll", measure);
+    };
+  }, [editor, activeId, structureVersion]);
+
+  // Splitting or closing the deck changes the canvas width, so CodeMirror has to re-measure.
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => pool.current?.view.requestMeasure());
+    return () => cancelAnimationFrame(frame);
+  }, [deckOpen, deckWidth, layersPinned, layersOpen]);
   const dirty = active && (active.summary.pending || editor!.dirty(active.docId));
   const pathLabel = active?.summary.path ?? (active?.summary.is_draft ? t("临时草稿", "Draft") : "");
   const showEncoding = active && active.summary.encoding !== "utf-8";
@@ -1025,10 +1277,20 @@ export function App() {
         aria-label={t("退出专注（F11）", "Exit focus (F11)")}>{t("退出专注（F11）", "Exit focus (F11)")}</button>}
       {layout ? <Titlebar tabs={tabs} active={layout.active_doc} pinned={layout.pinned}
         drawerOpen={drawer} shortcuts={prefs.shortcuts} frozen={editor!.frozen} mergePreview={mergePreview} renaming={renaming}
+        layersOpen={layersOpen} layerDot={layerDot}
         {...titlebarActions} />
         : <header className="titlebar starting" data-tauri-drag-region>{t("泉涌", "QuanY")}</header>}
-      <section className="workspace">
-        <div className={"writing" + (!active ? " writing-empty" : "")} ref={host} onPointerDown={() => { if (drawer) setDrawer(false); }} />
+      <section className={"workspace" + (deckOpen ? " has-deck" : "") + (layersOpen && layersPinned ? " has-pinned" : "")}>
+        <div className={"canvas" + (prefs.margin_side === "left" ? " margin-left" : "")}>
+          <div className={"writing" + (!active ? " writing-empty" : "")} ref={host} onPointerDown={() => { if (drawer) setDrawer(false); }} />
+          {layout && !quick && (marginNotes.length > 0 || layout.layers.length > 0) && (
+            <MarginTabs notes={marginNotes} side={prefs.margin_side} layers={layout.layers} viewport={viewport}
+              openKeys={openKeys} jump={jumpToNote} compare={compareNote}
+              edit={note => compareNote(note)}
+              remove={note => run(() => ipc.deleteMarginNote(note.id), note.doc_id)}
+              create={kind => { if (activeId !== null) run(() => addMarginNote(kind), activeId); }} />
+          )}
+        </div>
         {layout && !layout.tabs.length && <button className="empty-editor" type="button" onClick={create}><FileText />{t("新建草稿", "New draft")}</button>}
         {reading && markdownActive && active && (
           <Suspense fallback={null}>
@@ -1090,6 +1352,31 @@ export function App() {
           <button type="button" className="icon-button" aria-label={t("关闭提示", "Dismiss message")} onClick={() => setNotice(null)}><X /></button>
         </div>}
         {toast && <aside className="toast" role="status">{toast}</aside>}
+        <Suspense fallback={null}>
+          {layout && !quick && layersOpen && (
+            <LayersPanel layout={layout} documents={documents} side={prefs.margin_side} pinned={layersPinned}
+              togglePin={() => setLayersPinned(value => !value)} close={() => setLayersOpen(false)}
+              openInCanvas={docId => run(() => openInCanvas(docId, null), docId)}
+              openInDeck={(layerId, docId) => {
+                const layer = layout.layers.find(entry => entry.id === layerId);
+                if (layer && !layer.visible) run(() => ipc.updateLayer(layerId, { visible: true }));
+                setFocusedCard("tab:" + docId);
+              }}
+              report={report} />
+          )}
+          {layout && !quick && deckOpen && (
+            <ReferenceDeck layout={layout} documents={documents} side={prefs.margin_side} width={deckWidth}
+              cards={deckCards} focusedCard={focusedCard} focusCard={setFocusedCard}
+              resize={width => {
+                setDeckWidth(width);
+                try { localStorage.setItem(DECK_WIDTH_KEY, String(width)); } catch { /* keep it in memory */ }
+              }}
+              hideLayer={layerId => run(() => ipc.updateLayer(layerId, { visible: false }))}
+              removeCard={key => setDeckKeys(keys => keys.filter(entry => entry !== key))}
+              openInCanvas={(docId, line) => run(() => openInCanvas(docId, line), docId)}
+              tearOff={tearOff} report={report} />
+          )}
+        </Suspense>
       </section>
       <footer className="statusbar">
         <div className="status-left">

@@ -524,7 +524,7 @@ mod tests {
                                 let tx = db.transaction()?;
                                 let id = storage::insert_scratch_with_body(&tx, &body)?;
                                 let mut layout = WindowSession::new("editor-1".into(), WindowKind::Editor);
-                                layout.insert_tab(session::WindowTab { doc_id: id, read_only: false }, 0);
+                                layout.insert_tab(session::WindowTab { doc_id: id, read_only: false, layer_id: None }, 0);
                                 session::save(&tx, &layout)?;
                                 tx.commit()?;
                                 Ok(json!({"doc_id": id}))

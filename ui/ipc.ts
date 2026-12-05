@@ -48,7 +48,22 @@ export interface ExternalConflict {
 }
 export interface Point { x: number; y: number }
 export interface Geometry extends Point { width: number; height: number; maximized: boolean }
-export interface WindowTab { doc_id: number; read_only: boolean }
+export interface WindowTab { doc_id: number; read_only: boolean; layer_id: string | null }
+/** The six semantic paper-and-ink colours shared by layers and margin tabs. */
+export type LayerColor = "vermilion" | "cobalt" | "sage" | "amber" | "plum" | "slate";
+export const LAYER_COLORS: readonly LayerColor[] = ["vermilion", "cobalt", "sage", "amber", "plum", "slate"];
+/** The stylesheet class that binds a colour to the `--layer` / `--layer-soft` variables. */
+export function layerColorClass(color: string) {
+  return "layer-" + ((LAYER_COLORS as readonly string[]).includes(color) ? color : "slate");
+}
+export interface WindowLayer {
+  id: string;
+  name: string;
+  color: LayerColor;
+  visible: boolean;
+  is_primary: boolean;
+  active_doc: number | null;
+}
 export interface WindowSession {
   id: string;
   kind: "editor" | "quick";
@@ -58,7 +73,55 @@ export interface WindowSession {
   active_doc: number | null;
   z_order: number;
   tabs: WindowTab[];
+  layers: WindowLayer[];
 }
+/** `anchor` bookmarks a line, `pin` references another document, `sticky` is a narration note. */
+export type MarginKind = "anchor" | "pin" | "sticky";
+export interface MarginNote {
+  id: number;
+  doc_id: number;
+  kind: MarginKind;
+  title: string;
+  color: LayerColor;
+  layer_id: string | null;
+  target_doc_id: number | null;
+  line_number: number;
+  char_offset: number;
+  excerpt: string;
+  note_body: string;
+  pinned_open: boolean;
+  position: number;
+  created: number;
+  updated: number;
+  target_doc_name: string | null;
+  target_doc_path: string | null;
+}
+export interface CreateMarginNote {
+  doc_id: number;
+  kind: MarginKind;
+  title: string;
+  color?: LayerColor;
+  layer_id?: string | null;
+  target_doc_id?: number | null;
+  line_number?: number;
+  char_offset?: number;
+  excerpt?: string;
+  note_body?: string;
+  pinned_open?: boolean;
+  position?: number;
+}
+export interface UpdateMarginNote {
+  title?: string;
+  color?: LayerColor;
+  /** Omit to keep the current binding; pass `null` to clear it. */
+  layer_id?: string | null;
+  note_body?: string;
+  pinned_open?: boolean;
+  line_number?: number;
+  char_offset?: number;
+  excerpt?: string;
+}
+export interface AnchorPosition { id: number; line_number: number; char_offset: number; excerpt?: string }
 export type NewWindow = { kind: "empty" } | { kind: "document"; doc_id: number; read_only: boolean } |
   { kind: "path"; path: string };
 export type TabDropTarget = { kind: "merge-into"; window_id: string } | ({ kind: "detach-at" } & Point);
@@ -128,6 +191,10 @@ interface Events {
   "window-flush-finished": number;
   "window-action-error": string;
   "themes-changed": ThemeListing;
+  /** The layer stack or tab assignment of this window changed. */
+  "layout-changed": WindowSession;
+  /** The margin tabs of `doc_id` changed anywhere. */
+  "margin-changed": { doc_id: number };
 }
 
 type DropEvent = { type: "enter" | "drop"; paths: string[]; position: Point } |
@@ -247,4 +314,23 @@ export const ipc = {
   exportThemeTemplate: (base_id: string) => invoke<string>("export_theme_template", { base_id }),
   /** Rescan the theme folder and broadcast the result to every open window. */
   reloadThemes: () => invoke<ThemeListing>("reload_themes"),
+  createLayer: (name: string, color: LayerColor | null = null, move_doc_id: number | null = null) =>
+    invoke<WindowSession>("create_layer", { name, color, move_doc_id }),
+  updateLayer: (layer_id: string, patch: {
+    name?: string; color?: LayerColor; visible?: boolean; is_primary?: boolean;
+  }) => invoke<WindowSession>("update_layer", { layer_id, ...patch }),
+  focusOnlyLayer: (layer_id: string) => invoke<WindowSession>("focus_only_layer", { layer_id }),
+  deleteLayer: (layer_id: string) => invoke<WindowSession>("delete_layer", { layer_id }),
+  assignTabLayer: (doc_id: number, layer_id: string | null) =>
+    invoke<WindowSession>("assign_tab_layer", { doc_id, layer_id }),
+  reorderLayers: (layer_ids: string[]) => invoke<WindowSession>("reorder_layers", { layer_ids }),
+  listMarginNotes: (doc_id: number) => invoke<MarginNote[]>("list_margin_notes", { doc_id }),
+  createMarginNote: (input: CreateMarginNote) => invoke<MarginNote>("create_margin_note", { input }),
+  updateMarginNote: (id: number, patch: UpdateMarginNote) =>
+    invoke<MarginNote>("update_margin_note", { id, patch }),
+  syncMarginAnchors: (doc_id: number, updates: AnchorPosition[]) =>
+    invoke<void>("sync_margin_anchors", { doc_id, updates }),
+  deleteMarginNote: (id: number) => invoke<void>("delete_margin_note", { id }),
+  /** Read a document for the reference deck. The host confines it to this window's tabs and pins. */
+  readReference: (doc_id: number) => invoke<DocumentData>("read_document_for_reference", { doc_id }),
 };

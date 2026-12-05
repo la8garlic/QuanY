@@ -8,6 +8,7 @@ export const defaultShortcuts = {
   find: "Ctrl+F", replace: "Ctrl+H", folderSearch: "Ctrl+Shift+F",
   save: "Ctrl+S", saveAs: "Ctrl+Shift+S", rename: "F2",
   toggleReading: "Ctrl+E",
+  toggleLayers: "Ctrl+Shift+L", addBookmark: "Ctrl+Shift+M",
 };
 
 export type ShortcutAction = keyof typeof defaultShortcuts;
@@ -24,6 +25,8 @@ export function shortcutLabel(action: ShortcutAction) {
     folderSearch: t("文件夹正文全文搜索", "Search folder contents"),
     save: t("保存", "Save"), saveAs: t("另存为", "Save as"), rename: t("重命名当前文件", "Rename current file"),
     toggleReading: t("切换阅读视图与源码编辑", "Toggle reading view and source editing"),
+    toggleLayers: t("打开 / 收起图层面板", "Open / hide the layers panel"),
+    addBookmark: t("在当前行添加纸边书签", "Bookmark the current line"),
   }[action];
 }
 

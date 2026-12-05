@@ -5,7 +5,7 @@ use crate::{
     text::Encoding,
     tracking::TrackedFiles,
 };
-use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -308,7 +308,7 @@ fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
              CREATE TABLE prefs (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              PRAGMA user_version = 1;",
         )?,
-        1 => (),
+        1 | 2 => (),
         _ => return Err(format!("Unsupported QuanY database version {version}").into()),
     }
     tx.execute_batch(
@@ -320,6 +320,7 @@ fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
         agent_hold INTEGER NOT NULL DEFAULT 0
     )",
     )?;
+    upgrade_to_v2(&tx)?;
     for (key, value) in [
         ("default_folder", serde_json::to_value(default_folder)?),
         ("language", serde_json::json!("zh")),
@@ -333,6 +334,7 @@ fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
         ("close_to_tray", serde_json::json!(true)),
         ("silent_empty_draft", serde_json::json!(true)),
         ("recent_documents", serde_json::json!([])),
+        ("margin_side", serde_json::json!("right")),
     ] {
         tx.execute(
             "INSERT OR IGNORE INTO prefs VALUES(?1,?2)",
@@ -341,6 +343,62 @@ fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
     }
     tx.commit()?;
     Ok(())
+}
+
+/// The v2 schema: per-window layer stacks plus the margin-note table that carries bookmarks,
+/// cross-document pins and narration stickies. Every statement is idempotent, so a library
+/// created at version 0 and one upgraded from version 1 converge on the same shape.
+fn upgrade_to_v2(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS window_layers (
+            id TEXT PRIMARY KEY,
+            window_id TEXT NOT NULL REFERENCES windows(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            color TEXT NOT NULL DEFAULT 'vermilion',
+            visible INTEGER NOT NULL DEFAULT 1,
+            is_primary INTEGER NOT NULL DEFAULT 0,
+            position INTEGER NOT NULL,
+            active_doc INTEGER REFERENCES documents(id) ON DELETE SET NULL
+         );
+         CREATE TABLE IF NOT EXISTS margin_notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            color TEXT NOT NULL DEFAULT 'amber',
+            layer_id TEXT REFERENCES window_layers(id) ON DELETE SET NULL,
+            target_doc_id INTEGER REFERENCES documents(id) ON DELETE CASCADE,
+            line_number INTEGER NOT NULL DEFAULT 1,
+            char_offset INTEGER NOT NULL DEFAULT 0,
+            excerpt TEXT NOT NULL DEFAULT '',
+            note_body TEXT NOT NULL DEFAULT '',
+            pinned_open INTEGER NOT NULL DEFAULT 0,
+            position INTEGER NOT NULL DEFAULT 0,
+            created INTEGER NOT NULL DEFAULT (unixepoch()),
+            updated INTEGER NOT NULL DEFAULT (unixepoch())
+         );
+         CREATE INDEX IF NOT EXISTS margin_notes_doc ON margin_notes(doc_id, position, id);",
+    )?;
+    // A v1 library already has window_tabs, so the column is added only when it is missing.
+    if !column_exists(tx, "window_tabs", "layer_id")? {
+        tx.execute_batch(
+            "ALTER TABLE window_tabs
+             ADD COLUMN layer_id TEXT REFERENCES window_layers(id) ON DELETE SET NULL",
+        )?;
+    }
+    tx.execute_batch("PRAGMA user_version = 2;")?;
+    Ok(())
+}
+
+fn column_exists(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut statement = db.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub fn initialize_hotkeys(db: &mut Connection, dev: bool) -> Result<()> {
@@ -689,12 +747,78 @@ mod tests {
         library.access(|Session { db, .. }| {
             let mut query = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?;
             let names = query.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            assert_eq!(names, ["document_sync", "documents", "draft_pieces", "prefs", "revisions", "stage_receipts", "window_tabs", "windows"]);
-            assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?, 1);
+            assert_eq!(names, ["document_sync", "documents", "draft_pieces", "margin_notes", "prefs", "revisions", "stage_receipts", "window_layers", "window_tabs", "windows"]);
+            assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?, 2);
             assert_eq!(db.query_row("PRAGMA synchronous", [], |r| r.get::<_, u32>(0))?, 1);
             assert_eq!(db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, u32>(0))?, 1);
             Ok(())
         })
+    }
+
+    #[test]
+    fn upgrades_a_v1_library_to_v2_without_losing_anything() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Connection::open_in_memory()?;
+        // A library exactly as v2.4.0 left it: no layer stack, no margin notes.
+        db.execute_batch(
+            "CREATE TABLE documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE COLLATE NOCASE,
+                baseline BLOB, encoding TEXT NOT NULL DEFAULT 'utf-8', body TEXT NOT NULL,
+                pending INTEGER NOT NULL DEFAULT 0, cursor_start INTEGER NOT NULL DEFAULT 0,
+                cursor_end INTEGER NOT NULL DEFAULT 0, scroll_top REAL NOT NULL DEFAULT 0,
+                modified INTEGER NOT NULL
+             );
+             CREATE TABLE windows (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, folder TEXT, x INTEGER, y INTEGER,
+                width INTEGER, height INTEGER, maximized INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0, active_doc INTEGER REFERENCES documents(id) ON DELETE SET NULL,
+                z_order INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE window_tabs (
+                window_id TEXT NOT NULL REFERENCES windows(id) ON DELETE CASCADE,
+                doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL, read_only INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(window_id, doc_id)
+             );
+             CREATE TABLE prefs (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO documents(path,body,modified) VALUES('旧稿.txt','旧正文',7);
+             INSERT INTO windows(id,kind,active_doc) VALUES('editor-1','editor',1);
+             INSERT INTO window_tabs(window_id,doc_id,position,read_only) VALUES('editor-1',1,0,0);
+             INSERT INTO prefs VALUES('language','\"zh\"');
+             PRAGMA user_version = 1;",
+        )?;
+        initialize(&mut db, dir.path())?;
+        let version: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        assert_eq!(version, 2);
+        assert!(column_exists(&db, "window_tabs", "layer_id")?);
+        for table in ["window_layers", "margin_notes"] {
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [table],
+                |row| row.get(0),
+            )?;
+            assert!(exists, "{table} is missing after the upgrade");
+        }
+        // Every v1 row survives, and the new column defaults to "not layered".
+        let body: String = db.query_row("SELECT body FROM documents WHERE id=1", [], |row| {
+            row.get(0)
+        })?;
+        assert_eq!(body, "旧正文");
+        let layout = session::require(&db, "editor-1")?;
+        assert_eq!(layout.tabs.len(), 1);
+        assert_eq!(layout.tabs[0].layer_id, None);
+        assert!(layout.layers.is_empty());
+        assert_eq!(pref::<String>(&db, "language")?, "zh");
+        assert_eq!(pref::<String>(&db, "margin_side")?, "right");
+        // Re-running the upgrade changes nothing and keeps a custom preference.
+        set_pref(&db, "margin_side", &"left")?;
+        initialize(&mut db, dir.path())?;
+        assert_eq!(pref::<String>(&db, "margin_side")?, "left");
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
+            2
+        );
+        Ok(())
     }
 
     #[test]
@@ -749,6 +873,7 @@ mod tests {
                 WindowTab {
                     doc_id: id,
                     read_only: false,
+                    layer_id: None,
                 },
                 0,
             );

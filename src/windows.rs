@@ -843,6 +843,7 @@ pub fn agent_draft(
             let tab = WindowTab {
                 doc_id,
                 read_only: false,
+                layer_id: None,
             };
             match app.get_webview_window(QUICK) {
                 None => {
@@ -898,6 +899,7 @@ pub fn agent_draft(
         let tab = WindowTab {
             doc_id,
             read_only: false,
+            layer_id: None,
         };
         if let Some(target) = target {
             let mut layout = session::require(&tx, &target)?;
@@ -978,6 +980,7 @@ pub async fn open_paths(
                         doc_id.map(|doc_id| WindowTab {
                             doc_id,
                             read_only: options.read_only,
+                            layer_id: None,
                         }),
                         true,
                     )?
@@ -1054,7 +1057,14 @@ pub fn attach_document(
 ) -> Result<WindowSession> {
     let tx = db.transaction()?;
     let mut layout = session::require(&tx, id)?;
-    layout.insert_tab(WindowTab { doc_id, read_only }, layout.tabs.len());
+    layout.insert_tab(
+        WindowTab {
+            doc_id,
+            read_only,
+            layer_id: None,
+        },
+        layout.tabs.len(),
+    );
     session::save(&tx, &layout)?;
     tx.commit()?;
     emit_session(app, &layout)?;
@@ -1713,6 +1723,7 @@ mod tests {
                 WindowTab {
                     doc_id: shared,
                     read_only: false,
+                    layer_id: None,
                 },
                 0,
             );
@@ -1755,6 +1766,7 @@ mod tests {
                 WindowTab {
                     doc_id,
                     read_only: false,
+                    layer_id: None,
                 },
             )?;
             assert_eq!(layout.tabs.len(), 1);
@@ -1771,6 +1783,7 @@ mod tests {
                 WindowTab {
                     doc_id: second,
                     read_only: false,
+                    layer_id: None,
                 },
             )?;
             assert_eq!(layout.tabs.len(), 1);

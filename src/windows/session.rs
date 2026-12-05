@@ -1,7 +1,10 @@
 use crate::{files::Result, storage};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,6 +35,21 @@ pub struct Geometry {
 pub struct WindowTab {
     pub doc_id: i64,
     pub read_only: bool,
+    /// The layer this tab belongs to. `None` is a session that has never been layered.
+    #[serde(default)]
+    pub layer_id: Option<String>,
+}
+
+/// One entry of a window's Photoshop-style layer stack.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WindowLayer {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub visible: bool,
+    pub is_primary: bool,
+    /// The tab this layer was last focused on, so switching the main canvas restores it.
+    pub active_doc: Option<i64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -44,6 +62,9 @@ pub struct WindowSession {
     pub active_doc: Option<i64>,
     pub z_order: i64,
     pub tabs: Vec<WindowTab>,
+    /// Empty for every window that has never created a layer.
+    #[serde(default)]
+    pub layers: Vec<WindowLayer>,
 }
 
 impl WindowSession {
@@ -57,6 +78,7 @@ impl WindowSession {
             active_doc: None,
             z_order: 0,
             tabs: Vec::new(),
+            layers: Vec::new(),
         }
     }
 
@@ -77,13 +99,55 @@ impl WindowSession {
                 .or_else(|| self.tabs.last())
                 .map(|tab| tab.doc_id);
         }
+        // A layer that remembered the closed document falls back to whatever it still holds.
+        for layer in &mut self.layers {
+            if layer.active_doc == Some(doc_id) {
+                layer.active_doc = self
+                    .tabs
+                    .iter()
+                    .find(|open| open.layer_id.as_deref() == Some(layer.id.as_str()))
+                    .map(|open| open.doc_id);
+            }
+        }
         Ok((position, tab))
     }
 
     pub fn insert_tab(&mut self, tab: WindowTab, position: usize) {
+        let mut tab = tab;
+        // A layered window never leaves a new tab unassigned: it joins the main canvas layer.
+        if tab.layer_id.is_none() {
+            if let Some(primary) = self.layers.iter().find(|layer| layer.is_primary) {
+                tab.layer_id = Some(primary.id.clone());
+            }
+        }
         self.active_doc = Some(tab.doc_id);
         if self.tabs.iter().all(|open| open.doc_id != tab.doc_id) {
             self.tabs.insert(position.min(self.tabs.len()), tab);
+        }
+        self.remember_active_doc();
+    }
+
+    /// Keep each layer's remembered document pointing at a tab it actually owns.
+    pub fn remember_active_doc(&mut self) {
+        let active = self.active_doc;
+        for layer in &mut self.layers {
+            if layer.active_doc.is_some_and(|doc| {
+                !self
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.doc_id == doc && tab.layer_id.as_deref() == Some(&layer.id))
+            }) {
+                layer.active_doc = None;
+            }
+        }
+        if let Some(doc) = active {
+            if let Some(layer) = self
+                .layers
+                .iter_mut()
+                .find(|layer| layer.is_primary && layer.active_doc.is_none())
+            {
+                layer.active_doc = Some(doc);
+            }
         }
     }
 
@@ -93,10 +157,39 @@ impl WindowSession {
             WindowTab {
                 doc_id,
                 read_only: false,
+                layer_id: None,
             },
             self.tabs.len(),
         );
         Ok(doc_id)
+    }
+
+    /// Tabs carried over from another window can name a layer this window does not own.
+    /// Dropping the reference keeps the tab open and simply returns it to the unlayered pool.
+    pub fn adopt_tabs(&mut self, tabs: impl IntoIterator<Item = WindowTab>) {
+        let owned: HashSet<String> = self.layers.iter().map(|layer| layer.id.clone()).collect();
+        let mut incoming: Vec<WindowTab> = tabs
+            .into_iter()
+            .map(|mut tab| {
+                if tab
+                    .layer_id
+                    .as_ref()
+                    .is_some_and(|layer| !owned.contains(layer))
+                {
+                    tab.layer_id = None;
+                }
+                tab
+            })
+            .collect();
+        // An adopted tab that is already open here keeps the local assignment.
+        for tab in &mut incoming {
+            if let Some(existing) = self.tabs.iter().find(|open| open.doc_id == tab.doc_id) {
+                tab.layer_id.clone_from(&existing.layer_id);
+            }
+        }
+        for tab in incoming {
+            self.insert_tab(tab, self.tabs.len());
+        }
     }
 }
 
@@ -127,17 +220,40 @@ fn row_session(row: &Row<'_>) -> rusqlite::Result<WindowSession> {
         active_doc: row.get(9)?,
         z_order: row.get(10)?,
         tabs: Vec::new(),
+        layers: Vec::new(),
     })
 }
 
 fn load_tabs(db: &Connection, session: &mut WindowSession) -> rusqlite::Result<()> {
-    let mut statement = db
-        .prepare("SELECT doc_id,read_only FROM window_tabs WHERE window_id=?1 ORDER BY position")?;
+    let mut statement = db.prepare(
+        "SELECT doc_id,read_only,layer_id FROM window_tabs WHERE window_id=?1 ORDER BY position",
+    )?;
     session.tabs = statement
         .query_map([&session.id], |row| {
             Ok(WindowTab {
                 doc_id: row.get(0)?,
                 read_only: row.get(1)?,
+                layer_id: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(())
+}
+
+fn load_layers(db: &Connection, session: &mut WindowSession) -> rusqlite::Result<()> {
+    let mut statement = db.prepare(
+        "SELECT id,name,color,visible,is_primary,active_doc FROM window_layers
+         WHERE window_id=?1 ORDER BY position,id",
+    )?;
+    session.layers = statement
+        .query_map([&session.id], |row| {
+            Ok(WindowLayer {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                color: row.get(2)?,
+                visible: row.get(3)?,
+                is_primary: row.get(4)?,
+                active_doc: row.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -154,6 +270,7 @@ pub fn find(db: &Connection, window_id: &str) -> rusqlite::Result<Option<WindowS
         .optional()?;
     if let Some(ref mut session) = session {
         load_tabs(db, session)?;
+        load_layers(db, session)?;
     }
     Ok(session)
 }
@@ -169,6 +286,7 @@ pub fn list(db: &Connection) -> rusqlite::Result<Vec<WindowSession>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for session in &mut sessions {
         load_tabs(db, session)?;
+        load_layers(db, session)?;
     }
     Ok(sessions)
 }
@@ -192,13 +310,62 @@ pub fn save(db: &Connection, session: &WindowSession) -> rusqlite::Result<()> {
             geometry.map(|g| g.height), geometry.is_some_and(|g| g.maximized), session.pinned,
             session.active_doc, session.z_order],
     )?;
+    // Layers are upserted rather than rewritten: deleting them here would cascade a tab's
+    // assignment to NULL and would silently drop the layer a margin note is bound to.
+    let mut layer = db.prepare(
+        "INSERT INTO window_layers(id,window_id,name,color,visible,is_primary,position,active_doc)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+         ON CONFLICT(id) DO UPDATE SET name=excluded.name,color=excluded.color,visible=excluded.visible,
+            is_primary=excluded.is_primary,position=excluded.position,active_doc=excluded.active_doc",
+    )?;
+    for (position, entry) in session.layers.iter().enumerate() {
+        layer.execute(params![
+            entry.id,
+            session.id,
+            entry.name,
+            entry.color,
+            entry.visible,
+            entry.is_primary,
+            position,
+            entry.active_doc
+        ])?;
+    }
+    let owned: HashSet<&str> = session
+        .layers
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect();
     db.execute("DELETE FROM window_tabs WHERE window_id=?1", [&session.id])?;
     let mut insert = db.prepare(
-        "INSERT INTO window_tabs(window_id,doc_id,position,read_only) VALUES(?1,?2,?3,?4)",
+        "INSERT INTO window_tabs(window_id,doc_id,position,read_only,layer_id) VALUES(?1,?2,?3,?4,?5)",
     )?;
     for (position, tab) in session.tabs.iter().enumerate() {
-        insert.execute(params![session.id, tab.doc_id, position, tab.read_only])?;
+        let layer_id = tab
+            .layer_id
+            .as_deref()
+            .filter(|layer| owned.contains(layer));
+        insert.execute(params![
+            session.id,
+            tab.doc_id,
+            position,
+            tab.read_only,
+            layer_id
+        ])?;
     }
+    Ok(())
+}
+
+/// Remove a layer row and hand every tab and margin note that referenced it back to the
+/// unlayered state. Callers must already have moved the tabs they want to keep.
+pub fn erase_layer(db: &Connection, window_id: &str, layer_id: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE window_tabs SET layer_id=NULL WHERE window_id=?1 AND layer_id=?2",
+        params![window_id, layer_id],
+    )?;
+    db.execute(
+        "DELETE FROM window_layers WHERE id=?1 AND window_id=?2",
+        params![layer_id, window_id],
+    )?;
     Ok(())
 }
 
@@ -235,6 +402,15 @@ pub fn move_tab(
     position: usize,
 ) -> Result<bool> {
     let (_, tab) = source.remove_tab(doc_id)?;
+    // A tab crossing windows cannot keep a layer the target window does not own.
+    let mut tab = tab;
+    if !target
+        .layers
+        .iter()
+        .any(|layer| Some(layer.id.as_str()) == tab.layer_id.as_deref())
+    {
+        tab.layer_id = None;
+    }
     target.insert_tab(tab, position);
     save(db, target)?;
     let empty = source.tabs.is_empty();
@@ -248,9 +424,7 @@ pub fn move_tab(
 
 pub fn merge_tabs(target: &mut WindowSession, source: &WindowSession) {
     let active = target.active_doc;
-    for tab in &source.tabs {
-        target.insert_tab(tab.clone(), target.tabs.len());
-    }
+    target.adopt_tabs(source.tabs.iter().cloned());
     if active.is_some() {
         target.active_doc = active;
     }

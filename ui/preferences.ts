@@ -9,6 +9,8 @@ const uiScaleFactors = { compact: 0.9, standard: 1, comfortable: 1.15, large: 1.
 export type UiScale = keyof typeof uiScaleFactors;
 export type TrayClickAction = "main" | "quick";
 export type FontPreset = "sans" | "serif" | "mono";
+/** Which edge of the canvas carries the reference deck and the margin tabs. */
+export type MarginSide = "right" | "left";
 
 export interface Preferences {
   /** Any installed theme id. The host validates it; a missing theme falls back in the UI. */
@@ -37,6 +39,7 @@ export interface Preferences {
   default_folder: string | null;
   recent_documents: number[];
   shortcuts: Shortcuts;
+  margin_side: MarginSide;
 }
 
 export const defaultPrefs: Preferences = {
@@ -45,7 +48,7 @@ export const defaultPrefs: Preferences = {
   paragraph_spacing: "comfortable", width: "reading", wrap: true, typewriter: false,
   autosave_ms: 650, inherit_folder: true, language: "zh",
   restore_session: true, close_to_tray: true, tray_click_action: "main", silent_empty_draft: true,
-  default_folder: null, recent_documents: [], shortcuts: defaultShortcuts,
+  default_folder: null, recent_documents: [], shortcuts: defaultShortcuts, margin_side: "right",
 };
 
 /** Mirrors the stylesheet stacks so a chosen family keeps a sane fallback chain. */
@@ -94,6 +97,7 @@ export function updatePreference(prefs: Preferences, key: string, value: Json): 
     case "inherit_folder": return typeof value === "boolean" ? { ...prefs, inherit_folder: value } : prefs;
     case "language": return value === "zh" || value === "en" ? { ...prefs, language: value } : prefs;
     case "tray_click_action": return value === "main" || value === "quick" ? { ...prefs, tray_click_action: value } : prefs;
+    case "margin_side": return value === "right" || value === "left" ? { ...prefs, margin_side: value } : prefs;
     case "restore_session":
     case "close_to_tray":
     case "silent_empty_draft":
@@ -128,6 +132,7 @@ export function applyPreferences(prefs: Preferences) {
   root.style.setProperty("--ui-scale", String(uiScaleFactors[prefs.ui_scale]));
   root.style.setProperty("--text-size", prefs.text_size + "px");
   root.style.setProperty("--leading", String(prefs.leading));
+  root.dataset.marginSide = prefs.margin_side;
   setFontStack("--ui-font", prefs.ui_font, UI_FALLBACK);
   setFontStack("--writing-font", prefs.writing_font, WRITING_FALLBACK[prefs.font]);
   setFontStack("--code-font", prefs.code_font, CODE_FALLBACK);

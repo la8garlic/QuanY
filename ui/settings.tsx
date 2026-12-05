@@ -363,6 +363,11 @@ export function Settings() {
         <Row label={wrap}><Switch label={wrap} checked={prefs.wrap} select={value => changeTo("wrap", value)} /></Row>
         <Row label={typewriter} help={t("光标保持在正文区域中部附近，鼠标滚轮翻看不受影响。", "Keep the caret near the middle of the page. Mouse wheel scrolling stays untouched.")}>
           <Switch label={typewriter} checked={prefs.typewriter} select={value => changeTo("typewriter", value)} /></Row>
+        <Row label={t("对照区与纸边签位置", "Reference deck and margin tab side")}
+          help={t("分层对照区与纸边书签停靠在哪一侧；所有窗口实时同步。", "Which side the layer reference deck and the margin tabs dock to. Every window follows live.")}>
+          <Options label={t("对照区与纸边签位置", "Reference deck and margin tab side")} value={prefs.margin_side}
+            choices={[["right", t("右侧（默认）", "Right (default)")], ["left", t("左侧", "Left")]]}
+            select={value => changeTo("margin_side", value)} /></Row>
       </>;
       break;
     case "windows":

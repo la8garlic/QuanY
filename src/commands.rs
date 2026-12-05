@@ -14,7 +14,7 @@ use crate::{
     chunks::Edit,
     files::{self, OpenedFile, Result},
     folders::{self, Folder, SearchHit, SearchResult, WorkspaceWatch},
-    fonts, format, standby,
+    fonts, format, layers, margin, standby,
     storage::{self, Document, DocumentSummary, Library, Place, Session, StageDocument},
     themes,
     windows::{
@@ -571,7 +571,14 @@ pub async fn new_standalone_window(
             NewWindow::Empty => Ok((None, None)),
             NewWindow::Document { doc_id, read_only } => {
                 tracked.track(db, doc_id)?;
-                Ok((None, Some(session::WindowTab { doc_id, read_only })))
+                Ok((
+                    None,
+                    Some(session::WindowTab {
+                        doc_id,
+                        read_only,
+                        layer_id: None,
+                    }),
+                ))
             }
             NewWindow::Path { path } => {
                 let path = dunce::canonicalize(path)?;
@@ -585,6 +592,7 @@ pub async fn new_standalone_window(
                         Some(session::WindowTab {
                             doc_id: file.id,
                             read_only: false,
+                            layer_id: None,
                         }),
                     ))
                 }
@@ -1319,4 +1327,277 @@ pub async fn reload_themes(app: AppHandle, window: WebviewWindow) -> Ipc<themes:
     app.emit("themes-changed", listing.clone())
         .map_err(|error| error.to_string())?;
     Ok(listing)
+}
+
+// ---------------------------------------------------------------------------
+// Composable layers and margin tabs (v2.5.0). Every command here validates the
+// calling window and writes only to the local SQLite library.
+// ---------------------------------------------------------------------------
+
+/// Layers live on the editor window that owns them, so a layer edit also refreshes the
+/// session snapshot every other view of this window renders from.
+fn emit_layout(app: &AppHandle, layout: &WindowSession) -> Result<()> {
+    app.emit_to(
+        EventTarget::webview_window(&layout.id),
+        "layout-changed",
+        layout,
+    )?;
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn create_layer(
+    app: AppHandle,
+    window: WebviewWindow,
+    name: String,
+    color: Option<String>,
+    move_doc_id: Option<i64>,
+) -> Ipc<WindowSession> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    let layout = windows::on_main(&app, move |app| {
+        windows::update_layout(app, &id, |_, layout| {
+            layers::create(layout, &name, color.as_deref(), move_doc_id)?;
+            Ok(())
+        })
+    })
+    .await?;
+    emit_layout(&app, &layout).map_err(|error| error.to_string())?;
+    Ok(layout)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn update_layer(
+    app: AppHandle,
+    window: WebviewWindow,
+    layer_id: String,
+    name: Option<String>,
+    color: Option<String>,
+    visible: Option<bool>,
+    is_primary: Option<bool>,
+) -> Ipc<WindowSession> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    let layout = windows::on_main(&app, move |app| {
+        windows::update_layout(app, &id, |_, layout| {
+            layers::update(
+                layout,
+                &layer_id,
+                name.as_deref(),
+                color.as_deref(),
+                visible,
+                is_primary,
+            )?;
+            Ok(())
+        })
+    })
+    .await?;
+    emit_layout(&app, &layout).map_err(|error| error.to_string())?;
+    Ok(layout)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn focus_only_layer(
+    app: AppHandle,
+    window: WebviewWindow,
+    layer_id: String,
+) -> Ipc<WindowSession> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    let layout = windows::on_main(&app, move |app| {
+        windows::update_layout(app, &id, |_, layout| {
+            layers::focus_only(layout, &layer_id)?;
+            Ok(())
+        })
+    })
+    .await?;
+    emit_layout(&app, &layout).map_err(|error| error.to_string())?;
+    Ok(layout)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn delete_layer(
+    app: AppHandle,
+    window: WebviewWindow,
+    layer_id: String,
+) -> Ipc<WindowSession> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    let layout = windows::on_main(&app, move |app| {
+        windows::update_layout(app, &id, |db, layout| {
+            layers::delete(db, layout, &layer_id)?;
+            Ok(())
+        })
+    })
+    .await?;
+    emit_layout(&app, &layout).map_err(|error| error.to_string())?;
+    Ok(layout)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn assign_tab_layer(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    layer_id: Option<String>,
+) -> Ipc<WindowSession> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    let layout = windows::on_main(&app, move |app| {
+        windows::update_layout(app, &id, |_, layout| {
+            layers::assign_tab(layout, doc_id, layer_id.as_deref())?;
+            Ok(())
+        })
+    })
+    .await?;
+    emit_layout(&app, &layout).map_err(|error| error.to_string())?;
+    Ok(layout)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn reorder_layers(
+    app: AppHandle,
+    window: WebviewWindow,
+    layer_ids: Vec<String>,
+) -> Ipc<WindowSession> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    let layout = windows::on_main(&app, move |app| {
+        windows::update_layout(app, &id, |_, layout| {
+            layers::reorder(layout, &layer_ids)?;
+            Ok(())
+        })
+    })
+    .await?;
+    emit_layout(&app, &layout).map_err(|error| error.to_string())?;
+    Ok(layout)
+}
+
+#[derive(Clone, Serialize)]
+struct MarginChanged {
+    doc_id: i64,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_margin_notes(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+) -> Ipc<Vec<margin::MarginNote>> {
+    windows::require_editor(&window)?;
+    with_library(app, move |_, _, Session { db, .. }| {
+        margin::list(db, doc_id)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn create_margin_note(
+    app: AppHandle,
+    window: WebviewWindow,
+    input: margin::CreateMarginNote,
+) -> Ipc<margin::MarginNote> {
+    windows::require_editor(&window)?;
+    let doc_id = input.doc_id;
+    let note = with_library(app.clone(), move |app, _, Session { db, .. }| {
+        let note = margin::create(db, &input)?;
+        emit_document(
+            app,
+            db,
+            doc_id,
+            None,
+            "margin-changed",
+            MarginChanged { doc_id },
+        )?;
+        Ok(note)
+    })
+    .await?;
+    Ok(note)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn update_margin_note(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: i64,
+    patch: margin::UpdateMarginNote,
+) -> Ipc<margin::MarginNote> {
+    windows::require_editor(&window)?;
+    with_library(app.clone(), move |app, _, Session { db, .. }| {
+        let note = margin::update(db, id, &patch)?;
+        emit_document(
+            app,
+            db,
+            note.doc_id,
+            None,
+            "margin-changed",
+            MarginChanged {
+                doc_id: note.doc_id,
+            },
+        )?;
+        Ok(note)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn sync_margin_anchors(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    updates: Vec<margin::AnchorPosition>,
+) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    with_library(app, move |_, _, Session { db, .. }| {
+        margin::sync_anchors(db, doc_id, &updates)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn delete_margin_note(app: AppHandle, window: WebviewWindow, id: i64) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    with_library(app.clone(), move |app, _, Session { db, .. }| {
+        let note = margin::read(db, id)?;
+        margin::delete(db, id)?;
+        emit_document(
+            app,
+            db,
+            note.doc_id,
+            None,
+            "margin-changed",
+            MarginChanged {
+                doc_id: note.doc_id,
+            },
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+/// Read a document for the reference deck. Unlike `read_document` this refuses anything the
+/// window is not allowed to look at: its own tabs, or a document the active document pins.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn read_document_for_reference(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+) -> Ipc<Document> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    with_library(app, move |_, library, Session { db, .. }| {
+        let allowed: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM window_tabs WHERE window_id=?1 AND doc_id=?2)
+                 OR EXISTS(SELECT 1 FROM margin_notes m
+                           JOIN window_tabs t ON t.doc_id=m.doc_id
+                           WHERE t.window_id=?1 AND m.kind='pin' AND m.target_doc_id=?2)",
+            rusqlite::params![id, doc_id],
+            |row| row.get(0),
+        )?;
+        if !allowed {
+            return Err("This document is not available for reference in this window".into());
+        }
+        library.document(db, doc_id)
+    })
+    .await
 }

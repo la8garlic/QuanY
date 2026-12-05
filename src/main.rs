@@ -12,6 +12,8 @@ mod fonts;
 mod format;
 mod language;
 mod launch;
+mod layers;
+mod margin;
 mod runtime;
 mod standby;
 mod storage;
@@ -200,6 +202,18 @@ fn main() {
             commands::open_themes_dir,
             commands::export_theme_template,
             commands::reload_themes,
+            commands::create_layer,
+            commands::update_layer,
+            commands::focus_only_layer,
+            commands::delete_layer,
+            commands::assign_tab_layer,
+            commands::reorder_layers,
+            commands::list_margin_notes,
+            commands::create_margin_note,
+            commands::update_margin_note,
+            commands::sync_margin_anchors,
+            commands::delete_margin_note,
+            commands::read_document_for_reference,
         ])
         .build(context);
     match built {

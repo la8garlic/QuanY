@@ -1,10 +1,10 @@
 
-import { Ellipsis, PanelLeft, Pin, Plus, Search, X } from "lucide-react";
+import { Ellipsis, Layers, PanelLeft, Pin, Plus, Search, X } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useFloatingPosition } from "./floating-position";
 import { stripExtension, type DocumentExtension } from "./formats";
 import { t } from "./i18n";
-import { ipc, type TabDropTarget } from "./ipc";
+import { ipc, layerColorClass, type LayerColor, type TabDropTarget } from "./ipc";
 import type { Shortcuts } from "./shortcuts";
 import { WindowControls } from "./window-controls";
 
@@ -16,6 +16,8 @@ export interface TabLabel {
   format: DocumentExtension | null;
   dirty: boolean;
   readOnly: boolean;
+  /** The layer this tab belongs to, or null for a window that has never been layered. */
+  layerColor: LayerColor | null;
 }
 
 interface Props {
@@ -27,11 +29,15 @@ interface Props {
   mergePreview: boolean;
   frozen: boolean;
   renaming: number | null;
+  layersOpen: boolean;
+  /** Lit overlay layers exist, so the button carries a small indicator dot. */
+  layerDot: LayerColor | null;
   activate(id: number): void;
   closeTab(id: number): void;
   create(): void;
   toggleDrawer(): void;
   palette(): void;
+  toggleLayers(): void;
   togglePinned(): void;
   more(event: MouseEvent<HTMLButtonElement>): void;
   tabMenu(event: MouseEvent<HTMLDivElement>, tab: TabLabel): void;
@@ -234,6 +240,7 @@ export const Titlebar = memo(function Titlebar(props: Props) {
               onAuxClick={event => { if (event.button === 1) { event.preventDefault(); props.closeTab(tab.id); } }}
               onDoubleClick={event => { if (!(event.target as Element).closest("input,.tab-close")) props.beginRename(tab.id); }}
               onContextMenu={event => props.tabMenu(event, tab)}>
+              {tab.layerColor && <i className={"tab-layer-line " + layerColorClass(tab.layerColor)} aria-hidden="true" />}
               {tab.format && <span className={"tab-format format-" + tab.format}>{tab.format.toUpperCase()}</span>}
               {tab.draft && <i className="tab-dot draft" aria-label={t("草稿", "Draft")} />}
               {props.renaming === tab.id
@@ -252,6 +259,12 @@ export const Titlebar = memo(function Titlebar(props: Props) {
           aria-label={t("新建草稿", "New draft")} onClick={props.create}><Plus /></button>
       </div>
       <div className="title-actions">
+        <button className={"icon-button layers-button" + (props.layersOpen ? " selected" : "")} type="button"
+          title={hint(t("图层", "Layers"), props.shortcuts.toggleLayers)}
+          aria-label={t("图层", "Layers")} aria-expanded={props.layersOpen} onClick={props.toggleLayers}>
+          <Layers />
+          {props.layerDot && <i className={"layer-dot " + layerColorClass(props.layerDot)} aria-hidden="true" />}
+        </button>
         <button className="icon-button palette-button" type="button" title={hint(t("总控面板", "Command palette"), props.shortcuts.palette)}
           aria-label={t("总控面板", "Command palette")} onClick={props.palette}><Search /></button>
         <button className={"icon-button pin-button" + (props.pinned ? " selected" : "")} type="button"

@@ -52,6 +52,9 @@ export interface ActiveBody {
   getCursorPos(): number;
 }
 
+/** Lets a margin tab follow the text: the listener maps its stored offset through the change. */
+export type DocumentChangeListener = (docId: number, changes: ChangeSet, state: EditorState) => void;
+
 function toEdits(changes: ChangeSet) {
   const edits: Edit[] = [];
   changes.iterChanges((from, to, _newFrom, _newTo, inserted) => {
@@ -87,6 +90,7 @@ export class TabPool implements ActiveBody {
   private readonly statsListeners = new Set<() => void>();
   private readonly bodyListeners = new Set<() => void>();
   private readonly cursorListeners = new Set<() => void>();
+  private readonly changeListeners = new Set<DocumentChangeListener>();
   private cursorLine = 0;
   /** The Markdown engine is loaded on first use; a `.txt`-only session never fetches it. */
   private markdownModule: MarkdownModule | null = null;
@@ -212,6 +216,11 @@ export class TabPool implements ActiveBody {
   };
 
   readonly getCursorPos = () => this.active?.editorState.selection.main.head ?? 0;
+
+  readonly subscribeChanges = (receive: DocumentChangeListener) => {
+    this.changeListeners.add(receive);
+    return () => { this.changeListeners.delete(receive); };
+  };
 
   dirty(id: number) {
     const session = this.sessions.get(id);
@@ -433,6 +442,9 @@ export class TabPool implements ActiveBody {
     const session = this.shown;
     if (!session) return;
     session.editorState = update.state;
+    if (update.docChanged && this.changeListeners.size) {
+      for (const receive of this.changeListeners) receive(session.docId, update.changes, update.state);
+    }
     if (update.docChanged && update.transactions.some(tr => tr.docChanged && !tr.annotation(remoteSync))) {
       const wasClean = session.pendingChanges.empty;
       session.pendingChanges = session.pendingChanges.compose(update.changes);
