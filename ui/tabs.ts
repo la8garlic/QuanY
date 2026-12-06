@@ -1,13 +1,14 @@
 
+import { isolateHistory } from "@codemirror/commands";
 import { ChangeSet, EditorState, Text, Transaction, type Extension, type StateEffect, type TransactionSpec } from "@codemirror/state";
 import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { errorText, t } from "./i18n";
 import { collectChangedHunks, snapshotDiff, type RemoteHunk } from "./diff";
 import { documentExtension, type DocumentExtension } from "./formats";
-import { ipc, type DocPatched, type DocReloaded, type DocumentData, type DocumentSummary, type Edit, type ExternalConflict, type FlushRequest, type Place, type WindowSession } from "./ipc";
+import { ipc, type ChangeOrigin, type DocPatched, type DocReloaded, type DocumentData, type DocumentSummary, type Edit, type ExternalConflict, type FlushRequest, type Place, type WindowSession } from "./ipc";
 import type { Preferences } from "./preferences";
 import { manuscriptStats } from "./statistics";
-import { clearRemotePulse, remoteSync, setRemoteMarks, setRemotePulse, writingConfiguration, writingState } from "./writing";
+import { clearRemotePulse, remoteSync, setRemoteMarks, setRemotePulse, writingConfiguration, writingState, type RemoteTone } from "./writing";
 
 const capacity = 8;
 const maxCachedChars = 6_000_000;
@@ -18,11 +19,29 @@ const hunkMergeDistance = 2;
 const pulseDuration = 1700;
 /** How long a review pill stays up before it steps out of the reader's way on its own. */
 const pillLifetime = 10_000;
+/**
+ * An agent rewrite is the one change the reader must not miss, so its pill lingers much longer
+ * than a plain multi-window sync and stays until they act on it or close it.
+ */
+const agentPillLifetime = 30_000;
 const emptyPlace: Place = { cursor_start: 0, cursor_end: 0, scroll_top: 0, scroll_pos: null };
 /** Shared identity so a `.txt` compartment is never reconfigured by accident. */
 const noMarkdown: Extension = [];
 type Remote = { kind: "patch"; record: DocPatched } | { kind: "reload"; record: DocReloaded };
+/** Everything the review pill needs to know about who caused a batch of remote changes. */
+type RemoteMeta = { origin: ChangeOrigin; source: string | null; snapshotSeq: number | null };
+const localMeta: RemoteMeta = { origin: "viewport", source: null, snapshotSeq: null };
 type MarkdownModule = typeof import("./markdown");
+
+/** Older hosts may omit the new fields, so a missing origin still reads as the obvious cause. */
+function remoteMeta(remote: Remote): RemoteMeta {
+  const { origin, source, snapshot_seq } = remote.record;
+  return {
+    origin: origin ?? (remote.kind === "reload" ? "disk" : "viewport"),
+    source: source ?? null,
+    snapshotSeq: snapshot_seq ?? null,
+  };
+}
 
 interface StageBatch {
   baseVersion: number;
@@ -61,6 +80,12 @@ interface TabSession {
   remotePulseTimer: number | undefined;
   remoteDismissTimer: number | undefined;
   remoteShowPill: boolean;
+  /** Who caused the changes this viewport has not reviewed yet. */
+  remoteOrigin: ChangeOrigin;
+  /** The agent that authored them, when it declared a source. */
+  remoteSource: string | null;
+  /** Snapshot of the body before the change, when the host kept one. */
+  remoteSnapshotSeq: number | null;
   /** The Markdown live preview extension for this document, or `noMarkdown` for `.txt`. */
   markdownExt: Extension;
   markdownAssetId?: number | null;
@@ -77,6 +102,9 @@ export interface RemoteChangesSummary {
   /** Index the reader last jumped to, `-1` while they have not looked at any of them yet. */
   cursor: number;
   showPill: boolean;
+  origin: ChangeOrigin;
+  source: string | null;
+  snapshotSeq: number | null;
 }
 
 export interface ActiveBody {
@@ -495,6 +523,7 @@ export class TabPool implements ActiveBody {
       work: Promise.resolve(), remote, timer: undefined, markdownExt: noMarkdown,
       remoteHunks: [], remoteCursor: -1, remotePulseToken: 0,
       remotePulseTimer: undefined, remoteDismissTimer: undefined, remoteShowPill: false,
+      remoteOrigin: "viewport", remoteSource: null, remoteSnapshotSeq: null,
     };
   }
 
@@ -743,11 +772,11 @@ export class TabPool implements ActiveBody {
     else session.editorState = session.editorState.update(transaction).state;
   }
 
-  private pulse(session: TabSession, positions: readonly number[]) {
+  private pulse(session: TabSession, positions: readonly number[], tone: RemoteTone) {
     if (!positions.length) return;
     clearTimeout(session.remotePulseTimer);
     const token = ++session.remotePulseToken;
-    this.dispatchEffects(session, [setRemotePulse.of({ lines: [...positions], token })]);
+    this.dispatchEffects(session, [setRemotePulse.of({ lines: [...positions], token, tone })]);
     session.remotePulseTimer = window.setTimeout(() => {
       session.remotePulseTimer = undefined;
       if (this.disposed || this.sessions.get(session.tabId) !== session) return;
@@ -772,15 +801,21 @@ export class TabPool implements ActiveBody {
 
   private armDismiss(session: TabSession) {
     clearTimeout(session.remoteDismissTimer);
+    const lifetime = session.remoteOrigin === "agent" ? agentPillLifetime : pillLifetime;
     session.remoteDismissTimer = window.setTimeout(() => {
       session.remoteDismissTimer = undefined;
       if (this.disposed || this.sessions.get(session.tabId) !== session || !session.remoteShowPill) return;
       session.remoteHunks = [];
       session.remoteCursor = -1;
       session.remoteShowPill = false;
-      this.dispatchEffects(session, [setRemoteMarks.of([])]);
+      // Once the reminder is gone the next change starts from scratch, so a plain multi-window
+      // sync after an expired agent pill is announced in its own quieter tone again.
+      session.remoteOrigin = "viewport";
+      session.remoteSource = null;
+      session.remoteSnapshotSeq = null;
+      this.dispatchEffects(session, [setRemoteMarks.of({ lines: [], tone: "sync" })]);
       this.structureChanged();
-    }, pillLifetime);
+    }, lifetime);
   }
 
   private clearDismiss(session: TabSession) {
@@ -801,10 +836,20 @@ export class TabPool implements ActiveBody {
    * One change the reader can already see only pulses: the text moves under their eyes, so a pill
    * would just be noise. Anything off screen, or several places at once (an agent editing line 5
    * and line 2900 in one go), also raises the review pill and leaves a hairline beside each line.
+   * An agent rewrite always raises the pill, however small it is, because the reader has no other
+   * cue that their draft moved without them.
    */
-  private trackRemote(session: TabSession, changes: ChangeSet, doc: Text) {
+  private trackRemote(session: TabSession, changes: ChangeSet, doc: Text, meta: RemoteMeta = localMeta) {
     const hunks = collectChangedHunks(changes, doc);
     if (!hunks.length) return;
+    // The cause is sticky: once a batch is known to come from an agent, a later sync pulse must
+    // not downgrade the pill (and its compare/revert actions) back to a plain multi-window update.
+    if (meta.origin === "agent" || session.remoteOrigin !== "agent") {
+      session.remoteOrigin = meta.origin;
+      session.remoteSource = meta.source;
+      session.remoteSnapshotSeq = meta.snapshotSeq;
+    }
+    const tone: RemoteTone = session.remoteOrigin === "agent" ? "agent" : "sync";
     const before = this.remoteSignature(session);
     // Existing hunks follow the new patch first, so a long remote typing session keeps collapsing
     // onto the same place instead of growing one hunk per keystroke.
@@ -829,12 +874,13 @@ export class TabPool implements ActiveBody {
     if (session.remoteCursor >= session.remoteHunks.length) session.remoteCursor = -1;
     const total = session.remoteHunks.length;
     const offscreen = total - this.countVisible(session);
-    session.remoteShowPill = offscreen > 0 || total >= 2;
+    session.remoteShowPill = tone === "agent" || offscreen > 0 || total >= 2;
     if (this.shown === session) {
-      this.pulse(session, this.hunkLines(doc, hunks));
-      this.dispatchEffects(session, [setRemoteMarks.of(
-        session.remoteShowPill ? this.hunkLines(doc, session.remoteHunks) : [],
-      )]);
+      this.pulse(session, this.hunkLines(doc, hunks), meta.origin === "agent" ? "agent" : "sync");
+      this.dispatchEffects(session, [setRemoteMarks.of({
+        lines: session.remoteShowPill ? this.hunkLines(doc, session.remoteHunks) : [],
+        tone,
+      })]);
     }
     if (session.remoteShowPill) this.armDismiss(session);
     else this.clearDismiss(session);
@@ -845,19 +891,20 @@ export class TabPool implements ActiveBody {
 
   /** Everything the review pill can display, in one comparable string. */
   private remoteSignature(session: TabSession) {
-    return `${session.remoteShowPill ? 1 : 0}:${session.remoteHunks.map(hunk => hunk.line).join(",")}`;
+    return `${session.remoteShowPill ? 1 : 0}:${session.remoteOrigin}:${session.remoteSource ?? ""}:${session.remoteSnapshotSeq ?? ""}:${session.remoteHunks.map(hunk => hunk.line).join(",")}`;
   }
 
   /** A viewport that has just become visible re-evaluates what the reader can actually see. */
   private syncRemoteVisibility(session: TabSession) {
     if (this.shown !== session || !session.remoteHunks.length) return;
     const total = session.remoteHunks.length;
-    const showPill = total - this.countVisible(session) > 0 || total >= 2;
+    const showPill = session.remoteOrigin === "agent" || total - this.countVisible(session) > 0 || total >= 2;
     const changed = showPill !== session.remoteShowPill;
     session.remoteShowPill = showPill;
-    this.dispatchEffects(session, [setRemoteMarks.of(
-      showPill ? this.hunkLines(this.view.state.doc, session.remoteHunks) : [],
-    )]);
+    this.dispatchEffects(session, [setRemoteMarks.of({
+      lines: showPill ? this.hunkLines(this.view.state.doc, session.remoteHunks) : [],
+      tone: session.remoteOrigin === "agent" ? "agent" : "sync",
+    })]);
     if (showPill) this.armDismiss(session);
     if (changed) this.structureChanged();
   }
@@ -890,6 +937,9 @@ export class TabPool implements ActiveBody {
       lines: session.remoteHunks.map(hunk => hunk.line),
       cursor: session.remoteCursor,
       showPill: session.remoteShowPill,
+      origin: session.remoteOrigin,
+      source: session.remoteSource,
+      snapshotSeq: session.remoteSnapshotSeq,
     };
   }
 
@@ -910,7 +960,7 @@ export class TabPool implements ActiveBody {
       effects: EditorView.scrollIntoView(pos, { y: "center" }),
       annotations: [remoteSync.of(true), Transaction.addToHistory.of(false)],
     });
-    this.pulse(session, this.hunkLines(this.view.state.doc, [hunk]));
+    this.pulse(session, this.hunkLines(this.view.state.doc, [hunk]), session.remoteOrigin === "agent" ? "agent" : "sync");
     if (session.remoteShowPill) this.armDismiss(session);
     this.structureChanged();
   }
@@ -924,11 +974,40 @@ export class TabPool implements ActiveBody {
     session.remoteHunks = [];
     session.remoteCursor = -1;
     session.remoteShowPill = false;
-    this.dispatchEffects(session, [setRemoteMarks.of([]), clearRemotePulse.of(session.remotePulseToken)]);
+    session.remoteOrigin = "viewport";
+    session.remoteSource = null;
+    session.remoteSnapshotSeq = null;
+    this.dispatchEffects(session, [
+      setRemoteMarks.of({ lines: [], tone: "sync" }),
+      clearRemotePulse.of(session.remotePulseToken),
+    ]);
     this.structureChanged();
   }
 
-  private applyRemote(session: TabSession, changes: ChangeSet, version: number) {
+  /**
+   * Puts the body from before an agent change back, as one ordinary local edit.
+   *
+   * The revert is a minimal diff between what the reader sees now and the snapshot, dispatched as
+   * `input.restore` inside an isolated undo group: the caret and every untouched line stay put, and
+   * the rebuilt text is staged and saved like anything the reader typed themselves.
+   */
+  async revertRemoteChanges(tabId: number): Promise<boolean> {
+    const session = this.sessions.get(tabId);
+    if (!session || this.shown !== session || session.readOnly || this.frozenTab(tabId) || this.locks.has(tabId)) return false;
+    const seq = session.remoteSnapshotSeq;
+    if (seq === null) return false;
+    const body = await this.queue(session, () => ipc.readRevision(session.docId, seq));
+    if (this.disposed || this.shown !== session || this.sessions.get(tabId) !== session
+      || session.readOnly || this.frozenTab(tabId) || this.locks.has(tabId)) return false;
+    const changes = snapshotDiff(this.view.state.doc, Text.of(body.split("\n")));
+    if (!changes.empty) {
+      this.view.dispatch({ changes, annotations: isolateHistory.of("full"), userEvent: "input.restore" });
+    }
+    this.clearRemoteChanges(tabId);
+    return true;
+  }
+
+  private applyRemote(session: TabSession, changes: ChangeSet, version: number, meta: RemoteMeta = localMeta) {
     const local = session.pendingChanges;
     // Place the committed remote changes first, then rebase unsent edits onto that version.
     const display = changes.map(local, true);
@@ -974,11 +1053,11 @@ export class TabPool implements ActiveBody {
         : Math.min(session.editorState.selection.main.head, doc.length);
       session.viewLine = doc.lineAt(anchor).number;
     }
-    this.trackRemote(session, display, this.shown === session ? this.view.state.doc : session.editorState.doc);
+    this.trackRemote(session, display, this.shown === session ? this.view.state.doc : session.editorState.doc, meta);
     if (local.empty !== session.pendingChanges.empty) this.structureChanged();
   }
 
-  private async refresh(session: TabSession) {
+  private async refresh(session: TabSession, meta: RemoteMeta = localMeta) {
     const current = await ipc.readDocument(session.docId);
     if (current.doc_version < session.docVersion) return;
     const external = current.external_version !== null && current.external_version > session.docVersion;
@@ -1020,9 +1099,9 @@ export class TabPool implements ActiveBody {
           }
         } else session.editorState = session.editorState.update(transaction).state;
         if (!changes.empty) {
-          this.trackRemote(session, changes, this.shown === session ? this.view.state.doc : session.editorState.doc);
+          this.trackRemote(session, changes, this.shown === session ? this.view.state.doc : session.editorState.doc, meta);
         }
-      } else this.applyRemote(session, changes, current.doc_version);
+      } else this.applyRemote(session, changes, current.doc_version, meta);
     }
     this.updateMetadata(current.summary);
   }
@@ -1033,11 +1112,12 @@ export class TabPool implements ActiveBody {
       const next = session.remote[0]!;
       const version = next.record.doc_version;
       if (version > session.docVersion) {
+        const meta = remoteMeta(next);
         if (next.kind === "patch" && version === session.docVersion + 1) {
           const { edits, pending, modified } = next.record;
-          this.applyRemote(session, ChangeSet.of(edits, session.savedBody.length), version);
+          this.applyRemote(session, ChangeSet.of(edits, session.savedBody.length), version, meta);
           this.updateMetadata({ ...session.summary, pending, modified });
-        } else await this.refresh(session);
+        } else await this.refresh(session, meta);
       }
       session.remote.shift();
     }

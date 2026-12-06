@@ -190,15 +190,22 @@ export function caretGuideExtension(mode: CaretGuide): Extension {
  * margin for the lines still waiting to be reviewed. Both are plain line decorations held in a
  * state field, so they scroll with the document, follow edits through `tr.changes`, and never
  * touch the caret or the selection.
+ *
+ * Two tones keep the two sources apart at a glance: `sync` is another human viewport (or a disk
+ * reload) and borrows the "saved" hue; `agent` is an AI or external tool rewriting the draft and
+ * uses the warm draft hue instead.
  */
+export type RemoteTone = "sync" | "agent";
 /** Washes the given line positions for one pulse; `token` identifies this round. */
-export const setRemotePulse = StateEffect.define<{ lines: number[]; token: number }>();
+export const setRemotePulse = StateEffect.define<{ lines: number[]; token: number; tone: RemoteTone }>();
 /** Ignored unless `token` still matches, so a stale timer can never clear a newer pulse. */
 export const clearRemotePulse = StateEffect.define<number>();
-export const setRemoteMarks = StateEffect.define<number[]>();
+export const setRemoteMarks = StateEffect.define<{ lines: number[]; tone: RemoteTone }>();
 
 const pulseLine = Decoration.line({ class: "cm-remote-pulse" });
+const pulseLineAgent = Decoration.line({ class: "cm-remote-pulse cm-remote-pulse-agent" });
 const markLine = Decoration.line({ class: "cm-remote-mark" });
+const markLineAgent = Decoration.line({ class: "cm-remote-mark cm-remote-mark-agent" });
 
 interface RemoteFeedback {
   /** Line-start positions, kept alongside the sets so every update can re-snap them to real lines. */
@@ -207,6 +214,8 @@ interface RemoteFeedback {
   pulseSet: DecorationSet;
   markSet: DecorationSet;
   token: number;
+  pulseTone: RemoteTone;
+  markTone: RemoteTone;
 }
 
 function lineSet(deco: Decoration, doc: Text, positions: readonly number[]): DecorationSet {
@@ -222,9 +231,13 @@ function lineSet(deco: Decoration, doc: Text, positions: readonly number[]): Dec
 }
 
 const remoteFeedback = StateField.define<RemoteFeedback>({
-  create: () => ({ pulse: [], marks: [], pulseSet: Decoration.none, markSet: Decoration.none, token: 0 }),
+  create: () => ({
+    pulse: [], marks: [], pulseSet: Decoration.none, markSet: Decoration.none, token: 0,
+    pulseTone: "sync", markTone: "sync",
+  }),
   update(value, transaction) {
     let pulse = value.pulse, marks = value.marks, token = value.token, touched = false;
+    let pulseTone = value.pulseTone, markTone = value.markTone;
     if (transaction.docChanged) {
       // `-1` keeps a mark on the line it started on instead of drifting into inserted text.
       pulse = pulse.map(position => transaction.changes.mapPos(position, -1));
@@ -235,20 +248,22 @@ const remoteFeedback = StateField.define<RemoteFeedback>({
       if (effect.is(setRemotePulse)) {
         pulse = [...effect.value.lines];
         token = effect.value.token;
+        pulseTone = effect.value.tone;
         touched = true;
       } else if (effect.is(clearRemotePulse)) {
         if (effect.value === token) { pulse = []; token = 0; touched = true; }
       } else if (effect.is(setRemoteMarks)) {
-        marks = [...effect.value];
+        marks = [...effect.value.lines];
+        markTone = effect.value.tone;
         touched = true;
       }
     }
     if (!touched) return value;
     const doc = transaction.newDoc;
     return {
-      pulse, marks, token,
-      pulseSet: lineSet(pulseLine, doc, pulse),
-      markSet: lineSet(markLine, doc, marks),
+      pulse, marks, token, pulseTone, markTone,
+      pulseSet: lineSet(pulseTone === "agent" ? pulseLineAgent : pulseLine, doc, pulse),
+      markSet: lineSet(markTone === "agent" ? markLineAgent : markLine, doc, marks),
     };
   },
   provide: field => [

@@ -230,7 +230,9 @@ fn sanitize(text: &str) -> String {
         .to_owned()
 }
 
-fn valid_source(source: &str) -> bool {
+/// One safe identifier, shared by status slots and agent-authored patch sources so both surfaces
+/// accept exactly the same slugs and nothing that could smuggle markup or a control character.
+pub(crate) fn valid_source(source: &str) -> bool {
     let mut bytes = source.bytes();
     let Some(first) = bytes.next() else {
         return false;

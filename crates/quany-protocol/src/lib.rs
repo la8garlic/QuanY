@@ -63,6 +63,22 @@ pub enum AgentCommand {
         base_version: u64,
         body: String,
         publish: bool,
+        /// Optional identity of the editing tool, reported to the editor so the change can be
+        /// labelled as an agent edit instead of an anonymous full-body rewrite.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+    /// Apply one batch of incremental edits on top of `base_version`.
+    ///
+    /// Unlike `write`, only the touched ranges travel over the wire, so an agent can change line 5
+    /// and line 2900 of a long manuscript without resending the whole body.
+    Patch {
+        target: Target,
+        base_version: u64,
+        edits: Vec<PatchEdit>,
+        publish: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
     /// Upgrade the connection to a long-lived newline-delimited JSON event stream.
     Subscribe {
@@ -75,6 +91,34 @@ pub enum AgentCommand {
         source: String,
         text: Option<String>,
         ttl_secs: Option<u64>,
+    },
+}
+
+/// One incremental edit applied by [`AgentCommand::Patch`].
+///
+/// Both shapes are accepted on the wire and are told apart by their required keys, so an agent can
+/// either think in lines (what a human reads in a file) or in the UTF-16 offsets CodeMirror already
+/// uses internally.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum PatchEdit {
+    /// 1-based line range edit.
+    /// - `end_line == start_line - 1` + `insert: Some(text)` inserts before `start_line`
+    ///   (`start_line == line_count + 1` appends at EOF).
+    /// - `end_line >= start_line` + `insert: Some(text)` replaces `start_line..=end_line`.
+    /// - `end_line >= start_line` + `insert: None` deletes `start_line..=end_line` (including the
+    ///   separator `\n`).
+    Lines {
+        start_line: usize,
+        end_line: usize,
+        #[serde(default)]
+        insert: Option<String>,
+    },
+    /// UTF-16 code-unit range `[from, to)` matching CodeMirror / `chunks::Edit`.
+    Range {
+        from: usize,
+        to: usize,
+        insert: String,
     },
 }
 
@@ -354,5 +398,122 @@ mod tests {
             .topic(),
             Some(EventTopic::Status)
         );
+    }
+
+    /// A `write` frame written before `source` existed must keep parsing, and the new field must
+    /// stay absent from the serialized shape so old readers see exactly the JSON they expect.
+    #[test]
+    fn write_without_a_source_stays_compatible() {
+        let legacy: Request = serde_json::from_str(
+            r#"{"token":"t","method":"write","params":{"target":{"kind":"active"},"base_version":3,"body":"正文","publish":false}}"#,
+        )
+        .expect("a legacy write parses");
+        assert!(matches!(
+            legacy.command,
+            AgentCommand::Write { base_version: 3, source: None, ref body, .. } if body == "正文"
+        ));
+        assert_eq!(
+            request(AgentCommand::Write {
+                target: Target::Active,
+                base_version: 3,
+                body: "正文".into(),
+                publish: false,
+                source: None,
+            }),
+            r#"{"token":"t","method":"write","params":{"target":{"kind":"active"},"base_version":3,"body":"正文","publish":false}}"#
+        );
+        assert_eq!(
+            request(AgentCommand::Write {
+                target: Target::Doc(7),
+                base_version: 1,
+                body: "稿".into(),
+                publish: true,
+                source: Some("claude-code".into()),
+            }),
+            r#"{"token":"t","method":"write","params":{"target":{"kind":"doc","value":7},"base_version":1,"body":"稿","publish":true,"source":"claude-code"}}"#
+        );
+    }
+
+    #[test]
+    fn patch_accepts_line_and_offset_edits() {
+        let parsed: Request = serde_json::from_str(
+            r#"{"token":"t","method":"patch","params":{"target":{"kind":"doc","value":9},"base_version":4,"edits":[
+                {"start_line":5,"end_line":5,"insert":"新第五行"},
+                {"start_line":8,"end_line":7,"insert":"插入"},
+                {"start_line":2,"end_line":3},
+                {"from":10,"to":12,"insert":"x"}
+            ],"publish":true,"source":"assistant"}}"#,
+        )
+        .expect("a patch parses");
+        let AgentCommand::Patch {
+            target,
+            base_version,
+            edits,
+            publish,
+            source,
+        } = parsed.command
+        else {
+            panic!("expected a patch command");
+        };
+        assert_eq!(base_version, 4);
+        assert!(publish);
+        assert_eq!(source.as_deref(), Some("assistant"));
+        assert!(matches!(target, Target::Doc(9)));
+        assert_eq!(
+            edits,
+            vec![
+                PatchEdit::Lines {
+                    start_line: 5,
+                    end_line: 5,
+                    insert: Some("新第五行".into()),
+                },
+                PatchEdit::Lines {
+                    start_line: 8,
+                    end_line: 7,
+                    insert: Some("插入".into()),
+                },
+                PatchEdit::Lines {
+                    start_line: 2,
+                    end_line: 3,
+                    insert: None,
+                },
+                PatchEdit::Range {
+                    from: 10,
+                    to: 12,
+                    insert: "x".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn patch_omits_an_absent_source_and_round_trips() {
+        let command = AgentCommand::Patch {
+            target: Target::Quick,
+            base_version: 0,
+            edits: vec![PatchEdit::Range {
+                from: 0,
+                to: 0,
+                insert: "开头".into(),
+            }],
+            publish: false,
+            source: None,
+        };
+        let wire = request(command);
+        assert_eq!(
+            wire,
+            r#"{"token":"t","method":"patch","params":{"target":{"kind":"quick"},"base_version":0,"edits":[{"from":0,"to":0,"insert":"开头"}],"publish":false}}"#
+        );
+        let round: Request = serde_json::from_str(&wire).expect("a patch round-trips");
+        assert!(matches!(
+            round.command,
+            AgentCommand::Patch { base_version: 0, source: None, ref edits, .. }
+            if edits.len() == 1
+        ));
+        // An `edits` list is mandatory: a patch that touches nothing is a caller bug, not a no-op.
+        assert!(serde_json::from_str::<Request>(
+            r#"{"token":"t","method":"patch","params":{"target":{"kind":"quick"},"base_version":0,"publish":false}}"#
+        )
+        .is_err());
     }
 }

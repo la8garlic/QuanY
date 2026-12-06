@@ -11,11 +11,40 @@ CLI 优先连接同级或上一级目录的便携稿本，再查安装版。显�
 | read | 默认读取活跃文档，也可用 --active、--doc ID、--quick 或 --path FILE。 |
 | open PATH... | 打开 TXT 或文件夹。--line N 从 1 开始，另支持 --new-window、--read-only 和 --create。 |
 | draft | 用 --text TEXT、--file FILE 或 --stdin 提供正文。可选 --quick 或 --new-window。 |
-| write | 选择 --active、--doc ID 或 --quick，传入 --base-version V 和一种正文来源。--publish 会尝试同步到已关联的磁盘文件。 |
+| write | 选择 --active、--doc ID 或 --quick，传入 --base-version V 和一种正文来源。--publish 会尝试同步到已关联的磁盘文件。--source ID 会标记改稿来源。 |
+| patch | 在 --base-version V 的基础上做增量修改，--stdin 传入 JSON 编辑数组。默认改活跃文档，也可用 --active、--doc ID 或 --quick。可选 --source ID 与 --publish。 |
 | watch | 订阅只读事件流并把每条 NDJSON 事件实时打印到 stdout。--topics activity,document,status 可缩小范围，省略或传空串表示订阅全部主题。 |
 | status-slot | 用 --source ID 指定槽位来源，--text TEXT 写入纯文本（可选 --ttl SEC，默认 30，范围 1–3600），--clear 清除。--text 与 --clear 必须二选一。 |
 
---json 将成功结果输出到 stdout，错误对象输出到 stderr。read 的 JSON 包含 body、doc_version、encoding、pending、place、line_count 和 char_count。普通 read 只输出原始 UTF-8 正文。open 返回 window_id、doc_ids 和逐路径的 opened 列表，draft 返回 doc_id、doc_version 和 window_id，write 返回 doc_id、doc_version、pending 和 published。正文上限为 4 MiB。Agent 写入默认留在稿本的恢复稿中，手动保存、继续编辑或使用 --publish 后可同步到磁盘。
+--json 将成功结果输出到 stdout，错误对象输出到 stderr。read 的 JSON 包含 body、doc_version、encoding、pending、place、line_count 和 char_count。普通 read 只输出原始 UTF-8 正文。open 返回 window_id、doc_ids 和逐路径的 opened 列表，draft 返回 doc_id、doc_version 和 window_id，write 返回 doc_id、doc_version、snapshot_seq、pending 和 published，patch 返回 doc_id、doc_version、applied_edits、snapshot_seq、pending 和 published。正文上限为 4 MiB。Agent 写入默认留在稿本的恢复稿中，手动保存、继续编辑或使用 --publish 后可同步到磁盘。
+
+## 增量修改 patch
+
+patch 把一批「行区间」或「UTF-16 偏移区间」编辑发给定稿进程，由它一次性套用到 base_version 对应的正文上。它适合长文里的远距离小改：改第 5 行和第 2900 行不必重传整篇正文，编辑器也只会在这些位置落笔，光标和其他段落不受打扰。
+
+行区间写法与编辑器里看到的行号一致，均为 1 起算：
+
+| JSON | 含义 |
+| --- | --- |
+| `{"start_line":5,"end_line":5,"insert":"改写后的第五行"}` | 替换第 5 行（不含该行末尾的换行）。 |
+| `{"start_line":8,"end_line":7,"insert":"新的一行"}` | 在第 8 行之前插入一行；`start_line` 等于行数加 1 时追加到文末。 |
+| `{"start_line":2,"end_line":3}` | 删除第 2 至 3 行，连同它们的换行。省略 insert 即表示删除。 |
+| `{"from":120,"to":124,"insert":"替换文本"}` | 按 UTF-16 码元区间 `[from, to)` 修改，与 CodeMirror 的内部坐标一致。 |
+
+一次 patch 最多 256 段编辑。行号必须在文档范围内，偏移不得切开 UTF-16 代理对，各段之间不得重叠，也不允许在同一位置插入两次；任何一条不满足都会整批拒绝，正文保持原样。
+
+~~~bash
+# 取回实时正文与版本号
+quany --json read --doc 12 | jq -r '.doc_version'
+
+# 一次修改第 5 行与第 2900 行，并在文末追加一行
+printf '[{"start_line":5,"end_line":5,"insert":"新的第五行"},
+         {"start_line":2900,"end_line":2900,"insert":"新的末尾行"},
+         {"start_line":2901,"end_line":2900,"insert":"附记"}]' \
+  | quany --json patch --doc 12 --base-version 41 --stdin --source my-agent
+~~~
+
+`snapshot_seq` 指向这次修改之前的正文快照。编辑器会据此在改动的行上留下标记，悬浮胶囊提示「AI 修改 N 处」，并提供「对比」（打开版本快照）与「撤回」（把快照内容作为一次普通编辑写回正文）。同一篇文档在其他窗口里的改动走另一套配色，因此不会和 Agent 改稿混为一谈。--source 只接受 `^[a-z0-9][a-z0-9_-]{0,31}$`，用于在胶囊上标出是哪个 Agent 改的。
 
 ## 事件流与状态栏槽位
 

@@ -77,6 +77,11 @@ pub struct DocReloaded {
     doc_id: i64,
     doc_version: u64,
     summary: DocumentSummary,
+    /// Who caused the reload, so the reader can tell a disk change from an agent rewrite.
+    pub origin: ChangeOrigin,
+    pub source: Option<String>,
+    /// The snapshot holding the body as it was before the change, when one is known.
+    pub snapshot_seq: Option<i64>,
 }
 
 pub fn emit_reload(app: &AppHandle, db: &Connection, file: &OpenedFile) -> Result<()> {
@@ -86,18 +91,45 @@ pub fn emit_reload(app: &AppHandle, db: &Connection, file: &OpenedFile) -> Resul
     Ok(())
 }
 
+/// A reload caused by the linked file changing underneath the editor.
 pub fn emit_document_reload(
     app: &AppHandle,
     db: &Connection,
     id: i64,
     doc_version: u64,
 ) -> Result<()> {
+    emit_document_reloaded(app, db, id, doc_version, ChangeOrigin::Disk, None, None)
+}
+
+/// A reload whose cause the host already knows, such as an agent replacing the whole body.
+pub fn emit_document_reloaded(
+    app: &AppHandle,
+    db: &Connection,
+    id: i64,
+    doc_version: u64,
+    origin: ChangeOrigin,
+    source: Option<String>,
+    snapshot_seq: Option<i64>,
+) -> Result<()> {
     let payload = DocReloaded {
         doc_id: id,
         doc_version,
         summary: storage::document_summary(db, id)?,
+        origin,
+        source,
+        snapshot_seq,
     };
     emit_document(app, db, id, None, "doc-reloaded", payload)
+}
+
+/// Where an edit came from. The frontend uses it to choose between a quiet sync pulse (a human
+/// typing in another window, or a disk reload) and an explicit review prompt (an agent rewrite).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeOrigin {
+    Viewport,
+    Agent,
+    Disk,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -111,6 +143,76 @@ pub struct DocPatched {
     /// broadcast and drops only the viewport that matches this id, so one event stream covers
     /// sibling tabs in the same window and viewports in other windows alike.
     pub source_tab_id: Option<i64>,
+    pub origin: ChangeOrigin,
+    /// The agent that authored the edit, when it declared one.
+    pub source: Option<String>,
+    /// Snapshot of the pre-edit body, so the reader can compare or revert in one click.
+    pub snapshot_seq: Option<i64>,
+}
+
+/// One `doc-patched` broadcast: the exact edits, plus everything the reader needs to review them.
+pub struct PatchEvent {
+    pub doc_id: i64,
+    pub doc_version: u64,
+    pub edits: Vec<Edit>,
+    pub source_tab_id: Option<i64>,
+    pub origin: ChangeOrigin,
+    pub source: Option<String>,
+    pub snapshot_seq: Option<i64>,
+    /// The window that produced a viewport edit; `None` falls back to the first window holding
+    /// the document, which is what an agent (that has no window of its own) should report.
+    pub window_id: Option<String>,
+}
+
+/// Broadcast `doc-patched` and the matching activity telemetry. Shared by viewport staging and by
+/// agent patches so both surfaces emit byte-identical events.
+pub fn emit_document_patched(app: &AppHandle, db: &Connection, patch: PatchEvent) -> Result<()> {
+    let inserted_chars: usize = patch
+        .edits
+        .iter()
+        .map(|edit| edit.insert.chars().count())
+        .sum();
+    let deleted_utf16: usize = patch
+        .edits
+        .iter()
+        .map(|edit| edit.to.saturating_sub(edit.from))
+        .sum();
+    let summary = storage::document_summary(db, patch.doc_id)?;
+    let window_id = match patch.window_id {
+        Some(window_id) => window_id,
+        None => session::recipients(db, patch.doc_id)?
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "agent".to_owned()),
+    };
+    emit_document(
+        app,
+        db,
+        patch.doc_id,
+        None,
+        "doc-patched",
+        DocPatched {
+            doc_id: patch.doc_id,
+            doc_version: patch.doc_version,
+            edits: patch.edits,
+            pending: summary.pending,
+            modified: summary.modified,
+            source_tab_id: patch.source_tab_id,
+            origin: patch.origin,
+            source: patch.source,
+            snapshot_seq: patch.snapshot_seq,
+        },
+    )?;
+    app.state::<crate::events::EventBus>()
+        .emit(quany_protocol::BridgeEvent::Activity {
+            ts_ms: crate::events::now_ms(),
+            window_id,
+            doc_id: patch.doc_id,
+            inserted_chars,
+            deleted_utf16,
+            doc_version: patch.doc_version,
+        });
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -306,42 +408,21 @@ pub async fn stage_document(
                 .focus_recheck(db, patch.doc_id)?;
         }
         if result.changed {
-            let summary = storage::document_summary(db, patch.doc_id)?;
             // Derived from the patch itself in O(edits), never by re-reading the body.
-            let inserted_chars: usize = patch
-                .edits
-                .iter()
-                .map(|edit| edit.insert.chars().count())
-                .sum();
-            let deleted_utf16: usize = patch
-                .edits
-                .iter()
-                .map(|edit| edit.to.saturating_sub(edit.from))
-                .sum();
-            emit_document(
+            emit_document_patched(
                 app,
                 db,
-                patch.doc_id,
-                None,
-                "doc-patched",
-                DocPatched {
+                PatchEvent {
                     doc_id: patch.doc_id,
                     doc_version: result.doc_version,
                     edits: patch.edits,
-                    pending: summary.pending,
-                    modified: summary.modified,
                     source_tab_id: Some(patch.tab_id),
+                    origin: ChangeOrigin::Viewport,
+                    source: None,
+                    snapshot_seq: None,
+                    window_id: Some(id),
                 },
             )?;
-            app.state::<crate::events::EventBus>()
-                .emit(quany_protocol::BridgeEvent::Activity {
-                    ts_ms: crate::events::now_ms(),
-                    window_id: id,
-                    doc_id: patch.doc_id,
-                    inserted_chars,
-                    deleted_utf16,
-                    doc_version: result.doc_version,
-                });
         }
         Ok(StagedDocument {
             doc_version: result.doc_version,

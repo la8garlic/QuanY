@@ -1,5 +1,6 @@
 use crate::{
-    archive, commands,
+    archive, chunks, commands,
+    commands::{ChangeOrigin, PatchEvent},
     document_watch::DocumentWatch,
     events::{EventBus, StatusSlots},
     files::Result,
@@ -8,7 +9,7 @@ use crate::{
     windows::{self, lifecycle, session::WindowSession},
 };
 use quany_protocol::{
-    AgentCommand, BridgeEvent, EventTopic, Failure, Manifest, Request, Response, Target,
+    AgentCommand, BridgeEvent, EventTopic, Failure, Manifest, PatchEdit, Request, Response, Target,
     BODY_LIMIT, FRAME_LIMIT, MANIFEST, PIPE_PREFIX, VERSION,
 };
 use rusqlite::{Connection, OptionalExtension};
@@ -402,23 +403,352 @@ fn normalize_body(body: String) -> std::result::Result<String, Failure> {
     Ok(body.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
+fn invalid_request(message: impl Into<String>) -> Failure {
+    Failure::new("invalid_request", message)
+}
+
+/// The same slug rule the status bar slots enforce, so an agent name can never smuggle markup or
+/// a control character into the review pill.
+fn checked_source(source: Option<String>) -> std::result::Result<Option<String>, Failure> {
+    match source {
+        Some(source) if !crate::events::valid_source(&source) => Err(invalid_request(
+            "A source must match ^[a-z0-9][a-z0-9_-]{0,31}$",
+        )),
+        source => Ok(source),
+    }
+}
+
+/// A document stays writable as long as at least one of its open viewports is editable.
+fn writable(db: &Connection, id: i64) -> Result<bool> {
+    let (tabs, all_read_only): (u32, bool) = db.query_row(
+        "SELECT count(*),coalesce(min(read_only),0) FROM window_tabs WHERE doc_id=?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(tabs == 0 || !all_read_only)
+}
+
+/// The result of one committed agent write.
+#[derive(Debug)]
+struct WriteOutcome {
+    doc_version: u64,
+    /// Snapshot holding the body exactly as it stood before the write.
+    snapshot_seq: Option<i64>,
+}
+
+/// The result of one committed agent patch, including the concrete UTF-16 edits it applied.
+#[derive(Debug)]
+struct PatchedOutcome {
+    doc_version: u64,
+    snapshot_seq: Option<i64>,
+    edits: Vec<chunks::Edit>,
+}
+
 fn write_body(
     db: &mut Connection,
     id: i64,
     base: u64,
     body: &str,
-) -> Result<std::result::Result<u64, Failure>> {
+) -> Result<std::result::Result<WriteOutcome, Failure>> {
     let current = storage::document_version(db, id)?;
     if current != base {
         return Ok(Err(Failure::version_conflict(current, base)));
     }
     let tx = db.transaction()?;
     archive::checkpoint(&tx, id, true)?;
+    let snapshot_seq = archive::latest_seq(&tx, id)?;
     storage::replace_content(&tx, id, body)?;
-    let version = storage::advance_version(&tx, id, false)?;
+    let doc_version = storage::advance_version(&tx, id, false)?;
     storage::hold_agent_write(&tx, id)?;
     tx.commit()?;
-    Ok(Ok(version))
+    Ok(Ok(WriteOutcome {
+        doc_version,
+        snapshot_seq,
+    }))
+}
+
+/// One patch may carry at most this many discrete edits.
+const MAX_PATCH_EDITS: usize = 256;
+
+/// UTF-16 offsets of every line start, so 1-based line numbers can be converted without touching
+/// the body more than once.
+struct LineIndex {
+    /// `starts[n - 1]` is where 1-based line `n` begins.
+    starts: Vec<usize>,
+    /// Length of the whole document in UTF-16 code units.
+    total: usize,
+}
+
+impl LineIndex {
+    fn new(text: &str) -> Self {
+        let mut starts = vec![0];
+        let mut units = 0;
+        for ch in text.chars() {
+            units += ch.len_utf16();
+            if ch == '\n' {
+                starts.push(units);
+            }
+        }
+        Self {
+            starts,
+            total: units,
+        }
+    }
+
+    /// Number of lines, counting the empty line after a trailing `\n`.
+    fn count(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// First offset of a line; `count() + 1` addresses EOF, where a new line may be appended.
+    fn start(&self, line: usize) -> usize {
+        if line > self.starts.len() {
+            self.total
+        } else {
+            self.starts[line - 1]
+        }
+    }
+
+    /// Offset just past the last character of a line, never including its `\n`.
+    fn end(&self, line: usize) -> usize {
+        if line < self.starts.len() {
+            self.starts[line] - 1
+        } else {
+            self.total
+        }
+    }
+}
+
+/// Byte offset of a UTF-16 position, or `None` when it would split a surrogate pair.
+fn byte_offset(text: &str, units: usize) -> Option<usize> {
+    let mut at = 0;
+    for (byte, ch) in text.char_indices() {
+        if at == units {
+            return Some(byte);
+        }
+        at += ch.len_utf16();
+        if at > units {
+            return None;
+        }
+    }
+    (at == units).then_some(text.len())
+}
+
+/// Reject NUL and fold every line ending into `\n`, exactly like a full-body write does.
+fn patch_text(text: &str) -> std::result::Result<String, Failure> {
+    if text.contains('\0') {
+        return Err(invalid_request(
+            "Patch text must not contain NUL characters",
+        ));
+    }
+    Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+fn normalize_edit(edit: PatchEdit) -> std::result::Result<PatchEdit, Failure> {
+    Ok(match edit {
+        PatchEdit::Lines {
+            start_line,
+            end_line,
+            insert,
+        } => PatchEdit::Lines {
+            start_line,
+            end_line,
+            insert: match insert {
+                Some(text) => Some(patch_text(&text)?),
+                None => None,
+            },
+        },
+        PatchEdit::Range { from, to, insert } => PatchEdit::Range {
+            from,
+            to,
+            insert: patch_text(&insert)?,
+        },
+    })
+}
+
+/// Fold every payload before planning, so offsets are computed against the text that is stored.
+fn normalize_edits(edits: &[PatchEdit]) -> std::result::Result<Vec<PatchEdit>, Failure> {
+    edits.iter().cloned().map(normalize_edit).collect()
+}
+
+fn plan_lines(
+    text: &str,
+    index: &LineIndex,
+    start_line: usize,
+    end_line: usize,
+    insert: Option<&str>,
+) -> std::result::Result<chunks::Edit, Failure> {
+    let count = index.count();
+    if start_line == 0 || start_line > count + 1 || end_line < start_line - 1 || end_line > count {
+        return Err(invalid_request(format!(
+            "Line range {start_line}..={end_line} is outside 1..={count}"
+        )));
+    }
+    if end_line == start_line - 1 {
+        let insert = insert
+            .ok_or_else(|| invalid_request("Inserting before a line requires an insert string"))?;
+        if text.is_empty() {
+            // Nothing to separate from: an insert into an empty document is simply its body.
+            return Ok(chunks::Edit {
+                from: 0,
+                to: 0,
+                insert: insert.to_owned(),
+            });
+        }
+        if start_line == count + 1 {
+            // Appending adds a new line after the current last one.
+            return Ok(chunks::Edit {
+                from: index.total,
+                to: index.total,
+                insert: format!("\n{insert}"),
+            });
+        }
+        // Inserting before an existing line keeps that line's text and shifts it down.
+        let at = index.start(start_line);
+        return Ok(chunks::Edit {
+            from: at,
+            to: at,
+            insert: format!("{insert}\n"),
+        });
+    }
+    match insert {
+        Some(insert) => Ok(chunks::Edit {
+            from: index.start(start_line),
+            to: index.end(end_line),
+            insert: insert.to_owned(),
+        }),
+        // Deleting every line takes the whole body, including any separator left at the end.
+        None if start_line == 1 && end_line == count => Ok(chunks::Edit {
+            from: 0,
+            to: index.total,
+            insert: String::new(),
+        }),
+        // Deleting the tail swallows the separator that used to open the first deleted line.
+        None if end_line == count => Ok(chunks::Edit {
+            from: index.start(start_line) - 1,
+            to: index.total,
+            insert: String::new(),
+        }),
+        // Deleting lines in the middle or at the head swallows the separator after them.
+        None => Ok(chunks::Edit {
+            from: index.start(start_line),
+            to: index.start(end_line + 1),
+            insert: String::new(),
+        }),
+    }
+}
+
+fn plan_range(
+    text: &str,
+    total: usize,
+    from: usize,
+    to: usize,
+    insert: &str,
+) -> std::result::Result<chunks::Edit, Failure> {
+    if from > to || to > total {
+        return Err(invalid_request(format!(
+            "Range {from}..{to} is outside 0..{total}"
+        )));
+    }
+    if byte_offset(text, from).is_none() || byte_offset(text, to).is_none() {
+        return Err(invalid_request(
+            "Range endpoints must not split a surrogate pair",
+        ));
+    }
+    Ok(chunks::Edit {
+        from,
+        to,
+        insert: insert.to_owned(),
+    })
+}
+
+/// Convert a batch of line/offset edits into sorted, disjoint UTF-16 edits against `text`.
+fn plan_patch(text: &str, edits: &[PatchEdit]) -> std::result::Result<Vec<chunks::Edit>, Failure> {
+    if edits.is_empty() || edits.len() > MAX_PATCH_EDITS {
+        return Err(invalid_request(format!(
+            "A patch carries between 1 and {MAX_PATCH_EDITS} edits"
+        )));
+    }
+    let index = LineIndex::new(text);
+    let mut planned = Vec::with_capacity(edits.len());
+    for edit in edits {
+        planned.push(match edit {
+            PatchEdit::Lines {
+                start_line,
+                end_line,
+                insert,
+            } => plan_lines(text, &index, *start_line, *end_line, insert.as_deref())?,
+            PatchEdit::Range { from, to, insert } => {
+                plan_range(text, index.total, *from, *to, insert)?
+            }
+        });
+    }
+    planned.sort_by(|a, b| a.from.cmp(&b.from).then(a.to.cmp(&b.to)));
+    for pair in planned.windows(2) {
+        let (previous, next) = (&pair[0], &pair[1]);
+        if previous.to > next.from || (previous.from == next.from && previous.to == next.to) {
+            return Err(invalid_request(
+                "Patch edits overlap or insert twice at the same offset",
+            ));
+        }
+    }
+    let mut bytes = text.len();
+    for edit in &planned {
+        let from = byte_offset(text, edit.from)
+            .ok_or_else(|| invalid_request("Range endpoints must not split a surrogate pair"))?;
+        let to = byte_offset(text, edit.to)
+            .ok_or_else(|| invalid_request("Range endpoints must not split a surrogate pair"))?;
+        bytes = bytes.saturating_sub(to - from) + edit.insert.len();
+    }
+    if bytes > BODY_LIMIT {
+        return Err(invalid_request(
+            "The patched document would exceed the 4 MiB agent body limit",
+        ));
+    }
+    Ok(planned)
+}
+
+/// Apply one incremental patch, snapshotted exactly like a full-body write.
+fn patch_body(
+    db: &mut Connection,
+    id: i64,
+    base: u64,
+    edits: &[PatchEdit],
+) -> Result<std::result::Result<PatchedOutcome, Failure>> {
+    let current = storage::document_version(db, id)?;
+    if current != base {
+        return Ok(Err(Failure::version_conflict(current, base)));
+    }
+    let text = chunks::read_body(db, id)?;
+    let normalized = match normalize_edits(edits) {
+        Ok(normalized) => normalized,
+        Err(failure) => return Ok(Err(failure)),
+    };
+    let planned = match plan_patch(&text, &normalized) {
+        Ok(planned) => planned,
+        Err(failure) => return Ok(Err(failure)),
+    };
+    let length = text.encode_utf16().count();
+    let tx = db.transaction()?;
+    archive::checkpoint(&tx, id, true)?;
+    let snapshot_seq = archive::latest_seq(&tx, id)?;
+    chunks::apply(&tx, id, length, &planned)?;
+    // A chunk patch leaves `documents` untouched, so both the recovery state and the pending flag
+    // must be set here; `replace_content` does the same for a full-body write.
+    tx.execute(
+        "UPDATE documents SET pending=1, modified=unixepoch() WHERE id=?1",
+        [id],
+    )?;
+    // Any earlier stage receipt described a body that no longer exists.
+    tx.execute("DELETE FROM stage_receipts WHERE doc_id=?1", [id])?;
+    let doc_version = storage::advance_version(&tx, id, false)?;
+    storage::hold_agent_write(&tx, id)?;
+    tx.commit()?;
+    Ok(Ok(PatchedOutcome {
+        doc_version,
+        snapshot_seq,
+        edits: planned,
+    }))
 }
 
 async fn resolve_target(app: &AppHandle, target: Target) -> std::result::Result<i64, Failure> {
@@ -532,6 +862,7 @@ async fn dispatch(
             base_version,
             body,
             publish,
+            source,
         } => {
             if matches!(target, Target::Path(_)) {
                 return Err(Failure::new(
@@ -539,35 +870,108 @@ async fn dispatch(
                     "Write requires an active, quick or document ID target",
                 ));
             }
+            let source = checked_source(source)?;
             let body = normalize_body(body)?;
             let id = resolve_target(app, target).await?;
             let _guard = lifecycle::flush_document(app, id)
                 .await
                 .map_err(app_error)?;
             commands::with_library(app.clone(), move |app, _, Session { db, tracked }| {
-                let (tabs, all_read_only): (u32, bool) = db.query_row(
-                    "SELECT count(*),coalesce(min(read_only),0) FROM window_tabs WHERE doc_id=?1",
-                    [id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?;
-                if tabs != 0 && all_read_only {
+                if !writable(db, id)? {
                     return Ok(Err(Failure::new(
                         "read_only",
                         "The document is open read-only",
                     )));
                 }
-                let version = match write_body(db, id, base_version, &body)? {
-                    Ok(version) => version,
+                let outcome = match write_body(db, id, base_version, &body)? {
+                    Ok(outcome) => outcome,
                     Err(conflict) => return Ok(Err(conflict)),
                 };
-                commands::emit_document_reload(app, db, id, version)?;
+                commands::emit_document_reloaded(
+                    app,
+                    db,
+                    id,
+                    outcome.doc_version,
+                    ChangeOrigin::Agent,
+                    source,
+                    outcome.snapshot_seq,
+                )?;
                 let mut summary = storage::document_summary(db, id)?;
                 let mut published = false;
                 if publish && summary.path.is_some() {
                     summary = commands::publish_with_events(app, db, tracked, id, None, false)?;
                     published = !summary.pending;
                 }
-                Ok(Ok(json!({"doc_id": id, "doc_version": version,
+                Ok(Ok(json!({"doc_id": id, "doc_version": outcome.doc_version,
+                    "snapshot_seq": outcome.snapshot_seq,
+                    "pending": summary.pending, "published": published})))
+            })
+            .await
+            .map_err(app_error)?
+        }
+        AgentCommand::Patch {
+            target,
+            base_version,
+            edits,
+            publish,
+            source,
+        } => {
+            if matches!(target, Target::Path(_)) {
+                return Err(Failure::new(
+                    "invalid_request",
+                    "Patch requires an active, quick or document ID target",
+                ));
+            }
+            if edits.is_empty() || edits.len() > MAX_PATCH_EDITS {
+                return Err(invalid_request(format!(
+                    "A patch carries between 1 and {MAX_PATCH_EDITS} edits"
+                )));
+            }
+            let source = checked_source(source)?;
+            // Reject a bad payload before the viewports are flushed, so an invalid request never
+            // costs the user a staging round trip.
+            let edits = normalize_edits(&edits)?;
+            let id = resolve_target(app, target).await?;
+            // Freeze the viewports first: the patch is expressed against the body every window
+            // already agrees on, exactly like a full-body write.
+            let _guard = lifecycle::flush_document(app, id)
+                .await
+                .map_err(app_error)?;
+            commands::with_library(app.clone(), move |app, _, Session { db, tracked }| {
+                if !writable(db, id)? {
+                    return Ok(Err(Failure::new(
+                        "read_only",
+                        "The document is open read-only",
+                    )));
+                }
+                let outcome = match patch_body(db, id, base_version, &edits)? {
+                    Ok(outcome) => outcome,
+                    Err(failure) => return Ok(Err(failure)),
+                };
+                let applied_edits = outcome.edits.len();
+                let snapshot_seq = outcome.snapshot_seq;
+                commands::emit_document_patched(
+                    app,
+                    db,
+                    PatchEvent {
+                        doc_id: id,
+                        doc_version: outcome.doc_version,
+                        edits: outcome.edits,
+                        source_tab_id: None,
+                        origin: ChangeOrigin::Agent,
+                        source,
+                        snapshot_seq,
+                        window_id: None,
+                    },
+                )?;
+                let mut summary = storage::document_summary(db, id)?;
+                let mut published = false;
+                if publish && summary.path.is_some() {
+                    summary = commands::publish_with_events(app, db, tracked, id, None, false)?;
+                    published = !summary.pending;
+                }
+                Ok(Ok(json!({"doc_id": id, "doc_version": outcome.doc_version,
+                    "applied_edits": applied_edits, "snapshot_seq": snapshot_seq,
                     "pending": summary.pending, "published": published})))
             })
             .await
@@ -614,7 +1018,12 @@ mod tests {
         let library = Library::open(root.path(), root.path(), false)?;
         let id = library.access(|Session { db, .. }| {
             let id = storage::insert_scratch(db)?;
-            assert_eq!(write_body(db, id, 0, "agent")?.expect("write version"), 1);
+            assert_eq!(
+                write_body(db, id, 0, "agent")?
+                    .expect("write version")
+                    .doc_version,
+                1
+            );
             Ok(id)
         })?;
         drop(library);
@@ -646,64 +1055,151 @@ mod tests {
         runtime.block_on(async {
             let server = listener(&manifest.pipe, true)?;
             let info = manifest.clone();
-            let handle = tokio::spawn(serve(info.pipe.clone(), info.token.clone(), server, EventBus::new(), move |command| {
-                let library = library.clone();
-                let info = info.clone();
-                async move {
-                    let mut conflict = None;
-                    let result = library.access(|Session { db, .. }| {
-                        let layouts = session::list(db)?.into_iter().map(|layout| (layout, true)).collect::<Vec<_>>();
-                        match command {
-                            AgentCommand::Status => Ok(status_payload(&info, &layouts, &inventory(db, &layouts, |_| false)?)),
-                            AgentCommand::List => Ok(json!({"windows": inventory(db, &layouts, |_| false)?})),
-                            AgentCommand::Draft { body, .. } => {
-                                let tx = db.transaction()?;
-                                let id = storage::insert_scratch_with_body(&tx, &body)?;
-                                let mut layout = WindowSession::new("editor-1".into(), WindowKind::Editor);
-                                layout.insert_tab(session::WindowTab::new(id, false), 0);
-                                session::save(&tx, &mut layout)?;
-                                tx.commit()?;
-                                Ok(json!({"doc_id": id}))
-                            }
-                            AgentCommand::Read { target } => read_body(&library, db, target_doc(db, target, &layouts)?),
-                            AgentCommand::Write { target, base_version, body, .. } => {
-                                let id = target_doc(db, target, &layouts)?;
-                                match write_body(db, id, base_version, &body)? {
-                                    Ok(version) => Ok(json!({"doc_version": version, "snapshot": archive::read(db, id, 1)?})),
-                                    Err(error) => { conflict = Some(error); Ok(Value::Null) }
+            let handle = tokio::spawn(serve(
+                info.pipe.clone(),
+                info.token.clone(),
+                server,
+                EventBus::new(),
+                move |command| {
+                    let library = library.clone();
+                    let info = info.clone();
+                    async move {
+                        let mut conflict = None;
+                        let result = library.access(|Session { db, .. }| {
+                            let layouts = session::list(db)?
+                                .into_iter()
+                                .map(|layout| (layout, true))
+                                .collect::<Vec<_>>();
+                            match command {
+                                AgentCommand::Status => Ok(status_payload(
+                                    &info,
+                                    &layouts,
+                                    &inventory(db, &layouts, |_| false)?,
+                                )),
+                                AgentCommand::List => {
+                                    Ok(json!({"windows": inventory(db, &layouts, |_| false)?}))
+                                }
+                                AgentCommand::Draft { body, .. } => {
+                                    let tx = db.transaction()?;
+                                    let id = storage::insert_scratch_with_body(&tx, &body)?;
+                                    let mut layout =
+                                        WindowSession::new("editor-1".into(), WindowKind::Editor);
+                                    layout.insert_tab(session::WindowTab::new(id, false), 0);
+                                    session::save(&tx, &mut layout)?;
+                                    tx.commit()?;
+                                    Ok(json!({"doc_id": id}))
+                                }
+                                AgentCommand::Read { target } => {
+                                    read_body(&library, db, target_doc(db, target, &layouts)?)
+                                }
+                                AgentCommand::Write {
+                                    target,
+                                    base_version,
+                                    body,
+                                    ..
+                                } => {
+                                    let id = target_doc(db, target, &layouts)?;
+                                    match write_body(db, id, base_version, &body)? {
+                                        Ok(outcome) => Ok(json!({
+                                            "doc_version": outcome.doc_version,
+                                            "snapshot": archive::read(db, id, 1)?,
+                                            "snapshot_seq": outcome.snapshot_seq,
+                                        })),
+                                        Err(error) => {
+                                            conflict = Some(error);
+                                            Ok(Value::Null)
+                                        }
+                                    }
+                                }
+                                AgentCommand::Open { .. } => {
+                                    Err("Opening a native window requires the GUI".into())
+                                }
+                                AgentCommand::Patch { .. } => {
+                                    Err("Patch needs the full host".into())
+                                }
+                                AgentCommand::Subscribe { .. } => {
+                                    Err("Subscribe is handled during the upgrade".into())
+                                }
+                                AgentCommand::SetStatus { .. } => {
+                                    Err("Status slots need a live AppHandle".into())
                                 }
                             }
-                            AgentCommand::Open { .. } => Err("Opening a native window requires the GUI".into()),
-                            AgentCommand::Subscribe { .. } => Err("Subscribe is handled during the upgrade".into()),
-                            AgentCommand::SetStatus { .. } => Err("Status slots need a live AppHandle".into()),
+                        });
+                        if let Some(error) = conflict {
+                            return Err(error);
                         }
-                    });
-                    if let Some(error) = conflict { return Err(error); }
-                    result.map_err(app_error)
-                }
-            }));
+                        result.map_err(app_error)
+                    }
+                },
+            ));
             let workflow = tokio::task::spawn_blocking(move || -> Result<()> {
                 let token = &manifest.token;
                 let invalid = request(&manifest, "invalid", AgentCommand::Status)?;
-                assert!(matches!(invalid, Response::Err { error } if error.error == "unauthorized"));
-                assert_eq!(ok(request(&manifest, token, AgentCommand::Status)?)["running"], true);
-                let id = ok(request(&manifest, token, AgentCommand::Draft {
-                    quick: false, new_window: false, body: "原稿".into(),
-                })?)["doc_id"].as_i64().expect("draft ID");
+                assert!(
+                    matches!(invalid, Response::Err { error } if error.error == "unauthorized")
+                );
+                assert_eq!(
+                    ok(request(&manifest, token, AgentCommand::Status)?)["running"],
+                    true
+                );
+                let id = ok(request(
+                    &manifest,
+                    token,
+                    AgentCommand::Draft {
+                        quick: false,
+                        new_window: false,
+                        body: "原稿".into(),
+                    },
+                )?)["doc_id"]
+                    .as_i64()
+                    .expect("draft ID");
                 let list = ok(request(&manifest, token, AgentCommand::List)?);
                 assert_eq!(list["windows"][0]["tabs"][0]["doc_id"], id);
-                assert_eq!(ok(request(&manifest, token, AgentCommand::Read { target: Target::Active })?)["body"], "原稿");
-                let write = |base_version| request(&manifest, token, AgentCommand::Write {
-                    target: Target::Doc(id), base_version, body: "updated".into(), publish: false,
-                });
+                assert_eq!(
+                    ok(request(
+                        &manifest,
+                        token,
+                        AgentCommand::Read {
+                            target: Target::Active
+                        }
+                    )?)["body"],
+                    "原稿"
+                );
+                let write = |base_version| {
+                    request(
+                        &manifest,
+                        token,
+                        AgentCommand::Write {
+                            target: Target::Doc(id),
+                            base_version,
+                            body: "updated".into(),
+                            publish: false,
+                            source: None,
+                        },
+                    )
+                };
                 let result = ok(write(0)?);
                 assert_eq!(result["doc_version"], 1);
                 assert_eq!(result["snapshot"], "原稿");
-                assert!(matches!(write(0)?, Response::Err { error } if error.error == "version_conflict"
-                    && error.current_version == Some(1) && error.base_version == Some(0)));
-                assert_eq!(ok(request(&manifest, token, AgentCommand::Read { target: Target::Doc(id) })?)["body"], "updated");
+                // The returned snapshot seq really addresses the pre-write body.
+                assert_eq!(result["snapshot_seq"], 1);
+                assert!(
+                    matches!(write(0)?, Response::Err { error } if error.error == "version_conflict"
+                    && error.current_version == Some(1) && error.base_version == Some(0))
+                );
+                assert_eq!(
+                    ok(request(
+                        &manifest,
+                        token,
+                        AgentCommand::Read {
+                            target: Target::Doc(id)
+                        }
+                    )?)["body"],
+                    "updated"
+                );
                 Ok(())
-            }).await?;
+            })
+            .await?;
             handle.abort();
             workflow
         })
@@ -1038,6 +1534,329 @@ mod tests {
             .await?;
             handle.abort();
             workflow
+        })
+    }
+
+    /// A scratch document holding exactly `body`, already at version 1.
+    fn seeded(root: &Path, body: &str) -> Result<(Library, i64)> {
+        let library = Library::open(root, root, false)?;
+        let id = library.access(|Session { db, .. }| {
+            let id = storage::insert_scratch(db)?;
+            write_body(db, id, 0, body)?.expect("seed write");
+            Ok(id)
+        })?;
+        Ok((library, id))
+    }
+
+    /// Apply one patch and return its outcome plus the exact body it produced.
+    fn apply(
+        library: &Library,
+        id: i64,
+        base: u64,
+        edits: &[PatchEdit],
+    ) -> Result<(PatchedOutcome, String)> {
+        library.access(|Session { db, .. }| {
+            let outcome = patch_body(db, id, base, edits)?.expect("patch applies");
+            let body = chunks::read_body(db, id)?;
+            Ok((outcome, body))
+        })
+    }
+
+    #[test]
+    fn patch_replaces_distant_lines_and_snapshots_the_body_it_replaced() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let lines: Vec<String> = (1..=2900).map(|n| format!("第{n}行")).collect();
+        let original = lines.join("\n");
+        let (library, id) = seeded(root.path(), &original)?;
+        // Five edits against one base version: two far-apart replacements, a head insert, an EOF
+        // append and a deleted middle line. Line numbers all describe the pre-patch document.
+        let (first, body) = apply(
+            &library,
+            id,
+            1,
+            &[
+                PatchEdit::Lines {
+                    start_line: 5,
+                    end_line: 5,
+                    insert: Some("AI 改写的第五行".into()),
+                },
+                PatchEdit::Lines {
+                    start_line: 2900,
+                    end_line: 2900,
+                    insert: Some("AI 改写的末行".into()),
+                },
+                PatchEdit::Lines {
+                    start_line: 1,
+                    end_line: 0,
+                    insert: Some("文首插入".into()),
+                },
+                PatchEdit::Lines {
+                    start_line: 2901,
+                    end_line: 2900,
+                    insert: Some("文末追加".into()),
+                },
+                PatchEdit::Lines {
+                    start_line: 100,
+                    end_line: 100,
+                    insert: None,
+                },
+            ],
+        )?;
+        assert_eq!(first.doc_version, 2);
+        assert_eq!(first.edits.len(), 5);
+        let mut expected = vec!["文首插入".to_owned()];
+        for n in 1..=2900 {
+            if n == 100 {
+                continue;
+            }
+            expected.push(match n {
+                5 => "AI 改写的第五行".to_owned(),
+                2900 => "AI 改写的末行".to_owned(),
+                _ => format!("第{n}行"),
+            });
+        }
+        expected.push("文末追加".to_owned());
+        let after_first = expected.join("\n");
+        assert_eq!(body, after_first);
+        // The snapshot must hold the text exactly as it was before the patch.
+        let seq = first.snapshot_seq.expect("a pre-edit snapshot");
+        library.access(|Session { db, .. }| {
+            assert_eq!(archive::read(db, id, seq)?, original);
+            Ok(())
+        })?;
+
+        // A second batch works on the new version and can delete both a middle and the last line.
+        let (second, body) = apply(
+            &library,
+            id,
+            2,
+            &[
+                PatchEdit::Lines {
+                    start_line: 3,
+                    end_line: 3,
+                    insert: None,
+                },
+                PatchEdit::Lines {
+                    start_line: 2901,
+                    end_line: 2901,
+                    insert: None,
+                },
+            ],
+        )?;
+        assert_eq!(second.doc_version, 3);
+        expected.remove(2);
+        expected.pop();
+        assert_eq!(body, expected.join("\n"));
+        assert!(!body.ends_with('\n'));
+        let seq = second.snapshot_seq.expect("a pre-edit snapshot");
+        library.access(|Session { db, .. }| {
+            assert_eq!(archive::read(db, id, seq)?, after_first);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn patch_line_numbers_and_utf16_offsets_land_on_the_same_text() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let original = "一\n二\n三\n四\n五\n六\n七\n八\n九\n十";
+        let (library, id) = seeded(root.path(), original)?;
+        // Line 2 replacement, line 9 deletion and a raw offset edit on line 1 in one batch.
+        let (outcome, body) = apply(
+            &library,
+            id,
+            1,
+            &[
+                PatchEdit::Lines {
+                    start_line: 2,
+                    end_line: 2,
+                    insert: Some("二改".into()),
+                },
+                PatchEdit::Lines {
+                    start_line: 9,
+                    end_line: 9,
+                    insert: None,
+                },
+                PatchEdit::Range {
+                    from: 0,
+                    to: 1,
+                    insert: "壹".into(),
+                },
+            ],
+        )?;
+        assert_eq!(outcome.doc_version, 2);
+        assert_eq!(body, "壹\n二改\n三\n四\n五\n六\n七\n八\n十");
+
+        // Line inserts keep the line they were placed before.
+        let (_, body) = apply(
+            &library,
+            id,
+            2,
+            &[PatchEdit::Lines {
+                start_line: 1,
+                end_line: 0,
+                insert: Some("序".into()),
+            }],
+        )?;
+        assert_eq!(body, "序\n壹\n二改\n三\n四\n五\n六\n七\n八\n十");
+
+        // CRLF and CR payloads are folded into `\n`, exactly like a full-body write.
+        let (_, body) = apply(
+            &library,
+            id,
+            3,
+            &[PatchEdit::Range {
+                from: 0,
+                to: 0,
+                insert: "甲\r\n乙\r丙".into(),
+            }],
+        )?;
+        assert_eq!(body, "甲\n乙\n丙序\n壹\n二改\n三\n四\n五\n六\n七\n八\n十");
+
+        // An empty document takes the insert as its body, without a phantom blank line.
+        library.access(|Session { db, .. }| {
+            storage::replace_content(db, id, "")?;
+            Ok(())
+        })?;
+        let (_, body) = apply(
+            &library,
+            id,
+            4,
+            &[PatchEdit::Lines {
+                start_line: 1,
+                end_line: 0,
+                insert: Some("白纸".into()),
+            }],
+        )?;
+        assert_eq!(body, "白纸");
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_patches_are_refused_before_the_body_is_touched() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        // Line 1 holds a surrogate pair, so UTF-16 offset 1 falls inside it.
+        let original = "😀甲\n乙\n丙";
+        let (library, id) = seeded(root.path(), original)?;
+        let cases = [
+            ("empty edits", 1u64, Vec::new(), "invalid_request"),
+            (
+                "overlapping lines",
+                1,
+                vec![
+                    PatchEdit::Lines {
+                        start_line: 2,
+                        end_line: 2,
+                        insert: Some("x".into()),
+                    },
+                    PatchEdit::Lines {
+                        start_line: 2,
+                        end_line: 3,
+                        insert: Some("y".into()),
+                    },
+                ],
+                "invalid_request",
+            ),
+            (
+                "two inserts at one offset",
+                1,
+                vec![
+                    PatchEdit::Lines {
+                        start_line: 2,
+                        end_line: 1,
+                        insert: Some("a".into()),
+                    },
+                    PatchEdit::Lines {
+                        start_line: 2,
+                        end_line: 1,
+                        insert: Some("b".into()),
+                    },
+                ],
+                "invalid_request",
+            ),
+            (
+                "line zero",
+                1,
+                vec![PatchEdit::Lines {
+                    start_line: 0,
+                    end_line: 0,
+                    insert: Some("x".into()),
+                }],
+                "invalid_request",
+            ),
+            (
+                "line past the end",
+                1,
+                vec![PatchEdit::Lines {
+                    start_line: 4,
+                    end_line: 4,
+                    insert: Some("x".into()),
+                }],
+                "invalid_request",
+            ),
+            (
+                "backwards line range",
+                1,
+                vec![PatchEdit::Lines {
+                    start_line: 3,
+                    end_line: 1,
+                    insert: Some("x".into()),
+                }],
+                "invalid_request",
+            ),
+            (
+                "surrogate split",
+                1,
+                vec![PatchEdit::Range {
+                    from: 1,
+                    to: 1,
+                    insert: "x".into(),
+                }],
+                "invalid_request",
+            ),
+            (
+                "range past the end",
+                1,
+                vec![PatchEdit::Range {
+                    from: 0,
+                    to: 999,
+                    insert: "x".into(),
+                }],
+                "invalid_request",
+            ),
+            (
+                "NUL in an insert",
+                1,
+                vec![PatchEdit::Range {
+                    from: 0,
+                    to: 0,
+                    insert: "甲\0乙".into(),
+                }],
+                "invalid_request",
+            ),
+            (
+                "stale base version",
+                0,
+                vec![PatchEdit::Lines {
+                    start_line: 1,
+                    end_line: 1,
+                    insert: Some("x".into()),
+                }],
+                "version_conflict",
+            ),
+        ];
+        for (name, base, edits, code) in cases {
+            let failure = library.access(|Session { db, .. }| {
+                Ok(patch_body(db, id, base, &edits)?.expect_err(name))
+            })?;
+            assert_eq!(failure.error, code, "{name}");
+        }
+        // Nothing was applied and no extra snapshot was taken for a refused patch.
+        library.access(|Session { db, .. }| {
+            assert_eq!(chunks::read_body(db, id)?, original);
+            assert_eq!(storage::document_version(db, id)?, 1);
+            assert_eq!(archive::list(db, id)?.len(), 1);
+            Ok(())
         })
     }
 }

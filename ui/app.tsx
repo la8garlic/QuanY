@@ -1,6 +1,6 @@
 
 import { isolateHistory } from "@codemirror/commands";
-import { BookOpen, FileText, LockKeyhole, PencilLine, X } from "lucide-react";
+import { BookOpen, Diff, FileText, LockKeyhole, PencilLine, Undo, X } from "lucide-react";
 import { Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { Drawer, type DrawerFile } from "./drawer";
 import { ExternalStatus } from "./external-status";
@@ -49,19 +49,33 @@ function useEvent<Args extends unknown[], Result>(handler: (...args: Args) => Re
 }
 
 /**
- * One line of review text for the sync pill. A single off-screen change says so outright,
- * because "1 change" alone would not explain why nothing moved on screen.
+ * One line of review text for the sync pill.
+ *
+ * The wording names the cause, because "3 changes" alone leaves the reader guessing whether a
+ * sibling window, the file on disk or an agent touched their draft. A single off-screen change
+ * says so outright, since otherwise nothing would explain why the screen did not move.
  */
 function remoteChangeLabel(summary: RemoteChangesSummary) {
   const lines = summary.lines.map(line => "L" + line);
   const first = lines[0] ?? "";
+  // Past three places the numbers stop being useful, so the pill keeps only the first two.
+  const brief = lines.length > 3 ? `${lines.slice(0, 2).join(", ")} …` : lines.join(", ");
+  if (summary.origin === "agent") {
+    const agent = summary.source ? `AI (${summary.source})` : "AI";
+    const places = summary.total === 1 ? "place" : "places";
+    return t(`${agent} 修改 ${summary.total} 处 · ${brief}`,
+      `${agent} edited ${summary.total} ${places} · ${brief}`);
+  }
+  if (summary.origin === "disk") {
+    const places = summary.total === 1 ? "place" : "places";
+    return t(`磁盘热重载 ${summary.total} 处 · ${brief}`,
+      `Disk reload ${summary.total} ${places} · ${brief}`);
+  }
   if (summary.total === 1) {
     return summary.offscreen > 0
       ? t(`视口外更新 · ${first}`, `Offscreen change · ${first}`)
       : t(`同步更新 1 处 · ${first}`, `Synced 1 change · ${first}`);
   }
-  // Past three places the numbers stop being useful, so the pill keeps only the first two.
-  const brief = lines.length > 3 ? `${lines.slice(0, 2).join(", ")} …` : lines.join(", ");
   return t(`同步更新 ${summary.total} 处 · ${brief}`, `Synced ${summary.total} changes · ${brief}`);
 }
 
@@ -1200,8 +1214,18 @@ export function App() {
         </div>}
         {toast && <aside className="toast" role="status">{toast}</aside>}
         {remoteChanges?.showPill && !reading && activeTabId !== null && (
-          <aside className="remote-changes-pill" role="status">
+          <aside className={"remote-changes-pill" + (remoteChanges.origin === "agent" ? " is-agent" : "")} role="status">
             <span className="remote-changes-text">{remoteChangeLabel(remoteChanges)}</span>
+            {remoteChanges.origin === "agent" && <>
+              <button type="button" className="remote-step" title={t("对比改动", "Compare changes")}
+                aria-label={t("对比改动", "Compare changes")}
+                onClick={() => openControl("snapshots")}><Diff /></button>
+              {!active?.readOnly && remoteChanges.snapshotSeq !== null && (
+                <button type="button" className="remote-step" title={t("撤回这次修改", "Revert this edit")}
+                  aria-label={t("撤回这次修改", "Revert this edit")}
+                  onClick={() => run(() => editor!.revertRemoteChanges(activeTabId), activeId)}><Undo /></button>
+              )}
+            </>}
             {remoteChanges.total > 1 ? <>
               <button type="button" className="remote-step" title={t("上一处", "Previous change")}
                 aria-label={t("上一处", "Previous change")}

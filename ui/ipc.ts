@@ -20,6 +20,8 @@ export interface DocumentData {
   encoding_label: string | null;
 }
 export interface Edit { from: number; to: number; insert: string }
+/** Who produced a change reaching this window. */
+export type ChangeOrigin = "viewport" | "agent" | "disk";
 export interface StageDocument {
   doc_id: number;
   /** The viewport that produced the edit; the host moves only this tab's reading place. */
@@ -38,11 +40,20 @@ export interface DocPatched {
   modified: number;
   /** Every window holding the document receives this; only the originating viewport skips it. */
   source_tab_id: number | null;
+  /** Missing on older hosts: treat as a plain multi-window sync. */
+  origin?: ChangeOrigin;
+  /** The agent that authored the edit, when it declared one. */
+  source?: string | null;
+  /** Snapshot of the body as it was before this patch, for compare and one-click revert. */
+  snapshot_seq?: number | null;
 }
 export interface DocReloaded {
   doc_id: number;
   doc_version: number;
   summary: DocumentSummary;
+  origin?: ChangeOrigin;
+  source?: string | null;
+  snapshot_seq?: number | null;
 }
 export interface ExternalConflict {
   doc_id: number;

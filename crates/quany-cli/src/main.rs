@@ -1,6 +1,8 @@
 mod connection;
 
-use quany_protocol::{AgentCommand, EventTopic, Failure, Target, BODY_LIMIT};
+use quany_protocol::{
+    AgentCommand, EventTopic, Failure, PatchEdit, Target, BODY_LIMIT, FRAME_LIMIT,
+};
 use serde_json::Value;
 use std::{
     env,
@@ -23,7 +25,9 @@ Usage: quany [--json] [--workspace DIR] [--timeout MS] [--dev] COMMAND
   open PATH... [--line N] [--new-window] [--read-only] [--create]
   draft [--quick | --new-window] [--text TEXT | --file FILE | --stdin]
   write (--doc ID | --active | --quick) --base-version V
-        (--text TEXT | --file FILE | --stdin) [--publish]
+        (--text TEXT | --file FILE | --stdin) [--publish] [--source ID]
+  patch [--doc ID | --active | --quick] --base-version V --stdin
+        [--publish] [--source ID]
   watch [--topics activity,document,status]
   status-slot --source ID (--text TEXT [--ttl SEC] | --clear)
   --help
@@ -34,6 +38,13 @@ Use -- before paths that begin with a dash.";
 
 enum Action {
     Command(AgentCommand),
+    /// The edit array arrives on stdin, which `run` reads once the arguments are known.
+    Patch {
+        target: Target,
+        base_version: u64,
+        publish: bool,
+        source: Option<String>,
+    },
     Watch(Vec<EventTopic>),
     Help,
     Version,
@@ -113,6 +124,25 @@ fn body(input: Option<Input>) -> Result<String, Failure> {
     Ok(body)
 }
 
+/// Read the `--stdin` edit array. Line-based and offset-based edits share one JSON array, so an
+/// agent can mix `{"start_line":5,"end_line":5,"insert":"…"}` with `{"from":10,"to":12,…}`.
+fn patch_edits(source: &mut dyn Read) -> Result<Vec<PatchEdit>, Failure> {
+    let mut bytes = Vec::new();
+    source
+        .take(FRAME_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_failure)?;
+    if bytes.len() > FRAME_LIMIT {
+        return Err(usage("The edit array exceeds the bridge frame limit"));
+    }
+    let edits: Vec<PatchEdit> = serde_json::from_slice(&bytes)
+        .map_err(|error| usage(format!("Expected a JSON array of patch edits: {error}")))?;
+    if edits.is_empty() {
+        return Err(usage("patch requires at least one edit"));
+    }
+    Ok(edits)
+}
+
 fn set<T>(slot: &mut Option<T>, value: T, message: &str) -> Result<(), Failure> {
     if slot.replace(value).is_some() {
         return Err(usage(message));
@@ -182,6 +212,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                                 | "open"
                                 | "draft"
                                 | "write"
+                                | "patch"
                                 | "watch"
                                 | "status-slot"
                         )
@@ -191,17 +222,17 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                     continue;
                 }
                 match (command.as_deref(), flag) {
-                    (Some("read" | "write"), Some("--active")) => set(
+                    (Some("read" | "write" | "patch"), Some("--active")) => set(
                         &mut options.target,
                         Target::Active,
                         "Specify one document selector",
                     )?,
-                    (Some("read" | "write"), Some("--quick")) => set(
+                    (Some("read" | "write" | "patch"), Some("--quick")) => set(
                         &mut options.target,
                         Target::Quick,
                         "Specify one document selector",
                     )?,
-                    (Some("read" | "write"), Some("--doc")) => {
+                    (Some("read" | "write" | "patch"), Some("--doc")) => {
                         let id = number("--doc", value()?)?;
                         if id <= 0 {
                             return Err(usage("--doc must be positive"));
@@ -244,16 +275,19 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                     (Some("draft" | "write"), Some("--stdin")) => {
                         set(&mut options.input, Input::Stdin, "Specify one body source")?
                     }
-                    (Some("write"), Some("--publish")) => options.publish = true,
-                    (Some("write"), Some("--base-version")) => {
+                    (Some("write" | "patch"), Some("--publish")) => options.publish = true,
+                    (Some("write" | "patch"), Some("--base-version")) => {
                         options.base = Some(number("--base-version", value()?)?)
+                    }
+                    (Some("patch"), Some("--stdin")) => {
+                        set(&mut options.input, Input::Stdin, "Specify one edit source")?
                     }
                     (Some("watch"), Some("--topics")) => set(
                         &mut options.topics,
                         topics(value()?)?,
                         "Specify --topics once",
                     )?,
-                    (Some("status-slot"), Some("--source")) => {
+                    (Some("status-slot" | "write" | "patch"), Some("--source")) => {
                         let source = utf8(value()?)?;
                         if !valid_source(&source) {
                             return Err(usage("--source must match ^[a-z0-9][a-z0-9_-]{0,31}$"));
@@ -327,7 +361,28 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                         .ok_or_else(|| usage("Write requires a body source"))?,
                 ))?,
                 publish: options.publish,
+                source: options.source,
             },
+            Some("patch") => {
+                if !matches!(options.input, Some(Input::Stdin)) {
+                    return Err(usage("patch requires --stdin"));
+                }
+                let base_version = options
+                    .base
+                    .ok_or_else(|| usage("patch requires --base-version"))?;
+                return Ok(Arguments {
+                    action: Action::Patch {
+                        target: options.target.unwrap_or(Target::Active),
+                        base_version,
+                        publish: options.publish,
+                        source: options.source,
+                    },
+                    json,
+                    workspace,
+                    timeout: Duration::from_millis(timeout.max(1)),
+                    dev,
+                });
+            }
             Some("watch") => {
                 return Ok(Arguments {
                     action: Action::Watch(options.topics.unwrap_or_default()),
@@ -395,41 +450,66 @@ fn run(arguments: Arguments) -> Result<(), Failure> {
             }
             Ok(())
         }
-        Action::Command(command) => {
-            let plain_body = !json && matches!(command, AgentCommand::Read { .. });
-            let (send, receive) = mpsc::sync_channel(1);
-            std::thread::Builder::new()
-                .spawn(move || {
-                    let _ = send.send(connection::request(workspace, dev, timeout, command));
-                })
-                .map_err(io_failure)?;
-            let output = receive
-                .recv_timeout(timeout)
-                .map_err(|error| match error {
-                    mpsc::RecvTimeoutError::Timeout => {
-                        Failure::new("timeout", "Timed out waiting for QuanY")
-                    }
-                    mpsc::RecvTimeoutError::Disconnected => {
-                        Failure::new("io_error", "QuanY request worker stopped")
-                    }
-                })??;
-            if plain_body {
-                let body = output["body"]
-                    .as_str()
-                    .ok_or_else(|| Failure::new("invalid_response", "Missing response body"))?;
-                stdout.write_all(body.as_bytes()).map_err(io_failure)
-            } else if json {
-                print_json(&mut stdout, &output)
-            } else {
-                writeln!(
-                    stdout,
-                    "{}",
-                    serde_json::to_string_pretty(&output)
-                        .map_err(|error| Failure::new("invalid_response", error.to_string()))?
-                )
-                .map_err(io_failure)
-            }
+        Action::Patch {
+            target,
+            base_version,
+            publish,
+            source,
+        } => {
+            let edits = patch_edits(&mut io::stdin().lock())?;
+            let command = AgentCommand::Patch {
+                target,
+                base_version,
+                edits,
+                publish,
+                source,
+            };
+            execute(&mut stdout, command, json, workspace, dev, timeout)
         }
+        Action::Command(command) => execute(&mut stdout, command, json, workspace, dev, timeout),
+    }
+}
+
+fn execute(
+    stdout: &mut impl Write,
+    command: AgentCommand,
+    json: bool,
+    workspace: Option<PathBuf>,
+    dev: bool,
+    timeout: Duration,
+) -> Result<(), Failure> {
+    let plain_body = !json && matches!(command, AgentCommand::Read { .. });
+    let (send, receive) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = send.send(connection::request(workspace, dev, timeout, command));
+        })
+        .map_err(io_failure)?;
+    let output = receive
+        .recv_timeout(timeout)
+        .map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => {
+                Failure::new("timeout", "Timed out waiting for QuanY")
+            }
+            mpsc::RecvTimeoutError::Disconnected => {
+                Failure::new("io_error", "QuanY request worker stopped")
+            }
+        })??;
+    if plain_body {
+        let body = output["body"]
+            .as_str()
+            .ok_or_else(|| Failure::new("invalid_response", "Missing response body"))?;
+        stdout.write_all(body.as_bytes()).map_err(io_failure)
+    } else if json {
+        print_json(stdout, &output)
+    } else {
+        writeln!(
+            stdout,
+            "{}",
+            serde_json::to_string_pretty(&output)
+                .map_err(|error| Failure::new("invalid_response", error.to_string()))?
+        )
+        .map_err(io_failure)
     }
 }
 
@@ -515,7 +595,7 @@ mod tests {
         assert_eq!(parsed.timeout, Duration::from_millis(900));
         assert!(
             matches!(parsed.action, Action::Command(AgentCommand::Write {
-            target: Target::Doc(27), base_version: 3, ref body, publish: true,
+            target: Target::Doc(27), base_version: 3, ref body, publish: true, source: None,
         }) if body == "--quick")
         );
         assert!(args(&["read", "--active", "--quick"]).is_err());
@@ -590,6 +670,135 @@ mod tests {
                 "accepted {bad}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parses_patch_arguments() -> Result<(), Failure> {
+        let parsed = args(&[
+            "patch",
+            "--doc",
+            "12",
+            "--base-version",
+            "7",
+            "--stdin",
+            "--source",
+            "claude-code",
+            "--publish",
+        ])?;
+        assert!(matches!(
+            parsed.action,
+            Action::Patch {
+                target: Target::Doc(12), base_version: 7, publish: true, ref source,
+            } if source.as_deref() == Some("claude-code")
+        ));
+        // The active document is the default target and every optional flag may be omitted.
+        assert!(matches!(
+            args(&["patch", "--base-version", "1", "--stdin"])?.action,
+            Action::Patch {
+                target: Target::Active,
+                base_version: 1,
+                publish: false,
+                source: None
+            }
+        ));
+        assert!(matches!(
+            args(&["patch", "--quick", "--base-version", "2", "--stdin"])?.action,
+            Action::Patch {
+                target: Target::Quick,
+                base_version: 2,
+                ..
+            }
+        ));
+        // Exactly one target selector, and --stdin is mandatory.
+        assert!(args(&[
+            "patch",
+            "--doc",
+            "1",
+            "--quick",
+            "--base-version",
+            "1",
+            "--stdin"
+        ])
+        .is_err());
+        assert!(args(&["patch", "--base-version", "1"]).is_err());
+        assert!(args(&["patch", "--stdin"]).is_err());
+        // A body source is not accepted for a patch.
+        assert!(args(&["patch", "--base-version", "1", "--stdin", "--text", "x"]).is_err());
+        // The source slug rule is the same one the status bar uses.
+        assert!(args(&[
+            "patch",
+            "--base-version",
+            "1",
+            "--stdin",
+            "--source",
+            "Bad Slug"
+        ])
+        .is_err());
+        assert!(args(&[
+            "patch",
+            "--base-version",
+            "1",
+            "--stdin",
+            "--source",
+            "agent-2"
+        ])
+        .is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn write_accepts_an_optional_source() -> Result<(), Failure> {
+        assert!(matches!(
+            args(&["write", "--doc", "3", "--base-version", "2", "--stdin", "--source", "agent_x"])?.action,
+            Action::Command(AgentCommand::Write { ref source, .. }) if source.as_deref() == Some("agent_x")
+        ));
+        assert!(matches!(
+            args(&["write", "--doc", "3", "--base-version", "2", "--stdin"])?.action,
+            Action::Command(AgentCommand::Write { source: None, .. })
+        ));
+        assert!(args(&[
+            "write",
+            "--doc",
+            "3",
+            "--base-version",
+            "2",
+            "--stdin",
+            "--source",
+            "Nope"
+        ])
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn patch_edits_are_read_as_one_json_array() -> Result<(), Failure> {
+        let mut input =
+            r#"[{"start_line":2,"end_line":2,"insert":"改"},{"from":0,"to":1,"insert":"新"}]"#
+                .as_bytes();
+        let edits = patch_edits(&mut input)?;
+        assert_eq!(edits.len(), 2);
+        assert!(matches!(
+            edits[0],
+            PatchEdit::Lines { start_line: 2, end_line: 2, insert: Some(ref text) } if text == "改"
+        ));
+        assert!(
+            matches!(edits[1], PatchEdit::Range { from: 0, to: 1, ref insert } if insert == "新")
+        );
+        // Deleting is expressed by leaving `insert` out, not by an empty string.
+        let mut deletion = r#"[{"start_line":4,"end_line":6}]"#.as_bytes();
+        assert!(matches!(
+            patch_edits(&mut deletion)?[0],
+            PatchEdit::Lines {
+                start_line: 4,
+                end_line: 6,
+                insert: None
+            }
+        ));
+        // Empty or malformed input fails before any round trip.
+        assert!(patch_edits(&mut "[]".as_bytes()).is_err());
+        assert!(patch_edits(&mut r#"{"start_line":1}"#.as_bytes()).is_err());
+        assert!(patch_edits(&mut "not json".as_bytes()).is_err());
         Ok(())
     }
 }

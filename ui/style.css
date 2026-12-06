@@ -301,17 +301,24 @@ svg { flex: none; width: 1rem; height: 1rem; stroke-width: 1.7; }
 
 /* Remote/agent changes use the "saved" hue, so they can never be mistaken for the local caret
    guide above. The pulse is a short wash that fades on its own; the mark is the quiet, persistent
-   hairline that says "someone else changed this line". */
+   hairline that says "someone else changed this line". An agent rewrite switches both to the
+   warmer draft hue, which matches the pill that offers to compare or undo it. */
 @keyframes remote-pulse {
   from { background-color: color-mix(in srgb, var(--saved) 15%, transparent); }
   to { background-color: transparent; }
 }
+@keyframes remote-pulse-agent {
+  from { background-color: color-mix(in srgb, var(--draft) 18%, transparent); }
+  to { background-color: transparent; }
+}
 .writing .cm-remote-pulse { animation: remote-pulse 1.6s ease-out forwards; border-radius: 3px; }
+.writing .cm-remote-pulse-agent { animation-name: remote-pulse-agent; }
 .writing .cm-line.cm-remote-mark { position: relative; }
 .writing .cm-line.cm-remote-mark::before {
   content: ""; position: absolute; left: -10px; top: 3px; bottom: 3px; width: 2px;
   border-radius: 1px; background: var(--saved); opacity: .72; pointer-events: none;
 }
+.writing .cm-line.cm-remote-mark-agent::before { background: var(--draft); }
 /* A spaced paragraph already opens with blank space; the hairline must not run through it. */
 .writing .cm-line.paragraph-start.cm-remote-mark::before { top: calc(var(--paragraph-gap) + 3px); }
 
@@ -456,6 +463,14 @@ svg { flex: none; width: 1rem; height: 1rem; stroke-width: 1.7; }
   color: var(--muted); font: 600 .75rem/1 var(--ui-font); white-space: nowrap;
 }
 .remote-changes-pill .remote-step:hover { background: var(--hover); color: var(--accent); }
+.remote-changes-pill .remote-step svg { width: .875rem; height: .875rem; }
+/* An agent edit gets a faint warm edge, so the pill reads as "this was AI" before the text does. */
+.remote-changes-pill.is-agent {
+  border-color: color-mix(in srgb, var(--draft) 45%, var(--border));
+  background: color-mix(in srgb, var(--draft) 4%, var(--panel));
+}
+.remote-changes-pill.is-agent .remote-step { color: color-mix(in srgb, var(--draft) 70%, var(--ink)); }
+.remote-changes-pill.is-agent .remote-step:hover { background: var(--hover); color: var(--draft); }
 .remote-changes-pill .icon-button { width: 1.375rem; height: 1.375rem; }
 /* A save error owns the bottom edge of the workspace, so the pill steps above it instead. */
 .save-error ~ .remote-changes-pill { bottom: 4.5rem; }
@@ -804,6 +819,7 @@ svg { flex: none; width: 1rem; height: 1rem; stroke-width: 1.7; }
   .writing .cm-cursor, .writing .cm-selectionBackground { display: none; }
   .cm-caretGuideLayer { display: none; }
   .writing .cm-remote-pulse { animation: none !important; background: none !important; }
+  /* An agent pulse carries both classes, so this one rule also covers it in print. */
   .writing .cm-line.cm-remote-mark::before { display: none !important; }
 }
 
