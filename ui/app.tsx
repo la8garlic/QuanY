@@ -6,7 +6,6 @@ import { buildCommands, moreMenuItems, paletteCommands, type CommandContext } fr
 import { Popup } from "./components/popup-menu";
 import { StatsPopup, StatusBar } from "./components/status-bar";
 import { ConvertCard, DiskConflictBanner, NoticeBanner, RemotePill, ToastNote, type Failure } from "./components/workspace-banners";
-import { Drawer, type DrawerFile } from "./drawer";
 import { useDocumentActions, useToast } from "./hooks/use-document-actions";
 import { useEvent } from "./hooks/use-event";
 import { useHotkeys, useZoom } from "./hooks/use-hotkeys";
@@ -17,13 +16,18 @@ import { useWindowSession } from "./hooks/use-window-session";
 import { documentExtension } from "./formats";
 import { errorText, locale, t } from "./i18n";
 import { desktop, ipc, type DocId, type TabId } from "./ipc";
+import { buildTreeRows, type TreeRow } from "./navigation/folder-tree";
+import { MarginOutline } from "./navigation/margin-outline";
+import { hasAuxWindows, useAuxWindows } from "./navigation/use-aux-windows";
+import { useOutline, usePublishOutline } from "./navigation/use-outline";
+import { useWorkspaceTree } from "./navigation/use-workspace-tree";
 import { defaultPrefs, usePreferences, type FontPreset, type Preferences, type StatusMetric } from "./preferences";
 import type { ShortcutAction } from "./shortcuts";
 import { TabPool } from "./tabs";
 import { loadThemes, watchThemes } from "./themes";
 import { Titlebar, type TabLabel } from "./titlebar";
 
-const Palette = lazy(() => import("./palette").then(module => ({ default: module.Palette })));
+const CommandHub = lazy(() => import("./navigation/command-hub").then(module => ({ default: module.CommandHub })));
 const FolderSearch = lazy(() => import("./folder-search").then(module => ({ default: module.FolderSearch })));
 const Snapshots = lazy(() => import("./snapshots").then(module => ({ default: module.Snapshots })));
 const Layouts = lazy(() => import("./layouts").then(module => ({ default: module.Layouts })));
@@ -33,6 +37,9 @@ const FindBar = lazy(() => import("./find-bar").then(module => ({ default: modul
 const MarkdownReader = lazy(() => import("./markdown").then(module => ({ default: module.MarkdownReader })));
 // Same lazy boundary: a `.txt`-only window never downloads the preview engine at all.
 const MarkdownSplit = lazy(() => import("./markdown").then(module => ({ default: module.MarkdownSplit })));
+
+/** Stable empty row list, so a closed hub never pays for building one. */
+const noRows: readonly TreeRow[] = [];
 
 /**
  * The editor window.
@@ -70,6 +77,19 @@ export function App() {
   const session = useWindowSession({ host, pool, preferences, dropPaths: incomingDrops, overlays, report });
   const { editor, layout, windows, documents, mergePreview, externalDrag, windowState, focus, receiveLayout } = session;
 
+  /** Which panels are torn out right now; the host owns the answer and broadcasts it. */
+  const aux = useAuxWindows();
+  const hasAux = hasAuxWindows(aux);
+  /**
+   * One folder tree for every navigation surface. It is scanned and watched here, above the
+   * overlays, so closing the hub never throws the listing or the fold state away.
+   */
+  const tree = useWorkspaceTree({
+    folder: layout?.folder ?? null,
+    scan: () => ipc.scanFolder(),
+    wait: after => ipc.waitFolderChange(after),
+  }, locale);
+
   /** A preset only takes effect once any installed writing family is cleared. */
   async function chooseFontPreset(preset: FontPreset) {
     if (currentPrefs.current.writing_font) await changePreference("writing_font", "");
@@ -93,6 +113,9 @@ export function App() {
   const splitMode = markdownActive && prefs.md_edit_mode === "split" && !overlays.reading;
   const activeTab = layout?.tabs.find(tab => tab.tab_id === activeTabId);
   const active = editor?.active ?? null;
+  /** The headings of the visible document, shared by the margin ruler, the hub and the outline panel. */
+  const outline = useOutline(editor ?? null, activeFormat);
+  usePublishOutline(outline, activeId, aux.outline);
   const diskConflict = useSyncExternalStore(
     useCallback((receive: () => void) => editor ? editor.subscribeConflicts(receive) : () => {}, [editor]),
     useCallback(() => activeId !== null && editor ? editor.conflict(activeId) : undefined, [editor, activeId]),
@@ -147,7 +170,7 @@ export function App() {
   });
   const {
     activate, create, chooseFile, chooseFolder, bindParent, save, rename, closeTab, readOnly, cloneTab,
-    dropTab, detach, openElsewhere, openFromDrawer, goto, jump, openHit, checkpoint, reopen,
+    dropTab, detach, openElsewhere, openFile, openReference, goto, jump, openHit, checkpoint, reopen,
     openFolder, newWindow, openAdjacent, formatProse,
   } = useDocumentActions({
     pool, layout, windows, documents, windowState, currentPrefs, overlays,
@@ -158,13 +181,20 @@ export function App() {
 
   /* -------------------------------------------------------- menu & shortcuts */
 
+  /** The folder capsule and Ctrl+B: the hub, unless the folder already lives in its own window. */
+  function folderTrigger() {
+    if (overlays.control === "hub") { overlays.closeControl(); return; }
+    if (aux.directory) { run(() => ipc.openToolWindow("directory")); return; }
+    overlays.openControl("hub");
+  }
+
   const actions: Record<ShortcutAction, () => void> = {
-    palette: () => overlays.openControl("commands"),
+    palette: () => overlays.openControl("hub"),
     settings: () => run(ipc.openSettings),
     folderSearch: () => overlays.openControl("folder-search"),
     scratch: create, window: newWindow,
     close: () => activeTabId === null ? run(ipc.closeWindow) : closeTab(activeTabId),
-    reopen, drawer: overlays.toggleDrawer, open: () => run(chooseFile),
+    reopen, drawer: folderTrigger, open: () => run(chooseFile),
     find: () => overlays.openFind(false), replace: () => overlays.openFind(true),
     save: () => { if (activeId !== null) save(activeId); },
     saveAs: () => { if (activeId !== null) save(activeId, true); },
@@ -174,7 +204,7 @@ export function App() {
 
   const commandContext: CommandContext = {
     layout: layout!, windows, prefs, activeId, activeTabId, activeTab, activeSummary,
-    reading: overlays.reading, markdownActive, canMerge, actions, run,
+    reading: overlays.reading, markdownActive, canMerge, hasAux, actions, run,
     openControl: overlays.openControl, openFolder, changePreference, chooseFontPreset,
     toggleFocusMode, cloneTab, readOnly, checkpoint, openAdjacent, formatProse,
     detach, openConvert: overlays.openConvert, openDelete: overlays.openDelete,
@@ -270,7 +300,7 @@ export function App() {
     activate: useEvent(activate),
     closeTab: useEvent(closeTab),
     create: useEvent(create),
-    toggleDrawer: useEvent(overlays.toggleDrawer),
+    folderTrigger: useEvent(folderTrigger),
     palette: useEvent(actions.palette),
     togglePinned: useEvent(() => run(() => ipc.pin(!layout!.pinned))),
     more: useEvent(more),
@@ -281,20 +311,14 @@ export function App() {
     reorder: useEvent(async (tabId: TabId, position: number) => { await ipc.moveTab(tabId, position); }),
     drop: useEvent(dropTab),
     closeWindow: useEvent(() => run(ipc.closeWindow)),
+    resetPure: useEvent(() => run(ipc.resetPureLayout)),
     report,
   };
-  const drawerActions = {
-    chooseFolder: useEvent(() => run(chooseFolder)),
-    bindParent: useEvent(() => run(bindParent)),
-    unbind: useEvent(() => run(async () => { await ipc.setFolder(null); overlays.openDrawer(); })),
-    open: useEvent((file: DrawerFile) => run(() => openFromDrawer(file, false), file.document?.id ?? null)),
-    openNew: useEvent((file: DrawerFile) => run(() => openFromDrawer(file, true), file.document?.id ?? null)),
-    create: useEvent(async (name: string, relative: string | null) => { focus(await ipc.createFile(name, relative)); overlays.closeDrawer(); }),
-    jump: useEvent(jump),
-    palette: titlebarActions.palette,
-    settings: useEvent(actions.settings),
-    report,
-  };
+
+  /** Only the open hub pays for the row list; the tree itself stays warm either way. */
+  const rows = layout && overlays.control === "hub"
+    ? buildTreeRows({ tree, documents, windows: currentWindows, selfWindow: desktop.label, activeDoc: activeId, locale })
+    : noRows;
 
   // Only the reader needs the whole body as a string, so it is subscribed lazily and the string
   // is memoised on the Text identity to keep useSyncExternalStore cheap.
@@ -318,11 +342,12 @@ export function App() {
       {focusMode && <button type="button" className="focus-exit" data-chrome onClick={toggleFocusMode}
         aria-label={t("退出专注（F11）", "Exit focus (F11)")}>{t("退出专注（F11）", "Exit focus (F11)")}</button>}
       {layout ? <Titlebar tabs={tabs} active={layout.active_tab} pinned={layout.pinned}
-        drawerOpen={overlays.drawer} shortcuts={prefs.shortcuts} frozen={editor!.frozen} mergePreview={mergePreview} renaming={overlays.renaming}
+        folder={layout.folder} hubOpen={overlays.control === "hub"} auxDirectory={aux.directory} hasAux={hasAux}
+        shortcuts={prefs.shortcuts} frozen={editor!.frozen} mergePreview={mergePreview} renaming={overlays.renaming}
         {...titlebarActions} />
         : <header className="titlebar starting" data-tauri-drag-region data-chrome>{t("泉涌", "QuanY")}</header>}
       <section className={"workspace" + (splitMode ? " md-split" : "")}>
-        <div className={"writing" + (!active ? " writing-empty" : "")} ref={host} onPointerDown={() => { if (overlays.drawer) overlays.closeDrawer(); }} />
+        <div className={"writing" + (!active ? " writing-empty" : "")} ref={host} />
         {splitMode && active && editor && (
           <Suspense fallback={null}>
             <MarkdownSplit editor={editor} docId={active.summary.is_draft ? null : active.docId} />
@@ -335,8 +360,13 @@ export function App() {
               shortcut={prefs.shortcuts.toggleReading} exit={reading.toggle} />
           </Suspense>
         )}
-        {layout && overlays.drawer && <Drawer key={layout.folder ?? ""} layout={layout} windows={currentWindows} documents={documents}
-          body={editor!} activeFormat={activeFormat} locale={locale} {...drawerActions} />}
+        {/* The paper-edge ruler steps aside for the reader, the find bar and the bottom banners. */}
+        {!overlays.reading && (
+          <MarginOutline outline={outline} suppressed={aux.outline}
+            avoidTop={Boolean(overlays.find)}
+            avoidBottom={Boolean(remoteChanges?.showPill) || Boolean(notice) || Boolean(diskConflict)}
+            jump={jump} tearOut={() => run(() => ipc.openToolWindow("outline"))} />
+        )}
         <Suspense fallback={null}>
           {overlays.control === "snapshots" && active && <Snapshots key={active.docId} docId={active.docId}
             body={editor!} readOnly={editor!.view.state.readOnly}
@@ -369,14 +399,34 @@ export function App() {
         chooseMetric={(next: StatusMetric) => run(() => changePreference("status_metric", next))} close={overlays.closeStats} />}
       {overlays.menu && <Popup menu={overlays.menu} close={overlays.closeMenu} />}
       <Suspense fallback={null}>
-        {layout && overlays.control === "commands" && <Palette layout={layout} windows={currentWindows} documents={documents}
-          recent={prefs.recent_documents} body={editor!}
-          commands={paletteCommands(commands, prefs)} close={overlays.closeControl} goto={goto}
-          open={file => run(() => openFromDrawer(file, false), file.document?.id ?? null)} />}
+        {layout && editor && overlays.control === "hub" && (
+          <CommandHub rows={rows} commands={paletteCommands(commands, prefs)} body={editor} outline={outline}
+            goto={goto} jump={jump} close={overlays.closeControl}
+            chooseFolder={() => run(chooseFolder)}
+            unbindFolder={() => run(() => ipc.setFolder(null))}
+            openFolderSearch={() => overlays.openControl("folder-search")}
+            tearDirectory={() => run(() => ipc.openToolWindow("directory"))}
+            treeProps={{
+              tree, documents, windows: currentWindows, selfWindow: desktop.label, activeDoc: activeId, locale,
+              targetWindow: desktop.label, canCreateFile: true, canReveal: true,
+              open: file => run(() => openFile(file), file.document?.id ?? null),
+              openReference: file => run(() => openReference(file), file.document?.id ?? null),
+              createFile: async (name, relativeDir) => { focus(await ipc.createFile(name, relativeDir)); },
+              bindFolder: () => run(chooseFolder),
+              bindParent: () => run(bindParent),
+              report,
+            }} />
+        )}
         {layout && overlays.control === "folder-search" && <FolderSearch folder={layout.folder}
-          choose={() => chooseFolder(false)} open={openHit} close={overlays.closeControl} />}
+          choose={chooseFolder} browse={() => overlays.openControl("hub")} open={openHit} close={overlays.closeControl} />}
         {overlays.deleteTarget && <DeleteFile target={overlays.deleteTarget}
-          close={overlays.closeDelete} confirm={() => ipc.deleteDocument(overlays.deleteTarget!.id, overlays.deleteTarget!.path)} />}
+          close={overlays.closeDelete} confirm={() => {
+            // Only the command catalog opens this, and it always carries an open document id.
+            const target = overlays.deleteTarget!;
+            return target.id === null
+              ? Promise.reject(new Error(t("文件路径已失效。", "The file path is no longer available.")))
+              : ipc.deleteDocument(target.id, target.path);
+          }} />}
       </Suspense>
     </main>
   );

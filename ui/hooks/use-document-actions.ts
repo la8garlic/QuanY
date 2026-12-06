@@ -2,9 +2,10 @@
  * Everything that changes a document or a window.
  *
  * Saving, renaming, closing, detaching, dropping a tab, opening a neighbour, normalising prose —
- * these are the operations the command catalog, the menus, the drawer, the title bar and the drop
- * handler all reach for. They share one precondition (the pool must exist), one error reporter and
- * one rule about locking, so they live together instead of being threaded through `App`.
+ * these are the operations the command catalog, the menus, the navigation hub, the title bar and
+ * the drop handler all reach for. They share one precondition (the pool must exist), one error
+ * reporter and one rule about locking, so they live together instead of being threaded through
+ * `App`.
  *
  * Every function here is rebuilt on each render and reads the latest props through the closure it
  * closes over; the mutable bits that must be visible from an event handler (`incomingDrops`) are
@@ -18,7 +19,7 @@ import type { Preferences } from "../preferences";
 import { formatChineseProse } from "../text-tools";
 import type { TabPool } from "../tabs";
 import { moveToLine } from "../editor/reveal";
-import type { DrawerFile } from "../drawer";
+import type { TreeFile } from "../navigation/folder-tree";
 import type { OverlayStack } from "./use-overlay-stack";
 
 export interface DocumentActionOptions {
@@ -59,12 +60,9 @@ export function useDocumentActions(options: DocumentActionOptions) {
     if (path) focus(await ipc.openDocument(path));
   }
 
-  async function chooseFolder(showDrawer = true) {
+  async function chooseFolder() {
     const folder = await ipc.chooseFolder(windowState.current!.folder);
-    if (folder) {
-      await ipc.setFolder(folder);
-      if (showDrawer) overlays.openDrawer();
-    }
+    if (folder) await ipc.setFolder(folder);
   }
 
   async function bindParent() {
@@ -171,18 +169,12 @@ export function useDocumentActions(options: DocumentActionOptions) {
     }, tab.doc_id);
   }
 
-  async function openFromDrawer(file: DrawerFile, separate: boolean) {
-    overlays.closeDrawer();
+  /**
+   * Open a file the navigation surfaces found. Already-here wins, then already-open-elsewhere
+   * (the other window is focused instead of a second copy), then the workspace, then a raw path.
+   */
+  async function openFile(file: TreeFile) {
     const id = file.document?.id;
-    if (separate) {
-      if (id !== undefined) {
-        await pool.current!.saveDoc(id, null, false);
-        const tabId = pool.current!.tabIdForDoc(id);
-        const place = tabId !== null ? pool.current!.placeFor(tabId) ?? undefined : undefined;
-        await ipc.newWindow({ kind: "document", doc_id: id, read_only: false, place });
-      } else await ipc.newWindow({ kind: "path", path: file.path! });
-      return;
-    }
     if (id !== undefined) {
       const here = windowState.current!.tabs.find(tab => tab.doc_id === id);
       if (here) { activate(here.tab_id); return; }
@@ -198,6 +190,15 @@ export function useDocumentActions(options: DocumentActionOptions) {
     }
   }
 
+  /** Tear out a light read-only window mirroring a file; the host reuses one that already exists. */
+  async function openReference(file: TreeFile) {
+    await ipc.openReferenceWindow({
+      doc_id: file.document?.id ?? null,
+      path: file.path,
+      relative: file.relative,
+    });
+  }
+
   /** A drop lands in the active window when it is still empty, and opens windows otherwise. */
   dropPaths.current = async paths => {
     const current = pool.current!;
@@ -211,7 +212,7 @@ export function useDocumentActions(options: DocumentActionOptions) {
         focus(await ipc.openDocument(target.path));
         bindHere = false;
       } else if (target.kind === "directory") {
-        if (bindHere) { await ipc.setFolder(target.path); overlays.openDrawer(); }
+        if (bindHere) { await ipc.setFolder(target.path); overlays.openControl("hub"); }
         else await ipc.newWindow({ kind: "path", path: target.path });
         bindHere = false;
       }
@@ -226,14 +227,11 @@ export function useDocumentActions(options: DocumentActionOptions) {
     if (visible) requestAnimationFrame(() => moveToLine(current, visible.tabId, line));
   }
 
+  /** Glide to a heading and wash its line once, so the eye finds where it landed. */
   function jump(item: OutlineItem) {
-    const view = pool.current!.view;
-    if (item.pos > view.state.doc.length) return;
-    overlays.closeDrawer();
-    const top = Math.max(0, view.lineBlockAt(item.pos).top - view.scrollDOM.clientHeight * 0.28);
-    view.dispatch({ selection: { anchor: item.pos } });
-    view.focus();
-    view.scrollDOM.scrollTo({ top, behavior: "smooth" });
+    const current = pool.current!;
+    const visible = current.active;
+    if (visible) moveToLine(current, visible.tabId, item.line);
   }
 
   async function openHit(hit: SearchHit) {
@@ -291,7 +289,7 @@ export function useDocumentActions(options: DocumentActionOptions) {
 
   return {
     activate, create, chooseFile, chooseFolder, bindParent, save, rename, closeTab, readOnly, cloneTab,
-    dropTab, detach, openElsewhere, openFromDrawer, goto, jump, openHit, checkpoint, reopen,
+    dropTab, detach, openElsewhere, openFile, openReference, goto, jump, openHit, checkpoint, reopen,
     openFolder, newWindow, openAdjacent, formatProse,
   };
 }

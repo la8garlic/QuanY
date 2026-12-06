@@ -1,7 +1,7 @@
 /**
  * The window's overlay stack.
  *
- * Every transient surface — palette, folder search, snapshots, layouts, drawer, find bar,
+ * Every transient surface — the navigation hub, folder search, snapshots, layouts, find bar,
  * menu, UTF-8 confirmation, delete confirmation, rename field, word-count popover and the
  * reading view — used to be eight loose `useState` hooks in `App`, with a ten-branch
  * `if/else if` chain deciding what Escape closes first. They live here together so the
@@ -14,7 +14,7 @@ import type { DocId, TabId } from "../ipc";
 import type { Menu } from "../components/popup-menu";
 
 /** The full-window control panels that share one slot. */
-export type WorkspaceControl = "commands" | "folder-search" | "snapshots" | "layouts";
+export type WorkspaceControl = "hub" | "folder-search" | "snapshots" | "layouts";
 
 /** Escape fallbacks that only the document actions know how to perform. */
 export interface OverlayFallbacks {
@@ -34,7 +34,6 @@ const noFallbacks: OverlayFallbacks = {
 
 export function useOverlayStack() {
   const [control, setControl] = useState<WorkspaceControl | null>(null);
-  const [drawer, setDrawer] = useState(false);
   const [find, setFind] = useState<FindRequest | null>(null);
   const [menu, setMenu] = useState<Menu | null>(null);
   const [convert, setConvert] = useState<DocId | null>(null);
@@ -44,9 +43,8 @@ export function useOverlayStack() {
   const [reading, setReading] = useState(false);
   const fallbacks = useRef<OverlayFallbacks>(noFallbacks);
 
-  /** Opening any control panel closes the drawer, the menu and the find bar first. */
+  /** Opening any control panel closes the menu and the find bar first. */
   const openControl = useCallback((next: WorkspaceControl) => {
-    setDrawer(false);
     setMenu(null);
     setFind(null);
     setControl(previous => previous === next ? null : next);
@@ -57,9 +55,6 @@ export function useOverlayStack() {
     setControl(null);
     requestAnimationFrame(() => fallbacks.current.focusEditor());
   }, []);
-  const openDrawer = useCallback(() => setDrawer(true), []);
-  const closeDrawer = useCallback(() => setDrawer(false), []);
-  const toggleDrawer = useCallback(() => setDrawer(value => !value), []);
   const openMenu = useCallback((next: Menu) => setMenu(next), []);
   const closeMenu = useCallback(() => setMenu(null), []);
   const openConvert = useCallback((id: DocId) => setConvert(id), []);
@@ -87,7 +82,7 @@ export function useOverlayStack() {
   /**
    * One Escape resolution order for every surface.
    *
-   * A full-window control (palette, folder search) handles Escape itself before this runs, and
+   * A full-window control (the hub, folder search) handles Escape itself before this runs, and
    * the layout panel swallows it; everything else unwinds from the topmost surface down.
    */
   const escape = useCallback((): boolean => {
@@ -95,7 +90,6 @@ export function useOverlayStack() {
     if (convert !== null) { setConvert(null); return true; }
     if (renaming !== null) { setRenaming(null); return true; }
     if (control === "snapshots") { closeControl(); return true; }
-    if (drawer) { setDrawer(false); return true; }
     if (find) { setFind(null); fallbacks.current.focusEditor(); return true; }
     if (statsOpen) { setStatsOpen(false); return true; }
     // Nothing else is open, so Esc belongs to the review pill whenever one is actually on screen.
@@ -104,11 +98,10 @@ export function useOverlayStack() {
     // no overlay is open and leaving the reading view is what the key should do.
     if (reading) { fallbacks.current.exitReading(); return true; }
     return false;
-  }, [closeControl, menu, convert, renaming, control, drawer, find, statsOpen, reading]);
+  }, [closeControl, menu, convert, renaming, control, find, statsOpen, reading]);
 
   return {
     control, openControl, closeControl,
-    drawer, openDrawer, closeDrawer, toggleDrawer, setDrawer,
     find, openFind, closeFind, setFind,
     menu, openMenu, closeMenu,
     convert, openConvert, closeConvert,

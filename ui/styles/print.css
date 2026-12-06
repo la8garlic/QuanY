@@ -10,8 +10,9 @@
   html, body, #root { height: auto; overflow: visible; }
   body { background: #fff; color: #000; user-select: text; }
   /* Every piece of chrome is marked with `data-chrome` in the markup, so one rule hides the
-     title bar, the status strip, the drawer, the find bar, every popup, every banner, the
-     snapshot and layout panels, the reader's dialog and the empty-workspace button alike. */
+     title bar, the status strip, the navigation hub and the paper-edge ruler, the find bar, every
+     popup, every banner, the snapshot and layout panels, the reader's dialog and the
+     empty-workspace button alike. */
   [data-chrome] { display: none !important; }
   .shell, .workspace, .writing, .writing .cm-editor, .writing .cm-scroller {
     display: block; width: auto; height: auto; overflow: visible; background: #fff; color: #000;

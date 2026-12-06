@@ -59,6 +59,12 @@ export class TabPool implements EditorPort {
     prefs: Preferences,
     private readonly metadata: (summary: DocumentSummary) => void,
     private readonly onError: (error: unknown, docId: DocId | null) => void,
+    /**
+     * A comparison window mirrors a document it may never write: the host reserves staging,
+     * publishing and bookmarking to main editors. `passive` switches those three off so the
+     * window follows patches and reloads without ever calling a command it is not allowed to.
+     */
+    private readonly passive = false,
   ) {
     this.prefs = prefs;
     this.conflicts = new ConflictStore();
@@ -75,12 +81,12 @@ export class TabPool implements EditorPort {
         this.updateMetadata(data.summary);
         this.refreshMarkdown(session);
         await this.sync.queue(session, () => this.sync.reconcile(session));
-        if (session.summary.pending && session.summary.path) this.sync.schedule(session);
+        if (!this.passive && session.summary.pending && session.summary.path) this.sync.schedule(session);
       },
       evict: async session => {
         this.sync.cancelSchedule(session);
         this.review.stopTimers(session.tabId);
-        await this.sync.flush(session).catch(error => this.onError(error, session.docId));
+        if (!this.passive) await this.sync.flush(session).catch(error => this.onError(error, session.docId));
       },
       forget: tabId => this.forget(tabId),
       pending: tabId => this.sync.hasPending(tabId),
@@ -335,7 +341,7 @@ export class TabPool implements EditorPort {
         this.summaries.set(session.docId, session.summary);
         this.sync.attach(session, place, []);
         this.refreshMarkdown(session);
-        if (session.summary.pending && session.summary.path) this.sync.schedule(session);
+        if (!this.passive && session.summary.pending && session.summary.path) this.sync.schedule(session);
       }
     }
     for (const [tabId, session] of this.cache.entries()) {
@@ -380,13 +386,13 @@ export class TabPool implements EditorPort {
       const previous = this.visible;
       this.captureViewport(previous);
       clearTimeout(this.bookmarkTimer);
-      if (this.windowLayout?.tabs.some(tab => tab.tab_id === previous.tabId)) {
+      if (!this.passive && this.windowLayout?.tabs.some(tab => tab.tab_id === previous.tabId)) {
         void this.sync.queue(previous, () => ipc.bookmarkTab(previous.tabId, this.place(previous)))
           .catch(error => this.onError(error, previous.docId));
       }
       // Switching between two viewports of the same document must never reveal stale text, so
       // the outgoing viewport stages before the incoming one paints.
-      if (session && session.docId === previous.docId && this.sync.hasPending(previous.tabId)) {
+      if (!this.passive && session && session.docId === previous.docId && this.sync.hasPending(previous.tabId)) {
         void this.sync.stageOnly(previous).catch(error => this.onError(error, previous.docId));
       }
     }
@@ -425,7 +431,7 @@ export class TabPool implements EditorPort {
   }
 
   private scheduleBookmark(session: TabSession) {
-    if (this.isFrozenTab(session.tabId)) return;
+    if (this.passive || this.isFrozenTab(session.tabId)) return;
     clearTimeout(this.bookmarkTimer);
     this.bookmarkTimer = window.setTimeout(() => {
       if (this.visible !== session || this.isFrozenTab(session.tabId)) return;

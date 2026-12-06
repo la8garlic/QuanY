@@ -77,7 +77,8 @@ export interface Geometry extends Point { width: number; height: number; maximiz
 export interface WindowTab { tab_id: TabId; doc_id: DocId; read_only: boolean; place: Place }
 export interface WindowSession {
   id: string;
-  kind: "editor";
+  /** `editor-N` is a main editor; `ref-N` is a light read-only comparison window. */
+  kind: "editor" | "reference";
   folder: string | null;
   geometry: Geometry | null;
   pinned: boolean;
@@ -93,7 +94,49 @@ export type NewWindow = { kind: "empty" } | { kind: "document"; doc_id: DocId; r
 export interface LayoutSnapshotSummary { id: number; name: string; kind: string; created: number; windows: number }
 export type TabDropTarget = { kind: "merge-into"; window_id: string } | ({ kind: "detach-at" } & Point);
 export interface DroppedPath { path: string; kind: "directory" | "document" | "unsupported" }
-export interface FolderView { root: string; directories: string[]; files: string[]; errors: string[] }
+/** Stat data the host reads once per scan, keyed by the same relative path that appears in `files`. */
+export interface FileMeta { modified: number; size_bytes: number }
+export interface FolderView {
+  root: string;
+  directories: string[];
+  files: string[];
+  errors: string[];
+  /** Keyed by relative path; the host always sends a map, even when it is empty. */
+  file_meta: Record<string, FileMeta>;
+}
+/** Which torn-out panels a main editor currently owns. Broadcast as `aux-windows-changed`. */
+export interface AuxWindowsState { directory: boolean; outline: boolean; reference_count: number }
+/** The main editor a panel should follow, resolved by the host on request. */
+export interface ActiveEditorContext {
+  window_id: string;
+  folder: string | null;
+  active_doc: DocId | null;
+  active_tab: TabId | null;
+}
+/**
+ * One heading of the published outline. Mirrors `src/windows/outline.rs` exactly: the host keeps
+ * the depth, the title and the 1-based line. `pos` and `ratio` are derived in the UI only, so the
+ * wire shape stays `{ level, title, line }` and `publishOutline` strips everything else.
+ */
+export interface OutlineEntry { level: number; title: string; line: number }
+export interface CachedOutline { doc_id: DocId | null; items: OutlineEntry[]; active_index: number }
+/** The two singleton panels the title bar can tear out; the host names them in lowercase. */
+export type ToolWindowKind = "directory" | "outline";
+/** A document a comparison window can be asked to mirror. */
+export interface ReferenceTarget {
+  doc_id?: DocId | null;
+  path?: string | null;
+  relative?: string | null;
+  /** 1-based line to land on once the comparison window is up. */
+  line?: number | null;
+}
+/** A file a tool panel can open in a main editor. */
+export interface FileTarget {
+  target_window?: string | null;
+  path?: string | null;
+  relative?: string | null;
+  doc_id?: DocId | null;
+}
 export interface SearchHit { relative: string; line: number; snippet: string; matches: number }
 export interface SearchResult { hits: SearchHit[]; truncated: boolean; skipped_large: number; errors: string[]; cancelled: boolean }
 export interface Revision { seq: number; written: number; created: number }
@@ -160,6 +203,12 @@ interface Events {
   "window-action-error": string;
   "themes-changed": ThemeListing;
   "external-status-changed": StatusSlotItem[];
+  /** Which main editor the tool panels follow, broadcast whenever it changes. */
+  "active-editor-changed": ActiveEditorContext;
+  /** The torn-out panels currently docked to a host. */
+  "aux-windows-changed": AuxWindowsState;
+  /** The newest outline a main editor published, for the standalone outline panel. */
+  "outline-changed": CachedOutline;
 }
 
 type DropEvent = { type: "enter" | "drop"; paths: string[]; position: Point } |
@@ -172,6 +221,8 @@ interface DesktopWindow {
   isMaximized(): Promise<boolean>;
   setFullscreen(fullscreen: boolean): Promise<void>;
   isFullscreen(): Promise<boolean>;
+  /** Only the window itself can pin itself; the host command is reserved for main editors. */
+  setAlwaysOnTop(value: boolean): Promise<void>;
   outerPosition(): Promise<Point>;
   listen<T>(name: string, handler: (event: { payload: T }) => void): Promise<() => void>;
   onDragDropEvent(handler: (event: { payload: DropEvent }) => void): Promise<() => void>;
@@ -287,4 +338,50 @@ export const ipc = {
   reloadThemes: () => invoke<ThemeListing>("reload_themes"),
   /** Plain-text status bar slots owned by out-of-process plugins. Read-only. */
   listExternalStatus: () => invoke<StatusSlotItem[]>("list_external_status"),
+
+  /* ------------------------------------------------ torn-out panels & workspace CRUD */
+
+  /** Open (or focus) one of the two singleton tool panels beside this editor. */
+  openToolWindow: (kind: ToolWindowKind) => invoke<void>("open_tool_window", { kind }),
+  /** Tear out a light read-only comparison window; resolves with its `ref-N` label. */
+  openReferenceWindow: (target: ReferenceTarget) => invoke<string>("open_reference_window", {
+    doc_id: target.doc_id ?? null,
+    path: target.path ?? null,
+    relative: target.relative ?? null,
+    line: target.line ?? null,
+  }),
+  closeAuxWindow: (label: string) => invoke<void>("close_aux_window", { label }),
+  /** Destroy every auxiliary window and put each host back into its solo geometry. */
+  resetPureLayout: () => invoke<void>("reset_pure_layout"),
+  listAuxWindows: () => invoke<AuxWindowsState>("list_aux_windows"),
+  /** The main editor a panel follows; the host resolves it, so a panel never guesses. */
+  getActiveEditorContext: () => invoke<ActiveEditorContext>("get_active_editor_context"),
+  /** Push the headings of the visible document to the standalone outline panel. */
+  publishOutline: (doc_id: DocId, items: readonly OutlineEntry[], active_index: number) =>
+    invoke<void>("publish_outline", { doc_id, items, active_index }),
+  getCachedOutline: () => invoke<CachedOutline>("get_cached_outline"),
+  /** Ask a main editor to scroll to a line; `null` follows whichever editor is active. */
+  jumpWindowLine: (target_window: string | null, doc_id: DocId, line: number) =>
+    invoke<void>("jump_window_line", { target_window, doc_id, line }),
+  scanFolderForWindow: (window_id: string | null) => invoke<FolderView>("scan_folder_for_window", { window_id }),
+  waitFolderChangeForWindow: (window_id: string | null, after: number | null) =>
+    invoke<number | null>("wait_folder_change_for_window", { window_id, after }),
+  /** Open a file a panel found in a main editor and focus it; resolves with the new viewport id. */
+  openFileInEditor: (target: FileTarget) =>
+    invoke<number>("open_file_in_editor", {
+      target_window: target.target_window ?? null,
+      path: target.path ?? null,
+      relative: target.relative ?? null,
+      doc_id: target.doc_id ?? null,
+    }).then(asTabId),
+  createDirectoryInFolder: (name: string, relative_parent: string | null, target_window: string | null) =>
+    invoke<string>("create_directory_in_folder", { name, relative_parent, target_window }),
+  /** `new_name` is the bare name: the host keeps the source extension of a file. */
+  renameWorkspacePath: (relative: string, new_name: string, target_window: string | null) =>
+    invoke<string>("rename_workspace_path", { relative, new_name, target_window }),
+  moveWorkspacePath: (relative: string, target_dir: string | null, target_window: string | null) =>
+    invoke<string>("move_workspace_path", { relative, target_dir, target_window }),
+  /** `expected_path` is the absolute path the confirmation showed, re-checked by the host. */
+  deleteWorkspacePath: (relative: string, expected_path: string, target_window: string | null) =>
+    invoke<void>("delete_workspace_path", { relative, expected_path, target_window }),
 };

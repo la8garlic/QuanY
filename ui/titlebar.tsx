@@ -1,8 +1,8 @@
 
-import { Ellipsis, PanelLeft, Pin, Plus, Search, X } from "lucide-react";
+import { ChevronDown, Ellipsis, Minimize2, Pin, Plus, Search, X } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useFloatingPosition } from "./floating-position";
-import { stripExtension, type DocumentExtension } from "./formats";
+import { fileName, stripExtension, type DocumentExtension } from "./formats";
 import { t } from "./i18n";
 import { ipc, asTabId, type DocId, type TabDropTarget, type TabId } from "./ipc";
 import type { Shortcuts } from "./shortcuts";
@@ -26,7 +26,14 @@ interface Props {
   tabs: TabLabel[];
   active: TabId | null;
   pinned: boolean;
-  drawerOpen: boolean;
+  /** The folder this window is bound to, or `null` for a single-file window. */
+  folder: string | null;
+  /** The navigation hub is on screen. */
+  hubOpen: boolean;
+  /** The directory has been torn out into its own window. */
+  auxDirectory: boolean;
+  /** Any panel at all is torn out, so "back to one window" has something to do. */
+  hasAux: boolean;
   shortcuts: Shortcuts;
   mergePreview: boolean;
   frozen: boolean;
@@ -34,7 +41,8 @@ interface Props {
   activate(id: TabId): void;
   closeTab(id: TabId): void;
   create(): void;
-  toggleDrawer(): void;
+  /** Open or close the navigation hub. */
+  folderTrigger(): void;
   palette(): void;
   togglePinned(): void;
   more(event: MouseEvent<HTMLButtonElement>): void;
@@ -45,6 +53,7 @@ interface Props {
   reorder(id: TabId, position: number): Promise<void>;
   drop(id: TabId, target: TabDropTarget): Promise<void>;
   closeWindow(): void;
+  resetPure(): void;
   report(error: unknown): void;
 }
 
@@ -226,9 +235,15 @@ export const Titlebar = memo(function Titlebar(props: Props) {
 
   return (
     <header ref={bar} className={"titlebar" + (props.mergePreview ? " merge-target" : "")} data-tauri-drag-region data-chrome>
-      <button className={"icon-button drawer-toggle" + (props.drawerOpen ? " selected" : "")} type="button"
-        title={hint(t("文件与大纲", "Files and outline"), props.shortcuts.drawer)} aria-label={t("文件与大纲", "Files and outline")}
-        aria-expanded={props.drawerOpen} onClick={props.toggleDrawer}><PanelLeft /></button>
+      <button className={"folder-trigger" + (props.hubOpen ? " active" : "") + (props.folder ? "" : " unbound")} type="button"
+        title={props.folder ?? hint(t("打开目录浮层", "Open the folder hub"), props.shortcuts.drawer)}
+        aria-label={props.folder ? fileName(props.folder) : t("打开目录浮层", "Open the folder hub")}
+        aria-expanded={props.hubOpen} onClick={props.folderTrigger}>
+        <span>{props.folder ? fileName(props.folder) : props.tabs.length ? t("单文件", "Single file") : t("打开目录", "Open a folder")}</span>
+        <ChevronDown />
+        {props.auxDirectory && <i className="aux-dot" aria-label={t("目录已在独立小窗中打开", "The folder is open in its own window")} />}
+      </button>
+      <span className="title-divider" aria-hidden="true" />
       <div className="ribbon" ref={ribbon} data-tauri-drag-region>
         <div className="tab-list" role="tablist" aria-label={t("文档标签", "Document tabs")}>
           {props.tabs.map(tab => (
@@ -257,8 +272,12 @@ export const Titlebar = memo(function Titlebar(props: Props) {
           aria-label={t("新建草稿", "New draft")} onClick={props.create}><Plus /></button>
       </div>
       <div className="title-actions">
-        <button className="icon-button palette-button" type="button" title={hint(t("总控面板", "Command palette"), props.shortcuts.palette)}
-          aria-label={t("总控面板", "Command palette")} onClick={props.palette}><Search /></button>
+        {props.hasAux && (
+          <button className="icon-button pure-reset" type="button" title={t("回归纯净单窗", "Back to a single window")}
+            aria-label={t("回归纯净单窗", "Back to a single window")} onClick={props.resetPure}><Minimize2 /></button>
+        )}
+        <button className="icon-button palette-button" type="button" title={hint(t("目录与命令", "Folders and commands"), props.shortcuts.palette)}
+          aria-label={t("目录与命令", "Folders and commands")} onClick={props.palette}><Search /></button>
         <button className={"icon-button pin-button" + (props.pinned ? " selected" : "")} type="button"
           title={props.pinned ? t("取消置顶", "Unpin window") : t("窗口置顶", "Pin window")}
           aria-label={t("窗口置顶", "Pin window")} aria-pressed={props.pinned}

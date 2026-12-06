@@ -11,11 +11,22 @@ import type { DeleteFileTarget } from "../delete-file";
 import type { WorkspaceControl } from "../hooks/use-overlay-stack";
 import { t } from "../i18n";
 import { ipc, type DocId, type DocumentSummary, type TabId, type WindowSession, type WindowTab } from "../ipc";
-import type { PaletteCommand } from "../palette";
 import type { CaretGuide, FontPreset, Preferences } from "../preferences";
 import { shortcutLabel, type ShortcutAction } from "../shortcuts";
 import { currentMode, installedThemes } from "../themes";
 import type { MenuItem } from "../components/popup-menu";
+
+/** One command as the navigation hub lists it. */
+export interface PaletteCommand {
+  id: string;
+  title: string;
+  keywords?: string;
+  shortcut?: string;
+  prominent?: boolean;
+  quick?: boolean;
+  danger?: boolean;
+  run(): void;
+}
 
 /** One user-invokable action of the editor window. */
 export interface AppCommand {
@@ -50,6 +61,8 @@ export interface CommandContext {
   reading: boolean;
   markdownActive: boolean;
   canMerge: boolean;
+  /** True while any panel is torn out, so "back to one window" has something to do. */
+  hasAux: boolean;
   /** The shortcut-bound actions, already closed over the current window state. */
   actions: Record<ShortcutAction, () => void>;
   run(action: () => Promise<unknown>, docId?: DocId | null): void;
@@ -186,6 +199,25 @@ export function buildCommands(ctx: CommandContext): AppCommand[] {
       menuTitle: t("合并全部编辑窗口", "Merge editor windows"),
       enabled: ctx.canMerge,
       run: () => ctx.run(ipc.mergeWindows),
+    },
+    {
+      id: "tear-directory",
+      title: t("撕出独立目录小窗", "Tear out the folder panel"),
+      keywords: "tear folder directory 撕出 目录 小窗",
+      run: () => ctx.run(() => ipc.openToolWindow("directory")),
+    },
+    {
+      id: "tear-outline",
+      title: t("撕出独立大纲小窗", "Tear out the outline panel"),
+      keywords: "tear outline 撕出 大纲 小窗",
+      run: () => ctx.run(() => ipc.openToolWindow("outline")),
+    },
+    {
+      id: "reset-pure",
+      title: t("回归纯净单窗", "Back to a single window"),
+      keywords: "reset pure single window 纯净 单窗 收回",
+      enabled: ctx.hasAux,
+      run: () => ctx.run(ipc.resetPureLayout),
     },
     shortcut("save", { enabled: activeId !== null }),
     shortcut("saveAs", { enabled: activeId !== null }),
@@ -326,6 +358,7 @@ const moreMenuOrder: (string | null)[] = [
   "find", "replace", "read-only", "snapshots", null,
   "open", "open-folder", "folderSearch", "saveAs", null,
   "clone-tab", "detach", "summon-all", "save-layout", "merge", "window", null,
+  "tear-directory", "tear-outline", "reset-pure", null,
   "settings", "exit",
 ];
 

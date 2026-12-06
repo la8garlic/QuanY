@@ -16,8 +16,8 @@ export const shortcutActions = Object.keys(defaultShortcuts) as ShortcutAction[]
 
 export function shortcutLabel(action: ShortcutAction) {
   return {
-    palette: t("总控面板", "Command palette"), settings: t("设置中心", "Settings"),
-    drawer: t("文件与大纲", "Files and outline"), scratch: t("新建空白草稿", "New blank draft"),
+    palette: t("目录与命令", "Folders and commands"), settings: t("设置中心", "Settings"),
+    drawer: t("打开目录浮层", "Open the folder hub"), scratch: t("新建空白草稿", "New blank draft"),
     window: t("新建独立窗口", "New window"), close: t("关闭标签", "Close tab"),
     reopen: t("恢复最近关闭", "Reopen last closed"), open: t("打开文件", "Open file"),
     find: t("在当前稿件中查找", "Find in document"), replace: t("查找替换", "Find and replace"),
