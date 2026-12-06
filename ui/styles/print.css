@@ -19,7 +19,7 @@
   }
   .writing .cm-content { width: auto; max-width: none; margin: 0; padding: 0; min-height: 0; }
   .writing .cm-line.paragraph-start { padding-top: var(--paragraph-gap); }
-  .writing .cm-cursor, .writing .cm-selectionBackground { display: none; }
+  .writing .cm-unfocused-selection { background: transparent !important; }
   .cm-caretGuideLayer { display: none; }
   .writing .cm-remote-pulse { animation: none !important; background: none !important; }
   /* An agent pulse carries both classes, so this one rule also covers it in print. */

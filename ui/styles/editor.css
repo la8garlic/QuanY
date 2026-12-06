@@ -28,9 +28,23 @@
 .writing .cm-line.paragraph-start { padding-top: var(--paragraph-gap); }
 .writing .cm-placeholder { color: var(--subtle); opacity: .85; }
 .writing-empty .cm-placeholder { visibility: hidden; }
-.writing .cm-cursor { border-left-color: var(--accent); }
-.writing .cm-editor .cm-selectionBackground, .writing .cm-editor.cm-focused .cm-selectionBackground {
-  background: var(--accent-soft);
+/* Native text selection: hugs the glyphs tightly on every line instead of painting a full-width
+   solid block across empty trailing space and blank lines. Keep contrast high in both modes. */
+.writing .cm-content::selection, .writing .cm-content ::selection {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+  color: inherit;
+}
+:is(:root[data-theme="night"], :root[data-theme-mode="dark"]) .writing .cm-content::selection,
+:is(:root[data-theme="night"], :root[data-theme-mode="dark"]) .writing .cm-content ::selection {
+  background: color-mix(in srgb, var(--accent) 34%, transparent);
+  color: inherit;
+}
+.writing .cm-unfocused-selection {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-radius: 2px;
+}
+:is(:root[data-theme="night"], :root[data-theme-mode="dark"]) .writing .cm-unfocused-selection {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
 /* Caret guide: marks only the visual wrapped line that holds the caret, never the whole paragraph.

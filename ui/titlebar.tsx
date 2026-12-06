@@ -1,8 +1,8 @@
 
-import { ChevronDown, Ellipsis, Minimize2, Pin, Plus, Search, X } from "lucide-react";
+import { Ellipsis, Folder, FolderOpen, Pin, Plus, X } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useFloatingPosition } from "./floating-position";
-import { fileName, stripExtension, type DocumentExtension } from "./formats";
+import { stripExtension, type DocumentExtension } from "./formats";
 import { t } from "./i18n";
 import { ipc, asTabId, type DocId, type TabDropTarget, type TabId } from "./ipc";
 import type { Shortcuts } from "./shortcuts";
@@ -30,10 +30,6 @@ interface Props {
   folder: string | null;
   /** The navigation hub is on screen. */
   hubOpen: boolean;
-  /** The directory has been torn out into its own window. */
-  auxDirectory: boolean;
-  /** Any panel at all is torn out, so "back to one window" has something to do. */
-  hasAux: boolean;
   shortcuts: Shortcuts;
   mergePreview: boolean;
   frozen: boolean;
@@ -41,9 +37,8 @@ interface Props {
   activate(id: TabId): void;
   closeTab(id: TabId): void;
   create(): void;
-  /** Open or close the navigation hub. */
+  /** Open or close the navigation hub; the folder icon and Ctrl+K are the same switch. */
   folderTrigger(): void;
-  palette(): void;
   togglePinned(): void;
   more(event: MouseEvent<HTMLButtonElement>): void;
   tabMenu(event: MouseEvent<HTMLDivElement>, tab: TabLabel): void;
@@ -53,7 +48,6 @@ interface Props {
   reorder(id: TabId, position: number): Promise<void>;
   drop(id: TabId, target: TabDropTarget): Promise<void>;
   closeWindow(): void;
-  resetPure(): void;
   report(error: unknown): void;
 }
 
@@ -113,7 +107,7 @@ function RenameField({ tab, commit, cancel, report }: {
 
 export const Titlebar = memo(function Titlebar(props: Props) {
   const bar = useRef<HTMLElement>(null);
-  const ribbon = useRef<HTMLDivElement>(null);
+  const tabList = useRef<HTMLDivElement>(null);
   const gesture = useRef<Drag | null>(null);
   const [ghost, setGhost] = useState<Ghost | null>(null);
   const finishing = useRef(false);
@@ -136,7 +130,7 @@ export const Titlebar = memo(function Titlebar(props: Props) {
 
   useLayoutEffect(() => {
     if (props.active === null) return;
-    const list = ribbon.current!;
+    const list = tabList.current!;
     const reveal = () => list.querySelector('[data-tab="' + props.active + '"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
     reveal();
     const observer = new ResizeObserver(reveal);
@@ -168,8 +162,8 @@ export const Titlebar = memo(function Titlebar(props: Props) {
       drag.owner.setPointerCapture(drag.pointer);
     }
     const inside = x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
-    const rect = ribbon.current!.getBoundingClientRect();
-    const tabs = [...ribbon.current!.querySelectorAll<HTMLElement>("[data-tab]")]
+    const rect = tabList.current!.getBoundingClientRect();
+    const tabs = [...tabList.current!.querySelectorAll<HTMLElement>("[data-tab]")]
       .filter(tab => asTabId(Number(tab.dataset.tab)) !== drag.tab.id);
     let before: TabId | null = null;
     let hint = t("拖动标签", "Move tab");
@@ -178,8 +172,8 @@ export const Titlebar = memo(function Titlebar(props: Props) {
         drag.target = null;
         if (!drag.probe) void ipc.cancelTabDrop().catch(props.report);
       }
-      if (x < rect.left + 20 * scale) ribbon.current!.scrollLeft -= 16 * scale;
-      else if (x > rect.right - 20 * scale) ribbon.current!.scrollLeft += 16 * scale;
+      if (x < rect.left + 20 * scale) tabList.current!.scrollLeft -= 16 * scale;
+      else if (x > rect.right - 20 * scale) tabList.current!.scrollLeft += 16 * scale;
       const position = tabs.findIndex(tab => {
         const bounds = tab.getBoundingClientRect();
         return x < bounds.left + bounds.width / 2;
@@ -235,20 +229,29 @@ export const Titlebar = memo(function Titlebar(props: Props) {
 
   return (
     <header ref={bar} className={"titlebar" + (props.mergePreview ? " merge-target" : "")} data-tauri-drag-region data-chrome>
-      <button className={"folder-trigger" + (props.hubOpen ? " active" : "") + (props.folder ? "" : " unbound")} type="button"
-        title={props.folder ?? hint(t("打开目录浮层", "Open the folder hub"), props.shortcuts.drawer)}
-        aria-label={props.folder ? fileName(props.folder) : t("打开目录浮层", "Open the folder hub")}
-        aria-expanded={props.hubOpen} onClick={props.folderTrigger}>
-        <span>{props.folder ? fileName(props.folder) : props.tabs.length ? t("单文件", "Single file") : t("打开目录", "Open a folder")}</span>
-        <ChevronDown />
-        {props.auxDirectory && <i className="aux-dot" aria-label={t("目录已在独立小窗中打开", "The folder is open in its own window")} />}
+      <button
+        className={"icon-button folder-trigger" + (props.hubOpen ? " active" : "") + (props.folder ? " bound" : "")}
+        type="button"
+        title={props.folder
+          ? `${props.folder} — ${hint(t("目录与命令", "Folders and commands"), props.shortcuts.palette)}`
+          : hint(t("目录与命令", "Folders and commands"), props.shortcuts.palette)}
+        aria-label={t("目录与命令", "Folders and commands")}
+        aria-expanded={props.hubOpen}
+        onClick={props.folderTrigger}
+      >
+        {props.folder ? <FolderOpen /> : <Folder />}
       </button>
       <span className="title-divider" aria-hidden="true" />
-      <div className="ribbon" ref={ribbon} data-tauri-drag-region>
-        <div className="tab-list" role="tablist" aria-label={t("文档标签", "Document tabs")}>
+      <div className="ribbon" data-tauri-drag-region>
+        <div className="tab-list" ref={tabList} role="tablist" aria-label={t("文档标签", "Document tabs")}
+          onWheel={event => {
+            const list = tabList.current;
+            if (!list || list.scrollWidth <= list.clientWidth || !event.deltaY) return;
+            list.scrollLeft += event.deltaY;
+          }}>
           {props.tabs.map(tab => (
-            <div key={tab.id} data-tab={tab.id}
-              className={["tab", tab.dirty && "is-dirty", props.active === tab.id && "active", props.tabs.length === 1 && "single", tab.draft && "scratch", ghost?.before === tab.id && "drop-before"].filter(Boolean).join(" ")}
+            <div key={tab.id} data-tab={tab.id} title={tab.path ?? tab.name}
+              className={["tab", tab.dirty && "is-dirty", props.active === tab.id && "active", props.renaming === tab.id && "renaming", props.tabs.length === 1 && "single", tab.draft && "scratch", ghost?.before === tab.id && "drop-before"].filter(Boolean).join(" ")}
               onPointerDown={event => start(event, tab)}
               onAuxClick={event => { if (event.button === 1) { event.preventDefault(); props.closeTab(tab.id); } }}
               onDoubleClick={event => { if (!(event.target as Element).closest("input,.tab-close")) props.beginRename(tab.id); }}
@@ -272,12 +275,6 @@ export const Titlebar = memo(function Titlebar(props: Props) {
           aria-label={t("新建草稿", "New draft")} onClick={props.create}><Plus /></button>
       </div>
       <div className="title-actions">
-        {props.hasAux && (
-          <button className="icon-button pure-reset" type="button" title={t("回归纯净单窗", "Back to a single window")}
-            aria-label={t("回归纯净单窗", "Back to a single window")} onClick={props.resetPure}><Minimize2 /></button>
-        )}
-        <button className="icon-button palette-button" type="button" title={hint(t("目录与命令", "Folders and commands"), props.shortcuts.palette)}
-          aria-label={t("目录与命令", "Folders and commands")} onClick={props.palette}><Search /></button>
         <button className={"icon-button pin-button" + (props.pinned ? " selected" : "")} type="button"
           title={props.pinned ? t("取消置顶", "Unpin window") : t("窗口置顶", "Pin window")}
           aria-label={t("窗口置顶", "Pin window")} aria-pressed={props.pinned}

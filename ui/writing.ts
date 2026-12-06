@@ -1,7 +1,7 @@
 
 import { Annotation, Compartment, EditorSelection, EditorState, StateEffect, StateField, type Extension, type Text, type TransactionSpec } from "@codemirror/state";
 import { history, historyKeymap, insertNewline, standardKeymap } from "@codemirror/commands";
-import { Decoration, drawSelection, EditorView, keymap, layer, placeholder, RectangleMarker, ViewPlugin, type DecorationSet, type ViewUpdate } from "@codemirror/view";
+import { Decoration, EditorView, keymap, layer, placeholder, RectangleMarker, ViewPlugin, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 import { headingFoldExtension } from "./editor/heading-fold";
 import type { DocumentExtension } from "./formats";
 import { t } from "./i18n";
@@ -337,12 +337,37 @@ function foldExtensionFor(format: DocumentExtension): Extension {
   return (foldExtensions[format] ??= headingFoldExtension(format));
 }
 
+/**
+ * Native browser selection (`::selection`) renders crisp, text-hugging highlights without
+ * CodeMirror's `drawSelection()` full-width solid blocks, but Chromium hides native selection the
+ * moment the editor loses focus (such as typing in the Find bar or opening a right-click menu).
+ * This lightweight inline mark keeps the selection visible while unfocused — still hugging only
+ * the selected characters on each line, never painting blank trailing space.
+ */
+const unfocusedMark = Decoration.mark({ class: "cm-unfocused-selection" });
+
+function unfocusedDecorations(view: EditorView): DecorationSet {
+  if (view.hasFocus) return Decoration.none;
+  const { from, to } = view.state.selection.main;
+  return from < to ? Decoration.set([unfocusedMark.range(from, to)]) : Decoration.none;
+}
+
+const unfocusedSelection = ViewPlugin.fromClass(class {
+  decorations: DecorationSet;
+  constructor(view: EditorView) { this.decorations = unfocusedDecorations(view); }
+  update(update: ViewUpdate) {
+    if (update.selectionSet || update.docChanged || update.focusChanged) {
+      this.decorations = unfocusedDecorations(update.view);
+    }
+  }
+}, { decorations: value => value.decorations });
+
 export function writingState(doc: string | Text, place: Place, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, caretGuideMode: CaretGuide, updates: Extension, markdownExt: Extension, format: DocumentExtension = "txt") {
   return EditorState.create({
     doc,
     selection: EditorSelection.single(Math.min(doc.length, place.cursor_start), Math.min(doc.length, place.cursor_end)),
     extensions: [
-      documentCounts, keys, history(), drawSelection(), spacing.of(spaced ? paragraphSpacing : []), updates,
+      documentCounts, keys, history(), unfocusedSelection, spacing.of(spaced ? paragraphSpacing : []), updates,
       typewriter.of(typewriterMode ? typewriterScroll : []),
       caretGuide.of(caretGuideExtension(caretGuideMode)),
       folding.of(foldExtensionFor(format)),

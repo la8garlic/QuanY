@@ -12,7 +12,7 @@
   --ui-scale: 1;
   font-size: calc(16px * var(--ui-scale));
   --canvas: #fffdf9;
-  --chrome: #f6f2ea;
+  --chrome: #ebe5d9;
   --ink: #292620;
   --muted: #70685d;
   --subtle: #80776a;
@@ -49,7 +49,7 @@
 :root[data-theme="night"] {
   color-scheme: dark;
   --canvas: #1f1f1f;
-  --chrome: #181818;
+  --chrome: #121212;
   --ink: #e7e3db;
   --muted: #aaa299;
   --subtle: #8e877e;
@@ -70,7 +70,7 @@
 :root[data-theme="mist"] {
   color-scheme: light;
   --canvas: #f0eee9;
-  --chrome: #e7e4dd;
+  --chrome: #dcd8cf;
   --ink: #2c2a26;
   --muted: #666159;
   --subtle: #787268;
@@ -91,7 +91,7 @@
 :root[data-theme="sage"] {
   color-scheme: light;
   --canvas: #e8efe8;
-  --chrome: #dde6dd;
+  --chrome: #cfe0d0;
   --ink: #233026;
   --muted: #55655a;
   --subtle: #66776b;
