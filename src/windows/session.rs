@@ -227,8 +227,9 @@ pub fn require(db: &Connection, window_id: &str) -> rusqlite::Result<WindowSessi
 }
 
 pub fn list(db: &Connection) -> rusqlite::Result<Vec<WindowSession>> {
-    let mut statement =
-        db.prepare(&format!("SELECT {WINDOW_COLUMNS} FROM windows ORDER BY z_order,id"))?;
+    let mut statement = db.prepare(&format!(
+        "SELECT {WINDOW_COLUMNS} FROM windows ORDER BY z_order,id"
+    ))?;
     let mut sessions = statement
         .query_map([], row_session)?
         .collect::<rusqlite::Result<Vec<_>>>()?;

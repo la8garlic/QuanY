@@ -129,7 +129,9 @@ fn validate_pipe(raw: RawPipe, taken: &[PipeConfig]) -> Option<PipeConfig> {
     }
     let name = raw.name.trim();
     if name.is_empty() || name.chars().count() > NAME_LIMIT {
-        eprintln!("Skipping the pipe {id}: its name is empty or longer than {NAME_LIMIT} characters");
+        eprintln!(
+            "Skipping the pipe {id}: its name is empty or longer than {NAME_LIMIT} characters"
+        );
         return None;
     }
     let command = raw.command.trim();
@@ -219,10 +221,7 @@ async fn execute(config: &PipeConfig, input: String) -> Ipc<String> {
     let mut child = command
         .spawn()
         .map_err(|error| format!("Could not start the pipe {}: {error}", config.name))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or("The pipe has no standard input")?;
+    let mut stdin = child.stdin.take().ok_or("The pipe has no standard input")?;
     let mut stdout = child
         .stdout
         .take()
@@ -241,8 +240,10 @@ async fn execute(config: &PipeConfig, input: String) -> Ipc<String> {
         let _ = stdin.write_all(input.as_bytes()).await;
         let _ = stdin.shutdown().await;
     });
-    let out = tauri::async_runtime::spawn(async move { read_limited(&mut stdout, STDOUT_LIMIT).await });
-    let err = tauri::async_runtime::spawn(async move { read_limited(&mut stderr, STDERR_LIMIT).await });
+    let out =
+        tauri::async_runtime::spawn(async move { read_limited(&mut stdout, STDOUT_LIMIT).await });
+    let err =
+        tauri::async_runtime::spawn(async move { read_limited(&mut stderr, STDERR_LIMIT).await });
 
     let collected = tokio::time::timeout(Duration::from_millis(config.timeout_ms), async {
         let status = child.wait().await;
@@ -369,7 +370,9 @@ mod tests {
         assert_eq!(pipes[0].args, ["C:/scripts/polish.py"]);
         assert_eq!(pipes[0].formats, ["txt", "md"]);
         // A name of exactly the limit is fine; one character more is not.
-        assert!(pipes.iter().all(|pipe| pipe.name.chars().count() <= NAME_LIMIT));
+        assert!(pipes
+            .iter()
+            .all(|pipe| pipe.name.chars().count() <= NAME_LIMIT));
     }
 
     /// Timeouts are clamped into a range that cannot hang the editor or kill a slow tool.

@@ -38,9 +38,9 @@ pub use native::{
 };
 pub use outline::{CachedOutline, OutlineCache, OutlineEntry};
 pub use routing::{
-    agent_draft, agent_windows, attach_document, bind_folder, clone_tab, close_tab, close_window,
-    detach_tab, focus_document, jump_to_line, merge_all_windows, open_new_editor, open_paths,
-    restore, set_pinned, summon_all_editors, summon_main, transfer_tab, OpenOptions,
+    agent_draft, agent_windows, attach_document, bind_folder, close_tab, close_window, detach_tab,
+    focus_document, jump_to_line, merge_all_windows, open_new_editor, open_paths, restore,
+    set_pinned, summon_all_editors, summon_main, transfer_tab, OpenOptions,
 };
 pub use session::{WindowSession, WindowTab};
 

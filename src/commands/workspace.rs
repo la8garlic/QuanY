@@ -40,7 +40,10 @@ pub fn validate_external_url(url: &str) -> Result<&str> {
             "A link must be 1 to {URL_LIMIT} characters long"
         )));
     }
-    if trimmed.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
         return Err(Error::validation(
             "A link cannot contain whitespace or control characters",
         ));

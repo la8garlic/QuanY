@@ -234,8 +234,6 @@ export const ipc = {
   activateTab: (tab_id: TabId) => invoke<WindowSession>("activate_tab", { tab_id }),
   moveTab: (tab_id: TabId, position: number) => invoke<WindowSession>("move_tab", { tab_id, position }),
   closeTab: (tab_id: TabId) => invoke<WindowSession>("close_tab", { tab_id }),
-  /** Open a second viewport of the same document right next to this one. */
-  cloneTab: (tab_id: TabId, place: Place | null = null) => invoke<WindowSession>("clone_tab", { tab_id, place }),
   closeWindow: () => invoke<void>("close_editor_window"),
   setReadOnly: (tab_id: TabId, read_only: boolean) => invoke<WindowSession>("set_tab_read_only", { tab_id, read_only }),
   pin: (pinned: boolean) => invoke<WindowSession>("set_window_pinned", { pinned }),

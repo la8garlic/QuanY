@@ -124,21 +124,6 @@ pub async fn set_tab_read_only(
     .await
 }
 
-/// Add a second viewport of a tab this window already holds. `place` opens the clone at an exact
-/// position instead of the one the source viewport last wrote back, which is what "open a
-/// comparison viewport right here" needs; omitting it keeps the previous behaviour.
-#[tauri::command(rename_all = "snake_case")]
-pub async fn clone_tab(
-    app: AppHandle,
-    window: WebviewWindow,
-    tab_id: i64,
-    place: Option<storage::Place>,
-) -> Ipc<WindowSession> {
-    win::require_editor(&window)?;
-    let id = window.label().to_owned();
-    win::on_main(&app, move |app| win::clone_tab(app, &id, tab_id, place)).await
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum NewWindow {
@@ -406,7 +391,10 @@ pub async fn open_outline_window(app: AppHandle, window: WebviewWindow) -> Ipc<b
     // The editor that asks for the panel is the one it has to follow, so it becomes the active
     // host before the panel is constructed — otherwise a background editor's stale outline wins.
     app.state::<WindowManager>().set_active_editor(&host);
-    win::on_main(&app, move |app| win::outline_window::open_outline(app, &host)).await
+    win::on_main(&app, move |app| {
+        win::outline_window::open_outline(app, &host)
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -420,7 +408,10 @@ pub async fn toggle_outline_window(app: AppHandle, window: WebviewWindow) -> Ipc
     win::require_editor(&window)?;
     let host = window.label().to_owned();
     app.state::<WindowManager>().set_active_editor(&host);
-    win::on_main(&app, move |app| win::outline_window::toggle_outline(app, &host)).await
+    win::on_main(&app, move |app| {
+        win::outline_window::toggle_outline(app, &host)
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]

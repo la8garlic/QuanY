@@ -119,8 +119,7 @@ fn local_pipe_authentication_and_document_exchange() -> Result<()> {
                             AgentCommand::Draft { body, .. } => {
                                 let tx = db.transaction()?;
                                 let id = storage::insert_scratch_with_body(&tx, &body)?;
-                                let mut layout =
-                                    WindowSession::new("editor-1".into());
+                                let mut layout = WindowSession::new("editor-1".into());
                                 layout.insert_tab(session::WindowTab::new(id, false), 0);
                                 session::save(&tx, &mut layout)?;
                                 tx.commit()?;

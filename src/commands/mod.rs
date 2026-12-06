@@ -47,7 +47,7 @@ pub use documents::{
 pub use pipe::{list_external_pipes, run_external_pipe};
 pub use prefs::{list_external_status, list_prefs, record_recent_document, set_pref};
 pub use windows::{
-    acknowledge_window_flush, activate_tab, cancel_tab_drop, clone_tab, close_editor_window,
+    acknowledge_window_flush, activate_tab, cancel_tab_drop, close_editor_window,
     close_outline_window, close_tab, create_scratch, delete_layout_snapshot, detach_tab,
     focus_window_document, get_cached_outline, is_outline_window_open, jump_window_line,
     list_layout_snapshots, list_windows, merge_all_windows, move_tab, new_standalone_window,

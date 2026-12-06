@@ -65,12 +65,19 @@ pub fn place_beside(host: Rect, panel: (u32, u32), area: Rect, gap: i32) -> Rect
     let host = host.fit(area);
     let width = panel.0.min(area.width);
     let height = panel.1.min(area.height);
-    let x = if area.right().saturating_sub(host.right()).saturating_sub(gap) >= width as i32 {
+    let x = if area
+        .right()
+        .saturating_sub(host.right())
+        .saturating_sub(gap)
+        >= width as i32
+    {
         host.right().saturating_add(gap)
     } else if host.x.saturating_sub(area.x).saturating_sub(gap) >= width as i32 {
         host.x.saturating_sub(gap).saturating_sub(width as i32)
     } else {
-        area.right().saturating_sub(gap).saturating_sub(width as i32)
+        area.right()
+            .saturating_sub(gap)
+            .saturating_sub(width as i32)
     };
     Rect::new(x, host.y, width, height).fit(area)
 }

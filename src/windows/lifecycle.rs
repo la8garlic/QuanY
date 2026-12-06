@@ -439,9 +439,7 @@ fn on_outline_event(app: &AppHandle, event: &tauri::WindowEvent) {
             api.prevent_close();
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(error) =
-                    on_main(&app, super::outline_window::close_outline).await
-                {
+                if let Err(error) = on_main(&app, super::outline_window::close_outline).await {
                     eprintln!("Could not close the outline window: {error}");
                 }
             });

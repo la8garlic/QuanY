@@ -149,7 +149,6 @@ fn main() {
             commands::read_document,
             commands::create_scratch,
             commands::activate_tab,
-            commands::clone_tab,
             commands::move_tab,
             commands::set_tab_read_only,
             commands::stage_document,

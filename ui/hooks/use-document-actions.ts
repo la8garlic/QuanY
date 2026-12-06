@@ -12,7 +12,7 @@
  * refs the caller owns.
  */
 import { useEffect, useRef, useState } from "react";
-import { desktop, ipc, type DocId, type DocumentSummary, type Place, type SearchHit, type TabDropTarget, type TabId, type WindowSession } from "../ipc";
+import { desktop, ipc, type DocId, type DocumentSummary, type SearchHit, type TabDropTarget, type TabId, type WindowSession } from "../ipc";
 import { documentExtension, draftSaveName, inferDraftFormat, joinPath, parentPath, stripExtension, type OutlineItem } from "../formats";
 import { t } from "../i18n";
 import type { Preferences } from "../preferences";
@@ -132,15 +132,6 @@ export function useDocumentActions(options: DocumentActionOptions) {
         receiveLayout(await ipc.setReadOnly(tabId, value));
       });
     }, docId);
-  }
-
-  /** Open a second viewport of the same document in this window, optionally at an exact place. */
-  function cloneTab(tabId: TabId, place: Place | null = null) {
-    run(async () => {
-      const current = pool.current!;
-      await current.save(tabId, null, false);
-      receiveLayout(await ipc.cloneTab(tabId, place));
-    });
   }
 
   async function dropTab(tabId: TabId, target: TabDropTarget) {
@@ -293,7 +284,7 @@ export function useDocumentActions(options: DocumentActionOptions) {
   }
 
   return {
-    activate, create, chooseFile, chooseFolder, bindParent, save, rename, closeTab, readOnly, cloneTab,
+    activate, create, chooseFile, chooseFolder, bindParent, save, rename, closeTab, readOnly,
     dropTab, detach, openElsewhere, openFile, openInNewWindow, goto, jump, openHit, checkpoint, reopen,
     openFolder, newWindow, openAdjacent, formatProse,
   };
