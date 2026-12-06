@@ -44,8 +44,6 @@ export function WindowsSection({ prefs, change, busy, info, folder, setFolder, r
     <Row label={autosave}><Options label={autosave} value={prefs.autosave_ms}
       choices={[[650, t("0.65 秒", "0.65 s")], [2000, t("2 秒", "2 s")], [5000, t("5 秒", "5 s")]]}
       select={value => change("autosave_ms", value)} /></Row>
-    <Row label={t("自动识别文本编码", "Automatic text encoding")}
-      help={t("支持 GB18030、GBK、UTF-8 和带 BOM 的 UTF-16，写盘保留原编码与换行。", "Supports GB18030, GBK, UTF-8 and BOM-marked UTF-16, preserving encoding and line endings when saving.")}><span /></Row>
     <Row label={t("默认打开方式（TXT / MD）", "Default app (TXT / MD)")}
       help={info && !info.capabilities.file_association ? needsInstall
         : t("在 Windows 默认应用中可分别将 .txt 和 .md 设为由泉涌打开。", "Choose QuanY separately for .txt and .md in Windows Default apps.")}>

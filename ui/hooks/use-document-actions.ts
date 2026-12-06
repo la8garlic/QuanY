@@ -12,8 +12,8 @@
  * refs the caller owns.
  */
 import { useEffect, useRef, useState } from "react";
-import { desktop, ipc, type DocId, type DocumentSummary, type SearchHit, type TabDropTarget, type TabId, type WindowSession } from "../ipc";
-import { documentExtension, draftSaveName, inferDraftFormat, parentPath, stripExtension, type OutlineItem } from "../formats";
+import { desktop, ipc, type DocId, type DocumentSummary, type Place, type SearchHit, type TabDropTarget, type TabId, type WindowSession } from "../ipc";
+import { documentExtension, draftSaveName, inferDraftFormat, joinPath, parentPath, stripExtension, type OutlineItem } from "../formats";
 import { t } from "../i18n";
 import type { Preferences } from "../preferences";
 import { formatChineseProse } from "../text-tools";
@@ -116,7 +116,7 @@ export function useDocumentActions(options: DocumentActionOptions) {
         await current.save(tabId, null, true, true);
         const next = await ipc.closeTab(tabId);
         if (next.tabs.length === 0 && !next.folder) {
-          if (windows.some(window => window.id !== next.id && window.kind === "editor")) await ipc.closeWindow();
+          if (windows.some(window => window.id !== next.id)) await ipc.closeWindow();
           else focus(await ipc.createScratch());
         }
       });
@@ -134,12 +134,12 @@ export function useDocumentActions(options: DocumentActionOptions) {
     }, docId);
   }
 
-  /** Open a second viewport of the same document in this window. */
-  function cloneTab(tabId: TabId) {
+  /** Open a second viewport of the same document in this window, optionally at an exact place. */
+  function cloneTab(tabId: TabId, place: Place | null = null) {
     run(async () => {
       const current = pool.current!;
       await current.save(tabId, null, false);
-      receiveLayout(await ipc.cloneTab(tabId));
+      receiveLayout(await ipc.cloneTab(tabId, place));
     });
   }
 
@@ -190,13 +190,18 @@ export function useDocumentActions(options: DocumentActionOptions) {
     }
   }
 
-  /** Tear out a light read-only window mirroring a file; the host reuses one that already exists. */
-  async function openReference(file: TreeFile) {
-    await ipc.openReferenceWindow({
-      doc_id: file.document?.id ?? null,
-      path: file.path,
-      relative: file.relative,
-    });
+  /**
+   * Open a file in a standard new editor window. Such a window carries the full tab strip, so it
+   * can be dragged into, merged and captured by a layout snapshot like any other.
+   */
+  async function openInNewWindow(file: TreeFile, readOnly = false) {
+    if (file.document) {
+      await ipc.newWindow({ kind: "document", doc_id: file.document.id, read_only: readOnly });
+      return;
+    }
+    const folder = windowState.current!.folder;
+    const path = file.path ?? (file.relative !== null && folder ? joinPath(folder, file.relative) : null);
+    if (path !== null) await ipc.newWindow({ kind: "path", path, read_only: readOnly });
   }
 
   /** A drop lands in the active window when it is still empty, and opens windows otherwise. */
@@ -204,8 +209,8 @@ export function useDocumentActions(options: DocumentActionOptions) {
     const current = pool.current!;
     const here = windowState.current!;
     const visible = current.active;
-    let bindHere = here.kind === "editor" && (here.tabs.length === 0 ||
-      (here.tabs.length === 1 && visible?.summary.is_draft && visible.editorState.doc.length === 0));
+    let bindHere = here.tabs.length === 0 ||
+      (here.tabs.length === 1 && visible?.summary.is_draft && visible.editorState.doc.length === 0);
     const classified = await ipc.classifyDrop(paths);
     for (const target of classified) {
       if (target.kind === "document") {
@@ -289,7 +294,7 @@ export function useDocumentActions(options: DocumentActionOptions) {
 
   return {
     activate, create, chooseFile, chooseFolder, bindParent, save, rename, closeTab, readOnly, cloneTab,
-    dropTab, detach, openElsewhere, openFile, openReference, goto, jump, openHit, checkpoint, reopen,
+    dropTab, detach, openElsewhere, openFile, openInNewWindow, goto, jump, openHit, checkpoint, reopen,
     openFolder, newWindow, openAdjacent, formatProse,
   };
 }

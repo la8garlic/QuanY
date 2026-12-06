@@ -32,6 +32,16 @@ export function ShortcutsSection(props: ShortcutsProps) {
   const globalKeys = [
     ["hotkey_main", t("全局唤起主窗口", "Summon main window"), standby?.bindings.main],
   ] as const;
+  /** Gestures the window claims for itself; they are shown for reference and never recorded. */
+  const fixedKeys: readonly (readonly [string, string])[] = [
+    ["Alt+1 ~ 9", t("切换标签页", "Switch tabs")],
+    ["Alt+← / →", t("同目录上一篇 / 下一篇", "Previous / next file in the folder")],
+    ["F11", t("专注全屏", "Focus fullscreen")],
+    ["Ctrl+Shift+0", t("重置正文字号", "Reset text size")],
+    ["Ctrl+Shift+V", t("纯净粘贴", "Paste without formatting")],
+    ["Ctrl+1 ~ 6 / Ctrl+0", t("Markdown：设置标题级别 / 还原正文", "Markdown: set heading level / back to body")],
+    ["Ctrl+Enter", t("Markdown：切换待办勾选状态", "Markdown: toggle the task checkbox")],
+  ];
 
   return <>
     <Row label={autostart} help={info && !info.capabilities.autostart ? needsInstall : undefined}>
@@ -53,6 +63,14 @@ export function ShortcutsSection(props: ShortcutsProps) {
       {shortcutActions.map(action => <Row key={action} label={shortcutLabel(action)}>
         <Keycaps label={shortcutLabel(action)} chord={prefs.shortcuts[action]} disabled={!standby || busy}
           recording={recording === action} select={() => { clearError(); record(action); }} />
+      </Row>)}
+    </div>
+    <h3 className="settings-heading">{t("内置固定快捷键", "Built-in fixed shortcuts")}</h3>
+    <div className="settings-keys fixed-keys">
+      {fixedKeys.map(([chord, label]) => <Row key={chord} label={label}>
+        <span className="keycaps static" aria-label={chord}>{chord.split(" ").map((part, index) => part === "~" || part === "/" || part === "+"
+          ? <i key={index} aria-hidden="true">{part}</i>
+          : <kbd key={index}>{part}</kbd>)}</span>
       </Row>)}
     </div>
   </>;

@@ -1,20 +1,21 @@
 /**
- * The standalone outline panel (`#tool-outline`).
+ * The standalone outline window (`#tool-outline`).
  *
- * The host keeps the newest outline a main editor published, so this window starts from that
+ * The host keeps the newest outline an editor window published, so this window starts from that
  * snapshot and then follows `outline-changed`. Clicking a heading asks the active editor to jump;
  * the editor scrolls and flashes the line itself, which keeps one implementation of "go there".
  */
+import { FileText } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { errorText, t } from "../i18n";
-import { desktop, ipc, listen, type CachedOutline } from "../ipc";
-import { AuxShell, AuxTitlebar, useAuxChrome } from "./chrome";
+import { ipc, listen, type CachedOutline } from "../ipc";
+import { PanelShell, PanelTitlebar, usePanelChrome } from "./chrome";
 
 const VIRTUAL_AFTER = 120;
-const empty: CachedOutline = { doc_id: null, items: [], active_index: -1 };
+const empty: CachedOutline = { doc_id: null, doc_title: "", items: [], active_index: -1 };
 
 export function OutlineWindow() {
-  const { prefs } = useAuxChrome();
+  usePanelChrome();
   const [cached, setCached] = useState<CachedOutline>(empty);
   const [failure, setFailure] = useState("");
   const list = useRef<HTMLDivElement>(null);
@@ -62,8 +63,10 @@ export function OutlineWindow() {
     }
   }, [cached.active_index, items.length, rowHeight]);
 
-  const jump = (line: number) => {
+  const jump = (index: number, line: number) => {
     if (cached.doc_id === null) return;
+    // Reflect the clicked heading immediately while the editor scrolls and confirms via event.
+    setCached(previous => ({ ...previous, active_index: index }));
     // `null` lets the host pick the editor that last had the focus, which is the one publishing.
     void ipc.jumpWindowLine(null, cached.doc_id, line).catch(error => setFailure(errorText(error)));
   };
@@ -76,16 +79,19 @@ export function OutlineWindow() {
       <button type="button" key={index} title={item.title}
         className={"toc-item level-" + item.level + (index === cached.active_index ? " current" : "")}
         aria-current={index === cached.active_index ? "true" : undefined}
-        onClick={() => jump(item.line)}>{item.title}</button>
+        onClick={() => jump(index, item.line)}>{item.title}</button>
     );
   };
 
   return (
-    <AuxShell>
-      <AuxTitlebar title={t("本章大纲", "Outline") + " · " + t("独立小窗", "Panel")}
-        close={() => void ipc.closeAuxWindow(desktop.label).catch(error => setFailure(errorText(error)))} />
-      <div className="aux-body">
-        <div className="aux-list" ref={list} data-chrome>
+    <PanelShell>
+      <PanelTitlebar title={t("大纲", "Outline")}
+        close={() => void ipc.closeOutlineWindow().catch(error => setFailure(errorText(error)))} />
+      {cached.doc_title
+        ? <div className="outline-doc-bar" data-chrome><FileText /><span title={cached.doc_title}>{cached.doc_title}</span></div>
+        : <div className="outline-doc-bar empty" data-chrome>{t("跟随当前文档", "Following active document")}</div>}
+      <div className="panel-body">
+        <div className="panel-list" ref={list} data-chrome>
           {virtual
             ? <div style={{ position: "relative", height: items.length * rowHeight }}>
               {items.slice(start, end).map((_, offset) => (
@@ -97,9 +103,9 @@ export function OutlineWindow() {
             : items.map((_, index) => row(index))}
           {!items.length && <p className="tree-empty">{t("章节标题会出现在这里。", "Chapter headings will appear here.")}</p>}
         </div>
-        {failure && <p className="aux-error" role="alert">{failure}</p>}
+        {failure && <p className="panel-error" role="alert">{failure}</p>}
       </div>
-      <footer className="aux-foot">{t("共", "Total")} {items.length} {t("节", "sections")} · {prefs.language === "en" ? "click to jump" : "点击跳转"}</footer>
-    </AuxShell>
+      <footer className="panel-foot">{t("共", "Total")} {items.length} {t("节", "sections")}</footer>
+    </PanelShell>
   );
 }

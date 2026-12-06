@@ -12,9 +12,8 @@ import type { Menu, MenuItem, MenuRow } from "../components/popup-menu";
 import type { DocumentExtension } from "../formats";
 import { t } from "../i18n";
 import { ipc, type DocId, type PipeSummary, type TabId, type WindowSession } from "../ipc";
-import { detailedStats } from "../statistics";
 import type { TabPool } from "../tabs";
-import { cleanPastedText, collapseExtraNewlines, formatSelection, normalizeTypographyAndPunctuation, toggleBold, toggleBulletList, toggleQuote, wrapCodeBlock } from "../text-tools";
+import { cleanPastedText, collapseExtraNewlines, formatSelection, normalizeTypographyAndPunctuation, toggleBold, toggleBulletList, toggleInlineCode, toggleItalic, toggleQuote, toggleStrikethrough, toggleTaskList, wrapCodeBlock, wrapLink } from "../text-tools";
 import { detectUrlAt } from "./context-detect";
 import { headingFoldStateAt, toggleHeadingFoldAt } from "./heading-fold";
 import { pipesForFormat } from "./pipe-runner";
@@ -30,17 +29,15 @@ export interface EditorMenuContext {
   pos: number;
   tabId: TabId;
   docId: DocId;
-  /** The name the editor shows for this document, used as the reference card's source. */
-  label: string;
   layout: WindowSession;
   format: DocumentExtension;
   readOnly: boolean;
   openFind(replace: boolean): void;
   openSnapshots(): void;
   openFolderSearch(query: string): void;
-  openReferenceAt(pos: number): void;
+  /** Open a synced standalone editor window of this document, landed on the right-clicked offset. */
+  cloneToWindowAt(pos: number): void;
   setReadOnly(tabId: TabId, value: boolean): void;
-  openReferenceCard(title: string, excerpt: string, sourceDoc: string, line: number): void;
   runPipe(pipe: PipeSummary): void;
   run(action: () => Promise<unknown>, docId?: DocId | null): void;
   notify(message: string): void;
@@ -94,55 +91,71 @@ function transformRow(view: EditorView, label: string, transform: (text: string)
   };
 }
 
-/** The rows for a selection: a faint summary, the clipboard, and the one level of submenus. */
+/** The rows for a selection: the clipboard, the format and typography submenus, then search. */
 function selectionRows(ctx: EditorMenuContext): MenuRow[] {
   const { view, format, readOnly, layout } = ctx;
   const state = view.state;
   const selected = state.doc.sliceString(state.selection.main.from, state.selection.main.to);
-  const search: (MenuItem | null)[] = [{ label: t("在当前稿件查找", "Find in this document"), run: () => ctx.openFind(false) }];
+  // Flat, not a submenu: one or two rows do not earn a second level.
+  const search: MenuItem[] = [{ label: t("在当前稿件查找", "Find in this document"), run: () => ctx.openFind(false) }];
   // A window without a bound folder cannot search one, so the row is not offered at all.
   if (layout.folder !== null) {
-    search.push({ label: t("在绑定文件夹全文搜索", "Search the bound folder"), run: () => ctx.openFolderSearch(selected) });
+    search.push({ label: t("在文件夹中搜索", "Search the folder"), run: () => ctx.openFolderSearch(selected) });
   }
-  const craft: (MenuItem | null)[] = [
-    transformRow(view, t("合并多余换行", "Collapse extra blank lines"), collapseExtraNewlines, ctx),
-    transformRow(view, t("中英文排版与标点规范", "Normalize spacing and punctuation"), normalizeTypographyAndPunctuation, ctx),
+
+  // A read-only viewport cannot be rewritten, so every writing row is simply absent — never greyed.
+  if (readOnly) {
+    return [{ label: t("复制", "Copy"), shortcut: "Ctrl+C", run: clipboardAction(view, "copy", ctx) }, null, ...search];
+  }
+
+  const rows: MenuRow[] = [
+    { label: t("剪切", "Cut"), shortcut: "Ctrl+X", run: clipboardAction(view, "cut", ctx) },
+    { label: t("复制", "Copy"), shortcut: "Ctrl+C", run: clipboardAction(view, "copy", ctx) },
+    { label: t("粘贴", "Paste"), shortcut: "Ctrl+V", run: clipboardAction(view, "paste", ctx) },
+    { label: t("纯净粘贴", "Paste without formatting"), shortcut: "Ctrl+Shift+V", run: cleanPasteAction(view, ctx) },
+    null,
   ];
   // Markdown wrapping is meaningless in a plain-text manuscript, so `.txt` never sees these rows.
   if (format === "md") {
-    craft.push(null,
-      transformRow(view, t("加粗", "Bold"), toggleBold, ctx),
-      transformRow(view, t("引用", "Quote"), toggleQuote, ctx),
-      transformRow(view, t("代码块", "Code block"), wrapCodeBlock, ctx),
-      transformRow(view, t("列表", "Bullet list"), toggleBulletList, ctx));
-  }
-  const pipes = pipesForFormat(format);
-  const rows: MenuRow[] = [
-    { label: t("剪切", "Cut"), shortcut: "Ctrl+X", disabled: readOnly, run: clipboardAction(view, "cut", ctx) },
-    { label: t("复制", "Copy"), shortcut: "Ctrl+C", run: clipboardAction(view, "copy", ctx) },
-    { label: t("粘贴", "Paste"), shortcut: "Ctrl+V", disabled: readOnly, run: clipboardAction(view, "paste", ctx) },
-    null,
-    { label: t("以选区内容搜索", "Search for the selection"), items: search },
-  ];
-  // A read-only viewport cannot be rewritten, so the whole crafting submenu disappears.
-  if (!readOnly) rows.push({ label: t("文本加工", "Text tools"), items: craft });
-  // No configured pipe matching this format means no row at all, not a disabled one.
-  if (!readOnly && pipes.length) {
     rows.push({
+      label: t("格式", "Format"),
+      // Nine rows plus one rule: the single-level limit of this menu.
+      items: [
+        transformRow(view, t("加粗", "Bold"), toggleBold, ctx),
+        transformRow(view, t("斜体", "Italic"), toggleItalic, ctx),
+        transformRow(view, t("删除线", "Strikethrough"), toggleStrikethrough, ctx),
+        transformRow(view, t("行内代码", "Inline code"), toggleInlineCode, ctx),
+        transformRow(view, t("链接", "Link"), wrapLink, ctx),
+        null,
+        transformRow(view, t("引用", "Quote"), toggleQuote, ctx),
+        transformRow(view, t("代码块", "Code block"), wrapCodeBlock, ctx),
+        transformRow(view, t("无序列表", "Bullet list"), toggleBulletList, ctx),
+        transformRow(view, t("待办列表", "Task list"), toggleTaskList, ctx),
+      ],
+    });
+  }
+  rows.push({
+    label: t("中文排版", "Chinese typography"),
+    items: [
+      transformRow(view, t("合并多余换行", "Collapse extra blank lines"), collapseExtraNewlines, ctx),
+      transformRow(view, t("中英文排版与标点规范", "Normalize spacing and punctuation"), normalizeTypographyAndPunctuation, ctx),
+    ],
+  });
+  rows.push(null, ...search);
+  // No configured pipe matching this format means no row at all, not a disabled one.
+  const pipes = pipesForFormat(format);
+  if (pipes.length) {
+    rows.push(null, {
       label: t("发送到外部管道", "Send to an external pipe"),
       // The host accepts a dozen pipes in `pipes.json`, but no level of this menu may grow past
       // nine rows, so only the first nine are offered.
       items: pipes.slice(0, menuPipeLimit).map(pipe => ({ label: pipe.name, run: () => ctx.runPipe(pipe) })),
     });
   }
-  rows.push({
-    label: t("弹出为只读参考卡", "Pop out as a reference card"),
-    run: () => ctx.openReferenceCard(ctx.label, selected, ctx.label, state.doc.lineAt(state.selection.main.from).number),
-  });
   return rows;
 }
 
-/** The rows for a bare caret: seven fixed entries, plus at most one contextual group. */
+/** The rows for a bare caret: seven fixed entries when editable, five when read-only. */
 function caretRows(ctx: EditorMenuContext): MenuRow[] {
   const { view, pos, readOnly, tabId, layout } = ctx;
   const state = view.state;
@@ -167,16 +180,21 @@ function caretRows(ctx: EditorMenuContext): MenuRow[] {
     }
   }
   const tab = layout.tabs.find(entry => entry.tab_id === tabId);
+  // A read-only viewport has nothing to paste into, so those rows never appear at all.
+  if (!readOnly) {
+    rows.push(
+      { label: t("粘贴", "Paste"), shortcut: "Ctrl+V", run: clipboardAction(view, "paste", ctx) },
+      { label: t("纯净粘贴", "Paste without formatting"), shortcut: "Ctrl+Shift+V", run: cleanPasteAction(view, ctx) },
+    );
+  }
   rows.push(
-    { label: t("粘贴", "Paste"), shortcut: "Ctrl+V", disabled: readOnly, run: clipboardAction(view, "paste", ctx) },
-    { label: t("纯净粘贴", "Paste without formatting"), shortcut: "Ctrl+Shift+V", disabled: readOnly, run: cleanPasteAction(view, ctx) },
-    { label: t("在此位置新开对照视口", "Open a comparison view here"), run: () => ctx.openReferenceAt(pos) },
+    { label: t("在此位置克隆到新窗口", "Clone to a new window here"), run: () => ctx.cloneToWindowAt(pos) },
     {
-      label: tab?.read_only ? t("解锁当前视口只读", "Unlock this viewport") : t("锁定当前视口只读", "Lock this viewport read-only"),
+      label: tab?.read_only ? t("恢复编辑", "Resume editing") : t("只读阅读", "Read-only reading"),
       run: () => ctx.setReadOnly(tabId, !tab?.read_only),
     },
-    { label: t("查找与替换", "Find and replace"), shortcut: "Ctrl+F", run: () => ctx.openFind(false) },
-    { label: t("打开版本快照", "Open snapshots"), run: () => ctx.openSnapshots() },
+    { label: readOnly ? t("查找", "Find") : t("查找与替换", "Find and replace"), shortcut: "Ctrl+F", run: () => ctx.openFind(false) },
+    { label: t("版本快照", "Snapshots"), run: () => ctx.openSnapshots() },
     { label: t("全选", "Select all"), shortcut: "Ctrl+A", run: () => view.dispatch({ selection: { anchor: 0, head: state.doc.length } }) },
   );
   return rows;
@@ -185,17 +203,11 @@ function caretRows(ctx: EditorMenuContext): MenuRow[] {
 /**
  * The menu for a right-click at `ctx.pos`.
  *
- * `header` carries the selection summary so it is never a row the keyboard or the pointer can
- * reach; a caret menu has no summary and therefore no header at all.
+ * A selection menu opens straight on its first row — the status bar already reports the selection
+ * live, so a grey summary line above the rows would only read as a disabled button.
  */
 export function editorContextMenu(ctx: EditorMenuContext, x: number, y: number): Menu {
   const { from, to } = ctx.view.state.selection.main;
   if (from === to) return { x, y, items: caretRows(ctx) };
-  const stats = detailedStats(ctx.view.state).selection;
-  return {
-    x, y,
-    header: t(`已选 ${stats?.words ?? 0} 字 · ${stats?.paragraphs ?? 0} 段`,
-      `${stats?.words ?? 0} words · ${stats?.paragraphs ?? 0} paragraphs selected`),
-    items: selectionRows(ctx),
-  };
+  return { x, y, items: selectionRows(ctx) };
 }

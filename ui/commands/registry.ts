@@ -25,6 +25,8 @@ export interface PaletteCommand {
   prominent?: boolean;
   quick?: boolean;
   danger?: boolean;
+  /** Only offered once the field has a search term. */
+  searchOnly?: boolean;
   run(): void;
 }
 
@@ -42,6 +44,8 @@ export interface AppCommand {
   quick?: boolean;
   prominent?: boolean;
   danger?: boolean;
+  /** Only offered in the palette once the field has a search term. */
+  searchOnly?: boolean;
   /** False hides the command from the palette and disables it in the menu. */
   enabled?: boolean;
   /** False keeps the command out of the palette but still in the menu. */
@@ -61,8 +65,8 @@ export interface CommandContext {
   reading: boolean;
   markdownActive: boolean;
   canMerge: boolean;
-  /** True while any panel is torn out, so "back to one window" has something to do. */
-  hasAux: boolean;
+  /** True while the standalone outline window is on screen. */
+  outlineOpen: boolean;
   /** The shortcut-bound actions, already closed over the current window state. */
   actions: Record<ShortcutAction, () => void>;
   run(action: () => Promise<unknown>, docId?: DocId | null): void;
@@ -71,7 +75,7 @@ export interface CommandContext {
   changePreference<K extends keyof Preferences>(key: K, value: Preferences[K]): Promise<void>;
   chooseFontPreset(preset: FontPreset): Promise<void>;
   toggleFocusMode(): void;
-  cloneTab(tabId: TabId): void;
+  openElsewhere(tabId: TabId, readOnlyHere: boolean): void;
   readOnly(tabId: TabId, value: boolean): void;
   checkpoint(docId: DocId): Promise<void>;
   openAdjacent(direction: number): Promise<void>;
@@ -106,7 +110,7 @@ export function buildCommands(ctx: CommandContext): AppCommand[] {
     shortcut("open", { quick: true }),
     shortcut("window"),
     shortcut("reopen"),
-    shortcut("drawer"),
+    shortcut("outlineWindow", { keywords: "outline 大纲 章节 独立窗口" }),
     shortcut("folderSearch", { quick: true }),
     shortcut("settings", { quick: true }),
     { id: "open-folder", title: t("打开文件夹", "Open folder"), run: ctx.openFolder },
@@ -126,6 +130,7 @@ export function buildCommands(ctx: CommandContext): AppCommand[] {
       id: "theme-" + theme.id,
       title: t("主题：", "Theme: ") + t(theme.name.zh, theme.name.en),
       keywords: "theme 主题 " + theme.id + " " + theme.name.zh + " " + theme.name.en,
+      searchOnly: true,
       run: () => ctx.run(() => ctx.changePreference("theme", theme.id)),
     })),
     { id: "font-sans", title: t("切换无衬线字体", "Use sans-serif font"), run: () => ctx.run(() => ctx.chooseFontPreset("sans")) },
@@ -166,6 +171,7 @@ export function buildCommands(ctx: CommandContext): AppCommand[] {
       id: "summon-all",
       title: t("显示全部编辑窗口", "Show all editor windows"),
       keywords: "summon alt tab 全部 窗口 平铺 抬起",
+      enabled: ctx.canMerge,
       run: () => ctx.run(ipc.summonAllEditors),
     },
     {
@@ -200,37 +206,17 @@ export function buildCommands(ctx: CommandContext): AppCommand[] {
       enabled: ctx.canMerge,
       run: () => ctx.run(ipc.mergeWindows),
     },
-    {
-      id: "tear-directory",
-      title: t("撕出独立目录小窗", "Tear out the folder panel"),
-      keywords: "tear folder directory 撕出 目录 小窗",
-      run: () => ctx.run(() => ipc.openToolWindow("directory")),
-    },
-    {
-      id: "tear-outline",
-      title: t("撕出独立大纲小窗", "Tear out the outline panel"),
-      keywords: "tear outline 撕出 大纲 小窗",
-      run: () => ctx.run(() => ipc.openToolWindow("outline")),
-    },
-    {
-      id: "reset-pure",
-      title: t("回归纯净单窗", "Back to a single window"),
-      keywords: "reset pure single window 纯净 单窗 收回",
-      enabled: ctx.hasAux,
-      run: () => ctx.run(ipc.resetPureLayout),
-    },
     shortcut("save", { enabled: activeId !== null }),
     shortcut("saveAs", { enabled: activeId !== null }),
     shortcut("rename", { enabled: activeTabId !== null }),
     shortcut("find", { enabled: activeId !== null }),
     shortcut("replace", { enabled: activeId !== null }),
     {
-      id: "clone-tab",
-      title: t("克隆当前标签（同文对照）", "Clone current tab (same-document view)"),
-      menuTitle: t("克隆当前标签（新视口）", "Clone current tab (new view)"),
-      keywords: "clone split view 克隆 对照 视口",
+      id: "clone-window",
+      title: t("克隆当前稿件到新窗口（同步对照）", "Clone current document to a new window (synced)"),
+      keywords: "clone split view window 克隆 对照 新窗口 同步",
       enabled: activeTabId !== null,
-      run: () => ctx.cloneTab(activeTabId!),
+      run: () => ctx.openElsewhere(activeTabId!, Boolean(activeTab?.read_only)),
     },
     {
       id: "read-only",
@@ -348,22 +334,20 @@ export function paletteCommands(commands: AppCommand[], prefs: Preferences): Pal
     .map(command => ({
       id: command.id, title: command.title, keywords: command.keywords,
       shortcut: commandShortcut(command, prefs), prominent: command.prominent,
-      quick: command.quick, danger: command.danger, run: command.run,
+      quick: command.quick, danger: command.danger, searchOnly: command.searchOnly, run: command.run,
     }));
 }
 
-/** The "more" menu order, with `null` separators. */
+/** The "more" menu order: eleven rows in four groups, with `null` separators and no scrollbar. */
 const moreMenuOrder: (string | null)[] = [
-  "palette", "pin", null,
-  "find", "replace", "read-only", "snapshots", null,
-  "open", "open-folder", "folderSearch", "saveAs", null,
-  "clone-tab", "detach", "summon-all", "save-layout", "merge", "window", null,
-  "tear-directory", "tear-outline", "reset-pure", null,
+  "open", "open-folder", "saveAs", null,
+  "window", "reopen", "summon-all", "merge", "save-layout", null,
+  "outlineWindow", null,
   "settings", "exit",
 ];
 
 /** The title-bar menu: same commands, menu wording, and disabled rows instead of hidden ones. */
-export function moreMenuItems(commands: AppCommand[], prefs: Preferences): (MenuItem | null)[] {
+export function moreMenuItems(commands: AppCommand[], prefs: Preferences, outlineOpen: boolean): (MenuItem | null)[] {
   const byId = new Map(commands.map(command => [command.id, command]));
   return moreMenuOrder.map(id => {
     if (id === null) return null;
@@ -373,6 +357,7 @@ export function moreMenuItems(commands: AppCommand[], prefs: Preferences): (Menu
       label: command.menuTitle ?? command.title,
       shortcut: commandShortcut(command, prefs),
       disabled: command.enabled === false,
+      checked: command.id === "outlineWindow" ? outlineOpen : undefined,
       run: command.run,
     };
   });

@@ -111,6 +111,10 @@
 .keycaps { display: flex; flex-wrap: wrap; gap: .1875rem; align-items: center; border-radius: .375rem; padding: .125rem .25rem; min-height: 1.4375rem; }
 .keycaps:hover { background: var(--hover); }
 .keycaps.recording { border: .0625rem solid var(--accent); color: var(--accent); font-size: .6875rem; }
+/* The read-only reference list of built-in gestures: no hover, no recorder, just the keys. */
+.keycaps.static { cursor: default; }
+.keycaps.static:hover { background: none; }
+.keycaps.static i { font-style: normal; color: var(--subtle); font-size: .6875rem; }
 .settings-keys .settings-row { padding-block: .3125rem; }
 .runtime-box {
   background: var(--hover); border: .0625rem solid var(--line); border-radius: .5625rem;

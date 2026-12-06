@@ -59,7 +59,9 @@ export function useHotkeys(options: HotkeyOptions) {
     if (overlays.control && overlays.control !== "snapshots") {
       if (action) {
         event.preventDefault();
-        if (action === "palette" || action === "settings" || action === "folderSearch") actions[action]();
+        // Ctrl+K closes the very hub it opened; the outline window and the settings window are
+        // ordinary toggles that keep working while a full-window panel is up.
+        if (action === "palette" || action === "settings" || action === "folderSearch" || action === "outlineWindow") actions[action]();
       }
       return;
     }

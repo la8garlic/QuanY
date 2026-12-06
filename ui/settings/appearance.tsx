@@ -31,6 +31,7 @@ export function AppearanceSection(props: AppearanceProps) {
   const typewriter = t("打字机居中滚动", "Typewriter scrolling");
   const mdMode = t("Markdown 默认编辑方式", "Default Markdown editing");
   const caretGuide = t("光标行提示", "Caret line guide");
+  const marginOutline = t("纸边大纲刻度", "Paper-edge outline ruler");
   const interfaceSize = t("界面尺寸", "Interface size");
   const leading = t("行距", "Line spacing"), paragraphs = t("视觉段间距", "Paragraph spacing");
   const uiFontLabel = t("界面字体", "Interface font");
@@ -130,5 +131,7 @@ export function AppearanceSection(props: AppearanceProps) {
       <Options<CaretGuide> label={caretGuide} value={prefs.caret_guide}
         choices={[["off", t("关闭", "Off")], ["rule", t("虚线标尺", "Dashed rule")], ["margin", t("两侧刻度", "Margin ticks")], ["line", t("行微光", "Line wash")]]}
         select={value => change("caret_guide", value)} /></Row>
+    <Row label={marginOutline} help={t("正文右缘的刻度带，悬停即展开大纲浮卡；Ctrl+B 可随时开关独立大纲窗口。", "The sensing band on the right edge of the text; resting the pointer on it unfolds the outline card. Ctrl+B toggles the standalone outline window at any time.")}>
+      <Switch label={marginOutline} checked={prefs.margin_outline} select={value => change("margin_outline", value)} /></Row>
   </>;
 }

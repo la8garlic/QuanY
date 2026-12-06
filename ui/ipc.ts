@@ -77,8 +77,6 @@ export interface Geometry extends Point { width: number; height: number; maximiz
 export interface WindowTab { tab_id: TabId; doc_id: DocId; read_only: boolean; place: Place }
 export interface WindowSession {
   id: string;
-  /** `editor-N` is a main editor; `ref-N` is a light read-only comparison window. */
-  kind: "editor" | "reference";
   folder: string | null;
   geometry: Geometry | null;
   pinned: boolean;
@@ -89,7 +87,7 @@ export interface WindowSession {
   tabs: WindowTab[];
 }
 export type NewWindow = { kind: "empty" } | { kind: "document"; doc_id: DocId; read_only: boolean; place?: Place | null } |
-  { kind: "path"; path: string };
+  { kind: "path"; path: string; read_only?: boolean };
 /** One saved multi-window layout. `kind` is `"named"` or `"auto"` (Close-Burst protection). */
 export interface LayoutSnapshotSummary { id: number; name: string; kind: string; created: number; windows: number }
 export type TabDropTarget = { kind: "merge-into"; window_id: string } | ({ kind: "detach-at" } & Point);
@@ -104,57 +102,14 @@ export interface FolderView {
   /** Keyed by relative path; the host always sends a map, even when it is empty. */
   file_meta: Record<string, FileMeta>;
 }
-/** Which torn-out panels a main editor currently owns. Broadcast as `aux-windows-changed`. */
-export interface AuxWindowsState { directory: boolean; outline: boolean; reference_count: number }
-/** The main editor a panel should follow, resolved by the host on request. */
-export interface ActiveEditorContext {
-  window_id: string;
-  folder: string | null;
-  active_doc: DocId | null;
-  active_tab: TabId | null;
-}
 /**
  * One heading of the published outline. Mirrors `src/windows/outline.rs` exactly: the host keeps
  * the depth, the title and the 1-based line. `pos` and `ratio` are derived in the UI only, so the
  * wire shape stays `{ level, title, line }` and `publishOutline` strips everything else.
  */
 export interface OutlineEntry { level: number; title: string; line: number }
-export interface CachedOutline { doc_id: DocId | null; items: OutlineEntry[]; active_index: number }
-/** The two singleton panels the title bar can tear out; the host names them in lowercase. */
-export type ToolWindowKind = "directory" | "outline";
-/** A document a comparison window can be asked to mirror. */
-export interface ReferenceTarget {
-  doc_id?: DocId | null;
-  path?: string | null;
-  relative?: string | null;
-  /** 1-based line to land on once the comparison window is up. */
-  line?: number | null;
-  /** An exact reading position; it wins over `line`, so a caller that already knows the offset keeps it. */
-  place?: Place | null;
-  /** The main editor the window docks beside; `null` follows whichever editor last had focus. */
-  target_window?: string | null;
-}
-/** A file a tool panel can open in a main editor. */
-export interface FileTarget {
-  target_window?: string | null;
-  path?: string | null;
-  relative?: string | null;
-  doc_id?: DocId | null;
-}
+export interface CachedOutline { doc_id: DocId | null; doc_title: string; items: OutlineEntry[]; active_index: number }
 export interface SearchHit { relative: string; line: number; snippet: string; matches: number }
-/**
- * One excerpt torn out of a selection into an always-on-top note. It lives in the host's memory
- * only, so closing the card's window is what releases it.
- */
-export interface ReferenceCard {
-  id: string;
-  title: string;
-  excerpt: string;
-  /** The document the excerpt came from, exactly as the editor labelled it. */
-  source_doc: string;
-  /** 1-based line the excerpt starts on. */
-  line: number;
-}
 /**
  * What the front end may know about an external pipe: enough to build a menu row, and nothing
  * about the local command line behind it.
@@ -225,10 +180,8 @@ interface Events {
   "window-action-error": string;
   "themes-changed": ThemeListing;
   "external-status-changed": StatusSlotItem[];
-  /** Which main editor the tool panels follow, broadcast whenever it changes. */
-  "active-editor-changed": ActiveEditorContext;
-  /** The torn-out panels currently docked to a host. */
-  "aux-windows-changed": AuxWindowsState;
+  /** Whether the standalone outline window is on screen, broadcast whenever that changes. */
+  "outline-window-changed": boolean;
   /** The newest outline a main editor published, for the standalone outline panel. */
   "outline-changed": CachedOutline;
 }
@@ -317,15 +270,15 @@ export const ipc = {
   toUtf8: (doc_id: DocId) => invoke<DocumentSummary>("convert_document_utf8", { doc_id }),
   followPath: (doc_id: DocId) => invoke<string | null>("follow_document_path", { doc_id }),
   adjacentDocument: (doc_id: DocId, direction: number) => invoke<string | null>("adjacent_document", { doc_id, direction }),
-  reveal: (doc_id: DocId | null = null, relative: string | null = null, target_window: string | null = null) =>
-    invoke<void>("open_document_location", { doc_id, relative, target_window }),
+  reveal: (doc_id: DocId | null = null, relative: string | null = null) =>
+    invoke<void>("open_document_location", { doc_id, relative }),
   deleteDocument: (doc_id: DocId, expected_path: string) => invoke<void>("delete_document_permanently", { doc_id, expected_path }),
   bookmarkTab: (tab_id: TabId, place: Place) => invoke<void>("bookmark_tab", { tab_id, place }),
   chooseFolder: (directory: string | null = null) => invoke<string | null>("choose_folder", { directory }),
   choosePath: (save: boolean, name: string | null = null, preferred_format: import("./formats").DocumentExtension | null = null) =>
     invoke<string | null>("choose_document_path", { save, name, preferred_format }),
-  createFile: (name: string, relative_dir: string | null, target_window: string | null = null) =>
-    invoke<TabId>("create_file_in_folder", { name, relative_dir, target_window }),
+  createFile: (name: string, relative_dir: string | null) =>
+    invoke<TabId>("create_file_in_folder", { name, relative_dir }),
   openWorkspaceDocument: (relative: string, read_only = false) => invoke<TabId>("open_workspace_document", { relative, read_only }),
   scanFolder: () => invoke<FolderView>("scan_folder"),
   waitFolderChange: (after: number | null) => invoke<number | null>("wait_folder_change", { after }),
@@ -363,58 +316,36 @@ export const ipc = {
   /** Plain-text status bar slots owned by out-of-process plugins. Read-only. */
   listExternalStatus: () => invoke<StatusSlotItem[]>("list_external_status"),
 
-  /* ------------------------------------------------ torn-out panels & workspace CRUD */
+  /* ------------------------------------------------ the standalone outline window & workspace CRUD */
 
-  /** Open (or focus) one of the two singleton tool panels beside this editor. */
-  openToolWindow: (kind: ToolWindowKind) => invoke<void>("open_tool_window", { kind }),
-  /** Tear out a light read-only comparison window; resolves with its `ref-N` label. */
-  openReferenceWindow: (target: ReferenceTarget) => invoke<string>("open_reference_window", {
-    doc_id: target.doc_id ?? null,
-    path: target.path ?? null,
-    relative: target.relative ?? null,
-    line: target.line ?? null,
-    place: target.place ?? null,
-    target_window: target.target_window ?? null,
-  }),
-  /** Tear a selection out into a small always-on-top note; resolves with its `ref-card-N` id. */
-  openReferenceCard: (title: string, excerpt: string, source_doc: string, line: number) =>
-    invoke<string>("open_reference_card", { title, excerpt, source_doc, line }),
-  /** The excerpt a card window renders on its first frame. */
-  getReferenceCard: (card_id: string) => invoke<ReferenceCard>("get_reference_card", { card_id }),
-  closeAuxWindow: (label: string) => invoke<void>("close_aux_window", { label }),
-  /** Destroy every auxiliary window and put each host back into its solo geometry. */
-  resetPureLayout: () => invoke<void>("reset_pure_layout"),
-  listAuxWindows: () => invoke<AuxWindowsState>("list_aux_windows"),
-  /** The main editor a panel follows; the host resolves it, so a panel never guesses. */
-  getActiveEditorContext: () => invoke<ActiveEditorContext>("get_active_editor_context"),
+  /** Open the standalone outline window beside this editor, or focus the one already open. */
+  openOutlineWindow: () => invoke<boolean>("open_outline_window"),
+  /** Destroy the standalone outline window; the answer is always `false` — it is not open. */
+  closeOutlineWindow: () => invoke<boolean>("close_outline_window"),
+  toggleOutlineWindow: () => invoke<boolean>("toggle_outline_window"),
+  isOutlineWindowOpen: () => invoke<boolean>("is_outline_window_open"),
   /** Push the headings of the visible document to the standalone outline panel. */
-  publishOutline: (doc_id: DocId, items: readonly OutlineEntry[], active_index: number) =>
-    invoke<void>("publish_outline", { doc_id, items, active_index }),
+  publishOutline: (
+    doc_id: DocId,
+    doc_title: string,
+    items: readonly OutlineEntry[],
+    active_index: number,
+    force = false,
+  ) => invoke<void>("publish_outline", { doc_id, doc_title, items, active_index, force }),
   getCachedOutline: () => invoke<CachedOutline>("get_cached_outline"),
   /** Ask a main editor to scroll to a line; `null` follows whichever editor is active. */
   jumpWindowLine: (target_window: string | null, doc_id: DocId, line: number) =>
     invoke<void>("jump_window_line", { target_window, doc_id, line }),
-  scanFolderForWindow: (window_id: string | null) => invoke<FolderView>("scan_folder_for_window", { window_id }),
-  waitFolderChangeForWindow: (window_id: string | null, after: number | null) =>
-    invoke<number | null>("wait_folder_change_for_window", { window_id, after }),
-  /** Open a file a panel found in a main editor and focus it; resolves with the new viewport id. */
-  openFileInEditor: (target: FileTarget) =>
-    invoke<number>("open_file_in_editor", {
-      target_window: target.target_window ?? null,
-      path: target.path ?? null,
-      relative: target.relative ?? null,
-      doc_id: target.doc_id ?? null,
-    }).then(asTabId),
-  createDirectoryInFolder: (name: string, relative_parent: string | null, target_window: string | null) =>
-    invoke<string>("create_directory_in_folder", { name, relative_parent, target_window }),
+  createDirectoryInFolder: (name: string, relative_parent: string | null) =>
+    invoke<string>("create_directory_in_folder", { name, relative_parent }),
   /** `new_name` is the bare name: the host keeps the source extension of a file. */
-  renameWorkspacePath: (relative: string, new_name: string, target_window: string | null) =>
-    invoke<string>("rename_workspace_path", { relative, new_name, target_window }),
-  moveWorkspacePath: (relative: string, target_dir: string | null, target_window: string | null) =>
-    invoke<string>("move_workspace_path", { relative, target_dir, target_window }),
+  renameWorkspacePath: (relative: string, new_name: string) =>
+    invoke<string>("rename_workspace_path", { relative, new_name }),
+  moveWorkspacePath: (relative: string, target_dir: string | null) =>
+    invoke<string>("move_workspace_path", { relative, target_dir }),
   /** `expected_path` is the absolute path the confirmation showed, re-checked by the host. */
-  deleteWorkspacePath: (relative: string, expected_path: string, target_window: string | null) =>
-    invoke<void>("delete_workspace_path", { relative, expected_path, target_window }),
+  deleteWorkspacePath: (relative: string, expected_path: string) =>
+    invoke<void>("delete_workspace_path", { relative, expected_path }),
 
   /* ------------------------------------------------ links, cards and external pipes */
 

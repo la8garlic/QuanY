@@ -9,6 +9,8 @@ export interface MenuItem {
   run(): void;
   shortcut?: string;
   disabled?: boolean;
+  /** Present on a toggle row: it renders as a checkbox item and shows a tick while on. */
+  checked?: boolean;
 }
 
 /**
@@ -38,8 +40,6 @@ export interface Menu {
   y: number;
   items: MenuRow[];
   kind?: "more";
-  /** A faint, non-interactive line above the rows — a selection summary, for instance. */
-  header?: string;
 }
 
 /** How long the pointer has to rest on a row before its submenu opens. */
@@ -86,7 +86,7 @@ function SubMenu({ item, anchor, close, keepOpen, release }: SubMenuProps) {
   }, [anchor, item]);
 
   useEffect(() => {
-    node.current?.querySelector<HTMLButtonElement>("button[role=menuitem]:not(:disabled)")?.focus({ preventScroll: true });
+    node.current?.querySelector<HTMLButtonElement>("button[role^=\"menuitem\"]:not(:disabled)")?.focus({ preventScroll: true });
   }, [item]);
 
   return createPortal(
@@ -95,7 +95,7 @@ function SubMenu({ item, anchor, close, keepOpen, release }: SubMenuProps) {
       onKeyDown={event => {
         if (event.key === "ArrowLeft") { event.preventDefault(); release(); anchor.focus({ preventScroll: true }); return; }
         if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-        const buttons = [...node.current!.querySelectorAll<HTMLButtonElement>("button[role=menuitem]:not(:disabled)")];
+        const buttons = [...node.current!.querySelectorAll<HTMLButtonElement>("button[role^=\"menuitem\"]:not(:disabled)")];
         if (!buttons.length) return;
         event.preventDefault();
         const offset = buttons.indexOf(document.activeElement as HTMLButtonElement) + (event.key === "ArrowDown" ? 1 : -1);
@@ -104,9 +104,13 @@ function SubMenu({ item, anchor, close, keepOpen, release }: SubMenuProps) {
       {item.items.map((child, index) => child === null
         ? <div className="menu-rule" role="separator" key={"rule:" + index} />
         : (
-          <button type="button" role="menuitem" key={child.label + ":" + index} disabled={child.disabled}
+          <button type="button" role={child.checked === undefined ? "menuitem" : "menuitemcheckbox"}
+            aria-checked={child.checked === undefined ? undefined : child.checked}
+            key={child.label + ":" + index} disabled={child.disabled}
             onClick={() => { close(); child.run(); }}>
-            <span>{child.label}</span>{child.shortcut && <kbd>{child.shortcut}</kbd>}
+            <span>{child.label}</span>
+            {child.checked && <span className="menu-check" aria-hidden="true">✓</span>}
+            {child.shortcut && <kbd>{child.shortcut}</kbd>}
           </button>
         ))}
     </div>,
@@ -149,22 +153,24 @@ export function Popup({ menu, close }: { menu: Menu; close(): void }) {
           return;
         }
         if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-        // A `header` is a plain element, so the button query below already skips it.
-        const buttons = [...node.current!.querySelectorAll<HTMLButtonElement>("button[role=menuitem]:not(:disabled)")];
+        const buttons = [...node.current!.querySelectorAll<HTMLButtonElement>("button[role^=\"menuitem\"]:not(:disabled)")];
         if (!buttons.length) return;
         event.preventDefault();
         const offset = buttons.indexOf(document.activeElement as HTMLButtonElement) + (event.key === "ArrowDown" ? 1 : -1);
         buttons[(offset + buttons.length) % buttons.length]!.focus();
       }}>
-      {menu.header && <p className="menu-header" aria-hidden="true">{menu.header}</p>}
       {menu.items.map((item, index) => {
         if (item === null) return <div className="menu-rule" role="separator" key={index} />;
         if (!isSubMenu(item)) {
           return (
-            <button type="button" role="menuitem" key={item.label + ":" + index} disabled={item.disabled}
+            <button type="button" role={item.checked === undefined ? "menuitem" : "menuitemcheckbox"}
+              aria-checked={item.checked === undefined ? undefined : item.checked}
+              key={item.label + ":" + index} disabled={item.disabled}
               onMouseEnter={() => hover(null)}
               onClick={() => { close(); item.run(); }}>
-              <span>{item.label}</span>{item.shortcut && <kbd>{item.shortcut}</kbd>}
+              <span>{item.label}</span>
+              {item.checked && <span className="menu-check" aria-hidden="true">✓</span>}
+              {item.shortcut && <kbd>{item.shortcut}</kbd>}
             </button>
           );
         }

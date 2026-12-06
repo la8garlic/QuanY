@@ -3,11 +3,11 @@
  *
  * A 40px sensing band sits on the right edge of the workspace. It is invisible until the pointer
  * rests on it for 120ms, which unfolds a frosted card with every heading; leaving for 140ms folds
- * it again, and moving from the ticks into the card cancels that fold. While the outline has been
- * torn out into its own window the whole band steps aside, because the panel already shows what
- * the card would.
+ * it again, and moving from the ticks into the card cancels that fold. While the outline has its
+ * own standalone window the whole band steps aside, because that window already shows what the
+ * card would.
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import type { OutlineItem } from "../formats";
 import { t } from "../i18n";
 import type { OutlineState } from "./use-outline";
@@ -19,23 +19,28 @@ const VIRTUAL_AFTER = 120;
 
 export interface MarginOutlineProps {
   outline: OutlineState;
-  /** The standalone outline panel owns the outline now. */
+  /** The standalone outline window owns the outline now. */
   suppressed: boolean;
   /** Step below the find bar, which lives in the same corner. */
   avoidTop: boolean;
   /** Step above the review pill and the save bar. */
   avoidBottom: boolean;
   jump(item: OutlineItem): void;
-  tearOut(): void;
+  /** Open the standalone outline window. */
+  openOutline(): void;
 }
 
 interface Tick { item: OutlineItem; index: number }
 
-export function MarginOutline({ outline, suppressed, avoidTop, avoidBottom, jump, tearOut }: MarginOutlineProps) {
+export function MarginOutline({ outline, suppressed, avoidTop, avoidBottom, jump, openOutline }: MarginOutlineProps) {
   const { items, currentIndex } = outline;
   const [open, setOpen] = useState(false);
+  const [anchorY, setAnchorY] = useState<number | null>(null);
+  const [cardTop, setCardTop] = useState<number | null>(null);
   const openTimer = useRef<number | undefined>(undefined);
   const closeTimer = useRef<number | undefined>(undefined);
+  const zone = useRef<HTMLDivElement>(null);
+  const card = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const positioned = useRef(false);
   const [scrollTop, setScrollTop] = useState(0);
@@ -89,9 +94,28 @@ export function MarginOutline({ outline, suppressed, avoidTop, avoidBottom, jump
     };
   }, [open, items.length]);
 
+  // Align the floating card horizontally with the hovered tick so the pointer never has to travel
+  // across half the window to reach it, clamping cleanly inside the sensing band.
+  useLayoutEffect(() => {
+    if (!open || anchorY === null) return;
+    const z = zone.current, c = card.current;
+    if (!z || !c) return;
+    const zoneHeight = z.clientHeight;
+    const cardHeight = c.offsetHeight;
+    const desired = anchorY - Math.min(cardHeight * 0.35, 56);
+    setCardTop(Math.max(4, Math.min(desired, Math.max(4, zoneHeight - cardHeight - 4))));
+  }, [open, anchorY, items.length]);
+
   if (!items.length) return null;
 
-  const enter = () => {
+  const trackAnchor = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (open) return;
+    const z = zone.current;
+    if (!z) return;
+    setAnchorY(event.clientY - z.getBoundingClientRect().top);
+  };
+  const enter = (event: ReactPointerEvent<HTMLDivElement>) => {
+    trackAnchor(event);
     clearTimeout(closeTimer.current);
     clearTimeout(openTimer.current);
     openTimer.current = window.setTimeout(() => setOpen(true), 120);
@@ -99,7 +123,7 @@ export function MarginOutline({ outline, suppressed, avoidTop, avoidBottom, jump
   const leave = () => {
     clearTimeout(openTimer.current);
     clearTimeout(closeTimer.current);
-    closeTimer.current = window.setTimeout(() => setOpen(false), 140);
+    closeTimer.current = window.setTimeout(() => setOpen(false), 220);
   };
   const cancelClose = () => clearTimeout(closeTimer.current);
 
@@ -114,10 +138,10 @@ export function MarginOutline({ outline, suppressed, avoidTop, avoidBottom, jump
   );
 
   return (
-    <div className={"tick-rail-zone" + (open ? " open" : "") + (suppressed ? " suppressed" : "")
+    <div ref={zone} className={"tick-rail-zone" + (open ? " open" : "") + (suppressed ? " suppressed" : "")
       + (avoidTop ? " avoid-top" : "") + (avoidBottom ? " avoid-bottom" : "")}
       data-chrome aria-hidden={suppressed}
-      onPointerEnter={enter} onPointerLeave={leave}>
+      onPointerEnter={enter} onPointerMove={trackAnchor} onPointerLeave={leave}>
       <div className="tick-stack">
         {ticks.map(tick => (
           <button type="button" key={tick.item.pos} className={"tick-line" + (tick.index === currentIndex ? " active" : "")}
@@ -126,11 +150,11 @@ export function MarginOutline({ outline, suppressed, avoidTop, avoidBottom, jump
             onClick={() => jump(tick.item)} />
         ))}
       </div>
-      <div className="floating-toc" onPointerEnter={cancelClose}>
+      <div ref={card} className="floating-toc" style={cardTop !== null ? { top: cardTop + "px" } : undefined} onPointerEnter={cancelClose}>
         <div className="card-head">
           <span>{t("章节目录", "Outline")} · {items.length} {t("节", "sections")}</span>
-          <button type="button" className="tear-btn" title={t("撕出为独立大纲小窗", "Tear out into its own window")}
-            onClick={() => { setOpen(false); tearOut(); }}>{t("↗ 撕出小窗", "↗ Tear out")}</button>
+          <button type="button" className="outline-pop-btn" title={t("在独立窗口中打开大纲", "Open outline in a standalone window")}
+            onClick={() => { setOpen(false); openOutline(); }}>{t("独立大纲窗口", "Outline window")}</button>
         </div>
         <div className="toc-list" ref={list}>
           {virtual

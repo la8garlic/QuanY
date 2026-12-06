@@ -56,19 +56,15 @@
   position: fixed; z-index: var(--z-popup); width: min(14.875rem, calc(100% - 1rem)); max-height: min(26.25rem, calc(100dvh - 1rem));
   border-radius: .625rem; overflow: auto; padding: .3125rem; animation: panel-in 140ms ease-out; scrollbar-width: thin;
 }
-.popup [role="menuitem"] {
+.popup [role^="menuitem"] {
   width: 100%; display: flex; gap: .375rem; justify-content: space-between; align-items: center;
   border-radius: .3125rem; text-align: left; padding: .375rem .4375rem; color: var(--ink); font-size: .75rem;
 }
-.popup [role="menuitem"]:hover:not(:disabled) { background: var(--hover); }
+.popup [role^="menuitem"]:hover:not(:disabled) { background: var(--hover); }
 .popup kbd { flex: none; color: var(--subtle); font: .625rem var(--ui-font); }
+/* A ticked row: the mark sits between the label and the shortcut, so the label stays left-aligned. */
+.popup .menu-check { flex: none; margin-left: auto; color: var(--accent); font-size: .6875rem; }
 .menu-rule { height: .0625rem; margin: .25rem; background: var(--line); }
-/* A selection summary above the rows: present for the eye, absent for the keyboard and the pointer. */
-.menu-header {
-  margin: 0; padding: .25rem .4375rem .3125rem; color: var(--subtle); font-size: .6875rem;
-  font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  pointer-events: none; user-select: none;
-}
 /* A submenu row is only a positioning anchor; the row itself keeps the ordinary button skin. */
 .menu-entry { position: relative; }
 .menu-caret { flex: none; color: var(--subtle); font-size: .625rem; }
@@ -138,7 +134,15 @@
 .spotlight-result.danger-text strong { color: var(--error); }
 .spotlight-footer {
   border-top: .0625rem solid var(--line); color: var(--subtle); font-size: .6875rem;
-  display: flex; justify-content: space-between; gap: .375rem .875rem; flex-wrap: wrap; padding: .4375rem .75rem;
+  display: flex; justify-content: space-between; align-items: center; gap: .375rem .875rem; flex-wrap: wrap; padding: .4375rem .75rem;
+}
+.spotlight-footer > span { display: inline-flex; align-items: center; gap: .25rem; }
+/* Keycaps, not words: a translucent chip with a hairline edge reads as a key at a glance. */
+.spotlight-footer kbd {
+  flex: none; display: inline-block; min-width: 1.125rem; text-align: center;
+  padding: .0625rem .3125rem; border-radius: .25rem;
+  border: .0625rem solid var(--line); background: color-mix(in srgb, var(--hover) 60%, transparent);
+  color: var(--muted); font: 600 .625rem/1.4 var(--ui-font);
 }
 @media (max-height: 360px) {
   .overlay-spotlight[open] { padding-top: .375rem; }
@@ -160,6 +164,13 @@
 .panel-button.accent { background: var(--accent-soft); color: var(--accent); }
 .panel-button.danger-button { color: var(--error); border-color: var(--error); }
 .panel-button svg { width: .8125rem; height: .8125rem; }
+
+/* The one quiet chip in the search field's trailing edge: back to browsing the folder. */
+.search-browse-btn {
+  flex: none; padding: .1875rem .5rem; border-radius: .375rem; white-space: nowrap;
+  background: var(--hover); color: var(--muted); font-size: .6875rem;
+}
+.search-browse-btn:hover { background: var(--accent-soft); color: var(--accent); }
 
 .search-results h3 {
   font-size: .71875rem; font-weight: 600; color: var(--muted); margin: .4375rem .375rem .25rem; white-space: nowrap;

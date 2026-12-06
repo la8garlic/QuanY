@@ -79,7 +79,7 @@ export function FolderSearch({ folder, choose, browse, open, close, initialQuery
         <div className="spotlight-input"><Search />
           <input ref={input} value={query} onChange={event => setQuery(event.target.value)}
             aria-label={title} placeholder={t("在文件夹内查找正文…", "Find text across this folder…")} />
-          <button type="button" className="tear-btn" title={t("切回目录浏览", "Back to browsing the folder")} onClick={browse}>{t("目录浏览", "Browse")}</button>
+          <button type="button" className="search-browse-btn" title={t("切回目录浏览", "Back to browsing the folder")} onClick={browse}>{t("目录浏览", "Browse")}</button>
           <button type="button" className="icon-button" aria-label={t("关闭", "Close")} onClick={close}><X /></button>
         </div>
         <div className="search-results" aria-busy={working}>

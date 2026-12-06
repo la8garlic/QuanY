@@ -6,7 +6,7 @@
  * body and the caret rather than in three places. Publishing to the torn-out outline panel is
  * part of the same hook, and costs nothing at all while that panel is closed.
  */
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { parseOutline, type DocumentExtension, type OutlineItem } from "../formats";
 import { ipc, type DocId } from "../ipc";
 import type { ActiveBody } from "../tabs";
@@ -46,15 +46,52 @@ export function useOutline(body: ActiveBody | null, format: DocumentExtension): 
  *
  * The window is a separate WebView and cannot read this DOM, so the newest headings are pushed
  * to the host and broadcast from there. With no outline window open nothing is sent at all.
+ *
+ * Every editor window hears `outline-window-changed`, so a background window with an empty draft
+ * would happily publish its blank outline over the focused window's one. Two rules close that
+ * hole: the debounced push only runs while this document actually has the focus, and regaining
+ * focus publishes at once with `force`, which also tells the host who the active editor is.
+ *
+ * `publishNow` is stable and works even while the panel is closed, so the caller can seed the
+ * cache synchronously right before opening the panel and its very first frame already shows the
+ * document title and every heading.
  */
-export function usePublishOutline(outline: OutlineState, docId: DocId | null, enabled: boolean) {
+export function usePublishOutline(
+  outline: OutlineState,
+  docId: DocId | null,
+  docTitle: string,
+  enabled: boolean,
+) {
   const { items, currentIndex } = outline;
+  const latest = useRef({ items, currentIndex, docId, docTitle });
+  latest.current = { items, currentIndex, docId, docTitle };
+
+  const publishNow = useCallback((force = false) => {
+    const snapshot = latest.current;
+    if (snapshot.docId === null) return;
+    void ipc.publishOutline(
+      snapshot.docId,
+      snapshot.docTitle,
+      snapshot.items.map(item => ({ level: item.level, title: item.title, line: item.line })),
+      snapshot.currentIndex,
+      force,
+    ).catch(() => { /* the window went away between the call and the answer */ });
+  }, []);
+
   useEffect(() => {
     if (!enabled || docId === null) return;
-    const timer = window.setTimeout(() => {
-      void ipc.publishOutline(docId, items.map(item => ({ level: item.level, title: item.title, line: item.line })), currentIndex)
-        .catch(() => { /* the panel went away between the debounce and the call */ });
-    }, 150);
-    return () => clearTimeout(timer);
-  }, [items, currentIndex, docId, enabled]);
+    const onFocus = () => publishNow(true);
+    // The host already rejects non-active editors when `force` is false, so we do NOT gate on
+    // `document.hasFocus()` here: clicking an item inside the standalone outline window moves the
+    // editor's caret while the outline window itself holds OS focus, and that active heading still
+    // needs to publish back immediately.
+    const timer = window.setTimeout(() => publishNow(false), 120);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [items, currentIndex, docId, docTitle, enabled, publishNow]);
+
+  return publishNow;
 }

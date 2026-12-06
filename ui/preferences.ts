@@ -33,6 +33,8 @@ export interface Preferences {
   wrap: boolean;
   typewriter: boolean;
   caret_guide: CaretGuide;
+  /** The paper-edge outline ruler on the right edge of the workspace. */
+  margin_outline: boolean;
   status_metric: StatusMetric;
   /** Remembered Markdown editing surface; `live` is the Typora-style default. */
   md_edit_mode: MarkdownEditMode;
@@ -51,6 +53,7 @@ export const defaultPrefs: Preferences = {
   theme: "night", font: "sans", ui_font: "", writing_font: "", code_font: "",
   ui_scale: "standard", text_size: 16, leading: 1.88,
   paragraph_spacing: "comfortable", width: "reading", wrap: true, typewriter: false, caret_guide: "rule",
+  margin_outline: true,
   status_metric: "words",
   md_edit_mode: "live",
   autosave_ms: 650, inherit_folder: true, language: "zh",
@@ -101,6 +104,7 @@ export function updatePreference(prefs: Preferences, key: string, value: Json): 
       return typeof value === "number" && value >= 150 && value <= 60000 ? { ...prefs, autosave_ms: value } : prefs;
     case "wrap": return typeof value === "boolean" ? { ...prefs, wrap: value } : prefs;
     case "typewriter": return typeof value === "boolean" ? { ...prefs, typewriter: value } : prefs;
+    case "margin_outline": return typeof value === "boolean" ? { ...prefs, margin_outline: value } : prefs;
     case "caret_guide":
       return value === "off" || value === "rule" || value === "margin" || value === "line"
         ? { ...prefs, caret_guide: value } : prefs;
@@ -151,27 +155,8 @@ export function applyPreferences(prefs: Preferences) {
   setLanguage(prefs.language);
 }
 
-/** The localStorage key older builds used for the status-bar metric before it became a preference. */
-const LEGACY_METRIC_KEY = "quany.status-metric";
-
-/**
- * Read the metric a previous build kept in `localStorage`. It only seeds the first SQLite write:
- * an existing `status_metric` row always wins, so the migration runs at most once per machine.
- */
-function legacyStatusMetric(): StatusMetric | null {
-  try {
-    const stored = localStorage.getItem(LEGACY_METRIC_KEY);
-    return stored === "characters" || stored === "words" ? stored : null;
-  } catch {
-    return null;
-  }
-}
-
 export function parsePreferences(stored: Record<string, Json>) {
-  const prefs = Object.entries(stored).reduce((current, [key, value]) => updatePreference(current, key, value), defaultPrefs);
-  if ("status_metric" in stored) return prefs;
-  const legacy = legacyStatusMetric();
-  return legacy === null ? prefs : { ...prefs, status_metric: legacy };
+  return Object.entries(stored).reduce((current, [key, value]) => updatePreference(current, key, value), defaultPrefs);
 }
 
 export async function loadPreferences() {

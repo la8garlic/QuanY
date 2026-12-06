@@ -1,13 +1,13 @@
 /**
  * The one navigation surface.
  *
- * Ctrl+K and the title-bar folder capsule both open this. With an empty field it is a plain
- * folder browser — the whole tree, already warm, with the document you are reading highlighted —
- * so the common case needs no keystroke at all. Typing turns the same field into a fuzzy finder
- * over files, drafts and commands, and the three prefixes narrow it further: `>` commands only,
+ * The title-bar folder icon and Ctrl+K both open this. With an empty field it is a plain folder
+ * browser — the whole tree, already warm, with the document you are reading highlighted — so the
+ * common case needs no keystroke at all. Typing turns the same field into a fuzzy finder over
+ * files, drafts and commands, and the three prefixes narrow it further: `>` commands only,
  * `@` the headings of the open document, `:` a line number.
  */
-import { ArrowRight, FilePlus, FileText, FolderPlus, FolderSync, List, Search, Terminal, Unlink, X } from "lucide-react";
+import { ArrowRight, FilePlus, FileSearch, FileText, FolderOpen, FolderPlus, FolderSync, List, Search, Terminal, Unlink, X } from "lucide-react";
 import { useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { fileName, suggestNextSequentialName, type OutlineItem } from "../formats";
 import { t } from "../i18n";
@@ -28,7 +28,9 @@ interface Item {
   shortcut?: string;
   prominent?: boolean;
   danger?: boolean;
-  /** Present on a file hit, so the row can offer the read-only comparison window. */
+  /** Only offered once the field has a search term, so an empty `>` list is not flooded. */
+  searchOnly?: boolean;
+  /** Present on a file hit, so the row can offer a new window. */
   file?: TreeFile;
   run(): void;
 }
@@ -66,7 +68,6 @@ export interface CommandHubProps {
   chooseFolder(): void;
   unbindFolder(): void;
   openFolderSearch(): void;
-  tearDirectory(): void;
   close(): void;
 }
 
@@ -117,7 +118,10 @@ export function CommandHub(props: CommandHubProps) {
       }))
       : [...fileItems, ...commandItems];
     const needles = prefix === ">" || prefix === "@" ? term.slice(1).trim() : term;
-    if (!needles) return candidates.slice(0, 100);
+    if (!needles) {
+      // An empty `>` must list the everyday commands, not every installed theme.
+      return (prefix === ">" ? candidates.filter(item => !item.searchOnly) : candidates).slice(0, 100);
+    }
     return candidates.flatMap(item => {
       const points = score([item.title, item.keywords, item.detail, item.shortcut].filter(Boolean).join(" "), needles);
       return points < 0 ? [] : [{ item, points: points + (item.prominent ? 1000 : 0) }];
@@ -164,7 +168,7 @@ export function CommandHub(props: CommandHubProps) {
     setName("");
     const done = () => treeProps.tree.refresh();
     if (kind === "directory") {
-      void ipc.createDirectoryInFolder(value, null, treeProps.targetWindow).then(done).catch(treeProps.report);
+      void ipc.createDirectoryInFolder(value, null).then(done).catch(treeProps.report);
       return;
     }
     void treeProps.createFile(value, null).then(done).catch(treeProps.report);
@@ -175,44 +179,53 @@ export function CommandHub(props: CommandHubProps) {
   const instruction = term.startsWith(":") && doc
     ? t("请输入 1–" + doc.lines + " 的行号", "Enter a line number from 1 to " + doc.lines)
     : t("没有匹配的文件或命令", "No matching files or commands");
+  /** The scope line only earns its place when it says something: a folder, or a search. */
+  const showSubhead = Boolean(treeProps.tree.folder) || Boolean(term);
 
   return (
     <Overlay label={title} variant="spotlight" close={close}>
       <div className="spotlight-input"><Search />
         <input ref={input} value={query} aria-label={title} role="combobox" aria-autocomplete="list"
           aria-expanded="true" aria-controls="hub-results" aria-activedescendant={term && items.length ? "hub-item-" + index : undefined}
-          placeholder={t("空输入直接浏览目录，键入关键词筛选…（> 命令　@ 章节　:行号　Esc 关闭）", "Browse the folder, or type to filter… (> commands　@ headings　:line　Esc)")}
+          placeholder={folderName
+            ? t("搜索目录文件或命令…", "Search folder files or commands…")
+            : t("搜索文件或命令…", "Search files or commands…")}
           onChange={event => { setQuery(event.target.value); setSelected(0); }}
           onKeyDown={onKeyDown} />
         <button type="button" className="icon-button" aria-label={t("关闭", "Close")} title="Esc" onClick={close}><X /></button>
       </div>
-      <div className="hub-subhead">
-        <span className="hub-scope" title={treeProps.tree.folder ?? undefined}>
-          {term
-            ? t("匹配结果", "Matches") + "（" + items.length + "）"
-            : folderName ? folderName + " · " + t("全部稿件", "All manuscripts") : t("未绑定文件夹", "No folder bound")}
-        </span>
-        <span className="hub-tools">
-          {treeProps.canCreateFile && (
-            <button type="button" className="icon-button" title={t("在根目录新建文件", "New file in the root")}
-              aria-label={t("在根目录新建文件", "New file in the root")}
-              onClick={() => { setName(suggestNextSequentialName(browsable.filter(row => row.kind === "file" && row.depth === 0).map(row => row.name))); setCreating("file"); }}><FilePlus /></button>
-          )}
-          <button type="button" className="icon-button" title={t("在根目录新建子目录", "New subfolder in the root")}
-            aria-label={t("在根目录新建子目录", "New subfolder in the root")}
-            onClick={() => { setName(""); setCreating("directory"); }}><FolderPlus /></button>
-          <button type="button" className="icon-button" title={t("切换文件夹", "Switch folder")}
-            aria-label={t("切换文件夹", "Switch folder")} onClick={props.chooseFolder}><FolderSync /></button>
-          {treeProps.tree.folder && (
-            <button type="button" className="icon-button" title={t("解绑文件夹", "Unbind folder")}
-              aria-label={t("解绑文件夹", "Unbind folder")} onClick={props.unbindFolder}><Unlink /></button>
-          )}
-          <button type="button" className="tear-btn" title={t("切换到文件夹正文全文搜索", "Switch to full-text search")}
-            onClick={props.openFolderSearch}>{t("全文搜索", "Full text")}</button>
-          <button type="button" className="tear-btn" title={t("将目录撕出为独立小窗", "Tear the folder out into its own window")}
-            onClick={() => { close(); props.tearDirectory(); }}>{t("↗ 撕出目录小窗", "↗ Tear out")}</button>
-        </span>
-      </div>
+      {showSubhead && (
+        <div className="hub-subhead">
+          <span className="hub-scope" title={treeProps.tree.folder ?? undefined}>
+            {term
+              ? t("匹配结果", "Matches") + "（" + items.length + "）"
+              : <><FolderOpen className="hub-scope-icon" />{folderName}</>}
+          </span>
+          <span className="hub-tools">
+            {treeProps.tree.folder && (
+              <>
+                <button type="button" className="icon-button" title={t("在根目录新建文件", "New file in the root")}
+                  aria-label={t("在根目录新建文件", "New file in the root")}
+                  onClick={() => { setName(suggestNextSequentialName(browsable.filter(row => row.kind === "file" && row.depth === 0).map(row => row.name))); setCreating("file"); }}><FilePlus /></button>
+                <button type="button" className="icon-button" title={t("在根目录新建子目录", "New subfolder in the root")}
+                  aria-label={t("在根目录新建子目录", "New subfolder in the root")}
+                  onClick={() => { setName(""); setCreating("directory"); }}><FolderPlus /></button>
+                <button type="button" className="icon-button" title={t("在文件夹中全文搜索", "Full-text search in the folder")}
+                  aria-label={t("在文件夹中全文搜索", "Full-text search in the folder")}
+                  onClick={props.openFolderSearch}><FileSearch /></button>
+                <button type="button" className="icon-button" title={t("切换文件夹", "Switch folder")}
+                  aria-label={t("切换文件夹", "Switch folder")} onClick={props.chooseFolder}><FolderSync /></button>
+                <button type="button" className="icon-button" title={t("解绑文件夹", "Unbind folder")}
+                  aria-label={t("解绑文件夹", "Unbind folder")} onClick={props.unbindFolder}><Unlink /></button>
+              </>
+            )}
+            {!treeProps.tree.folder && (
+              <button type="button" className="icon-button" title={t("切换文件夹", "Switch folder")}
+                aria-label={t("切换文件夹", "Switch folder")} onClick={props.chooseFolder}><FolderSync /></button>
+            )}
+          </span>
+        </div>
+      )}
       {creating && (
         <form className="hub-create" onSubmit={submitCreate}>
           <input ref={createField} value={name} aria-label={creating === "file" ? t("新文件名称", "New filename") : t("新目录名称", "New folder name")}
@@ -231,9 +244,9 @@ export function CommandHub(props: CommandHubProps) {
               onMouseEnter={() => setSelected(at)} onMouseDown={event => event.preventDefault()}
               onClick={() => execute(item)}>
               <Icon /><span><strong>{item.title}</strong>{item.detail && <small>{item.detail}</small>}</span>
-              {item.file && treeProps.openReference && (
-                <button type="button" className="mini-chip" aria-label={t("新窗对照", "Compare in a new window") + " " + item.title}
-                  onClick={event => { event.stopPropagation(); close(); treeProps.openReference!(item.file!); }}>{t("新窗对照", "Compare")}</button>
+              {item.file && (
+                <button type="button" className="mini-chip" aria-label={t("在标准新窗口打开", "Open in a new window") + " " + item.title}
+                  onClick={event => { event.stopPropagation(); close(); treeProps.openInNewWindow(item.file!, false); }}>{t("新窗", "New window")}</button>
               )}
               {item.shortcut && <kbd>{item.shortcut}</kbd>}
             </div>
@@ -246,7 +259,10 @@ export function CommandHub(props: CommandHubProps) {
         )}
       </div>
       {term && !items.length && <p className="overlay-empty">{instruction}</p>}
-      <footer className="spotlight-footer"><span>↑ ↓ · Enter</span><span>{t("> 命令　@ 章节　:行号", "> Commands　@ Headings　:Line")}</span></footer>
+      <footer className="spotlight-footer">
+        <span><kbd>↑↓</kbd> {t("导航", "Navigate")} · <kbd>Enter</kbd> {t("打开", "Open")}</span>
+        <span><kbd>&gt;</kbd> {t("命令", "Commands")} · <kbd>@</kbd> {t("章节", "Headings")} · <kbd>:</kbd> {t("行号", "Line")} · <kbd>Esc</kbd> {t("关闭", "Close")}</span>
+      </footer>
     </Overlay>
   );
 }

@@ -152,6 +152,48 @@ export function toggleBold(text: string) {
   return /^\*\*[\s\S]+\*\*$/.test(text) ? text.slice(2, -2) : "**" + text + "**";
 }
 
+/** `*text*` — or plain text again when the selection is already wrapped in single asterisks. */
+export function toggleItalic(text: string) {
+  const italic = text.length > 2 && text.startsWith("*") && text.endsWith("*")
+    && !text.startsWith("**") && !text.endsWith("**");
+  return italic ? text.slice(1, -1) : "*" + text + "*";
+}
+
+/** `~~text~~`, or the bare text again when the strike marks are already there. */
+export function toggleStrikethrough(text: string) {
+  const struck = text.length > 4 && text.startsWith("~~") && text.endsWith("~~");
+  return struck ? text.slice(2, -2) : "~~" + text + "~~";
+}
+
+/** `` `text` ``, or the bare text again when the backticks are already there. */
+export function toggleInlineCode(text: string) {
+  const coded = text.length > 2 && text.startsWith("`") && text.endsWith("`");
+  return coded ? text.slice(1, -1) : "`" + text + "`";
+}
+
+/**
+ * Turns the selection into a Markdown link.
+ *
+ * A selection that already is a link goes back to its label, a bare URL becomes its own link, and
+ * anything else gets the `(url)` placeholder the author fills in.
+ */
+export function wrapLink(text: string) {
+  const linked = /^\[([^\]]*)\]\(([^)\s]+)\)$/.exec(text);
+  if (linked) return linked[1]!;
+  return /^https?:\/\/\S+$/.test(text.trim()) ? "[" + text + "](" + text + ")" : "[" + text + "](url)";
+}
+
+/** Prefixes every non-empty line with `- [ ] `, or strips the task marker when they all have one. */
+export function toggleTaskList(text: string) {
+  const lines = text.split("\n");
+  const task = /^(\s*)[-*+]\s+\[[ xX]\]\s?/;
+  const allTasks = lines.every(line => line.trim() === "" || task.test(line));
+  return lines.map(line => {
+    if (line.trim() === "") return line;
+    return allTasks ? line.replace(task, "$1") : "- [ ] " + line;
+  }).join("\n");
+}
+
 /** Prefixes every line with `> `, or strips the prefix when the whole selection already has it. */
 export function toggleQuote(text: string) {
   const lines = text.split("\n");

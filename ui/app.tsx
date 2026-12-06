@@ -15,13 +15,13 @@ import { useReadingView } from "./hooks/use-reading-view";
 import { useWindowSession } from "./hooks/use-window-session";
 import { editorContextMenu } from "./editor/editor-context-menu";
 import { refreshPipes, runSelectionPipe } from "./editor/pipe-runner";
-import { documentExtension, fileName } from "./formats";
+import { documentExtension, fileName, stripExtension } from "./formats";
 import { errorText, locale, t } from "./i18n";
 import { desktop, ipc, type DocId, type TabId } from "./ipc";
 import { buildTreeRows, type TreeRow } from "./navigation/folder-tree";
 import { MarginOutline } from "./navigation/margin-outline";
-import { hasAuxWindows, useAuxWindows } from "./navigation/use-aux-windows";
 import { useOutline, usePublishOutline } from "./navigation/use-outline";
+import { useOutlineWindow } from "./navigation/use-outline-window";
 import { useWorkspaceTree } from "./navigation/use-workspace-tree";
 import { defaultPrefs, usePreferences, type FontPreset, type Preferences, type StatusMetric } from "./preferences";
 import type { ShortcutAction } from "./shortcuts";
@@ -81,9 +81,8 @@ export function App() {
   const session = useWindowSession({ host, pool, preferences, dropPaths: incomingDrops, overlays, report });
   const { editor, layout, windows, documents, mergePreview, externalDrag, windowState, focus, receiveLayout } = session;
 
-  /** Which panels are torn out right now; the host owns the answer and broadcasts it. */
-  const aux = useAuxWindows();
-  const hasAux = hasAuxWindows(aux);
+  /** Whether the standalone outline window is on screen; the host owns the answer and broadcasts it. */
+  const outlineOpen = useOutlineWindow();
   /**
    * One folder tree for every navigation surface. It is scanned and watched here, above the
    * overlays, so closing the hub never throws the listing or the fold state away.
@@ -117,12 +116,15 @@ export function App() {
   const splitMode = markdownActive && prefs.md_edit_mode === "split" && !overlays.reading;
   const activeTab = layout?.tabs.find(tab => tab.tab_id === activeTabId);
   const active = editor?.active ?? null;
-  /** How the editor names the visible document; a reference card quotes it as its source. */
-  const activeLabel = activeSummary?.name
-    ?? (activeSummary?.path ? fileName(activeSummary.path) : t("未命名草稿", "Untitled draft"));
-  /** The headings of the visible document, shared by the margin ruler, the hub and the outline panel. */
+  /** The headings of the visible document, shared by the margin ruler, the hub and the outline window. */
   const outline = useOutline(editor ?? null, activeFormat);
-  usePublishOutline(outline, activeId, aux.outline);
+  /** What the standalone outline window shows as "the document it follows". */
+  const activeDocTitle = activeSummary
+    ? (activeSummary.path
+      ? stripExtension(activeSummary.name ?? fileName(activeSummary.path))
+      : activeSummary.name ?? t("未命名草稿", "Untitled draft"))
+    : "";
+  const publishOutlineNow = usePublishOutline(outline, activeId, activeDocTitle, outlineOpen);
   const diskConflict = useSyncExternalStore(
     useCallback((receive: () => void) => editor ? editor.subscribeConflicts(receive) : () => {}, [editor]),
     useCallback(() => activeId !== null && editor ? editor.conflict(activeId) : undefined, [editor, activeId]),
@@ -135,7 +137,7 @@ export function App() {
   // Leaving a `.md` tab must never strand the reader over a plain-text document.
   useEffect(() => { if (!markdownActive) overlays.setReading(false); }, [markdownActive, overlays]);
 
-  const canMerge = windows.some(window => window.id !== desktop.label && window.kind === "editor");
+  const canMerge = windows.some(window => window.id !== desktop.label);
   const dirty = Boolean(active && (active.summary.pending || editor!.dirty(active.tabId)));
   const pathLabel = active?.summary.path ?? (active?.summary.is_draft ? t("临时草稿", "Draft") : "");
   const currentWindows = useMemo(
@@ -176,8 +178,8 @@ export function App() {
     setFind: overlays.setFind, markdownActive,
   });
   const {
-    activate, create, chooseFile, chooseFolder, bindParent, save, rename, closeTab, readOnly, cloneTab,
-    dropTab, detach, openElsewhere, openFile, openReference, goto, jump, openHit, checkpoint, reopen,
+    activate, create, chooseFile, chooseFolder, bindParent, save, rename, closeTab, readOnly,
+    dropTab, detach, openElsewhere, openFile, openInNewWindow, goto, jump, openHit, checkpoint, reopen,
     openFolder, newWindow, openAdjacent, formatProse,
   } = useDocumentActions({
     pool, layout, windows, documents, windowState, currentPrefs, overlays,
@@ -188,11 +190,10 @@ export function App() {
 
   /* -------------------------------------------------------- menu & shortcuts */
 
-  /** The folder capsule and Ctrl+B: the hub, unless the folder already lives in its own window. */
-  function folderTrigger() {
-    if (overlays.control === "hub") { overlays.closeControl(); return; }
-    if (aux.directory) { run(() => ipc.openToolWindow("directory")); return; }
-    overlays.openControl("hub");
+  /** The folder icon and Ctrl+K are one switch: the same hub opens and closes. */
+  function toggleHub() {
+    if (overlays.control === "hub") overlays.closeControl();
+    else overlays.openControl("hub");
   }
 
   /**
@@ -228,19 +229,22 @@ export function App() {
     const pos = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.head;
     const x = event.clientX, y = event.clientY;
     void refreshPipes().then(() => overlays.openMenu(editorContextMenu({
-      editor, view, pos, tabId, docId, label: activeLabel, layout,
+      editor, view, pos, tabId, docId, layout,
       format: editor.getFormat(docId), readOnly: view.state.readOnly,
       openFind: replace => overlays.openFind(replace),
       openSnapshots: () => overlays.openControl("snapshots"),
       openFolderSearch,
-      // The comparison window lands exactly on the right-clicked offset rather than on the caret.
-      openReferenceAt: at => run(() => ipc.openReferenceWindow({
-        doc_id: docId, target_window: desktop.label,
-        place: { cursor_start: at, cursor_end: at, scroll_top: 0, scroll_pos: at },
-      }), docId),
+      // Open a standard mergeable editor window landed right on the clicked offset.
+      cloneToWindowAt: at => run(async () => {
+        await pool.current!.save(tabId, null, false);
+        await ipc.newWindow({
+          kind: "document",
+          doc_id: docId,
+          read_only: Boolean(activeTab?.read_only),
+          place: { cursor_start: at, cursor_end: at, scroll_top: 0, scroll_pos: at },
+        });
+      }, docId),
       setReadOnly: (id, value) => readOnly(id, value),
-      openReferenceCard: (title, excerpt, sourceDoc, line) =>
-        run(() => ipc.openReferenceCard(title, excerpt, sourceDoc, line), docId),
       runPipe: pipe => void runSelectionPipe({
         editor, view, tabId, docId, pipe, notify, report: error => report(error, docId),
       }),
@@ -248,13 +252,25 @@ export function App() {
     }, x, y)));
   }
 
+  /**
+   * Open the standalone outline panel.
+   *
+   * The panel is a separate WebView that reads the host's cache on its first frame, so the cache
+   * is seeded synchronously first — otherwise the panel would open on whatever an earlier
+   * document left behind, or on nothing at all.
+   */
+  function openOutlinePanel(open: () => Promise<unknown>) {
+    if (!outlineOpen) publishOutlineNow(true);
+    run(open);
+  }
+
   const actions: Record<ShortcutAction, () => void> = {
-    palette: () => overlays.openControl("hub"),
+    palette: toggleHub,
     settings: () => run(ipc.openSettings),
     folderSearch: () => overlays.openControl("folder-search"),
     scratch: create, window: newWindow,
     close: () => activeTabId === null ? run(ipc.closeWindow) : closeTab(activeTabId),
-    reopen, drawer: folderTrigger, open: () => run(chooseFile),
+    reopen, outlineWindow: () => openOutlinePanel(ipc.toggleOutlineWindow), open: () => run(chooseFile),
     find: () => overlays.openFind(false), replace: () => overlays.openFind(true),
     save: () => { if (activeId !== null) save(activeId); },
     saveAs: () => { if (activeId !== null) save(activeId, true); },
@@ -264,9 +280,9 @@ export function App() {
 
   const commandContext: CommandContext = {
     layout: layout!, windows, prefs, activeId, activeTabId, activeTab, activeSummary,
-    reading: overlays.reading, markdownActive, canMerge, hasAux, actions, run,
+    reading: overlays.reading, markdownActive, canMerge, outlineOpen, actions, run,
     openControl: overlays.openControl, openFolder, changePreference, chooseFontPreset,
-    toggleFocusMode, cloneTab, readOnly, checkpoint, openAdjacent, formatProse,
+    toggleFocusMode, openElsewhere, readOnly, checkpoint, openAdjacent, formatProse,
     detach, openConvert: overlays.openConvert, openDelete: overlays.openDelete,
     toggleReading: reading.toggle,
   };
@@ -279,9 +295,8 @@ export function App() {
     const docId = tab.docId;
     overlays.openMenu({ x: event.clientX, y: event.clientY, items: [
       { label: t("重命名", "Rename"), shortcut: prefs.shortcuts.rename, run: () => overlays.beginRename(tabId) },
-      { label: t("克隆标签（新视口）", "Clone tab (new view)"), run: () => cloneTab(tabId) },
-      { label: t("独立成窗", "Detach to window"), disabled: layout!.tabs.length < 2, run: () => run(() => detach(tabId), docId) },
-      { label: t("在新窗口同步打开", "Open a synced copy"), run: () => openElsewhere(tabId, tab.readOnly) },
+      { label: t("克隆为新窗口（同步对照）", "Clone to a new window (synced)"), run: () => openElsewhere(tabId, tab.readOnly) },
+      { label: t("移出为新窗口", "Move out to a new window"), disabled: layout!.tabs.length < 2, run: () => run(() => detach(tabId), docId) },
       { label: tab.readOnly ? t("恢复编辑", "Resume editing") : t("只读阅读", "Read-only reading"), run: () => readOnly(tabId, !tab.readOnly) },
       { label: t("在资源管理器中显示", "Show in Explorer"), disabled: !tab.path, run: () => run(() => ipc.reveal(docId), docId) },
       null,
@@ -303,7 +318,7 @@ export function App() {
   function more(event: MouseEvent<HTMLButtonElement>) {
     if (overlays.menu?.kind === "more") { overlays.closeMenu(); return; }
     const location = event.currentTarget.getBoundingClientRect();
-    overlays.openMenu({ x: location.right, y: location.bottom, kind: "more", items: moreMenuItems(commands, prefs) });
+    overlays.openMenu({ x: location.right, y: location.bottom, kind: "more", items: moreMenuItems(commands, prefs, outlineOpen) });
   }
 
   const zoom = useZoom({ currentPrefs, receivePrefs, changePreference, defaultValue: defaultPrefs.text_size, run });
@@ -360,8 +375,7 @@ export function App() {
     activate: useEvent(activate),
     closeTab: useEvent(closeTab),
     create: useEvent(create),
-    folderTrigger: useEvent(folderTrigger),
-    palette: useEvent(actions.palette),
+    folderTrigger: useEvent(toggleHub),
     togglePinned: useEvent(() => run(() => ipc.pin(!layout!.pinned))),
     more: useEvent(more),
     tabMenu: useEvent(tabMenu),
@@ -371,13 +385,15 @@ export function App() {
     reorder: useEvent(async (tabId: TabId, position: number) => { await ipc.moveTab(tabId, position); }),
     drop: useEvent(dropTab),
     closeWindow: useEvent(() => run(ipc.closeWindow)),
-    resetPure: useEvent(() => run(ipc.resetPureLayout)),
     report,
   };
 
   /** Only the open hub pays for the row list; the tree itself stays warm either way. */
   const rows = layout && overlays.control === "hub"
-    ? buildTreeRows({ tree, documents, windows: currentWindows, selfWindow: desktop.label, activeDoc: activeId, locale })
+    ? buildTreeRows({
+      tree, documents, windows: currentWindows, selfWindow: desktop.label, activeDoc: activeId,
+      recentDocuments: prefs.recent_documents, locale,
+    })
     : noRows;
 
   // Only the reader needs the whole body as a string, so it is subscribed lazily and the string
@@ -402,7 +418,7 @@ export function App() {
       {focusMode && <button type="button" className="focus-exit" data-chrome onClick={toggleFocusMode}
         aria-label={t("退出专注（F11）", "Exit focus (F11)")}>{t("退出专注（F11）", "Exit focus (F11)")}</button>}
       {layout ? <Titlebar tabs={tabs} active={layout.active_tab} pinned={layout.pinned}
-        folder={layout.folder} hubOpen={overlays.control === "hub"} auxDirectory={aux.directory} hasAux={hasAux}
+        folder={layout.folder} hubOpen={overlays.control === "hub"}
         shortcuts={prefs.shortcuts} frozen={editor!.frozen} mergePreview={mergePreview} renaming={overlays.renaming}
         {...titlebarActions} />
         : <header className="titlebar starting" data-tauri-drag-region data-chrome>{t("泉涌", "QuanY")}</header>}
@@ -421,11 +437,11 @@ export function App() {
           </Suspense>
         )}
         {/* The paper-edge ruler steps aside for the reader, the find bar and the bottom banners. */}
-        {!overlays.reading && (
-          <MarginOutline outline={outline} suppressed={aux.outline}
+        {!overlays.reading && prefs.margin_outline && (
+          <MarginOutline outline={outline} suppressed={outlineOpen}
             avoidTop={Boolean(overlays.find)}
             avoidBottom={Boolean(remoteChanges?.showPill) || Boolean(notice) || Boolean(diskConflict)}
-            jump={jump} tearOut={() => run(() => ipc.openToolWindow("outline"))} />
+            jump={jump} openOutline={() => openOutlinePanel(ipc.openOutlineWindow)} />
         )}
         <Suspense fallback={null}>
           {overlays.control === "snapshots" && active && <Snapshots key={active.docId} docId={active.docId}
@@ -465,15 +481,15 @@ export function App() {
             chooseFolder={() => run(chooseFolder)}
             unbindFolder={() => run(() => ipc.setFolder(null))}
             openFolderSearch={() => overlays.openControl("folder-search")}
-            tearDirectory={() => run(() => ipc.openToolWindow("directory"))}
             treeProps={{
-              tree, documents, windows: currentWindows, selfWindow: desktop.label, activeDoc: activeId, locale,
-              targetWindow: desktop.label, canCreateFile: true, canReveal: true,
-              open: file => run(() => openFile(file), file.document?.id ?? null),
-              openReference: file => run(() => openReference(file), file.document?.id ?? null),
-              createFile: async (name, relativeDir) => { focus(await ipc.createFile(name, relativeDir)); },
+              tree, documents, windows: currentWindows, selfWindow: desktop.label, activeDoc: activeId,
+              recentDocuments: prefs.recent_documents, locale,
+              open: file => { overlays.closeControl(); run(() => openFile(file), file.document?.id ?? null); },
+              openInNewWindow: (file, ro) => { overlays.closeControl(); run(() => openInNewWindow(file, ro), file.document?.id ?? null); },
+              createFile: async (name, relativeDir) => { focus(await ipc.createFile(name, relativeDir)); overlays.closeControl(); },
               bindFolder: () => run(chooseFolder),
-              bindParent: () => run(bindParent),
+              // Only a document that really lives on disk has a folder to bind.
+              bindParent: activeSummary?.path ? () => run(bindParent) : undefined,
               report,
             }} />
         )}

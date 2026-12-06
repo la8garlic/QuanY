@@ -1,15 +1,14 @@
 /**
  * The real nested folder tree.
  *
- * One component serves both navigation surfaces: the Ctrl+K hub and the standalone directory
- * window. It is deliberately presentational — the rows come from `buildTreeRows`, a pure function
- * of the tree, the open documents and the windows — so the hub can drive the very same list with
- * the arrow keys while the panel lets the mouse do the work.
+ * One component serves the Ctrl+K hub — the only place folder navigation lives. It is deliberately
+ * presentational: the rows come from `buildTreeRows`, a pure function of the tree, the open
+ * documents and the windows — so the hub can drive the very same list with the arrow keys.
  *
  * Every mutation goes through the host's workspace API and then asks the tree to rescan; nothing
- * here keeps its own copy of the folder, so two panels never disagree about what is on disk.
+ * here keeps its own copy of the folder, so two windows never disagree about what is on disk.
  */
-import { ChevronRight, FilePlus, FolderPlus, MoreHorizontal } from "lucide-react";
+import { ChevronRight, MoreHorizontal } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import { Popup, type Menu } from "../components/popup-menu";
 import { DeleteFile } from "../delete-file";
@@ -53,8 +52,13 @@ export interface TreeRowsInput {
   /** The editor the rows are drawn for: "already open here" is judged against it. */
   selfWindow: string;
   activeDoc: DocId | null;
+  /** Most recently used documents first, shown when no folder is bound. */
+  recentDocuments: readonly DocId[];
   locale: string;
 }
+
+/** How many entries the "recently used" group may show. */
+const RECENT_LIMIT = 8;
 
 /** "2 分钟前" / "3 天前", from the host's Unix seconds. `0` means the filesystem said nothing. */
 export function relativeTime(seconds: number, now = Math.floor(Date.now() / 1000)) {
@@ -82,8 +86,8 @@ function fileMeta(view: WorkspaceTree["view"], relative: string | null, locale: 
   return parts.length ? parts.join(" · ") : "";
 }
 
-/** The rows both surfaces render, in display order. */
-export function buildTreeRows({ tree, documents, windows, selfWindow, activeDoc, locale }: TreeRowsInput): TreeRow[] {
+/** The rows the hub renders, in display order. */
+export function buildTreeRows({ tree, documents, windows, selfWindow, activeDoc, recentDocuments, locale }: TreeRowsInput): TreeRow[] {
   const rows: TreeRow[] = [];
   const root = tree.view?.root ?? tree.folder ?? "";
   const byPath = new Map([...documents.values()].flatMap(doc => doc.path ? [[pathKey(doc.path), doc] as const] : []));
@@ -121,9 +125,23 @@ export function buildTreeRows({ tree, documents, windows, selfWindow, activeDoc,
     const opened = [...documents.values()].filter(doc => !doc.is_draft
       && windows.some(window => window.id === selfWindow && window.tabs.some(tab => tab.doc_id === doc.id)))
       .sort((a, b) => (a.name ?? "").localeCompare(b.name ?? "", locale, { numeric: true }));
+    const header = (key: string, title: string): TreeRow => ({
+      key, kind: "header", depth: 0, title, name: "", path: null, relative: null, nodePath: "",
+      document: undefined, format: null, meta: "", elsewhere: false, active: false, expanded: false, selectable: false,
+    });
     if (opened.length) {
-      rows.push({ key: "header:opened", kind: "header", depth: 0, title: t("已打开文件", "Open files"), name: "", path: null, relative: null, nodePath: "", document: undefined, format: null, meta: "", elsewhere: false, active: false, expanded: false, selectable: false });
+      rows.push(header("header:opened", t("已打开文件", "Open files")));
       for (const doc of opened) rows.push({ ...fileRow(0, doc.name ?? t("未命名草稿", "Untitled draft"), doc.path, null, doc), kind: "opened" });
+    }
+    // A window without a folder still needs a way back to what was read earlier.
+    const openedIds = new Set(opened.map(doc => doc.id));
+    const recent = recentDocuments
+      .map(id => documents.get(id))
+      .filter((doc): doc is DocumentSummary => doc !== undefined && !doc.is_draft && !openedIds.has(doc.id))
+      .slice(0, RECENT_LIMIT);
+    if (recent.length) {
+      rows.push(header("header:recent", t("最近使用", "Recent")));
+      for (const doc of recent) rows.push({ ...fileRow(0, doc.name ?? t("未命名草稿", "Untitled draft"), doc.path, null, doc), kind: "opened" });
     }
   }
   if (drafts.length) {
@@ -138,14 +156,9 @@ export interface FolderTreeProps extends TreeRowsInput {
   /** Key of the row the keyboard is on; `null` leaves the highlight to the pointer. */
   selected?: string | null;
   onSelect?(key: string): void;
-  /** The editor every workspace call acts on; `null` follows whichever editor is active. */
-  targetWindow: string | null;
-  /** False in a tool panel: only a main editor may create files or open Explorer. */
-  canCreateFile: boolean;
-  canReveal: boolean;
   open(file: TreeFile): void;
-  /** Omitted by a panel that may not tear out a comparison window; the chip then disappears. */
-  openReference?(file: TreeFile): void;
+  /** Open the file in a standard new editor window, optionally read-only. */
+  openInNewWindow(file: TreeFile, readOnly: boolean): void;
   /** Create a file in a directory of the bound folder; the host returns the new viewport. */
   createFile(name: string, relativeDir: string | null): Promise<void>;
   bindFolder?(): void;
@@ -158,7 +171,7 @@ interface Creating { parent: string | null; kind: "file" | "directory"; value: s
 interface Deleting { path: string; relative: string; directory: boolean; id: DocId | null }
 
 export const FolderTree = memo(function FolderTree(props: FolderTreeProps) {
-  const { tree, rows, targetWindow, canCreateFile, canReveal, open, openReference, createFile, report } = props;
+  const { tree, rows, open, openInNewWindow, createFile, report } = props;
   const [renaming, setRenaming] = useState<Renaming | null>(null);
   const [creating, setCreating] = useState<Creating | null>(null);
   const [deleting, setDeleting] = useState<Deleting | null>(null);
@@ -193,7 +206,7 @@ export const FolderTree = memo(function FolderTree(props: FolderTreeProps) {
     const current = renaming;
     if (!current || busy || !current.value.trim()) return;
     setRenaming(null);
-    run(() => ipc.renameWorkspacePath(current.relative, current.value.trim(), targetWindow));
+    run(() => ipc.renameWorkspacePath(current.relative, current.value.trim()));
   }
 
   function commitCreate(event: FormEvent) {
@@ -203,7 +216,7 @@ export const FolderTree = memo(function FolderTree(props: FolderTreeProps) {
     const name = current.value.trim();
     setCreating(null);
     if (current.kind === "directory") {
-      run(() => ipc.createDirectoryInFolder(name, current.parent, targetWindow));
+      run(() => ipc.createDirectoryInFolder(name, current.parent));
       return;
     }
     setBusy(true);
@@ -228,16 +241,15 @@ export const FolderTree = memo(function FolderTree(props: FolderTreeProps) {
     const file: TreeFile = { name: row.name, path: row.path, relative: row.relative, document: row.document };
     const items: (Menu["items"][number])[] = [
       { label: t("在当前窗打开", "Open in this window"), run: () => open(file) },
+      { label: t("在新窗口打开", "Open in a new window"), run: () => openInNewWindow(file, false) },
+      { label: t("以只读新窗打开", "Open in a new read-only window"), run: () => openInNewWindow(file, true) },
     ];
-    if (openReference) items.push({ label: t("新窗只读对照", "Open a read-only comparison"), run: () => openReference(file) });
     if (row.relative !== null) {
       items.push({ label: t("重命名", "Rename"), run: () => setRenaming({ key: row.key, relative: row.relative!, directory: false, value: stripExtension(row.name) }) });
       items.push({ label: t("移动到子目录…", "Move to…"), run: () => moveMenu(row) });
     }
-    // A file that is not open anywhere is revealed through its folder-relative path, which is
-    // what lets a tool panel show a file the editor has never loaded.
-    if (canReveal && (row.relative !== null || row.document)) {
-      items.push({ label: t("在资源管理器中显示", "Show in Explorer"), run: () => run(() => ipc.reveal(row.document?.id ?? null, row.relative, targetWindow)) });
+    if (row.relative !== null || Boolean(row.document?.path)) {
+      items.push({ label: t("在资源管理器中显示", "Show in Explorer"), run: () => run(() => ipc.reveal(row.document?.id ?? null, row.relative)) });
     }
     if (row.relative !== null && row.path !== null) {
       items.push(null, { label: t("删除…", "Delete…"), run: () => setDeleting({ path: row.path!, relative: row.relative!, directory: false, id: row.document?.id ?? null }) });
@@ -246,9 +258,10 @@ export const FolderTree = memo(function FolderTree(props: FolderTreeProps) {
   }
 
   function directoryItems(row: TreeRow): (Menu["items"][number])[] {
-    const items: (Menu["items"][number])[] = [];
-    if (canCreateFile) items.push({ label: t("在此新建文件", "New file here"), run: () => startCreate(row.relative, "file") });
-    items.push({ label: t("在此新建子目录", "New subfolder here"), run: () => startCreate(row.relative, "directory") });
+    const items: (Menu["items"][number])[] = [
+      { label: t("在此新建文件", "New file here"), run: () => startCreate(row.relative, "file") },
+      { label: t("在此新建子目录", "New subfolder here"), run: () => startCreate(row.relative, "directory") },
+    ];
     if (row.relative !== null) {
       items.push(null,
         { label: t("重命名目录", "Rename folder"), run: () => setRenaming({ key: row.key, relative: row.relative!, directory: true, value: row.name }) },
@@ -262,9 +275,9 @@ export const FolderTree = memo(function FolderTree(props: FolderTreeProps) {
     if (row.relative === null) return;
     const relative = row.relative;
     const targets: (Menu["items"][number])[] = [
-      { label: t("工作区根目录", "Workspace root"), run: () => run(() => ipc.moveWorkspacePath(relative, null, targetWindow)) },
+      { label: t("工作区根目录", "Workspace root"), run: () => run(() => ipc.moveWorkspacePath(relative, null)) },
       ...directories.filter(other => other.relative !== null && other.relative !== row.relative && !isInside(other.relative, relative))
-        .map(other => ({ label: other.relative!, run: () => run(() => ipc.moveWorkspacePath(relative, other.relative, targetWindow)) })),
+        .map(other => ({ label: other.relative!, run: () => run(() => ipc.moveWorkspacePath(relative, other.relative)) })),
     ];
     setMenu({ x: pointer.current.x, y: pointer.current.y, items: targets });
   }
@@ -314,13 +327,17 @@ export const FolderTree = memo(function FolderTree(props: FolderTreeProps) {
                   {row.elsewhere && <small className="elsewhere">{t("已在别窗", "Open elsewhere")}</small>}
                   {row.meta && <small className="tree-meta">{row.meta}</small>}
                 </button>
-                {row.kind !== "directory" && openReference && (
-                  <button type="button" className="mini-chip tree-reference"
-                    aria-label={t("新窗对照", "Compare in a new window") + " " + row.title}
-                    onClick={event => { event.stopPropagation(); openReference(file); }}>{t("新窗对照", "Compare")}</button>
-                )}
-                <button type="button" className="icon-button tree-more" aria-label={t("更多操作", "More actions") + " " + row.title}
-                  onClick={event => rowMenu(event, row)}><MoreHorizontal /></button>
+                {/* Hidden until the row is hovered or selected, so the meta line hugs the right edge. */}
+                <span className="tree-actions">
+                  {row.kind !== "directory" && (
+                    <button type="button" className="mini-chip tree-new-window"
+                      aria-label={t("在标准新窗口打开", "Open in a new window") + " " + row.title}
+                      title={t("在标准新窗口打开", "Open in a new window")}
+                      onClick={event => { event.stopPropagation(); openInNewWindow(file, false); }}>{t("新窗", "New window")}</button>
+                  )}
+                  <button type="button" className="icon-button tree-more" aria-label={t("更多操作", "More actions") + " " + row.title}
+                    onClick={event => rowMenu(event, row)}><MoreHorizontal /></button>
+                </span>
               </>}
           </div>
         );
@@ -329,9 +346,10 @@ export const FolderTree = memo(function FolderTree(props: FolderTreeProps) {
         creating.kind === "file" ? t("新文件名称", "New filename") : t("新目录名称", "New folder name"),
         creating.kind === "file" ? t("文件名，回车创建", "Filename, then Enter") : t("目录名，回车创建", "Folder name, then Enter"))}
       {!tree.folder && (props.bindFolder || props.bindParent) && (
-        <div className="tree-bind">
-          {props.bindFolder && <button type="button" className="panel-button accent" onClick={props.bindFolder}><FolderPlus />{t("绑定文件夹…", "Bind a folder…")}</button>}
-          {props.bindParent && <button type="button" className="panel-button" onClick={props.bindParent}><FilePlus />{t("绑定当前文件所在目录", "Bind the folder of this file")}</button>}
+        <div className="tree-bind-bar">
+          <span className="tree-bind-hint">{t("未绑定文件夹", "No folder bound")}</span>
+          {props.bindFolder && <button type="button" className="hub-bind-btn" onClick={props.bindFolder}>{t("选择文件夹…", "Open folder…")}</button>}
+          {props.bindParent && <button type="button" className="hub-bind-btn" onClick={props.bindParent}>{t("当前文件目录", "Current file's folder")}</button>}
         </div>
       )}
       {tree.loading && !rows.length && <p className="tree-empty">{t("正在读取文件夹…", "Reading folder…")}</p>}
@@ -344,7 +362,7 @@ export const FolderTree = memo(function FolderTree(props: FolderTreeProps) {
       {menu && <Popup menu={menu} close={() => setMenu(null)} />}
       {deleting && (
         <DeleteFile target={{ id: deleting.id, path: deleting.path }} close={() => setDeleting(null)}
-          confirm={() => ipc.deleteWorkspacePath(deleting.relative, deleting.path, targetWindow).then(() => tree.refresh())} />
+          confirm={() => ipc.deleteWorkspacePath(deleting.relative, deleting.path).then(() => tree.refresh())} />
       )}
     </div>
   );

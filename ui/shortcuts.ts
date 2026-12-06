@@ -3,7 +3,7 @@ import { t } from "./i18n";
 import type { Json } from "./ipc";
 
 export const defaultShortcuts = {
-  palette: "Ctrl+K", settings: "Ctrl+,", drawer: "Ctrl+B", scratch: "Ctrl+T",
+  palette: "Ctrl+K", settings: "Ctrl+,", outlineWindow: "Ctrl+B", scratch: "Ctrl+T",
   window: "Ctrl+N", close: "Ctrl+W", reopen: "Ctrl+Shift+T", open: "Ctrl+O",
   find: "Ctrl+F", replace: "Ctrl+H", folderSearch: "Ctrl+Shift+F",
   save: "Ctrl+S", saveAs: "Ctrl+Shift+S", rename: "F2",
@@ -17,7 +17,7 @@ export const shortcutActions = Object.keys(defaultShortcuts) as ShortcutAction[]
 export function shortcutLabel(action: ShortcutAction) {
   return {
     palette: t("目录与命令", "Folders and commands"), settings: t("设置中心", "Settings"),
-    drawer: t("打开目录浮层", "Open the folder hub"), scratch: t("新建空白草稿", "New blank draft"),
+    outlineWindow: t("独立大纲窗口", "Standalone outline window"), scratch: t("新建空白草稿", "New blank draft"),
     window: t("新建独立窗口", "New window"), close: t("关闭标签", "Close tab"),
     reopen: t("恢复最近关闭", "Reopen last closed"), open: t("打开文件", "Open file"),
     find: t("在当前稿件中查找", "Find in document"), replace: t("查找替换", "Find and replace"),
@@ -30,16 +30,15 @@ export function shortcutLabel(action: ShortcutAction) {
 /**
  * Chords the window consumes as fixed gestures, so a user binding can never break them.
  *
- * `Ctrl+1…6` and `Ctrl+0` now belong to a focused Markdown viewport (heading levels and back to
+ * `Ctrl+1…6` and `Ctrl+0` belong to a focused Markdown viewport (heading levels and back to
  * body); `Alt+1…9` switch tabs and `Ctrl+Shift+0` resets the text size. `Ctrl+Shift+V` pastes
- * without the source's formatting, which the editor claims in the capture phase. `Ctrl+7…9` no
- * longer switch tabs but stay reserved so old habits cannot collide with a fresh binding.
+ * without the source's formatting, which the editor claims in the capture phase.
  */
 const reserved = new Set([
   "F3", "F5", "F12", "Alt+F4", "Ctrl+R", "Ctrl+Shift+R", "Ctrl+A", "Ctrl+C", "Ctrl+V", "Ctrl+X",
   "Ctrl+Z", "Ctrl+Shift+Z", "Ctrl+Y", "Ctrl+Backspace", "Ctrl+Delete", "Ctrl+Shift+V",
   ...Array.from({ length: 7 }, (_, n) => "Ctrl+" + n),
-  "Ctrl+7", "Ctrl+8", "Ctrl+9", "Ctrl+Shift+0",
+  "Ctrl+Shift+0",
   ...Array.from({ length: 9 }, (_, n) => "Alt+" + (n + 1)),
 ]);
 

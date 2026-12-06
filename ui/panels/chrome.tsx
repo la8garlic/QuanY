@@ -1,10 +1,10 @@
 /**
- * What every torn-out window shares.
+ * What the standalone outline window shares with the editor window.
  *
- * A tool panel or a comparison window is a full WebView with none of the editor's session, so it
- * has to bring its own theme, its own preferences and its own first-frame handshake — otherwise
- * it would paint unstyled, or stay hidden forever waiting for a signal nobody sends. Both live
- * here, together with the 34px draggable title bar the three panels share.
+ * It is a full WebView with none of the editor's session, so it has to bring its own theme, its
+ * own preferences and its own first-frame handshake — otherwise it would paint unstyled, or stay
+ * hidden forever waiting for a signal nobody sends. Both live here, together with the 34px
+ * draggable title bar.
  */
 import { Pin, X } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
@@ -14,7 +14,7 @@ import { parsePreferences, usePreferences } from "../preferences";
 import { loadThemes, watchThemes } from "../themes";
 
 /** Preferences, themes and the first-frame signal, for a window that has no session bootstrap. */
-export function useAuxChrome() {
+export function usePanelChrome() {
   const preferences = usePreferences();
   const { receivePrefs, syncPref } = preferences;
   useEffect(() => {
@@ -34,22 +34,20 @@ export function useAuxChrome() {
   return preferences;
 }
 
-export interface AuxTitlebarProps {
+export interface PanelTitlebarProps {
   title: string;
-  /** A small badge between the title and the buttons, such as "只读对照". */
-  badge?: ReactNode;
   /** Extra buttons, placed before the pin and close buttons. */
   children?: ReactNode;
   close(): void;
 }
 
 /**
- * The minimal draggable title bar of a torn-out window.
+ * The minimal draggable title bar of the standalone outline window.
  *
- * Pinning is deliberately local: the host's own pin command is reserved for main editors, so a
- * panel pins itself through the window API and simply stays unpinned on a host that lacks it.
+ * Pinning is deliberately local: the host's own pin command is reserved for editor windows, so
+ * this window pins itself through the window API and simply stays unpinned on a host that lacks it.
  */
-export function AuxTitlebar({ title, badge, children, close }: AuxTitlebarProps) {
+export function PanelTitlebar({ title, children, close }: PanelTitlebarProps) {
   const [pinned, setPinned] = useState(false);
   const toggle = () => {
     const next = !pinned;
@@ -58,10 +56,9 @@ export function AuxTitlebar({ title, badge, children, close }: AuxTitlebarProps)
     } catch { /* an older host cannot pin a panel; the button simply does nothing */ }
   };
   return (
-    <header className="aux-titlebar" data-tauri-drag-region data-chrome>
-      <span className="aux-title" title={title}>{title}</span>
-      {badge}
-      <span className="aux-actions">
+    <header className="panel-titlebar" data-tauri-drag-region data-chrome>
+      <span className="panel-title" title={title}>{title}</span>
+      <span className="panel-actions">
         {children}
         <button type="button" className={"icon-button" + (pinned ? " selected" : "")}
           aria-pressed={pinned} title={pinned ? t("取消置顶", "Unpin") : t("置顶", "Pin")}
@@ -73,7 +70,7 @@ export function AuxTitlebar({ title, badge, children, close }: AuxTitlebarProps)
   );
 }
 
-/** The shell every torn-out window renders inside. */
-export function AuxShell({ children }: { children: ReactNode }) {
-  return <div className="aux-shell">{children}</div>;
+/** The shell the standalone outline window renders inside. */
+export function PanelShell({ children }: { children: ReactNode }) {
+  return <div className="panel-shell">{children}</div>;
 }
