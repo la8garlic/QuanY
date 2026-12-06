@@ -5,7 +5,8 @@
  * events first, then the delete confirmation (which owns every key while it is up), then F11,
  * then the full-window panels that swallow input, then Escape unwinding the overlay stack, then
  * the rebindable shortcuts, then the fixed gestures that are not shortcuts at all (Alt+arrow,
- * Ctrl+digit, Ctrl+±, the page-key passthrough in the read-only view).
+ * Alt+digit for tabs, Ctrl+± and Ctrl+Shift+0 for text size, the page-key passthrough in the
+ * read-only view).
  *
  * Keeping it in one function is deliberate: splitting it per surface is how two features end up
  * both claiming Escape.
@@ -73,17 +74,27 @@ export function useHotkeys(options: HotkeyOptions) {
       openAdjacent(event.key === "ArrowLeft" ? -1 : 1);
       return;
     }
+    // Alt+1…9 switches tabs. Ctrl+1…6 / Ctrl+0 deliberately stay free for Markdown heading
+    // levels, which the editor's own keymap consumes before this window handler sees them.
+    // `code` is used rather than `key` so Shift/layout variations still address the same slot.
+    if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && /^Digit[1-9]$/.test(event.code)
+      && !overlays.control && !overlays.menu && !overlays.find) {
+      event.preventDefault();
+      const tab = layout.tabs[Number(event.code.slice(5)) - 1];
+      if (tab) activate(tab.tab_id);
+      return;
+    }
     if (!event.ctrlKey || event.altKey || event.metaKey) {
       if (key === " " && host.current!.contains(event.target as Node) && page(pool.current!.view, event.shiftKey)) event.preventDefault();
       return;
     }
-    if (/^[1-9]$/.test(key)) {
+    if (key === "+" || key === "=" || key === "-") {
       event.preventDefault();
-      const tab = layout.tabs[Number(key) - 1];
-      if (tab) activate(tab.tab_id);
-    } else if (key === "+" || key === "=" || key === "-" || key === "0") {
+      zoom.current(key === "-" ? -1 : 1);
+    } else if (event.code === "Digit0" && event.shiftKey) {
+      // Reset moved off Ctrl+0, which now clears a Markdown heading in the editor.
       event.preventDefault();
-      zoom.current(key === "0" ? "reset" : key === "-" ? -1 : 1);
+      zoom.current("reset");
     }
   }, []);
 

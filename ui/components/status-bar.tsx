@@ -6,13 +6,13 @@
  * too: it is opened from that strip and shares its metric, and splitting them would mean passing
  * the same five props through `App` for no gain.
  */
-import { BookOpen, LockKeyhole, PencilLine, X } from "lucide-react";
+import { BookOpen, Columns2, LockKeyhole, PencilLine, X } from "lucide-react";
 import { Fragment, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { DocumentExtension } from "../formats";
 import { encodingName, locale, t } from "../i18n";
 import { ExternalStatus } from "../external-status";
 import type { DocId, TabId } from "../ipc";
-import type { StatusMetric } from "../preferences";
+import type { MarkdownEditMode, StatusMetric } from "../preferences";
 import { detailedStats, type DetailedStats } from "../statistics";
 import type { TabPool } from "../tabs";
 import type { TabSession } from "../editor/session";
@@ -100,6 +100,8 @@ export interface StatusBarProps {
   metric: StatusMetric;
   activeFormat: DocumentExtension;
   markdownActive: boolean;
+  /** Live preview (Typora) or source beside a live preview. */
+  mdEditMode: MarkdownEditMode;
   reading: boolean;
   dirty: boolean;
   /** How many viewports show the same document, across every window. */
@@ -109,6 +111,7 @@ export interface StatusBarProps {
   toggleReadingHint: string;
   statsOpen: boolean;
   onToggleReading(): void;
+  onToggleMdMode(): void;
   onResumeEditing(tabId: TabId): void;
   onConvert(docId: DocId): void;
   onToggleDraftFormat(docId: DocId): void;
@@ -126,6 +129,11 @@ export function StatusBar(props: StatusBarProps) {
         {active?.summary.is_draft && <button type="button" className={"status-chip draft-format format-" + activeFormat}
           aria-pressed={markdownActive} title={t("切换草稿 TXT / Markdown 模式", "Toggle draft TXT / Markdown mode")}
           onClick={() => editor.toggleDraftFormat(active.docId)}>{activeFormat.toUpperCase()}</button>}
+        {markdownActive && <button type="button" className={"status-chip md-kind" + (props.mdEditMode === "split" ? " split" : "")}
+          aria-pressed={props.mdEditMode === "split"}
+          title={t("切换 Markdown 编辑方式：所见即所得 / 左右对照", "Switch Markdown editing: live preview / split view")}
+          onClick={props.onToggleMdMode}><Columns2 />
+          {props.mdEditMode === "split" ? t("左右对照", "Split") : t("所见即所得", "Live")}</button>}
         {markdownActive && <button type="button" className={"status-chip md-mode" + (reading ? " on" : "")}
           title={t(`切换阅读视图与源码编辑（${props.toggleReadingHint}）`, `Toggle the reading view and source editing (${props.toggleReadingHint})`)}
           onClick={props.onToggleReading}>{reading ? <PencilLine /> : <BookOpen />}

@@ -256,6 +256,15 @@ export function buildCommands(ctx: CommandContext): AppCommand[] {
       run: () => ctx.run(() => ctx.detach(activeTabId!), activeId),
     },
     {
+      id: "md-edit-mode",
+      title: prefs.md_edit_mode === "split"
+        ? t("切换 Markdown 编辑模式：左右对照 → 所见即所得", "Switch Markdown editing: split → live preview")
+        : t("切换 Markdown 编辑模式：所见即所得 → 左右对照", "Switch Markdown editing: live preview → split"),
+      keywords: "markdown md split live preview typora 左右 对照 所见即所得 源码 预览 编辑模式",
+      enabled: ctx.markdownActive,
+      run: () => ctx.run(() => ctx.changePreference("md_edit_mode", prefs.md_edit_mode === "split" ? "live" : "split")),
+    },
+    {
       id: "reading-view",
       title: ctx.reading ? t("返回 Markdown 源码编辑", "Back to Markdown source") : t("纯净阅读视图", "Pure reading view"),
       shortcutAction: "toggleReading",

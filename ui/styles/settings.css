@@ -28,7 +28,7 @@
   display: flex; flex: none; justify-content: space-between; align-items: center; gap: .5rem; border-bottom: .0625rem solid var(--line);
 }
 .settings-content header { padding: .625rem 1rem .5rem; }
-.settings-content h2 {
+.settings-content h2 { margin: 0; font-size: .875rem; font-weight: 600; letter-spacing: .01em; }
 .settings-body { overflow: auto; min-height: 0; flex: 1; padding: 0 1rem .875rem; scrollbar-width: thin; }
 .settings-row {
   display: flex; justify-content: space-between; align-items: center; gap: .5625rem 1rem;

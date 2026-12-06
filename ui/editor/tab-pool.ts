@@ -89,6 +89,7 @@ export class TabPool implements EditorPort {
     this.markdown = new MarkdownHost({
       view: this.view,
       format: docId => this.getFormat(docId),
+      editMode: () => this.prefs.md_edit_mode,
       configure: session => this.configure(session),
       alive: session => this.exists(session),
       writable: session => this.writable(session),
@@ -305,12 +306,15 @@ export class TabPool implements EditorPort {
 
   setPreferences(prefs: Preferences) {
     const delta = preferenceDelta(this.prefs, prefs);
+    // The Markdown extension itself depends on the editing mode, so it is rebuilt as well.
+    const modeChanged = this.prefs.md_edit_mode !== prefs.md_edit_mode;
     this.prefs = prefs;
     for (const session of this.cache.all()) {
       this.configure(session, delta.relabel);
+      if (modeChanged) this.refreshMarkdown(session);
       if (delta.delay) this.sync.reschedule(session);
     }
-    if (delta.layout || delta.relabel) this.view.requestMeasure();
+    if (delta.layout || delta.relabel || modeChanged) this.view.requestMeasure();
   }
 
   /* ------------------------------------------------------------------ layout */

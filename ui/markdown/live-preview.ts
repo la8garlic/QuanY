@@ -5,13 +5,13 @@
  * A line the caret touches shows its raw Markdown source.
  */
 
-import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
+import { markdownLanguage } from "@codemirror/lang-markdown";
 import { TreeFragment } from "@lezer/common";
 import { EditorState, Facet, StateField, type Extension, type Range } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, WidgetType, type ViewUpdate } from "@codemirror/view";
 import { t } from "../i18n";
 import type { DocId } from "../ipc";
-import { hydrateInline, imageSource, renderMarkdown } from "./reader";
+import { hydrateInline, imageSource, renderMarkdown } from "./preview";
 import { highlightCode } from "./highlight";
 import { mathSpans } from "./math";
 import { ICONS, copyText, currentTheme, mountChart, renderMath, renderMermaid, watchTheme, type ChartLang } from "./renderers";
@@ -477,13 +477,12 @@ function livePreview(docId: DocId | null) {
 /* ------------------------------------------------------------------ public API */
 
 /**
- * The full Markdown editing extension: the GFM syntax tree plus live preview decorations.
- * KaTeX, Mermaid and ECharts stay behind dynamic import() inside ./renderers.
+ * The Live Preview half of the Markdown extension: the GFM syntax tree plus the widgets and
+ * inline styling that make a `.md` tab read like Typora. The syntax support itself is mounted by
+ * `markdown/index.ts`, which combines this with the shared muscle-memory keymap.
  */
-export function markdownExtension(docId: DocId | null): Extension {
+export function liveEditorExtensions(docId: DocId | null): Extension {
   return [
-    markdown({ base: markdownLanguage, addKeymap: false, completeHTMLTags: false, pasteURLAsLink: false }),
-    EditorState.tabSize.of(4),
     assetDocument.of(docId),
     content,
     blockDecorations,

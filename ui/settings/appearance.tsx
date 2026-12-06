@@ -29,6 +29,7 @@ export function AppearanceSection(props: AppearanceProps) {
   const fontHelp = t("未指定本机正文字体时使用；点击会切回该预设。", "Used when no installed writing font is chosen; clicking switches back to this preset.");
   const size = t("正文字号", "Text size"), wrap = t("自动换行", "Wrap lines"), width = t("正文宽度", "Text width");
   const typewriter = t("打字机居中滚动", "Typewriter scrolling");
+  const mdMode = t("Markdown 默认编辑方式", "Default Markdown editing");
   const caretGuide = t("光标行提示", "Caret line guide");
   const interfaceSize = t("界面尺寸", "Interface size");
   const leading = t("行距", "Line spacing"), paragraphs = t("视觉段间距", "Paragraph spacing");
@@ -117,6 +118,11 @@ export function AppearanceSection(props: AppearanceProps) {
       select={value => change("paragraph_spacing", value)} /></Row>
     <Row label={width}><Options label={width} value={prefs.width}
       choices={[["reading", t("阅读宽度", "Reading")], ["full", t("铺满", "Full width")]]} select={value => change("width", value)} /></Row>
+    <Row label={mdMode} help={t("所见即所得即时渲染；左右对照左侧为诚实源码、右侧实时预览。Ctrl+E 纯净阅读始终可用。",
+      "Live preview renders as you type; split view puts honest source beside a live preview. Ctrl+E stays available in both.")}>
+      <Options label={mdMode} value={prefs.md_edit_mode}
+        choices={[["live", t("所见即所得", "Live preview")], ["split", t("左右对照", "Split view")]]}
+        select={value => change("md_edit_mode", value)} /></Row>
     <Row label={wrap}><Switch label={wrap} checked={prefs.wrap} select={value => change("wrap", value)} /></Row>
     <Row label={typewriter} help={t("光标保持在正文区域中部附近，鼠标滚轮翻看不受影响。", "Keep the caret near the middle of the page. Mouse wheel scrolling stays untouched.")}>
       <Switch label={typewriter} checked={prefs.typewriter} select={value => change("typewriter", value)} /></Row>

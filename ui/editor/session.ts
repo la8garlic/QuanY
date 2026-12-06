@@ -13,7 +13,7 @@ import type {
   ChangeOrigin, DocId, DocPatched, DocReloaded, DocumentData, DocumentSummary, ExternalConflict,
   Place, TabId, WindowSession,
 } from "../ipc";
-import type { Preferences } from "../preferences";
+import type { Preferences, MarkdownEditMode } from "../preferences";
 
 /** Live EditorView sessions kept in memory at once. */
 export const capacity = 8;
@@ -65,6 +65,8 @@ export interface TabSession {
   /** The Markdown live preview extension for this document, or `noMarkdown` for `.txt`. */
   markdownExt: Extension;
   markdownAssetId?: DocId | null;
+  /** Which Markdown editing mode `markdownExt` was built for; `undefined` for plain text. */
+  markdownMode?: MarkdownEditMode;
 }
 
 /** The document-synchronisation state of one viewport, owned by `DocumentSyncController`. */

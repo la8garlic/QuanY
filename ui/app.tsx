@@ -31,6 +31,8 @@ const DeleteFile = lazy(() => import("./delete-file").then(module => ({ default:
 const FindBar = lazy(() => import("./find-bar").then(module => ({ default: module.FindBar })));
 // The reader pulls in marked and DOMPurify, so it is only fetched when the reading view opens.
 const MarkdownReader = lazy(() => import("./markdown").then(module => ({ default: module.MarkdownReader })));
+// Same lazy boundary: a `.txt`-only window never downloads the preview engine at all.
+const MarkdownSplit = lazy(() => import("./markdown").then(module => ({ default: module.MarkdownSplit })));
 
 /**
  * The editor window.
@@ -87,6 +89,8 @@ export function App() {
   const activeSummary = activeId === null ? undefined : documents.get(activeId);
   const activeFormat = editor && activeId !== null ? editor.getFormat(activeId) : ("txt" as const);
   const markdownActive = activeFormat === "md";
+  /** 左右对照: only a real `.md` viewport that is not hidden behind the reading overlay. */
+  const splitMode = markdownActive && prefs.md_edit_mode === "split" && !overlays.reading;
   const activeTab = layout?.tabs.find(tab => tab.tab_id === activeTabId);
   const active = editor?.active ?? null;
   const diskConflict = useSyncExternalStore(
@@ -317,8 +321,13 @@ export function App() {
         drawerOpen={overlays.drawer} shortcuts={prefs.shortcuts} frozen={editor!.frozen} mergePreview={mergePreview} renaming={overlays.renaming}
         {...titlebarActions} />
         : <header className="titlebar starting" data-tauri-drag-region data-chrome>{t("泉涌", "QuanY")}</header>}
-      <section className="workspace">
+      <section className={"workspace" + (splitMode ? " md-split" : "")}>
         <div className={"writing" + (!active ? " writing-empty" : "")} ref={host} onPointerDown={() => { if (overlays.drawer) overlays.closeDrawer(); }} />
+        {splitMode && active && editor && (
+          <Suspense fallback={null}>
+            <MarkdownSplit editor={editor} docId={active.summary.is_draft ? null : active.docId} />
+          </Suspense>
+        )}
         {layout && !layout.tabs.length && <button className="empty-editor" data-chrome type="button" onClick={create}><FileText />{t("新建草稿", "New draft")}</button>}
         {overlays.reading && markdownActive && active && (
           <Suspense fallback={null}>
@@ -350,9 +359,10 @@ export function App() {
         )}
       </section>
       {editor && <StatusBar editor={editor} active={active} metric={prefs.status_metric} activeFormat={activeFormat}
-        markdownActive={markdownActive} reading={overlays.reading} dirty={dirty} syncCount={syncCount} pathLabel={pathLabel}
+        markdownActive={markdownActive} mdEditMode={prefs.md_edit_mode} reading={overlays.reading} dirty={dirty}
+        syncCount={syncCount} pathLabel={pathLabel}
         toggleReadingHint={prefs.shortcuts.toggleReading} statsOpen={overlays.statsOpen}
-        onToggleReading={reading.toggle} onResumeEditing={tabId => readOnly(tabId, false)}
+        onToggleReading={reading.toggle} onToggleMdMode={() => run(() => changePreference("md_edit_mode", prefs.md_edit_mode === "split" ? "live" : "split"))} onResumeEditing={tabId => readOnly(tabId, false)}
         onConvert={overlays.openConvert} onToggleDraftFormat={docId => editor.toggleDraftFormat(docId)}
         onToggleStats={overlays.toggleStats} />}
       {overlays.statsOpen && editor && <StatsPopup editor={editor} metric={prefs.status_metric}

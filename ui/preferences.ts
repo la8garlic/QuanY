@@ -12,6 +12,8 @@ export type FontPreset = "sans" | "serif" | "mono";
 export type CaretGuide = "off" | "rule" | "margin" | "line";
 /** Which figure the status bar shows: writing words or characters. */
 export type StatusMetric = "words" | "characters";
+/** How a Markdown tab edits: Typora-style live preview, or source beside a live preview. */
+export type MarkdownEditMode = "live" | "split";
 
 export interface Preferences {
   /** Any installed theme id. The host validates it; a missing theme falls back in the UI. */
@@ -32,6 +34,8 @@ export interface Preferences {
   typewriter: boolean;
   caret_guide: CaretGuide;
   status_metric: StatusMetric;
+  /** Remembered Markdown editing surface; `live` is the Typora-style default. */
+  md_edit_mode: MarkdownEditMode;
   autosave_ms: number;
   inherit_folder: boolean;
   language: Language;
@@ -48,6 +52,7 @@ export const defaultPrefs: Preferences = {
   ui_scale: "standard", text_size: 16, leading: 1.88,
   paragraph_spacing: "comfortable", width: "reading", wrap: true, typewriter: false, caret_guide: "rule",
   status_metric: "words",
+  md_edit_mode: "live",
   autosave_ms: 650, inherit_folder: true, language: "zh",
   restore_session: true, close_to_tray: true, silent_empty_draft: true,
   default_folder: null, recent_documents: [], shortcuts: defaultShortcuts,
@@ -101,6 +106,9 @@ export function updatePreference(prefs: Preferences, key: string, value: Json): 
         ? { ...prefs, caret_guide: value } : prefs;
     case "status_metric":
       return value === "words" || value === "characters" ? { ...prefs, status_metric: value } : prefs;
+    case "md_edit_mode":
+      // Mirrors the host's own guard: only these two surfaces exist.
+      return value === "live" || value === "split" ? { ...prefs, md_edit_mode: value } : prefs;
     case "inherit_folder": return typeof value === "boolean" ? { ...prefs, inherit_folder: value } : prefs;
     case "language": return value === "zh" || value === "en" ? { ...prefs, language: value } : prefs;
     case "restore_session":
