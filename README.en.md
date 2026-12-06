@@ -11,18 +11,18 @@ QuanY is a Windows plain-text editor with English and Simplified Chinese interfa
 
 1. Run `QuanY-Setup.exe` to install for your Windows account, or run the portable `QuanY.exe` directly.
 2. Press **Ctrl+T** for a new draft and **F2** to name it and save to disk, or **Ctrl+O** to open an existing TXT.
-3. Press **Ctrl+B** for the navigation hub. Bind a folder to browse its subfolders, or use a standalone window to see open files and drafts.
-4. Press **Ctrl+,** for appearance, default save folder, shortcuts and tray behavior.
+3. Press **Ctrl+K** (or click the folder icon at the top left) for folders and commands. Bind a folder to browse its subfolders; without one you see open files, drafts and recently used documents.
+4. Press **Ctrl+B** to toggle the standalone outline window, and **Ctrl+,** for appearance, default save folder, shortcuts and tray behavior.
 
 QuanY targets Windows x64 and uses the [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
 
 | Task | Controls |
 | --- | --- |
-| Write side by side | Drag a tab out of the title bar to create a window, or onto another window’s title bar to merge |
+| Write side by side | Drag a tab out of the title bar to move it into a new window, or onto another window’s title bar to merge |
 | Find and navigate | Press Ctrl+K for files and commands, type `>` for commands, `@` for headings, or `:line` to jump |
 | Search text | Press Ctrl+F for the current document or Ctrl+Shift+F for the bound folder |
-| Right-click the text | With no selection: paste, paste without formatting, a comparison view, read-only lock, find and snapshots. With a selection: search, text tools, external pipes and a reference card |
-| Tear out a panel | Tear the folder or outline into its own window, or pop a selection out as an always-on-top note |
+| Right-click the text | With no selection: paste, paste without formatting, clone to a new window here, read-only reading, find and snapshots. With a selection: the clipboard (including paste without formatting), Format / Chinese typography, direct find and external pipes. A read-only view drops every writing row |
+| Standalone outline window | Press Ctrl+B to toggle it; it names the document it follows, the paper-edge outline ruler in the main window steps aside, and the outline follows whichever editor window gains focus |
 | Edit older files | QuanY detects UTF-8, UTF-8 BOM, BOM-marked UTF-16 and GB18030 including GBK, with UTF-8 conversion in the status bar |
 | Compare and restore | Open Snapshots from the palette to compare lines or restore an earlier version |
 
