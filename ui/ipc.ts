@@ -1,7 +1,7 @@
 
 /** v2 wire types mirror the registered Rust commands and serde fields. */
 export type Encoding = "utf-8" | "utf-8-bom" | "utf-16-le" | "utf-16-be" | "gb18030";
-export interface Place { cursor_start: number; cursor_end: number; scroll_top: number }
+export interface Place { cursor_start: number; cursor_end: number; scroll_top: number; scroll_pos?: number | null }
 export interface DocumentSummary {
   id: number;
   name: string | null;
@@ -22,6 +22,8 @@ export interface DocumentData {
 export interface Edit { from: number; to: number; insert: string }
 export interface StageDocument {
   doc_id: number;
+  /** The viewport that produced the edit; the host moves only this tab's reading place. */
+  tab_id: number;
   base_version: number;
   token: string;
   utf16_length: number;
@@ -34,6 +36,8 @@ export interface DocPatched {
   edits: Edit[];
   pending: boolean;
   modified: number;
+  /** Every window holding the document receives this; only the originating viewport skips it. */
+  source_tab_id: number | null;
 }
 export interface DocReloaded {
   doc_id: number;
@@ -48,19 +52,23 @@ export interface ExternalConflict {
 }
 export interface Point { x: number; y: number }
 export interface Geometry extends Point { width: number; height: number; maximized: boolean }
-export interface WindowTab { doc_id: number; read_only: boolean }
+export interface WindowTab { tab_id: number; doc_id: number; read_only: boolean; place: Place }
 export interface WindowSession {
   id: string;
   kind: "editor" | "quick";
   folder: string | null;
   geometry: Geometry | null;
   pinned: boolean;
+  /** Stable viewport id; `active_doc` is derived from it for read-only consumers. */
+  active_tab: number | null;
   active_doc: number | null;
   z_order: number;
   tabs: WindowTab[];
 }
-export type NewWindow = { kind: "empty" } | { kind: "document"; doc_id: number; read_only: boolean } |
+export type NewWindow = { kind: "empty" } | { kind: "document"; doc_id: number; read_only: boolean; place?: Place | null } |
   { kind: "path"; path: string };
+/** One saved multi-window layout. `kind` is `"named"` or `"auto"` (Close-Burst protection). */
+export interface LayoutSnapshotSummary { id: number; name: string; kind: string; created: number; windows: number }
 export type TabDropTarget = { kind: "merge-into"; window_id: string } | ({ kind: "detach-at" } & Point);
 export interface DroppedPath { path: string; kind: "directory" | "document" | "unsupported" }
 export interface FolderView { root: string; directories: string[]; files: string[]; errors: string[] }
@@ -69,7 +77,7 @@ export interface SearchResult { hits: SearchHit[]; truncated: boolean; skipped_l
 export interface Revision { seq: number; written: number; created: number }
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type FlushRequest = { request_id: number } & (
-  { reason: "close-window" | "merge-windows" | "exit" | "update" } |
+  { reason: "close-window" | "merge-windows" | "exit" | "update" | "restore-layout" } |
   { reason: "promote-quick-tab" | "agent-document"; doc_id: number }
 );
 export interface FlushResult { request_id: number; error: string | null }
@@ -173,23 +181,31 @@ export const ipc = {
   openDocument: (path: string, read_only = false) => invoke<number>("open_document", { path, read_only }),
   openExisting: (doc_id: number, read_only = false) => invoke<WindowSession>("open_existing_document", { doc_id, read_only }),
   setFolder: (folder: string | null) => invoke<WindowSession>("set_workspace_folder", { folder }),
-  activateTab: (doc_id: number) => invoke<WindowSession>("activate_tab", { doc_id }),
-  moveTab: (doc_id: number, position: number) => invoke<WindowSession>("move_tab", { doc_id, position }),
-  closeTab: (doc_id: number) => invoke<WindowSession>("close_tab", { doc_id }),
+  activateTab: (tab_id: number) => invoke<WindowSession>("activate_tab", { tab_id }),
+  moveTab: (tab_id: number, position: number) => invoke<WindowSession>("move_tab", { tab_id, position }),
+  closeTab: (tab_id: number) => invoke<WindowSession>("close_tab", { tab_id }),
+  /** Open a second viewport of the same document right next to this one. */
+  cloneTab: (tab_id: number) => invoke<WindowSession>("clone_tab", { tab_id }),
   closeWindow: () => invoke<void>("close_editor_window"),
-  setReadOnly: (doc_id: number, read_only: boolean) => invoke<WindowSession>("set_tab_read_only", { doc_id, read_only }),
+  setReadOnly: (tab_id: number, read_only: boolean) => invoke<WindowSession>("set_tab_read_only", { tab_id, read_only }),
   pin: (pinned: boolean) => invoke<WindowSession>("set_window_pinned", { pinned }),
   probeTabDrop: () => invoke<TabDropTarget>("probe_tab_drop", { source_window: desktop.label }),
   cancelTabDrop: () => invoke<void>("cancel_tab_drop"),
-  detachTab: (doc_id: number, point: Point, inherit_folder: boolean) =>
-    invoke<WindowSession>("detach_tab", { source_window: desktop.label, doc_id, screen_x: point.x, screen_y: point.y, inherit_folder }),
-  transferTab: (doc_id: number, target_window: string, position: number) =>
-    invoke<WindowSession>("transfer_tab", { source_window: desktop.label, target_window, doc_id, position }),
+  detachTab: (tab_id: number, point: Point, inherit_folder: boolean) =>
+    invoke<WindowSession>("detach_tab", { source_window: desktop.label, tab_id, screen_x: point.x, screen_y: point.y, inherit_folder }),
+  transferTab: (tab_id: number, target_window: string, position: number) =>
+    invoke<WindowSession>("transfer_tab", { source_window: desktop.label, target_window, tab_id, position }),
   mergeWindows: () => invoke<WindowSession>("merge_all_windows", { target_window: desktop.label }),
   reopenClosed: () => invoke<WindowSession | null>("reopen_last_closed"),
   summonQuick: () => invoke<void>("summon_quick"),
   summonMain: () => invoke<void>("summon_main"),
-  promoteQuickTab: (doc_id: number) => invoke<void>("promote_quick_tab", { doc_id }),
+  /** Lift every open main editor to the front at once, ending on the most recent one. */
+  summonAllEditors: () => invoke<void>("summon_all_editors"),
+  promoteQuickTab: (tab_id: number) => invoke<void>("promote_quick_tab", { tab_id }),
+  saveLayoutSnapshot: (name: string) => invoke<LayoutSnapshotSummary>("save_layout_snapshot", { name }),
+  listLayoutSnapshots: () => invoke<LayoutSnapshotSummary[]>("list_layout_snapshots"),
+  restoreLayoutSnapshot: (snapshot_id: number) => invoke<void>("restore_layout_snapshot", { snapshot_id }),
+  deleteLayoutSnapshot: (snapshot_id: number) => invoke<void>("delete_layout_snapshot", { snapshot_id }),
   openSettings: () => invoke<void>("open_settings"),
   flushDone: (result: FlushResult) => invoke<void>("acknowledge_window_flush", { result }),
   exit: () => invoke<void>("request_app_exit"),
@@ -208,7 +224,7 @@ export const ipc = {
   adjacentDocument: (doc_id: number, direction: number) => invoke<string | null>("adjacent_document", { doc_id, direction }),
   reveal: (doc_id: number) => invoke<void>("open_document_location", { doc_id }),
   deleteDocument: (doc_id: number, expected_path: string) => invoke<void>("delete_document_permanently", { doc_id, expected_path }),
-  bookmark: (doc_id: number, place: Place) => invoke<void>("bookmark_document", { doc_id, place }),
+  bookmarkTab: (tab_id: number, place: Place) => invoke<void>("bookmark_tab", { tab_id, place }),
   chooseFolder: (directory: string | null = null) => invoke<string | null>("choose_folder", { directory }),
   choosePath: (save: boolean, name: string | null = null, preferred_format: import("./formats").DocumentExtension | null = null) =>
     invoke<string | null>("choose_document_path", { save, name, preferred_format }),

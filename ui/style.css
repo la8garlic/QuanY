@@ -206,6 +206,11 @@ svg { flex: none; width: 1rem; height: 1rem; stroke-width: 1.7; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1;
 }
 .tab.scratch .tab-name { font-style: italic; }
+/* The locator beside a tab name only appears while a document has a second viewport to tell apart. */
+.tab-view {
+  flex: none; color: var(--subtle); font-size: .625rem; letter-spacing: .02em;
+  white-space: nowrap; pointer-events: none; user-select: none; opacity: .8;
+}
 .tab-format, .draft-format {
   color: var(--format-ink); background: var(--format-bg); flex: none; font: 700 .5625rem/1 var(--ui-font);
   padding: .2rem .24rem; border-radius: .25rem; letter-spacing: .025em;
@@ -274,6 +279,42 @@ svg { flex: none; width: 1rem; height: 1rem; stroke-width: 1.7; }
 .writing .cm-editor .cm-selectionBackground, .writing .cm-editor.cm-focused .cm-selectionBackground {
   background: var(--accent-soft);
 }
+
+/* Caret guide: marks only the visual wrapped line that holds the caret, never the whole paragraph.
+   The layer lives inside `.cm-scroller`, so it scrolls with the content without any jitter. */
+.writing .cm-caretGuideLayer { pointer-events: none; }
+.writing .cm-caretGuideRule {
+  background: repeating-linear-gradient(to right, var(--accent) 0 5px, transparent 5px 10px);
+}
+.writing .cm-caretGuideSide { opacity: .55; }
+.writing .cm-caretGuideBody { opacity: .26; }
+.writing .cm-caretGuideLeft { -webkit-mask-image: linear-gradient(to left, #000 0%, rgba(0, 0, 0, .14) 100%); mask-image: linear-gradient(to left, #000 0%, rgba(0, 0, 0, .14) 100%); }
+.writing .cm-caretGuideRight { -webkit-mask-image: linear-gradient(to right, #000 0%, rgba(0, 0, 0, .14) 100%); mask-image: linear-gradient(to right, #000 0%, rgba(0, 0, 0, .14) 100%); }
+.writing .cm-caretGuideTick {
+  background: repeating-linear-gradient(to right, var(--accent) 0 3px, transparent 3px 6px);
+  border-radius: 1px; opacity: .72;
+}
+.writing .cm-caretGuideEdge { background: var(--accent); opacity: .65; border-radius: 1px; }
+.writing .cm-caretGuideWash { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+/* An unfocused window keeps a fainter guide so two windows can be compared side by side. */
+.writing .cm-editor:not(.cm-focused) .cm-caretGuideLayer { opacity: .45; }
+
+/* Remote/agent changes use the "saved" hue, so they can never be mistaken for the local caret
+   guide above. The pulse is a short wash that fades on its own; the mark is the quiet, persistent
+   hairline that says "someone else changed this line". */
+@keyframes remote-pulse {
+  from { background-color: color-mix(in srgb, var(--saved) 15%, transparent); }
+  to { background-color: transparent; }
+}
+.writing .cm-remote-pulse { animation: remote-pulse 1.6s ease-out forwards; border-radius: 3px; }
+.writing .cm-line.cm-remote-mark { position: relative; }
+.writing .cm-line.cm-remote-mark::before {
+  content: ""; position: absolute; left: -10px; top: 3px; bottom: 3px; width: 2px;
+  border-radius: 1px; background: var(--saved); opacity: .72; pointer-events: none;
+}
+/* A spaced paragraph already opens with blank space; the hairline must not run through it. */
+.writing .cm-line.paragraph-start.cm-remote-mark::before { top: calc(var(--paragraph-gap) + 3px); }
+
 .quick { --gutter: 19px; }
 .quick .writing .cm-content { padding-block: 20px 35px; }
 @media (max-width: 440px) {
@@ -396,6 +437,28 @@ svg { flex: none; width: 1rem; height: 1rem; stroke-width: 1.7; }
   position: absolute; z-index: 26; left: 50%; bottom: .8125rem; transform: translateX(-50%); max-width: calc(100% - 1.5rem);
   border-radius: 1.25rem; padding: .375rem .75rem; background: var(--ink); color: var(--canvas); pointer-events: none; font-size: .75rem;
 }
+/* Review pill for remote changes: the same surface as `.toast` and `.findbar`, anchored in the
+   bottom-right corner so it never sits over the text being read. */
+.remote-changes-pill {
+  position: absolute; right: 1rem; bottom: .875rem; z-index: 15;
+  display: flex; align-items: center; gap: .125rem; max-width: calc(100% - 2rem);
+  padding: .25rem .3125rem .25rem .625rem; border-radius: 1.25rem;
+  border: .0625rem solid var(--border); background: var(--panel); box-shadow: var(--shadow);
+  backdrop-filter: blur(1rem); color: var(--ink); font-size: .75rem; line-height: 1.5;
+  animation: stats-in 140ms ease-out;
+}
+.remote-changes-pill .remote-changes-text {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-right: .25rem;
+  font-variant-numeric: tabular-nums;
+}
+.remote-changes-pill .remote-step {
+  flex: none; min-width: 1.375rem; height: 1.375rem; padding-inline: .3125rem; border-radius: .6875rem;
+  color: var(--muted); font: 600 .75rem/1 var(--ui-font); white-space: nowrap;
+}
+.remote-changes-pill .remote-step:hover { background: var(--hover); color: var(--accent); }
+.remote-changes-pill .icon-button { width: 1.375rem; height: 1.375rem; }
+/* A save error owns the bottom edge of the workspace, so the pill steps above it instead. */
+.save-error ~ .remote-changes-pill { bottom: 4.5rem; }
 .popup {
   position: fixed; z-index: 50; width: min(14.875rem, calc(100% - 1rem)); max-height: min(26.25rem, calc(100dvh - 1rem));
   border-radius: .625rem; overflow: auto; padding: .3125rem; animation: panel-in 140ms ease-out; scrollbar-width: thin;
@@ -541,7 +604,7 @@ svg { flex: none; width: 1rem; height: 1rem; stroke-width: 1.7; }
 .settings-card nav button:hover { background: var(--hover); }
 .settings-card nav button[aria-current="true"] { background: var(--accent-soft); color: var(--accent); }
 .settings-content { min-height: 0; min-width: 0; display: flex; flex-direction: column; }
-.settings-content header, .snapshots header, .delete-file header {
+.settings-content header, .snapshots header, .layouts header, .delete-file header {
   display: flex; flex: none; justify-content: space-between; align-items: center; gap: .5rem; border-bottom: .0625rem solid var(--line);
 }
 .settings-content header { padding: .625rem 1rem .5rem; }
@@ -670,6 +733,35 @@ svg { flex: none; width: 1rem; height: 1rem; stroke-width: 1.7; }
 }
 .snapshots header { padding: .25rem .5rem .25rem .6875rem; }
 .snapshots header strong { font-weight: 500; }
+.layouts {
+  position: absolute; top: .5rem; right: .75rem; z-index: 21; width: min(24.5rem, calc(100% - 1.5rem));
+  max-height: calc(100% - 1rem); display: flex; flex-direction: column; overflow: hidden;
+  border: .0625rem solid var(--border); border-radius: .6875rem; background: var(--panel); box-shadow: var(--shadow);
+  backdrop-filter: blur(1rem); animation: panel-in .14s ease-out;
+}
+.layouts header { padding: .25rem .5rem .25rem .6875rem; }
+.layouts header strong { font-weight: 500; }
+.layout-list { overflow-y: auto; min-height: 0; scrollbar-width: thin; }
+.layout-row { display: flex; align-items: center; gap: .25rem; padding: .1875rem .3125rem .1875rem .5rem; }
+.layout-row + .layout-row { border-top: .0625rem solid var(--line); }
+.layout-restore {
+  flex: 1; min-width: 0; display: grid; gap: .0625rem; text-align: left;
+  padding: .25rem .375rem; border-radius: .3125rem;
+}
+.layout-restore:hover:not(:disabled) { background: var(--hover); }
+.layout-name, .layout-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.layout-name { font-size: .75rem; }
+.layout-meta { color: var(--muted); font-size: .6875rem; }
+.layout-actions {
+  flex: none; display: flex; align-items: center; gap: .3125rem;
+  padding: .3125rem .5rem; border-top: .0625rem solid var(--line);
+}
+.layout-input {
+  flex: 1; min-width: 0; height: 1.4375rem; padding: .0625rem .3125rem;
+  background: var(--canvas); border: .0625rem solid var(--border); border-radius: .3125rem;
+  outline: 0; font-size: .75rem; color: var(--ink); user-select: text;
+}
+.layout-input:focus { border-color: var(--accent); }
 .snapshot-actions, .snapshot-list { padding: .3125rem .5rem; display: flex; gap: .3125rem; align-items: center; }
 .snapshot-actions { flex: none; flex-wrap: wrap; border-top: .0625rem solid var(--line); }
 .snapshot-list { overflow-x: auto; flex: none; scrollbar-width: thin; border-bottom: .0625rem solid var(--line); }
@@ -703,11 +795,25 @@ svg { flex: none; width: 1rem; height: 1rem; stroke-width: 1.7; }
   html, body, #root { height: auto; overflow: visible; }
   body { background: #fff; color: #000; user-select: text; }
   .titlebar, .statusbar, .drawer, .findbar, .popup, .toast, .confirm-card, .save-error,
-  .empty-editor, .focus-exit, .snapshots, .overlay { display: none !important; }
+  .empty-editor, .focus-exit, .snapshots, .overlay, .remote-changes-pill { display: none !important; }
   .shell, .workspace, .writing, .writing .cm-editor, .writing .cm-scroller {
     display: block; width: auto; height: auto; overflow: visible; background: #fff; color: #000;
   }
   .writing .cm-content { width: auto; max-width: none; margin: 0; padding: 0; min-height: 0; }
   .writing .cm-line.paragraph-start { padding-top: var(--paragraph-gap); }
   .writing .cm-cursor, .writing .cm-selectionBackground { display: none; }
+  .cm-caretGuideLayer { display: none; }
+  .writing .cm-remote-pulse { animation: none !important; background: none !important; }
+  .writing .cm-line.cm-remote-mark::before { display: none !important; }
+}
+
+/* External status bar slot, written by out-of-process plugins over the agent bridge. */
+.external-status {
+  flex: none; display: flex; align-items: center; gap: .3125rem; min-width: 0;
+  color: var(--muted); font-size: .71875rem; white-space: nowrap;
+}
+.external-status-item { overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.external-status-sep { color: var(--subtle); }
+@media (max-width: 300px) {
+  .external-status { display: none; }
 }

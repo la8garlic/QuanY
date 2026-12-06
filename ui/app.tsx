@@ -3,13 +3,14 @@ import { isolateHistory } from "@codemirror/commands";
 import { BookOpen, FileText, LockKeyhole, PencilLine, X } from "lucide-react";
 import { Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { Drawer, type DrawerFile } from "./drawer";
+import { ExternalStatus } from "./external-status";
 import type { FindRequest } from "./find-bar";
 import { useFloatingPosition } from "./floating-position";
 import { documentExtension, draftSaveName, inferDraftFormat, parentPath, stripExtension, type OutlineItem } from "./formats";
 import { encodingName, errorText, locale, promoteQuickTabName, t, trayActionName } from "./i18n";
 import { desktop, ipc, listen, type DocumentData, type DocumentSummary, type RuntimeInfo, type SearchHit, type TabDropTarget, type WindowSession } from "./ipc";
-import { defaultPrefs, parsePreferences, usePreferences, type FontPreset, type Preferences } from "./preferences";
-import { TabPool } from "./tabs";
+import { defaultPrefs, parsePreferences, usePreferences, type CaretGuide, type FontPreset, type Preferences } from "./preferences";
+import { TabPool, type RemoteChangesSummary } from "./tabs";
 import { Titlebar, type TabLabel } from "./titlebar";
 import { page, selectText } from "./writing";
 import type { PaletteCommand } from "./palette";
@@ -22,20 +23,46 @@ import { currentMode, installedThemes, loadThemes, watchThemes } from "./themes"
 const Palette = lazy(() => import("./palette").then(module => ({ default: module.Palette })));
 const FolderSearch = lazy(() => import("./folder-search").then(module => ({ default: module.FolderSearch })));
 const Snapshots = lazy(() => import("./snapshots").then(module => ({ default: module.Snapshots })));
+const Layouts = lazy(() => import("./layouts").then(module => ({ default: module.Layouts })));
 const DeleteFile = lazy(() => import("./delete-file").then(module => ({ default: module.DeleteFile })));
 const FindBar = lazy(() => import("./find-bar").then(module => ({ default: module.FindBar })));
 // The reader pulls in marked and DOMPurify, so it is only fetched when the reading view opens.
 const MarkdownReader = lazy(() => import("./markdown").then(module => ({ default: module.MarkdownReader })));
 
-type Control = "commands" | "folder-search" | "snapshots";
+type Control = "commands" | "folder-search" | "snapshots" | "layouts";
 interface MenuItem { label: string; run(): void; shortcut?: string; disabled?: boolean }
 interface Menu { x: number; y: number; items: (MenuItem | null)[]; kind?: "more" }
 interface Failure { message: string; docId: number | null }
+
+/** The caret guide cycles rule -> margin -> line -> off -> rule from the command palette. */
+const caretGuideCycle: readonly CaretGuide[] = ["rule", "margin", "line", "off"];
+function caretGuideName(mode: CaretGuide) {
+  return mode === "rule" ? t("虚线标尺", "Dashed rule")
+    : mode === "margin" ? t("两侧刻度", "Margin ticks")
+    : mode === "line" ? t("行微光", "Line wash") : t("关闭", "Off");
+}
 
 function useEvent<Args extends unknown[], Result>(handler: (...args: Args) => Result) {
   const committed = useRef(handler);
   useLayoutEffect(() => { committed.current = handler; });
   return useCallback((...args: Args) => committed.current(...args), []);
+}
+
+/**
+ * One line of review text for the sync pill. A single off-screen change says so outright,
+ * because "1 change" alone would not explain why nothing moved on screen.
+ */
+function remoteChangeLabel(summary: RemoteChangesSummary) {
+  const lines = summary.lines.map(line => "L" + line);
+  const first = lines[0] ?? "";
+  if (summary.total === 1) {
+    return summary.offscreen > 0
+      ? t(`视口外更新 · ${first}`, `Offscreen change · ${first}`)
+      : t(`同步更新 1 处 · ${first}`, `Synced 1 change · ${first}`);
+  }
+  // Past three places the numbers stop being useful, so the pill keeps only the first two.
+  const brief = lines.length > 3 ? `${lines.slice(0, 2).join(", ")} …` : lines.join(", ");
+  return t(`同步更新 ${summary.total} 处 · ${brief}`, `Synced ${summary.total} changes · ${brief}`);
 }
 
 function Popup({ menu, close }: { menu: Menu; close(): void }) {
@@ -160,6 +187,7 @@ export function App() {
   const applyEditorPrefs = useCallback((next: Preferences) => pool.current!.setPreferences(next), []);
   const { prefs, currentPrefs, receivePrefs, syncPref, changePreference } = usePreferences(applyEditorPrefs);
   const [drawer, setDrawer] = useState(false);
+  /** The viewport being renamed, keyed by `tab_id` just like the titlebar's `TabLabel.id`. */
   const [renaming, setRenaming] = useState<number | null>(null);
   const [find, setFind] = useState<FindRequest | null>(null);
   const [menu, setMenu] = useState<Menu | null>(null);
@@ -185,6 +213,7 @@ export function App() {
 
   const toastTimer = useRef<number | undefined>(undefined);
   const zoomTimer = useRef<number | undefined>(undefined);
+  /** Both targets address a viewport, never a document. */
   const focusTarget = useRef<number | null>(null);
   const jumpTarget = useRef<{ id: number; line: number } | null>(null);
   const inventoryTimer = useRef<number | undefined>(undefined);
@@ -273,7 +302,7 @@ export function App() {
   }, [report]);
 
   const receiveLayout = useCallback((snapshot: WindowSession, documentData?: DocumentData) => {
-    const changed = windowState.current?.active_doc !== snapshot.active_doc;
+    const changed = windowState.current?.active_tab !== snapshot.active_tab;
     windowState.current = snapshot;
     pool.current!.setLayout(snapshot, documentData);
     setLayout(snapshot);
@@ -293,12 +322,12 @@ export function App() {
     const mounted = new TabPool(host.current!, currentPrefs.current, () => {
       redraw(value => value + 1);
       const jump = jumpTarget.current;
-      if (jump && mounted.active?.docId === jump.id) {
+      if (jump && mounted.active?.tabId === jump.id) {
         jumpTarget.current = null;
         focusTarget.current = null;
         requestAnimationFrame(() => { if (!disposed) moveToLine(mounted, jump.id, jump.line); });
       }
-      if (focusTarget.current !== null && mounted.active?.docId === focusTarget.current) {
+      if (focusTarget.current !== null && mounted.active?.tabId === focusTarget.current) {
         const id = focusTarget.current;
         focusTarget.current = null;
         requestAnimationFrame(() => { if (!disposed) mounted.focus(id); });
@@ -318,15 +347,17 @@ export function App() {
       listen("doc-external-conflict", conflict => afterBootstrap(() => mounted.externalConflict(conflict))),
       listen("doc-external-cleared", id => afterBootstrap(() => mounted.clearConflict(id))),
       listen("doc-jump", ({ doc_id, line }) => afterBootstrap(() => {
+        const tabId = mounted.tabIdForDoc(doc_id);
+        if (tabId === null) return;
         if (line === null) {
-          if (mounted.activeId === doc_id) mounted.focus(doc_id);
-          else focusTarget.current = doc_id;
+          if (mounted.activeTabId === tabId) mounted.focus(tabId);
+          else focusTarget.current = tabId;
           return;
         }
-        jumpTarget.current = { id: doc_id, line };
-        if (mounted.activeId === doc_id) {
+        jumpTarget.current = { id: tabId, line };
+        if (mounted.activeTabId === tabId) {
           jumpTarget.current = null;
-          requestAnimationFrame(() => { if (!disposed) moveToLine(mounted, doc_id, line); });
+          requestAnimationFrame(() => { if (!disposed) moveToLine(mounted, tabId, line); });
         }
       })),
       listen("doc-meta-changed", doc => afterBootstrap(() => mounted.updateMetadata(doc))),
@@ -360,8 +391,11 @@ export function App() {
       setWindows(snapshot.windows);
       setDocuments(new Map(snapshot.documents.map(doc => [doc.id, doc])));
       windowState.current = snapshot.layout;
-      if (snapshot.jump?.line === null) focusTarget.current = snapshot.jump.doc_id;
-      else if (snapshot.jump) jumpTarget.current = { id: snapshot.jump.doc_id, line: snapshot.jump.line };
+      const jumpTab = snapshot.jump
+        ? snapshot.layout.tabs.find(tab => tab.doc_id === snapshot.jump!.doc_id)?.tab_id ?? null
+        : null;
+      if (jumpTab !== null && snapshot.jump?.line === null) focusTarget.current = jumpTab;
+      else if (jumpTab !== null && snapshot.jump && snapshot.jump.line !== null) jumpTarget.current = { id: jumpTab, line: snapshot.jump.line };
       mounted.setLayout(snapshot.layout, snapshot.active_document);
       for (const conflict of snapshot.conflicts) mounted.externalConflict(conflict);
       setLayout(snapshot.layout);
@@ -417,15 +451,15 @@ export function App() {
     return () => window.removeEventListener("wheel", wheel);
   }, []);
 
-  function focus(id: number) {
-    if (pool.current!.active?.docId === id) pool.current!.focus(id);
-    else focusTarget.current = id;
+  function focus(tabId: number) {
+    if (pool.current!.active?.tabId === tabId) pool.current!.focus(tabId);
+    else focusTarget.current = tabId;
   }
 
-  function activate(id: number) {
+  function activate(tabId: number) {
     if (pool.current!.frozen) return;
-    focus(id);
-    if (windowState.current!.active_doc !== id) run(() => ipc.activateTab(id), id);
+    focus(tabId);
+    if (windowState.current!.active_tab !== tabId) run(() => ipc.activateTab(tabId));
   }
 
   function create() {
@@ -467,77 +501,94 @@ export function App() {
         const stem = doc?.name ? stripExtension(doc.name) : draftSaveName(draftText.split("\n", 1)[0]!);
         const chosen = await ipc.choosePath(true, stem || t("未命名", "Untitled"), preferred);
         if (!chosen) return;
-        await editor.save(id, chosen);
+        await editor.saveDoc(id, chosen);
       } else {
-        await editor.save(id);
+        await editor.saveDoc(id);
         editor.showConflict(id);
       }
       setNotice(previous => previous?.docId === id ? null : previous);
     }, id);
   }
 
-  async function rename(id: number, name: string) {
+  /** `tabId` addresses a viewport; the document it shows has to be looked up from it. */
+  async function rename(tabId: number, name: string) {
+    const docId = windowState.current?.tabs.find(entry => entry.tab_id === tabId)?.doc_id ?? null;
+    if (docId === null) { setRenaming(null); return; }
     const editor = pool.current!;
-    await editor.withLockedTab(id, async () => {
-      await editor.save(id, null, false);
-      const doc = documents.get(id);
-      const summary = doc?.is_draft ? await ipc.nameDraft(id, name) : await ipc.rename(id, name);
+    await editor.withLockedDoc(docId, async () => {
+      await editor.saveDoc(docId, null, false);
+      const doc = documents.get(docId);
+      const summary = doc?.is_draft ? await ipc.nameDraft(docId, name) : await ipc.rename(docId, name);
       editor.updateMetadata(summary);
-      if (summary.pending) await editor.save(id);
+      if (summary.pending) await editor.saveDoc(docId);
     });
     setRenaming(null);
-    focus(id);
+    focus(tabId);
   }
 
-  function closeTab(id: number) {
+  function closeTab(tabId: number) {
+    const docId = windowState.current!.tabs.find(tab => tab.tab_id === tabId)?.doc_id ?? null;
     run(async () => {
       const editor = pool.current!;
       if (editor.frozen) return;
-      await editor.withLockedTab(id, async () => {
-        await editor.save(id, null, true, true);
-        const next = await ipc.closeTab(id);
+      await editor.withLockedTab(tabId, async () => {
+        await editor.save(tabId, null, true, true);
+        const next = await ipc.closeTab(tabId);
         if (next.tabs.length === 0 && !next.folder) {
           if (next.kind === "quick" || windows.some(window => window.id !== next.id && window.kind === "editor")) {
             await ipc.closeWindow();
           } else focus(await ipc.createScratch());
         }
       });
-    }, id);
+    }, docId);
   }
 
-  function readOnly(id: number, value: boolean) {
+  function readOnly(tabId: number, value: boolean) {
+    const docId = windowState.current!.tabs.find(tab => tab.tab_id === tabId)?.doc_id ?? null;
     run(async () => {
       const editor = pool.current!;
-      await editor.withLockedTab(id, async () => {
-        await editor.save(id, null, false);
-        const changed = await ipc.setReadOnly(id, value);
+      await editor.withLockedTab(tabId, async () => {
+        await editor.save(tabId, null, false);
+        const changed = await ipc.setReadOnly(tabId, value);
         receiveLayout(changed);
       });
-    }, id);
+    }, docId);
   }
 
-  async function dropTab(id: number, target: TabDropTarget) {
+  /** Open a second viewport of the same document in this window. */
+  function cloneTab(tabId: number) {
+    run(async () => {
+      const editor = pool.current!;
+      await editor.save(tabId, null, false);
+      const changed = await ipc.cloneTab(tabId);
+      receiveLayout(changed);
+    });
+  }
+
+  async function dropTab(tabId: number, target: TabDropTarget) {
     const editor = pool.current!;
-    await editor.withLockedTab(id, async () => {
-      await editor.save(id, null, true, true);
+    await editor.withLockedTab(tabId, async () => {
+      await editor.save(tabId, null, true, true);
       if (target.kind === "merge-into") {
-        await ipc.transferTab(id, target.window_id, Number.MAX_SAFE_INTEGER);
+        await ipc.transferTab(tabId, target.window_id, Number.MAX_SAFE_INTEGER);
       } else {
-        await ipc.detachTab(id, target, currentPrefs.current.inherit_folder);
+        await ipc.detachTab(tabId, target, currentPrefs.current.inherit_folder);
       }
     });
   }
 
-  async function detach(id: number) {
+  async function detach(tabId: number) {
     const pos = await desktop.outerPosition();
-    await dropTab(id, { kind: "detach-at", x: pos.x + 54, y: pos.y + 46 });
+    await dropTab(tabId, { kind: "detach-at", x: pos.x + 54, y: pos.y + 46 });
   }
 
-  function openElsewhere(id: number, readOnly: boolean) {
+  function openElsewhere(tabId: number, readOnly: boolean) {
+    const tab = windowState.current!.tabs.find(entry => entry.tab_id === tabId);
+    if (!tab) return;
     run(async () => {
-      await pool.current!.save(id, null, false);
-      await ipc.newWindow({ kind: "document", doc_id: id, read_only: readOnly });
-    }, id);
+      await pool.current!.save(tabId, null, false);
+      await ipc.newWindow({ kind: "document", doc_id: tab.doc_id, read_only: readOnly, place: pool.current!.placeFor(tabId) ?? tab.place });
+    }, tab.doc_id);
   }
 
   async function openFromDrawer(file: DrawerFile, separate: boolean) {
@@ -545,21 +596,25 @@ export function App() {
     const id = file.document?.id;
     if (separate) {
       if (id !== undefined) {
-        await pool.current!.save(id, null, false);
-        await ipc.newWindow({ kind: "document", doc_id: id, read_only: false });
+        await pool.current!.saveDoc(id, null, false);
+        const tabId = pool.current!.tabIdForDoc(id);
+        const place = tabId !== null ? pool.current!.placeFor(tabId) ?? undefined : undefined;
+        await ipc.newWindow({ kind: "document", doc_id: id, read_only: false, place });
       } else await ipc.newWindow({ kind: "path", path: file.path! });
       return;
     }
     if (id !== undefined) {
-      if (windowState.current!.tabs.some(tab => tab.doc_id === id)) { activate(id); return; }
+      const here = windowState.current!.tabs.find(tab => tab.doc_id === id);
+      if (here) { activate(here.tab_id); return; }
       const elsewhere = windows.find(window => window.id !== desktop.label && window.tabs.some(tab => tab.doc_id === id));
       if (elsewhere) { await ipc.focusDocument(elsewhere.id, id); return; }
     }
     if (file.relative !== null) focus(await ipc.openWorkspaceDocument(file.relative));
     else if (file.path !== null) focus(await ipc.openDocument(file.path));
     else {
-      await ipc.openExisting(id!);
-      focus(id!);
+      const changed = await ipc.openExisting(id!);
+      const tabId = changed.tabs.find(tab => tab.doc_id === id)?.tab_id;
+      if (tabId !== undefined) focus(tabId);
     }
   }
 
@@ -632,32 +687,34 @@ export function App() {
 
   function tabMenu(event: MouseEvent<HTMLDivElement>, tab: TabLabel) {
     event.preventDefault();
-    const id = tab.id;
+    const tabId = tab.id;
+    const docId = tab.docId;
     setMenu({ x: event.clientX, y: event.clientY, items: [
-      { label: t("重命名", "Rename"), shortcut: prefs.shortcuts.rename, run: () => setRenaming(id) },
-      { label: t("独立成窗", "Detach to window"), disabled: layout!.tabs.length < 2, run: () => run(() => detach(id), id) },
-      { label: t("在新窗口同步打开", "Open a synced copy"), run: () => openElsewhere(id, tab.readOnly) },
-      { label: tab.readOnly ? t("恢复编辑", "Resume editing") : t("只读阅读", "Read-only reading"), run: () => readOnly(id, !tab.readOnly) },
-      { label: t("在资源管理器中显示", "Show in Explorer"), disabled: !tab.path, run: () => run(() => ipc.reveal(id), id) },
+      { label: t("重命名", "Rename"), shortcut: prefs.shortcuts.rename, run: () => setRenaming(tabId) },
+      { label: t("克隆标签（新视口）", "Clone tab (new view)"), run: () => cloneTab(tabId) },
+      { label: t("独立成窗", "Detach to window"), disabled: layout!.tabs.length < 2, run: () => run(() => detach(tabId), docId) },
+      { label: t("在新窗口同步打开", "Open a synced copy"), run: () => openElsewhere(tabId, tab.readOnly) },
+      { label: tab.readOnly ? t("恢复编辑", "Resume editing") : t("只读阅读", "Read-only reading"), run: () => readOnly(tabId, !tab.readOnly) },
+      { label: t("在资源管理器中显示", "Show in Explorer"), disabled: !tab.path, run: () => run(() => ipc.reveal(docId), docId) },
       null,
-      { label: t("关闭标签", "Close tab"), shortcut: prefs.shortcuts.close, run: () => closeTab(id) },
+      { label: t("关闭标签", "Close tab"), shortcut: prefs.shortcuts.close, run: () => closeTab(tabId) },
       { label: t("关闭其他标签", "Close other tabs"), disabled: layout!.tabs.length < 2, run: () => run(async () => {
-        const others = windowState.current!.tabs.filter(tab => tab.doc_id !== id);
-        await ipc.activateTab(id);
-        for (const tab of others) {
-          await pool.current!.withLockedTab(tab.doc_id, async () => {
-            await pool.current!.save(tab.doc_id, null, true, true);
-            await ipc.closeTab(tab.doc_id);
+        const others = windowState.current!.tabs.filter(entry => entry.tab_id !== tabId);
+        await ipc.activateTab(tabId);
+        for (const other of others) {
+          await pool.current!.withLockedTab(other.tab_id, async () => {
+            await pool.current!.save(other.tab_id, null, true, true);
+            await ipc.closeTab(other.tab_id);
           });
         }
-        focus(id);
+        focus(tabId);
       }) },
     ] });
   }
 
 
-  function moveToLine(editor: TabPool, id: number, line: number) {
-    if (editor.active?.docId !== id) return;
+  function moveToLine(editor: TabPool, tabId: number, line: number) {
+    if (editor.active?.tabId !== tabId) return;
     const view = editor.view;
     const at = view.state.doc.line(Math.min(line, view.state.doc.lines)).from;
     selectText(view, at);
@@ -667,25 +724,25 @@ export function App() {
   function goto(line: number) {
     const editor = pool.current!;
     const active = editor.active;
-    if (active) requestAnimationFrame(() => moveToLine(editor, active.docId, line));
+    if (active) requestAnimationFrame(() => moveToLine(editor, active.tabId, line));
   }
 
   async function openHit(hit: SearchHit) {
-    const id = await ipc.openWorkspaceDocument(hit.relative);
+    const tabId = await ipc.openWorkspaceDocument(hit.relative);
     closeControl();
-    if (pool.current!.active?.docId === id) goto(hit.line);
-    else jumpTarget.current = { id, line: hit.line };
+    if (pool.current!.activeTabId === tabId) goto(hit.line);
+    else jumpTarget.current = { id: tabId, line: hit.line };
   }
 
   async function checkpoint(id: number) {
-    await pool.current!.save(id, null, false);
+    await pool.current!.saveDoc(id, null, false);
     await ipc.createRevision(id);
   }
 
   function reopen() {
     run(async () => {
       const restored = await ipc.reopenClosed();
-      if (restored?.id === desktop.label && restored.active_doc !== null) focus(restored.active_doc);
+      if (restored?.id === desktop.label && restored.active_tab !== null) focus(restored.active_tab);
       if (!restored) notify(t("没有最近关闭的标签或窗口", "No recently closed tabs or windows"));
     });
   }
@@ -749,29 +806,32 @@ export function App() {
   }, []);
 
   const activeId = layout?.active_doc ?? null;
+  const activeTabId = layout?.active_tab ?? null;
   const activeSummary = activeId === null ? undefined : documents.get(activeId);
   const activeFormat = activeId === null ? "txt" : pool.current!.getFormat(activeId);
   const markdownActive = activeFormat === "md";
   // Leaving a `.md` tab must never strand the reader overlay over a plain-text document.
   useEffect(() => { if (!markdownActive) setReading(false); }, [markdownActive]);
-  const activeTab = layout?.tabs.find(tab => tab.doc_id === activeId);
+  const activeTab = layout?.tabs.find(tab => tab.tab_id === activeTabId);
   const diskConflict = activeId === null ? undefined : pool.current?.conflict(activeId);
+  /** Unreviewed remote/agent changes on the visible viewport, or `null` when there are none. */
+  const remoteChanges = activeTabId === null ? null : pool.current?.getRemoteChanges(activeTabId) ?? null;
   const canMerge = windows.some(window => window.id !== desktop.label && window.kind === "editor");
   const quickMainCommands: (PaletteCommand & { disabled?: boolean })[] = layout?.kind === "quick" ? [
     { id: "main-window", title: trayActionName("main"), quick: true, run: () => run(ipc.summonMain) },
-    { id: "promote-quick-tab", title: promoteQuickTabName(), quick: true, disabled: activeId === null,
-      run: () => run(() => ipc.promoteQuickTab(activeId!), activeId) },
+    { id: "promote-quick-tab", title: promoteQuickTabName(), quick: true, disabled: activeTabId === null,
+      run: () => run(() => ipc.promoteQuickTab(activeTabId!)) },
   ] : [];
   const actions: Record<ShortcutAction, () => void> = {
     palette: () => openControl("commands"),
     settings: () => run(ipc.openSettings),
     folderSearch: () => openControl("folder-search"),
-    scratch: create, window: newWindow, close: () => activeId === null ? run(ipc.closeWindow) : closeTab(activeId),
+    scratch: create, window: newWindow, close: () => activeTabId === null ? run(ipc.closeWindow) : closeTab(activeTabId),
     reopen, drawer: () => setDrawer(value => !value), open: () => run(chooseFile),
     find: () => openFind(false), replace: () => openFind(true),
     save: () => { if (activeId !== null) save(activeId); },
     saveAs: () => { if (activeId !== null) save(activeId, true); },
-    rename: () => { if (activeId !== null) setRenaming(activeId); },
+    rename: () => { if (activeTabId !== null) setRenaming(activeTabId); },
     toggleReading,
   };
 
@@ -806,16 +866,31 @@ export function App() {
         keywords: "focus fullscreen 专注 全屏", run: toggleFocusMode },
       { id: "typewriter", title: prefs.typewriter ? t("关闭打字机居中滚动", "Turn off typewriter scrolling") : t("切换打字机居中滚动", "Toggle typewriter scrolling"),
         keywords: "typewriter 打字机 居中", run: () => run(() => changePreference("typewriter", !prefs.typewriter)) },
+      { id: "caret-guide",
+        title: t("光标行提示：", "Caret line guide: ") + caretGuideName(prefs.caret_guide) + " → "
+          + caretGuideName(caretGuideCycle[(caretGuideCycle.indexOf(prefs.caret_guide) + 1) % caretGuideCycle.length]!),
+        keywords: "caret guide ruler line 光标 标尺 虚线 提示",
+        run: () => run(() => changePreference("caret_guide",
+          caretGuideCycle[(caretGuideCycle.indexOf(prefs.caret_guide) + 1) % caretGuideCycle.length]!)) },
       { id: "print", title: t("打印 / 导出 PDF", "Print / export PDF"),
         keywords: "print pdf 打印 导出", run: () => window.print() },
+      { id: "summon-all", title: t("显示全部编辑窗口", "Show all editor windows"),
+        keywords: "summon alt tab 全部 窗口 平铺 抬起", run: () => run(ipc.summonAllEditors) },
+      { id: "save-layout", title: t("保存当前窗口布局…", "Save current window layout…"),
+        keywords: "layout snapshot 布局 快照 保存", run: () => openControl("layouts") },
+      { id: "restore-layout", title: t("恢复窗口布局…", "Restore a window layout…"),
+        keywords: "layout snapshot restore 布局 快照 恢复", run: () => openControl("layouts") },
     ];
     if (layout!.folder) commands.push({ id: "unbind", title: t("关闭当前文件夹", "Unbind current folder"), run: unbind });
     if (canMerge) commands.push({ id: "merge", title: t("合并全部编辑窗口到此窗", "Merge editor windows into this window"), run: () => run(ipc.mergeWindows) });
-    if (activeId !== null) {
+    if (activeId !== null && activeTabId !== null) {
       const id = activeId;
+      const tabId = activeTabId;
       commands.push(...(["save", "saveAs", "rename", "find", "replace"] as const).map(action => shortcutCommand(action)),
+        { id: "clone-tab", title: t("克隆当前标签（同文对照）", "Clone current tab (same-document view)"),
+          keywords: "clone split view 克隆 对照 视口", run: () => cloneTab(tabId) },
         { id: "read-only", title: activeTab?.read_only ? t("恢复编辑", "Resume editing") : t("只读阅读", "Read-only reading"),
-          run: () => readOnly(id, !activeTab!.read_only) },
+          run: () => readOnly(tabId, !activeTab!.read_only) },
         { id: "snapshots", title: t("查看版本快照", "View snapshots"), run: () => openControl("snapshots") },
         { id: "checkpoint", title: t("保存当前快照", "Save snapshot"), run: () => run(() => checkpoint(id), id) },
         { id: "adjacent-prev", title: t("同目录上一篇", "Previous file in folder"), shortcut: "Alt+←",
@@ -826,7 +901,7 @@ export function App() {
           keywords: "format chinese 排版 中文 规范", run: () => formatProse(false) },
         { id: "format-chinese-space", title: t("中文规范排版（含中英间距）", "Normalize Chinese prose (with CJK–Latin spacing)"),
           keywords: "format chinese spacing 排版 中文 间距", run: () => formatProse(true) });
-      if (layout!.tabs.length > 1) commands.push({ id: "detach", title: t("当前标签独立成窗", "Detach current tab"), run: () => run(() => detach(id), id) });
+      if (layout!.tabs.length > 1) commands.push({ id: "detach", title: t("当前标签独立成窗", "Detach current tab"), run: () => run(() => detach(tabId), id) });
       if (markdownActive) commands.push({
         id: "reading-view", shortcut: prefs.shortcuts.toggleReading,
         title: reading ? t("返回 Markdown 源码编辑", "Back to Markdown source") : t("纯净阅读视图", "Pure reading view"),
@@ -862,7 +937,7 @@ export function App() {
       { label: shortcutLabel("find"), shortcut: prefs.shortcuts.find, disabled: activeId === null, run: actions.find },
       { label: shortcutLabel("replace"), shortcut: prefs.shortcuts.replace, disabled: activeId === null, run: actions.replace },
       { label: activeTab?.read_only ? t("恢复编辑", "Resume editing") : t("只读阅读", "Read-only reading"),
-        disabled: !activeTab, run: () => readOnly(activeId!, !activeTab!.read_only) },
+        disabled: !activeTab, run: () => readOnly(activeTabId!, !activeTab!.read_only) },
       { label: t("版本快照", "Snapshots"), disabled: activeId === null, run: () => openControl("snapshots") },
       null,
       { label: shortcutLabel("open"), shortcut: prefs.shortcuts.open, run: actions.open },
@@ -870,8 +945,12 @@ export function App() {
       { label: shortcutLabel("folderSearch"), shortcut: prefs.shortcuts.folderSearch, run: actions.folderSearch },
       { label: shortcutLabel("saveAs"), shortcut: prefs.shortcuts.saveAs, disabled: activeId === null, run: actions.saveAs },
       null,
-      { label: t("当前标签独立成窗", "Detach current tab"), disabled: activeId === null || layout!.tabs.length < 2,
-        run: () => run(() => detach(activeId!), activeId) },
+      { label: t("克隆当前标签（新视口）", "Clone current tab (new view)"), disabled: activeTabId === null,
+        run: () => cloneTab(activeTabId!) },
+      { label: t("当前标签独立成窗", "Detach current tab"), disabled: activeTabId === null || layout!.tabs.length < 2,
+        run: () => run(() => detach(activeTabId!), activeId) },
+      { label: t("显示全部编辑窗口", "Show all editor windows"), run: () => run(ipc.summonAllEditors) },
+      { label: t("窗口布局快照…", "Window layout snapshots…"), run: () => openControl("layouts") },
       { label: t("合并全部编辑窗口", "Merge editor windows"), disabled: !canMerge, run: () => run(ipc.mergeWindows) },
       { label: shortcutLabel("window"), shortcut: prefs.shortcuts.window, run: actions.window },
       null,
@@ -890,6 +969,11 @@ export function App() {
       toggleFocusMode();
       return;
     }
+    // The layout panel owns a text field, so it takes Esc itself and swallows everything else.
+    if (control === "layouts") {
+      if (key === "escape") { event.preventDefault(); closeControl(); }
+      return;
+    }
     if (control && control !== "snapshots") {
       if (action) {
         event.preventDefault();
@@ -905,6 +989,8 @@ export function App() {
       else if (drawer) setDrawer(false);
       else if (find) closeFind();
       else if (statsOpen) setStatsOpen(false);
+      // Nothing else is open, so Esc belongs to the review pill whenever one is actually on screen.
+      else if (!reading && remoteChanges?.showPill && activeTabId !== null) pool.current?.clearRemoteChanges(activeTabId);
       // The reader's lightbox closes itself on Esc and stops the event, so reaching here means
       // no overlay is open and leaving the reading view is what the key should do.
       else if (reading) toggleReading();
@@ -924,7 +1010,7 @@ export function App() {
     if (/^[1-9]$/.test(key)) {
       event.preventDefault();
       const tab = layout.tabs[Number(key) - 1];
-      if (tab) activate(tab.doc_id);
+      if (tab) activate(tab.tab_id);
     } else if (key === "+" || key === "=" || key === "-" || key === "0") {
       event.preventDefault();
       zoom.current(key === "0" ? "reset" : key === "-" ? -1 : 1);
@@ -934,7 +1020,7 @@ export function App() {
   const active = editor?.active;
   const mountedDoc = active?.docId ?? null;
   const quick = layout?.kind === "quick";
-  const bodyMounted = layout !== null && mountedDoc === layout.active_doc;
+  const bodyMounted = layout !== null && editor?.activeTabId === layout.active_tab;
   useLayoutEffect(() => {
     if (!capabilities || !bodyMounted || firstFrameSent.current) return;
     const frame = window.setTimeout(() => {
@@ -971,15 +1057,36 @@ export function App() {
     }, [editor, reading]),
   );
   const layoutTabs = layout?.tabs;
+  /** How many viewports of each document are open across every window. */
+  const viewCounts = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const window of currentWindows) {
+      for (const tab of window.tabs) counts.set(tab.doc_id, (counts.get(tab.doc_id) ?? 0) + 1);
+    }
+    return counts;
+  }, [currentWindows]);
+  const hasMultiView = [...viewCounts.values()].some(count => count >= 2);
+  // The locator next to a multi-view tab is the caret's line, so it has to follow the caret.
+  // `TabPool` already debounces cross-line moves by 130ms, and a single-view window never
+  // pays for the subscription at all.
+  const [cursorTick, setCursorTick] = useState(0);
+  useEffect(() => {
+    if (!hasMultiView || !editor) return;
+    return editor.subscribeCursor(() => setCursorTick(tick => tick + 1));
+  }, [editor, hasMultiView]);
   const tabs = useMemo<TabLabel[]>(() => layoutTabs?.map(tab => {
     const doc = documents.get(tab.doc_id);
+    // The locator only earns its place once a document has a second viewport to tell apart.
+    const line = (viewCounts.get(tab.doc_id) ?? 0) >= 2 ? editor?.getTabLine(tab.tab_id) ?? null : null;
     return {
-      id: tab.doc_id, name: doc?.name ?? (doc?.is_draft ? t("未命名草稿", "Untitled draft") : t("正在读取…", "Loading…")),
+      id: tab.tab_id, docId: tab.doc_id,
+      name: doc?.name ?? (doc?.is_draft ? t("未命名草稿", "Untitled draft") : t("正在读取…", "Loading…")),
       path: doc?.path ?? null, draft: doc?.is_draft ?? false,
       format: doc ? editor?.getFormat(doc.id) ?? documentExtension(doc.path) : null,
-      dirty: Boolean(doc?.pending || editor?.dirty(tab.doc_id)), readOnly: tab.read_only,
+      dirty: Boolean(doc?.pending || editor?.dirty(tab.tab_id)), readOnly: tab.read_only,
+      viewHint: line === null ? undefined : "L" + line,
     };
-  }) ?? [], [layoutTabs, documents, editor, structureVersion, prefs.language]);
+  }) ?? [], [layoutTabs, documents, editor, structureVersion, prefs.language, viewCounts, cursorTick]);
   const titlebarActions = {
     activate: useEvent(activate),
     closeTab: useEvent(closeTab),
@@ -992,7 +1099,7 @@ export function App() {
     beginRename: setRenaming,
     cancelRename: useEvent(() => setRenaming(null)),
     rename: useEvent(rename),
-    reorder: useEvent(async (id: number, position: number) => { await ipc.moveTab(id, position); }),
+    reorder: useEvent(async (tabId: number, position: number) => { await ipc.moveTab(tabId, position); }),
     drop: useEvent(dropTab),
     closeWindow: useEvent(() => run(ipc.closeWindow)),
     report,
@@ -1009,8 +1116,9 @@ export function App() {
     settings: useEvent(actions.settings),
     report,
   };
-  const syncCount = active ? currentWindows.filter(window => window.tabs.some(tab => tab.doc_id === active.docId)).length : 0;
-  const dirty = active && (active.summary.pending || editor!.dirty(active.docId));
+  const syncCount = active ? currentWindows.reduce((total, window) =>
+    total + window.tabs.filter(tab => tab.doc_id === active.docId).length, 0) : 0;
+  const dirty = active && (active.summary.pending || editor!.dirty(active.tabId));
   const pathLabel = active?.summary.path ?? (active?.summary.is_draft ? t("临时草稿", "Draft") : "");
   const showEncoding = active && active.summary.encoding !== "utf-8";
 
@@ -1023,7 +1131,7 @@ export function App() {
       }}>
       {focusMode && <button type="button" className="focus-exit" onClick={toggleFocusMode}
         aria-label={t("退出专注（F11）", "Exit focus (F11)")}>{t("退出专注（F11）", "Exit focus (F11)")}</button>}
-      {layout ? <Titlebar tabs={tabs} active={layout.active_doc} pinned={layout.pinned}
+      {layout ? <Titlebar tabs={tabs} active={layout.active_tab} pinned={layout.pinned}
         drawerOpen={drawer} shortcuts={prefs.shortcuts} frozen={editor!.frozen} mergePreview={mergePreview} renaming={renaming}
         {...titlebarActions} />
         : <header className="titlebar starting" data-tauri-drag-region>{t("泉涌", "QuanY")}</header>}
@@ -1046,6 +1154,7 @@ export function App() {
               const view = editor!.view;
               view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: body }, annotations: isolateHistory.of("full"), userEvent: "input.restore" });
             }} close={closeControl} />}
+          {control === "layouts" && <Layouts close={closeControl} />}
           {find && active && !reading && <FindBar view={editor!.view} request={find} close={closeFind} />}
         </Suspense>
         {convert !== null && <section className="confirm-card" role="dialog" aria-label={t("转换为 UTF-8", "Convert to UTF-8")}>
@@ -1090,6 +1199,23 @@ export function App() {
           <button type="button" className="icon-button" aria-label={t("关闭提示", "Dismiss message")} onClick={() => setNotice(null)}><X /></button>
         </div>}
         {toast && <aside className="toast" role="status">{toast}</aside>}
+        {remoteChanges?.showPill && !reading && activeTabId !== null && (
+          <aside className="remote-changes-pill" role="status">
+            <span className="remote-changes-text">{remoteChangeLabel(remoteChanges)}</span>
+            {remoteChanges.total > 1 ? <>
+              <button type="button" className="remote-step" title={t("上一处", "Previous change")}
+                aria-label={t("上一处", "Previous change")}
+                onClick={() => editor!.jumpRemoteChange(activeTabId, -1)}>↑</button>
+              <button type="button" className="remote-step" title={t("下一处", "Next change")}
+                aria-label={t("下一处", "Next change")}
+                onClick={() => editor!.jumpRemoteChange(activeTabId, 1)}>↓</button>
+            </> : <button type="button" className="remote-step" onClick={() => editor!.jumpRemoteChange(activeTabId, 1)}>
+              {t("跳转", "Jump")}
+            </button>}
+            <button type="button" className="icon-button" aria-label={t("关闭提示", "Dismiss message")}
+              onClick={() => editor!.clearRemoteChanges(activeTabId)}><X /></button>
+          </aside>
+        )}
       </section>
       <footer className="statusbar">
         <div className="status-left">
@@ -1104,10 +1230,11 @@ export function App() {
             {reading ? t("编辑源码", "Edit source") : t("阅读视图", "Reading view")}</button>}
           {active?.readOnly && <button type="button" className="status-chip locked" title={t("点击恢复编辑", "Click to resume editing")}
             onClick={() => readOnly(active.docId, false)}><LockKeyhole />{t("只读阅读", "Read only")}</button>}
-          {syncCount > 1 && <span className="sync-chip">· {syncCount}{t(" 窗同步", " windows synced")}</span>}
+          {syncCount > 1 && <span className="sync-chip">· {syncCount}{t(" 视口同步", " views synced")}</span>}
           {showEncoding && <button type="button" className="status-chip encoding" title={t("转换为 UTF-8", "Convert to UTF-8")}
             onClick={() => setConvert(active.docId)}>{encodingName(active.summary.encoding)}</button>}
         </div>
+        <ExternalStatus />
         {editor && <WordCount editor={editor} metric={metric} open={statsOpen} toggle={() => setStatsOpen(value => !value)} />}
       </footer>
       {statsOpen && editor && <StatsPopup editor={editor} metric={metric} chooseMetric={chooseMetric} close={() => setStatsOpen(false)} />}

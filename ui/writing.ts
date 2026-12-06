@@ -1,14 +1,15 @@
 
-import { Annotation, Compartment, EditorSelection, EditorState, type Extension, type Text, type TransactionSpec } from "@codemirror/state";
+import { Annotation, Compartment, EditorSelection, EditorState, StateEffect, StateField, type Extension, type Text, type TransactionSpec } from "@codemirror/state";
 import { history, historyKeymap, insertNewline, standardKeymap } from "@codemirror/commands";
-import { Decoration, drawSelection, EditorView, keymap, placeholder, ViewPlugin, type ViewUpdate } from "@codemirror/view";
+import { Decoration, drawSelection, EditorView, keymap, layer, placeholder, RectangleMarker, ViewPlugin, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 import { t } from "./i18n";
+import type { CaretGuide } from "./preferences";
 import { documentCounts } from "./statistics";
 import type { Place } from "./ipc";
 
 export const remoteSync = Annotation.define<boolean>();
 const wrapping = new Compartment(), access = new Compartment(), labels = new Compartment(), spacing = new Compartment();
-const typewriter = new Compartment();
+const typewriter = new Compartment(), caretGuide = new Compartment();
 /** Holds the Markdown live preview for `.md` tabs and stays empty (`[]`) for `.txt`. */
 export const markdown = new Compartment();
 const readRules = (readOnly: boolean) => [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)];
@@ -73,20 +74,207 @@ const keys = keymap.of([
   ...standardKeymap,
 ]);
 
-export function writingState(doc: string | Text, place: Place, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, updates: Extension, markdownExt: Extension) {
+/**
+ * Geometry of the single visual wrapped line under the caret, expressed in the layer's own
+ * coordinate space (the same one CodeMirror's built-in `getBase` uses, hence the scale division).
+ */
+interface GuideBox {
+  top: number;
+  height: number;
+  bottom: number;
+  /** Left edge of the writing sheet, so the gutters can be told apart from the text column. */
+  contentLeft: number;
+  contentRight: number;
+  scrollerWidth: number;
+}
+
+function guideBox(view: EditorView): GuideBox | null {
+  const main = view.state.selection.main;
+  // A non-empty selection must never be crossed by a rule.
+  if (!main.empty) return null;
+  const coords = view.coordsAtPos(main.head, main.assoc || 1);
+  if (!coords) return null;
+  const scroller = view.scrollDOM;
+  const scaleX = view.scaleX || 1, scaleY = view.scaleY || 1;
+  const scrollRect = scroller.getBoundingClientRect();
+  const baseTop = scrollRect.top - scroller.scrollTop * scaleY;
+  const baseLeft = scrollRect.left - scroller.scrollLeft * scaleX;
+  const contentRect = view.contentDOM.getBoundingClientRect();
+  // CodeMirror's LayerView already applies `scale(1/scaleX, 1/scaleY)` to the layer wrapper,
+  // so marker coordinates stay in un-divided screen-pixel offsets just like `RectangleMarker.forRange`.
+  const top = coords.top - baseTop;
+  const height = coords.bottom - coords.top;
+  return {
+    top, height, bottom: top + height,
+    contentLeft: Math.max(0, contentRect.left - baseLeft),
+    contentRight: contentRect.right - baseLeft,
+    scrollerWidth: scroller.clientWidth * scaleX,
+  };
+}
+
+/** Dashed rule 2px under the caret's visual line: bold in the gutters, restrained under the text. */
+function ruleMarkers(view: EditorView): readonly RectangleMarker[] {
+  const box = guideBox(view);
+  if (!box) return [];
+  const top = box.bottom + 2;
+  const marks: RectangleMarker[] = [];
+  if (box.contentLeft > 0) {
+    marks.push(new RectangleMarker("cm-caretGuideRule cm-caretGuideSide cm-caretGuideLeft", 0, top, box.contentLeft, 1));
+  }
+  if (box.contentRight < box.scrollerWidth) {
+    marks.push(new RectangleMarker("cm-caretGuideRule cm-caretGuideSide cm-caretGuideRight", box.contentRight, top, box.scrollerWidth - box.contentRight, 1));
+  }
+  if (box.contentRight > box.contentLeft) {
+    marks.push(new RectangleMarker("cm-caretGuideRule cm-caretGuideBody", box.contentLeft, top, box.contentRight - box.contentLeft, 1));
+  }
+  return marks;
+}
+
+/** Short ticks in the gutters only; nothing is ever drawn over the text itself. */
+function marginMarkers(view: EditorView): readonly RectangleMarker[] {
+  const box = guideBox(view);
+  if (!box) return [];
+  const leftGutter = box.contentLeft;
+  const rightGutter = Math.max(0, box.scrollerWidth - box.contentRight);
+  // Full width or a narrow split leaves too little room for ticks, so fall back to a hairline at the edge.
+  if (leftGutter < 22 || rightGutter < 22) {
+    const height = box.height * 0.6;
+    return [new RectangleMarker("cm-caretGuideEdge cm-caretGuideFallback",
+      Math.max(0, box.contentLeft - 6), box.top + (box.height - height) / 2, 2, height)];
+  }
+  const middle = box.top + box.height / 2 - 1;
+  const leftWidth = Math.min(18, leftGutter - 12), rightWidth = Math.min(18, rightGutter - 12);
+  return [
+    new RectangleMarker("cm-caretGuideTick", box.contentLeft - 8 - leftWidth, middle, leftWidth, 2),
+    new RectangleMarker("cm-caretGuideTick", box.contentRight + 8, middle, rightWidth, 2),
+  ];
+}
+
+/** A faint band over exactly one visual line plus a hairline at the sheet's left edge. */
+function washMarkers(view: EditorView): readonly RectangleMarker[] {
+  const box = guideBox(view);
+  if (!box) return [];
+  const fullWidth = Math.max(box.scrollerWidth, box.contentRight);
+  return [
+    new RectangleMarker("cm-caretGuideWash", 0, box.top, fullWidth, box.height),
+    new RectangleMarker("cm-caretGuideEdge", Math.max(0, box.contentLeft - 6), box.top, 2, box.height),
+  ];
+}
+
+function guideLayer(markers: (view: EditorView) => readonly RectangleMarker[]) {
+  return layer({
+    above: false,
+    // CodeMirror passes `layer.class` directly to `classList.add(...)`, so it MUST be a single token with no spaces.
+    class: "cm-caretGuideLayer",
+    update: update => update.docChanged || update.selectionSet || update.viewportChanged
+      || update.geometryChanged || update.focusChanged,
+    markers,
+  });
+}
+
+/** One extension per mode, built once so the compartment can compare them by identity. */
+const caretGuideLayers: Record<CaretGuide, Extension> = {
+  off: [],
+  rule: guideLayer(ruleMarkers),
+  margin: guideLayer(marginMarkers),
+  line: guideLayer(washMarkers),
+};
+
+export function caretGuideExtension(mode: CaretGuide): Extension {
+  return caretGuideLayers[mode] ?? caretGuideLayers.off;
+}
+
+/**
+ * Feedback for text that arrived from another window or from an agent, as opposed to the local
+ * caret guide above: a short wash over the lines that just changed, plus a hairline in the left
+ * margin for the lines still waiting to be reviewed. Both are plain line decorations held in a
+ * state field, so they scroll with the document, follow edits through `tr.changes`, and never
+ * touch the caret or the selection.
+ */
+/** Washes the given line positions for one pulse; `token` identifies this round. */
+export const setRemotePulse = StateEffect.define<{ lines: number[]; token: number }>();
+/** Ignored unless `token` still matches, so a stale timer can never clear a newer pulse. */
+export const clearRemotePulse = StateEffect.define<number>();
+export const setRemoteMarks = StateEffect.define<number[]>();
+
+const pulseLine = Decoration.line({ class: "cm-remote-pulse" });
+const markLine = Decoration.line({ class: "cm-remote-mark" });
+
+interface RemoteFeedback {
+  /** Line-start positions, kept alongside the sets so every update can re-snap them to real lines. */
+  pulse: number[];
+  marks: number[];
+  pulseSet: DecorationSet;
+  markSet: DecorationSet;
+  token: number;
+}
+
+function lineSet(deco: Decoration, doc: Text, positions: readonly number[]): DecorationSet {
+  if (!positions.length) return Decoration.none;
+  const starts: number[] = [];
+  for (const position of positions) {
+    const from = doc.lineAt(Math.max(0, Math.min(position, doc.length))).from;
+    if (!starts.includes(from)) starts.push(from);
+  }
+  if (!starts.length) return Decoration.none;
+  starts.sort((a, b) => a - b);
+  return Decoration.set(starts.map(from => deco.range(from)), true);
+}
+
+const remoteFeedback = StateField.define<RemoteFeedback>({
+  create: () => ({ pulse: [], marks: [], pulseSet: Decoration.none, markSet: Decoration.none, token: 0 }),
+  update(value, transaction) {
+    let pulse = value.pulse, marks = value.marks, token = value.token, touched = false;
+    if (transaction.docChanged) {
+      // `-1` keeps a mark on the line it started on instead of drifting into inserted text.
+      pulse = pulse.map(position => transaction.changes.mapPos(position, -1));
+      marks = marks.map(position => transaction.changes.mapPos(position, -1));
+      touched = true;
+    }
+    for (const effect of transaction.effects) {
+      if (effect.is(setRemotePulse)) {
+        pulse = [...effect.value.lines];
+        token = effect.value.token;
+        touched = true;
+      } else if (effect.is(clearRemotePulse)) {
+        if (effect.value === token) { pulse = []; token = 0; touched = true; }
+      } else if (effect.is(setRemoteMarks)) {
+        marks = [...effect.value];
+        touched = true;
+      }
+    }
+    if (!touched) return value;
+    const doc = transaction.newDoc;
+    return {
+      pulse, marks, token,
+      pulseSet: lineSet(pulseLine, doc, pulse),
+      markSet: lineSet(markLine, doc, marks),
+    };
+  },
+  provide: field => [
+    EditorView.decorations.from(field, (value: RemoteFeedback) => value.pulseSet),
+    EditorView.decorations.from(field, (value: RemoteFeedback) => value.markSet),
+  ],
+});
+
+/** Registered once for every viewport: empty decoration sets cost nothing while no sync happens. */
+export const remoteChangeFeedback: Extension = remoteFeedback;
+
+export function writingState(doc: string | Text, place: Place, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, caretGuideMode: CaretGuide, updates: Extension, markdownExt: Extension) {
   return EditorState.create({
     doc,
     selection: EditorSelection.single(Math.min(doc.length, place.cursor_start), Math.min(doc.length, place.cursor_end)),
     extensions: [
       documentCounts, keys, history(), drawSelection(), spacing.of(spaced ? paragraphSpacing : []), updates,
       typewriter.of(typewriterMode ? typewriterScroll : []),
+      caretGuide.of(caretGuideExtension(caretGuideMode)),
       labels.of(labelRules()), access.of(readRules(readOnly)), wrapping.of(wrap ? EditorView.lineWrapping : []),
-      markdown.of(markdownExt),
+      markdown.of(markdownExt), remoteChangeFeedback,
     ],
   });
 }
 
-export function writingConfiguration(state: EditorState, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, relabel: boolean, markdownExt: Extension): TransactionSpec | undefined {
+export function writingConfiguration(state: EditorState, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, caretGuideMode: CaretGuide, relabel: boolean, markdownExt: Extension): TransactionSpec | undefined {
   const effects = [];
   if (state.readOnly !== readOnly) effects.push(access.reconfigure(readRules(readOnly)));
   if ((wrapping.get(state) === EditorView.lineWrapping) !== wrap) {
@@ -97,6 +285,9 @@ export function writingConfiguration(state: EditorState, readOnly: boolean, wrap
   }
   if ((typewriter.get(state) === typewriterScroll) !== typewriterMode) {
     effects.push(typewriter.reconfigure(typewriterMode ? typewriterScroll : []));
+  }
+  if (caretGuide.get(state) !== caretGuideExtension(caretGuideMode)) {
+    effects.push(caretGuide.reconfigure(caretGuideExtension(caretGuideMode)));
   }
   if (markdown.get(state) !== markdownExt) {
     effects.push(markdown.reconfigure(markdownExt));

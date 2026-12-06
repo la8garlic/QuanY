@@ -596,9 +596,12 @@ pub fn delete_document_permanently(
         .into());
     }
     let tx = db.transaction()?;
+    // The cascading delete drops every viewport of this document, so each window that was
+    // showing one has to fall back to a sibling tab before the rows disappear.
     tx.execute(
-        "UPDATE windows SET active_doc=(SELECT doc_id FROM window_tabs
-        WHERE window_id=windows.id AND doc_id<>?1 ORDER BY position LIMIT 1) WHERE active_doc=?1",
+        "UPDATE windows SET active_tab=(SELECT tab_id FROM window_tabs
+        WHERE window_id=windows.id AND doc_id<>?1 ORDER BY position LIMIT 1)
+        WHERE active_tab IN (SELECT tab_id FROM window_tabs WHERE doc_id=?1)",
         [id],
     )?;
     tx.execute("DELETE FROM documents WHERE id=?1", [id])?;
@@ -807,6 +810,7 @@ mod tests {
                 db,
                 &StageDocument {
                     doc_id: id,
+                    tab_id: 0,
                     base_version: 0,
                     token: "append".into(),
                     utf16_length: 3,
@@ -901,6 +905,7 @@ mod tests {
                 db,
                 &StageDocument {
                     doc_id: id,
+                    tab_id: 0,
                     base_version: reloaded_version,
                     token: "edit".into(),
                     utf16_length: 7,
@@ -921,6 +926,59 @@ mod tests {
             assert!(convert_to_utf8(db, tracked, id).is_err());
             assert_eq!(fs::read(&path)?, b"external");
             assert_eq!(chunks::read_body(db, id)?, "local");
+            Ok(())
+        })
+    }
+
+    /// Deleting a document cascades away every viewport of it, so each window that had one
+    /// active must fall back to a surviving sibling tab — never to a dangling `tab_id`.
+    #[test]
+    fn deleting_a_multi_viewport_document_retires_every_window_activation() -> Result<()> {
+        use crate::windows::session::{self, WindowKind, WindowSession, WindowTab};
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        let path = root.path().join("doomed.txt");
+        fs::write(&path, "bye")?;
+        library.access(|Session { db, tracked }| {
+            let doomed = open_disk_file(db, tracked, &path)?.id;
+            let keep = root.path().join("keep.txt");
+            fs::write(&keep, "stay")?;
+            let survivor_id = open_disk_file(db, tracked, &keep)?.id;
+
+            // editor-1 shows the doomed document twice and keeps a sibling tab behind it.
+            let mut first = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            first.insert_tab(WindowTab::new(doomed, false), 0);
+            first.insert_tab(WindowTab::new(doomed, false), 1);
+            first.insert_tab(WindowTab::new(survivor_id, false), 2);
+            session::save(db, &mut first)?;
+            // editor-2 has only doomed viewports, so its activation must become NULL.
+            let mut second = WindowSession::new("editor-2".into(), WindowKind::Editor);
+            second.insert_tab(WindowTab::new(doomed, true), 0);
+            session::save(db, &mut second)?;
+
+            let doomed_tabs: Vec<i64> = first
+                .tabs
+                .iter()
+                .filter(|tab| tab.doc_id == doomed)
+                .map(|tab| tab.tab_id)
+                .collect();
+            assert_eq!(doomed_tabs.len(), 2);
+            first.activate(doomed_tabs[1])?;
+            session::save(db, &mut first)?;
+
+            delete_document_permanently(db, tracked, doomed, &dunce::canonicalize(&path)?)?;
+            assert!(!path.exists());
+
+            let first = session::require(db, "editor-1")?;
+            assert_eq!(first.tabs.len(), 1);
+            assert_eq!(first.tabs[0].doc_id, survivor_id);
+            assert_eq!(first.active_tab, Some(first.tabs[0].tab_id));
+            assert_eq!(first.active_doc, Some(survivor_id));
+
+            let second = session::require(db, "editor-2")?;
+            assert!(second.tabs.is_empty());
+            assert_eq!(second.active_tab, None);
+            assert_eq!(second.active_doc, None);
             Ok(())
         })
     }

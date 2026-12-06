@@ -40,6 +40,7 @@ pub enum FlushReason {
     MergeWindows,
     Exit,
     Update,
+    RestoreLayout,
     PromoteQuickTab { doc_id: i64 },
     AgentDocument { doc_id: i64 },
 }
@@ -312,6 +313,7 @@ pub async fn close(app: AppHandle, id: String) -> std::result::Result<(), String
     publish_pending(&app, Some(id.clone()), None).await?;
     on_main(&app, move |app| match action {
         CloseAction::Hide => {
+            super::guard_burst_on_last_window(app)?;
             super::save_layouts(app)?;
             super::hide(app, &super::live(app, &id)?)
         }
@@ -328,8 +330,41 @@ pub async fn merge(app: AppHandle, id: String) -> std::result::Result<WindowSess
     on_main(&app, move |app| super::merge_all_windows(app, &id)).await
 }
 
-pub async fn promote_quick_tab(app: AppHandle, doc_id: i64) -> std::result::Result<(), String> {
+/// Rebuild a stored layout. The snapshot is validated before anything is flushed, so a stale
+/// one can never destroy the windows that are open right now, and every unsaved edit is on
+/// disk before the windows are torn down.
+pub async fn restore_layout(app: AppHandle, snapshot_id: i64) -> std::result::Result<(), String> {
+    on_main(&app, move |app| {
+        super::validate_layout_snapshot(app, snapshot_id)
+    })
+    .await?;
+    let guard = flush(&app, FlushReason::RestoreLayout, None).await?;
+    publish_pending(&app, None, None).await?;
+    on_main(&app, move |app| {
+        super::restore_layout_snapshot(app, snapshot_id, guard)
+    })
+    .await
+}
+
+pub async fn promote_quick_tab(app: AppHandle, tab_id: i64) -> std::result::Result<(), String> {
     let source = Some(QUICK.to_owned());
+    let doc_id = on_main(&app, move |app| {
+        app.state::<Library>().access(|Session { db, .. }| {
+            let layout = session::require(db, QUICK)?;
+            if layout.active_tab != Some(tab_id) {
+                return Err(
+                    "Only the active quick capture tab can be moved to the main window".into(),
+                );
+            }
+            layout
+                .tabs
+                .iter()
+                .find(|tab| tab.tab_id == tab_id)
+                .map(|tab| tab.doc_id)
+                .ok_or_else(|| "Tab is not open in this window".into())
+        })
+    })
+    .await?;
     let _guard = flush(
         &app,
         FlushReason::PromoteQuickTab { doc_id },
@@ -337,7 +372,7 @@ pub async fn promote_quick_tab(app: AppHandle, doc_id: i64) -> std::result::Resu
     )
     .await?;
     publish_pending(&app, source, Some(doc_id)).await?;
-    on_main(&app, move |app| super::promote_quick_tab(app, doc_id)).await
+    on_main(&app, move |app| super::promote_quick_tab(app, tab_id)).await
 }
 
 async fn prepare(app: &AppHandle, reason: FlushReason) -> std::result::Result<FlushGuard, String> {
@@ -359,6 +394,7 @@ async fn prepare(app: &AppHandle, reason: FlushReason) -> std::result::Result<Fl
 }
 
 pub async fn exit(app: AppHandle) -> std::result::Result<(), String> {
+    on_main(&app, super::guard_burst_on_last_window).await?;
     let _guard = prepare(&app, FlushReason::Exit).await?;
     on_main(&app, |app| {
         if let Some(window) = app.get_webview_window(SETTINGS) {
@@ -428,6 +464,12 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
                     eprintln!("Could not record editor focus: {error}");
                 }
             });
+        }
+        // Moving and resizing fire continuously, so the geometry is only written back once the
+        // window settles. `windows-changed` is deliberately not emitted: repainting the other
+        // windows in the middle of a drag is exactly the jitter this avoids.
+        tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+            super::schedule_geometry(&app, &id);
         }
         _ => (),
     }

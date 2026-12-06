@@ -1,14 +1,15 @@
 use crate::{
     archive, commands,
     document_watch::DocumentWatch,
+    events::{EventBus, StatusSlots},
     files::Result,
     runtime::RuntimeProfile,
     storage::{self, Library, Session},
     windows::{self, lifecycle, session::WindowSession},
 };
 use quany_protocol::{
-    AgentCommand, Failure, Manifest, Request, Response, Target, BODY_LIMIT, FRAME_LIMIT, MANIFEST,
-    PIPE_PREFIX, VERSION,
+    AgentCommand, BridgeEvent, EventTopic, Failure, Manifest, Request, Response, Target,
+    BODY_LIMIT, FRAME_LIMIT, MANIFEST, PIPE_PREFIX, VERSION,
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -25,8 +26,19 @@ use tauri::{AppHandle, Manager};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::windows::named_pipe::{NamedPipeServer, ServerOptions},
-    sync::Semaphore,
+    sync::{broadcast::error::RecvError, OwnedSemaphorePermit, Semaphore},
 };
+
+/// Concurrent short-lived RPC connections. Unchanged from the original single-semaphore limit.
+const RPC_PERMITS: usize = 8;
+/// Concurrent long-lived event subscribers. Kept separate so a burst of watchers can never
+/// starve the request/response path used by agents.
+const SUBSCRIBER_PERMITS: usize = 16;
+/// Budget for writing one event frame. A subscriber that cannot keep up within this window is
+/// disconnected rather than being allowed to apply backpressure to the editor.
+const EVENT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Idle period after which a quiet subscriber is probed for a closed pipe.
+const SUBSCRIBER_IDLE_PROBE: Duration = Duration::from_secs(30);
 
 pub struct Bridge(PathBuf);
 
@@ -53,8 +65,9 @@ impl Bridge {
         app.manage(Self(path));
 
         let handle = app.clone();
+        let events = app.state::<EventBus>().inner().clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(error) = serve(pipe, token, first, move |command| {
+            if let Err(error) = serve(pipe, token, first, events, move |command| {
                 let app = handle.clone();
                 let manifest = manifest.clone();
                 async move { dispatch(&app, &manifest, command).await }
@@ -109,13 +122,15 @@ async fn serve<F, Fut>(
     pipe: String,
     token: String,
     mut server: NamedPipeServer,
+    events: EventBus,
     dispatch: F,
 ) -> io::Result<()>
 where
     F: Fn(AgentCommand) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = std::result::Result<Value, Failure>> + Send + 'static,
 {
-    let connections = Arc::new(Semaphore::new(8));
+    let connections = Arc::new(Semaphore::new(RPC_PERMITS));
+    let subscribers = Arc::new(Semaphore::new(SUBSCRIBER_PERMITS));
     loop {
         server.connect().await?;
         let connected = server;
@@ -125,36 +140,77 @@ where
         };
         let dispatch = dispatch.clone();
         let token = token.clone();
+        let events = events.clone();
+        let subscribers = subscribers.clone();
         tauri::async_runtime::spawn(async move {
-            let _permit = permit;
-            let _ = exchange(connected, &token, dispatch).await;
+            let _ = exchange(connected, &token, &events, subscribers, permit, dispatch).await;
         });
     }
 }
 
-async fn exchange<F, Fut>(mut stream: NamedPipeServer, token: &str, dispatch: F) -> io::Result<()>
+/// Authenticate the first frame, then either upgrade to a long-lived event stream or answer
+/// one request. The short-connection permit is released before a subscription is held, so a
+/// watcher never occupies an RPC slot.
+async fn exchange<F, Fut>(
+    mut stream: NamedPipeServer,
+    token: &str,
+    events: &EventBus,
+    subscribers: Arc<Semaphore>,
+    permit: OwnedSemaphorePermit,
+    dispatch: F,
+) -> io::Result<()>
 where
     F: FnOnce(AgentCommand) -> Fut,
     Fut: Future<Output = std::result::Result<Value, Failure>>,
 {
     let mut bytes = Vec::new();
-    let mut reader = BufReader::new(&mut stream).take(FRAME_LIMIT as u64 + 1);
-    tokio::time::timeout(Duration::from_secs(5), reader.read_until(b'\n', &mut bytes)).await??;
+    {
+        let mut reader = BufReader::new(&mut stream).take(FRAME_LIMIT as u64 + 1);
+        tokio::time::timeout(Duration::from_secs(5), reader.read_until(b'\n', &mut bytes))
+            .await??;
+    }
     if bytes.is_empty() {
         return Ok(());
     }
-    let result = if bytes.len() > FRAME_LIMIT || bytes.last() != Some(&b'\n') {
+    let command = if bytes.len() > FRAME_LIMIT || bytes.last() != Some(&b'\n') {
         Err(Failure::new(
             "invalid_frame",
             "Expected a bounded newline-terminated JSON request",
         ))
     } else {
         match serde_json::from_slice::<Request>(&bytes) {
-            Ok(request) if token_matches(token, &request.token) => dispatch(request.command).await,
+            Ok(request) if token_matches(token, &request.token) => Ok(request.command),
             Ok(_) => Err(Failure::new("unauthorized", "Invalid bridge token")),
             Err(error) => Err(Failure::new("invalid_request", error.to_string())),
         }
     };
+    let command = match command {
+        Ok(command) => command,
+        Err(error) => return respond(stream, Err(error)).await,
+    };
+    if let AgentCommand::Subscribe { topics } = command {
+        // Hand the short-connection slot back before taking a subscriber slot.
+        drop(permit);
+        let Ok(_subscriber) = subscribers.try_acquire_owned() else {
+            return respond(
+                stream,
+                Err(Failure::new(
+                    "too_many_subscribers",
+                    "The bridge already serves the maximum number of event subscribers",
+                )),
+            )
+            .await;
+        };
+        return stream_events(stream, events, topics, SUBSCRIBER_IDLE_PROBE).await;
+    }
+    let result = dispatch(command).await;
+    respond(stream, result).await
+}
+
+async fn respond(
+    mut stream: NamedPipeServer,
+    result: std::result::Result<Value, Failure>,
+) -> io::Result<()> {
     let response = match result {
         Ok(result) => Response::Ok { result },
         Err(error) => Response::Err { error },
@@ -172,6 +228,72 @@ where
     tokio::time::timeout(Duration::from_secs(5), stream.write_all(&bytes)).await??;
     // Keep the server handle alive until the client has consumed the response.
     let _ = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut [0])).await;
+    Ok(())
+}
+
+/// Push newline-delimited events until the client goes away. Every write is bounded, so a
+/// stalled consumer is dropped instead of ever slowing the broadcast publisher down.
+///
+/// `idle_probe` is how long a silent subscriber waits before checking the pipe is still
+/// there; tests shorten it so the probe path is exercised without a real timeout.
+async fn stream_events(
+    mut stream: NamedPipeServer,
+    events: &EventBus,
+    topics: Vec<EventTopic>,
+    idle_probe: Duration,
+) -> io::Result<()> {
+    let mut receiver = events.subscribe();
+    write_event(
+        &mut stream,
+        &BridgeEvent::Subscribed {
+            protocol_version: VERSION,
+            topics: topics.clone(),
+        },
+    )
+    .await?;
+    loop {
+        // `timeout` rather than `select!` keeps this within the enabled tokio features.
+        let received = match tokio::time::timeout(idle_probe, receiver.recv()).await {
+            Ok(received) => received,
+            Err(_) => {
+                // The client never sends frames, so a probe is only there to notice a closed
+                // pipe. It must never block: a pending read would freeze this subscriber for
+                // the whole probe window and delay every event that arrives meanwhile.
+                let mut probe = [0u8; 1];
+                match stream.try_read(&mut probe) {
+                    // The client hung up.
+                    Ok(0) => return Ok(()),
+                    // Alive with nothing to say: carry on immediately.
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    // The pipe itself is gone.
+                    Err(_) => return Ok(()),
+                    // A subscriber is not supposed to write; ignore whatever it sent.
+                    Ok(_) => continue,
+                }
+            }
+        };
+        match received {
+            Ok(event) => {
+                let wanted =
+                    topics.is_empty() || event.topic().is_some_and(|topic| topics.contains(&topic));
+                if wanted {
+                    write_event(&mut stream, &event).await?;
+                }
+            }
+            // The subscriber fell behind and lost events. Report it and carry on; the
+            // publisher is never blocked by a slow reader.
+            Err(RecvError::Lagged(dropped)) => {
+                write_event(&mut stream, &BridgeEvent::Lagged { dropped }).await?;
+            }
+            Err(RecvError::Closed) => return Ok(()),
+        }
+    }
+}
+
+async fn write_event(stream: &mut NamedPipeServer, event: &BridgeEvent) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(event)?;
+    bytes.push(b'\n');
+    tokio::time::timeout(EVENT_WRITE_TIMEOUT, stream.write_all(&bytes)).await??;
     Ok(())
 }
 
@@ -316,6 +438,20 @@ async fn dispatch(
     command: AgentCommand,
 ) -> std::result::Result<Value, Failure> {
     match command {
+        // Handled during the connection upgrade, never through the request/response path.
+        AgentCommand::Subscribe { .. } => Err(Failure::new(
+            "invalid_request",
+            "Subscribe must be the first frame of its own connection",
+        )),
+        AgentCommand::SetStatus {
+            source,
+            text,
+            ttl_secs,
+        } => {
+            let slots = app.state::<StatusSlots>();
+            let items = slots.set(app, &source, text.as_deref(), ttl_secs)?;
+            Ok(json!({ "slots": items }))
+        }
         AgentCommand::Status | AgentCommand::List => {
             let status = matches!(command, AgentCommand::Status);
             let info = manifest.clone();
@@ -510,7 +646,7 @@ mod tests {
         runtime.block_on(async {
             let server = listener(&manifest.pipe, true)?;
             let info = manifest.clone();
-            let handle = tokio::spawn(serve(info.pipe.clone(), info.token.clone(), server, move |command| {
+            let handle = tokio::spawn(serve(info.pipe.clone(), info.token.clone(), server, EventBus::new(), move |command| {
                 let library = library.clone();
                 let info = info.clone();
                 async move {
@@ -524,8 +660,8 @@ mod tests {
                                 let tx = db.transaction()?;
                                 let id = storage::insert_scratch_with_body(&tx, &body)?;
                                 let mut layout = WindowSession::new("editor-1".into(), WindowKind::Editor);
-                                layout.insert_tab(session::WindowTab { doc_id: id, read_only: false }, 0);
-                                session::save(&tx, &layout)?;
+                                layout.insert_tab(session::WindowTab::new(id, false), 0);
+                                session::save(&tx, &mut layout)?;
                                 tx.commit()?;
                                 Ok(json!({"doc_id": id}))
                             }
@@ -538,6 +674,8 @@ mod tests {
                                 }
                             }
                             AgentCommand::Open { .. } => Err("Opening a native window requires the GUI".into()),
+                            AgentCommand::Subscribe { .. } => Err("Subscribe is handled during the upgrade".into()),
+                            AgentCommand::SetStatus { .. } => Err("Status slots need a live AppHandle".into()),
                         }
                     });
                     if let Some(error) = conflict { return Err(error); }
@@ -566,6 +704,338 @@ mod tests {
                 assert_eq!(ok(request(&manifest, token, AgentCommand::Read { target: Target::Doc(id) })?)["body"], "updated");
                 Ok(())
             }).await?;
+            handle.abort();
+            workflow
+        })
+    }
+
+    /// Open a raw subscriber connection and send the handshake frame.
+    fn subscribe(manifest: &Manifest, token: &str, topics: Vec<EventTopic>) -> Result<fs::File> {
+        let mut pipe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&manifest.pipe)?;
+        serde_json::to_writer(
+            &mut pipe,
+            &Request {
+                token: token.to_owned(),
+                command: AgentCommand::Subscribe { topics },
+            },
+        )?;
+        pipe.write_all(b"\n")?;
+        pipe.flush()?;
+        Ok(pipe)
+    }
+
+    fn next_frame(pipe: &mut fs::File) -> Result<BridgeEvent> {
+        let mut line = Vec::new();
+        std::io::BufReader::new(pipe).read_until(b'\n', &mut line)?;
+        Ok(serde_json::from_slice(&line)?)
+    }
+
+    /// Spin up a bridge whose short-connection path only serves status slots.
+    fn status_bridge(directory: &Path) -> Result<(Manifest, Arc<StatusSlots>)> {
+        let manifest = Manifest {
+            protocol_version: VERSION,
+            app_version: "test".into(),
+            pid: std::process::id(),
+            mode: "workspace".into(),
+            data_dir: directory.to_path_buf(),
+            pipe: pipe_name(directory),
+            token: new_token()?,
+        };
+        Ok((manifest, Arc::new(StatusSlots::new())))
+    }
+
+    #[test]
+    fn subscription_requires_the_bridge_token() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let directory = dunce::canonicalize(root.path())?;
+        let (manifest, _) = status_bridge(&directory)?;
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async {
+            let server = listener(&manifest.pipe, true)?;
+            let info = manifest.clone();
+            let handle = tokio::spawn(serve(
+                info.pipe.clone(),
+                info.token.clone(),
+                server,
+                EventBus::new(),
+                move |_| async { Err(Failure::new("unused", "unused")) },
+            ));
+            let workflow = tokio::task::spawn_blocking(move || -> Result<()> {
+                let mut pipe = subscribe(&manifest, "wrong-token", Vec::new())?;
+                let mut line = Vec::new();
+                std::io::BufReader::new(&mut pipe).read_until(b'\n', &mut line)?;
+                let response: Response = serde_json::from_slice(&line)?;
+                // An unauthenticated subscribe must never be upgraded to a stream.
+                assert!(
+                    matches!(response, Response::Err { error } if error.error == "unauthorized")
+                );
+                Ok(())
+            })
+            .await?;
+            handle.abort();
+            workflow
+        })
+    }
+
+    #[test]
+    fn subscribers_receive_the_handshake_then_live_activity_events() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let directory = dunce::canonicalize(root.path())?;
+        let (manifest, _) = status_bridge(&directory)?;
+        let events = EventBus::new();
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async {
+            let server = listener(&manifest.pipe, true)?;
+            let info = manifest.clone();
+            let bus = events.clone();
+            let handle = tokio::spawn(serve(
+                info.pipe.clone(),
+                info.token.clone(),
+                server,
+                bus,
+                move |_| async { Err(Failure::new("unused", "unused")) },
+            ));
+            let workflow = tokio::task::spawn_blocking(move || -> Result<()> {
+                let mut pipe = subscribe(&manifest, &manifest.token, Vec::new())?;
+                assert_eq!(
+                    next_frame(&mut pipe)?,
+                    BridgeEvent::Subscribed {
+                        protocol_version: VERSION,
+                        topics: Vec::new(),
+                    }
+                );
+                // The editor publishes while the client is blocked reading the pipe.
+                let activity = BridgeEvent::Activity {
+                    ts_ms: 1,
+                    window_id: "editor-1".into(),
+                    doc_id: 7,
+                    inserted_chars: 12,
+                    deleted_utf16: 3,
+                    doc_version: 4,
+                };
+                events.emit(activity.clone());
+                assert_eq!(next_frame(&mut pipe)?, activity);
+                events.emit(BridgeEvent::DocumentSaved {
+                    ts_ms: 2,
+                    doc_id: 7,
+                    is_draft: false,
+                    pending: false,
+                });
+                assert!(matches!(
+                    next_frame(&mut pipe)?,
+                    BridgeEvent::DocumentSaved { doc_id: 7, .. }
+                ));
+                Ok(())
+            })
+            .await?;
+            handle.abort();
+            workflow
+        })
+    }
+
+    #[test]
+    fn topic_filters_drop_events_outside_the_subscription() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let directory = dunce::canonicalize(root.path())?;
+        let (manifest, _) = status_bridge(&directory)?;
+        let events = EventBus::new();
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async {
+            let server = listener(&manifest.pipe, true)?;
+            let info = manifest.clone();
+            let bus = events.clone();
+            let handle = tokio::spawn(serve(
+                info.pipe.clone(),
+                info.token.clone(),
+                server,
+                bus,
+                move |_| async { Err(Failure::new("unused", "unused")) },
+            ));
+            let workflow = tokio::task::spawn_blocking(move || -> Result<()> {
+                let mut pipe = subscribe(&manifest, &manifest.token, vec![EventTopic::Document])?;
+                assert_eq!(
+                    next_frame(&mut pipe)?,
+                    BridgeEvent::Subscribed {
+                        protocol_version: VERSION,
+                        topics: vec![EventTopic::Document],
+                    }
+                );
+                // Emitted first, but filtered out, so it must never reach the client.
+                events.emit(BridgeEvent::Activity {
+                    ts_ms: 1,
+                    window_id: "editor-1".into(),
+                    doc_id: 7,
+                    inserted_chars: 1,
+                    deleted_utf16: 0,
+                    doc_version: 1,
+                });
+                events.emit(BridgeEvent::DocumentFocus {
+                    ts_ms: 2,
+                    window_id: "editor-1".into(),
+                    doc_id: Some(7),
+                });
+                assert!(matches!(
+                    next_frame(&mut pipe)?,
+                    BridgeEvent::DocumentFocus {
+                        doc_id: Some(7),
+                        ..
+                    }
+                ));
+                Ok(())
+            })
+            .await?;
+            handle.abort();
+            workflow
+        })
+    }
+
+    #[test]
+    fn status_slots_round_trip_through_the_rpc_path() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let directory = dunce::canonicalize(root.path())?;
+        let (manifest, slots) = status_bridge(&directory)?;
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async {
+            let server = listener(&manifest.pipe, true)?;
+            let info = manifest.clone();
+            let handle = tokio::spawn(serve(
+                info.pipe.clone(),
+                info.token.clone(),
+                server,
+                EventBus::new(),
+                move |command| {
+                    let slots = slots.clone();
+                    async move {
+                        match command {
+                            AgentCommand::SetStatus {
+                                source,
+                                text,
+                                ttl_secs,
+                            } => {
+                                let items = slots.apply(&source, text.as_deref(), ttl_secs)?;
+                                Ok(json!({ "slots": items }))
+                            }
+                            _ => Err(Failure::new("unused", "unused")),
+                        }
+                    }
+                },
+            ));
+            let workflow = tokio::task::spawn_blocking(move || -> Result<()> {
+                let token = &manifest.token;
+                let set =
+                    |source: &str, text: Option<&str>, ttl_secs: Option<u64>| -> Result<Value> {
+                        Ok(ok(request(
+                            &manifest,
+                            token,
+                            AgentCommand::SetStatus {
+                                source: source.to_owned(),
+                                text: text.map(str::to_owned),
+                                ttl_secs,
+                            },
+                        )?))
+                    };
+                let written = set("typing-speed", Some("今日 2,450 字 · 68 字/分"), Some(15))?;
+                assert_eq!(written["slots"][0]["source"], "typing-speed");
+                assert_eq!(written["slots"][0]["text"], "今日 2,450 字 · 68 字/分");
+                // A second source appears alongside the first.
+                let both = set("pomodoro", Some("🍅 24:59"), None)?;
+                assert_eq!(both["slots"].as_array().expect("slots").len(), 2);
+                // An invalid source is refused with a clear error.
+                assert!(matches!(
+                    request(&manifest, token, AgentCommand::SetStatus {
+                        source: "Bad Source".into(), text: Some("x".into()), ttl_secs: None,
+                    })?,
+                    Response::Err { error } if error.error == "invalid_request"
+                ));
+                // Clearing removes only the named slot.
+                let cleared = set("typing-speed", None, None)?;
+                assert_eq!(cleared["slots"].as_array().expect("slots").len(), 1);
+                assert_eq!(cleared["slots"][0]["source"], "pomodoro");
+                // An empty string clears just like an absent one.
+                assert!(set("pomodoro", Some(""), None)?["slots"]
+                    .as_array()
+                    .expect("slots")
+                    .is_empty());
+                Ok(())
+            })
+            .await?;
+            handle.abort();
+            workflow
+        })
+    }
+
+    /// A quiet subscriber must be probed with `try_read`, never with a blocking read: the old
+    /// probe parked the stream for the whole timeout, so an event published right after an
+    /// idle period could not reach the client until the read gave up.
+    #[test]
+    fn an_idle_subscriber_is_probed_without_blocking_and_still_gets_status_changes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let directory = dunce::canonicalize(root.path())?;
+        let pipe = pipe_name(&directory);
+        let events = EventBus::new();
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async {
+            let server = listener(&pipe, true)?;
+            let bus = events.clone();
+            let handle = tokio::spawn(async move {
+                server.connect().await?;
+                // Short enough that many probe rounds elapse during the test.
+                stream_events(
+                    server,
+                    &bus,
+                    vec![EventTopic::Status],
+                    Duration::from_millis(20),
+                )
+                .await
+            });
+            let workflow = tokio::task::spawn_blocking(move || -> Result<()> {
+                let client = fs::OpenOptions::new().read(true).write(true).open(&pipe)?;
+                let mut reader = std::io::BufReader::new(client);
+                let mut next = || -> Result<BridgeEvent> {
+                    let mut line = Vec::new();
+                    reader.read_until(b'\n', &mut line)?;
+                    Ok(serde_json::from_slice(&line)?)
+                };
+                assert_eq!(
+                    next()?,
+                    BridgeEvent::Subscribed {
+                        protocol_version: VERSION,
+                        topics: vec![EventTopic::Status],
+                    }
+                );
+                // Many probe rounds pass with no input. A blocking probe would still be
+                // sitting in its read here, and the event below would never arrive in time.
+                std::thread::sleep(Duration::from_millis(250));
+                let changed = BridgeEvent::StatusChanged {
+                    ts_ms: 5,
+                    slots: vec![quany_protocol::StatusSlot {
+                        source: "typing-speed".into(),
+                        text: "今日 2,450 字 · 68 字/分".into(),
+                    }],
+                };
+                events.emit(changed.clone());
+                assert_eq!(next()?, changed);
+                // `status` really selects something now, and it still excludes other topics.
+                events.emit(BridgeEvent::Activity {
+                    ts_ms: 6,
+                    window_id: "editor-1".into(),
+                    doc_id: 7,
+                    inserted_chars: 1,
+                    deleted_utf16: 0,
+                    doc_version: 1,
+                });
+                let cleared = BridgeEvent::StatusChanged {
+                    ts_ms: 7,
+                    slots: Vec::new(),
+                };
+                events.emit(cleared.clone());
+                assert_eq!(next()?, cleared);
+                Ok(())
+            })
+            .await?;
             handle.abort();
             workflow
         })

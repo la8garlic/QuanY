@@ -19,7 +19,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{
     AppHandle, Emitter, EventTarget, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
@@ -28,12 +28,14 @@ use tauri::{
 
 pub const QUICK: &str = "quick";
 pub const SETTINGS: &str = "settings";
-const HISTORY_LIMIT: usize = 40;
+/// How long after a main editor closes the next one still counts as the same burst.
+pub const BURST_WINDOW: Duration = Duration::from_secs(8);
+/// Quiet period before a moved or resized window is written back to the library.
+const GEOMETRY_DEBOUNCE: Duration = Duration::from_millis(400);
 
 #[derive(Default)]
 pub struct WindowManager {
     next_editor: AtomicU64,
-    closed: Mutex<Vec<Closed>>,
     ready: Mutex<HashSet<String>>,
     visible: Mutex<HashSet<String>>,
     first_frames: Mutex<HashMap<String, FirstFrame>>,
@@ -42,6 +44,48 @@ pub struct WindowManager {
     quick_parked: AtomicBool,
     searches: Mutex<HashMap<String, Arc<AtomicU64>>>,
     previews: Mutex<HashMap<String, String>>,
+    geometry: Mutex<HashMap<String, u64>>,
+    burst: Mutex<BurstGuard>,
+}
+
+/// Remembers the complete multi-window layout that existed before a run of window closes.
+///
+/// The first close of a burst captures every live main editor; later closes inside
+/// [`BURST_WINDOW`] only refresh the timestamp, so the original baseline is never replaced by
+/// a layout that already lost a window.
+#[derive(Default)]
+pub struct BurstGuard {
+    started: Option<Instant>,
+    last_close: Option<Instant>,
+    baseline: Vec<WindowSession>,
+}
+
+impl BurstGuard {
+    /// Record a main editor going away. Returns the baseline to persist as an automatic
+    /// layout snapshot when a new burst starts, and `None` while the previous one still holds.
+    pub fn close(
+        &mut self,
+        now: Instant,
+        capture: impl FnOnce() -> Vec<WindowSession>,
+    ) -> Option<Vec<WindowSession>> {
+        let active = self
+            .started
+            .is_some_and(|at| now.saturating_duration_since(at) < BURST_WINDOW);
+        self.started = Some(now);
+        self.last_close = Some(now);
+        if active {
+            return None;
+        }
+        self.baseline = capture();
+        Some(self.baseline.clone())
+    }
+
+    /// True while another main editor was closed moments ago, so hiding or exiting the last
+    /// window still belongs to that burst.
+    pub fn within_burst(&self, now: Instant) -> bool {
+        self.last_close
+            .is_some_and(|at| now.saturating_duration_since(at) < BURST_WINDOW)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +104,8 @@ pub enum FirstFrameSignal {
     Timeout(u64),
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
 enum Closed {
     Tab {
         window_id: String,
@@ -70,6 +116,16 @@ enum Closed {
     Quick,
 }
 
+impl Closed {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Tab { .. } => "tab",
+            Self::Window(_) => "window",
+            Self::Quick => "quick",
+        }
+    }
+}
+
 impl WindowManager {
     fn next_id(&self) -> String {
         format!(
@@ -78,26 +134,57 @@ impl WindowManager {
         )
     }
 
-    fn record(&self, entry: Closed) {
-        let mut closed = self.closed.lock().expect("closed history lock poisoned");
-        if closed.len() == HISTORY_LIMIT {
-            closed.remove(0);
+    /// Push a closed tab or window onto the persistent history, trimming it to the newest
+    /// [`HISTORY_LIMIT`] entries so `Ctrl+Shift+T` survives a restart.
+    fn record(&self, db: &rusqlite::Connection, entry: Closed) {
+        let payload = match serde_json::to_string(&entry) {
+            Ok(payload) => payload,
+            Err(error) => {
+                eprintln!("Could not serialise a closed entry: {error}");
+                return;
+            }
+        };
+        if let Err(error) = storage::push_closed_history(db, entry.kind(), &payload) {
+            eprintln!("Could not record a closed entry: {error}");
         }
-        closed.push(entry);
     }
 
-    pub fn forget_document(&self, doc_id: i64) {
-        let mut closed = self.closed.lock().expect("closed history lock poisoned");
-        closed.retain_mut(|entry| match entry {
-            Closed::Tab { tab, .. } => tab.doc_id != doc_id,
-            Closed::Window(session) => {
-                if session.tabs.iter().any(|tab| tab.doc_id == doc_id) {
-                    session.remove_tab(doc_id).expect("known closed tab");
-                }
-                !session.tabs.is_empty() || session.folder.is_some()
+    /// Drop a deleted document from the persistent close history.
+    pub fn forget_document(&self, db: &rusqlite::Connection, doc_id: i64) {
+        let entries = match storage::closed_history(db) {
+            Ok(entries) => entries,
+            Err(error) => {
+                eprintln!("Could not read the closed history: {error}");
+                return;
             }
-            Closed::Quick => true,
-        });
+        };
+        for (seq, kind, payload) in entries {
+            let Ok(entry) = serde_json::from_str::<Closed>(&payload) else {
+                continue;
+            };
+            let kept: Option<String> = match entry {
+                Closed::Tab { tab, .. } => (tab.doc_id != doc_id).then(|| payload.clone()),
+                Closed::Window(mut session) => {
+                    session.remove_document(doc_id);
+                    if session.tabs.is_empty() && session.folder.is_none() {
+                        None
+                    } else {
+                        serde_json::to_string(&Closed::Window(session)).ok()
+                    }
+                }
+                Closed::Quick => Some(payload.clone()),
+            };
+            let result = match kept {
+                Some(payload) if kind == "window" => {
+                    storage::rewrite_closed_history(db, seq, &payload)
+                }
+                Some(_) => Ok(()),
+                None => storage::drop_closed_history(db, seq),
+            };
+            if let Err(error) = result {
+                eprintln!("Could not prune the closed history: {error}");
+            }
+        }
     }
 
     pub fn is_ready(&self, window_id: &str) -> bool {
@@ -106,7 +193,6 @@ impl WindowManager {
             .expect("ready window lock poisoned")
             .contains(window_id)
     }
-
     fn bootstrap(
         &self,
         coordinator: &lifecycle::Coordinator,
@@ -161,6 +247,26 @@ impl WindowManager {
             .get(window_id)
         {
             generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// A revived quick window is live again, so its "parked" history entry must not reopen it.
+fn clear_quick_history(db: &rusqlite::Connection) {
+    let entries = match storage::closed_history(db) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!("Could not read the closed history: {error}");
+            return;
+        }
+    };
+    for (seq, _, payload) in entries {
+        if serde_json::from_str::<Closed>(&payload)
+            .is_ok_and(|entry| matches!(entry, Closed::Quick))
+        {
+            if let Err(error) = storage::drop_closed_history(db, seq) {
+                eprintln!("Could not prune the closed history: {error}");
+            }
         }
     }
 }
@@ -514,6 +620,11 @@ fn unregister(app: &AppHandle, layout: &WindowSession) {
         .lock()
         .expect("first frame lock poisoned")
         .remove(&layout.id);
+    manager
+        .geometry
+        .lock()
+        .expect("geometry ticket lock poisoned")
+        .remove(&layout.id);
     if let Some(generation) = manager
         .searches
         .lock()
@@ -537,6 +648,14 @@ fn commit_window(
         window.destroy()?;
         return Err(error.into());
     }
+    acquire_watch(app, layout);
+    app.emit("windows-changed", ())?;
+    Ok(window)
+}
+
+/// Build the native window for a layout whose rows are already committed.
+fn commit_saved_window(app: &AppHandle, layout: &WindowSession) -> Result<WebviewWindow> {
+    let window = construct(app, layout)?;
     acquire_watch(app, layout);
     app.emit("windows-changed", ())?;
     Ok(window)
@@ -606,7 +725,7 @@ fn new_editor(
     } else {
         layout.add_scratch(&tx)?;
     }
-    session::save(&tx, &layout)?;
+    session::save(&tx, &mut layout)?;
     if visible {
         session::raise(&tx, &layout.id)?;
     }
@@ -630,9 +749,9 @@ pub fn open_new_editor(
 pub fn focus_document(app: &AppHandle, id: &str, doc_id: i64) -> Result<()> {
     let window = live(app, id)?;
     update_layout(app, id, |_, layout| {
-        layout.tab_position(doc_id)?;
-        layout.active_doc = Some(doc_id);
-        Ok(())
+        let position = layout.tab_position(doc_id)?;
+        let tab_id = layout.tabs[position].tab_id;
+        layout.activate(tab_id)
     })?;
     focus(app, &window)
 }
@@ -647,16 +766,66 @@ fn recent_main(
         .find(|layout| layout.kind == WindowKind::Editor && is_live(&layout.id)))
 }
 
-pub fn summon_main(app: &AppHandle) -> Result<()> {
+/// Ids of the live main editor windows, in `z_order` order. Runs on a `db` the caller already
+/// holds, so it can be called from inside `Library::access`.
+fn live_editor_ids(app: &AppHandle, db: &rusqlite::Connection) -> Result<Vec<String>> {
+    Ok(session::list(db)?
+        .into_iter()
+        .filter(|layout| {
+            layout.kind == WindowKind::Editor && app.get_webview_window(&layout.id).is_some()
+        })
+        .map(|layout| layout.id)
+        .collect())
+}
+
+/// Lift every surviving main editor to the foreground in `z_order` order and leave the most
+/// recently used one focused. Windows that were already visible keep their relative order, so
+/// a tiled layout stays tiled instead of collapsing into a single raised window.
+///
+/// This deliberately never touches [`Library`]: `std::sync::Mutex` is not reentrant, so calling
+/// it from inside `Library::access` would deadlock the main thread for good.
+fn raise_editor_windows(app: &AppHandle, ids: &[String]) -> Result<()> {
+    for id in ids {
+        let window = live(app, id)?;
+        window.unminimize()?;
+        reveal(&window, false)?;
+    }
+    if let Some(last) = ids.last() {
+        live(app, last)?.set_focus()?;
+    }
+    Ok(())
+}
+
+/// Bring every open main editor window to the front at once.
+pub fn summon_all_editors(app: &AppHandle) -> Result<()> {
     app.state::<lifecycle::Coordinator>().ensure_idle()?;
-    app.state::<Library>().access(|Session { db, .. }| {
-        if let Some(layout) = recent_main(db, |id| app.get_webview_window(id).is_some())? {
-            focus(app, &live(app, &layout.id)?)?;
-        } else {
+    let ids = app.state::<Library>().access(|Session { db, .. }| {
+        let ids = live_editor_ids(app, db)?;
+        if ids.is_empty() {
             new_editor(app, db, None, None, true)?;
         }
-        Ok(())
-    })
+        Ok(ids)
+    })?;
+    // Only once the library lock is released may the windows be touched.
+    if !ids.is_empty() {
+        raise_editor_windows(app, &ids)?;
+    }
+    Ok(())
+}
+
+pub fn summon_main(app: &AppHandle) -> Result<()> {
+    app.state::<lifecycle::Coordinator>().ensure_idle()?;
+    let ids = app.state::<Library>().access(|Session { db, .. }| {
+        let ids = live_editor_ids(app, db)?;
+        if ids.is_empty() {
+            new_editor(app, db, None, None, true)?;
+        }
+        Ok(ids)
+    })?;
+    if !ids.is_empty() {
+        raise_editor_windows(app, &ids)?;
+    }
+    Ok(())
 }
 
 pub fn summon_quick(app: &AppHandle) -> Result<()> {
@@ -690,7 +859,7 @@ pub fn summon_quick(app: &AppHandle) -> Result<()> {
         if layout.tabs.is_empty() {
             layout.add_scratch(&tx)?;
         }
-        session::save(&tx, &layout)?;
+        session::save(&tx, &mut layout)?;
         focus(app, &commit_window(app, tx, &layout)?)
     })
 }
@@ -701,7 +870,7 @@ fn refill_parked_quick(db: &mut rusqlite::Connection) -> Result<(WindowSession, 
     if refilled {
         let tx = db.transaction()?;
         layout.add_scratch(&tx)?;
-        session::save(&tx, &layout)?;
+        session::save(&tx, &mut layout)?;
         tx.commit()?;
     }
     Ok((layout, refilled))
@@ -752,11 +921,7 @@ fn revive_quick(
     focus(app, window)?;
     let manager = app.state::<WindowManager>();
     manager.quick_parked.store(false, Ordering::Release);
-    manager
-        .closed
-        .lock()
-        .expect("closed history lock poisoned")
-        .retain(|entry| !matches!(entry, Closed::Quick));
+    clear_quick_history(db);
     app.emit("windows-changed", ())?;
     Ok(layout)
 }
@@ -823,7 +988,7 @@ fn prepare_quick_with_tab(db: &rusqlite::Connection, tab: WindowTab) -> Result<W
         }
     };
     layout.insert_tab(tab, layout.tabs.len());
-    session::save(db, &layout)?;
+    session::save(db, &mut layout)?;
     session::raise(db, QUICK)?;
     Ok(layout)
 }
@@ -840,10 +1005,7 @@ pub fn agent_draft(
             let manager = app.state::<WindowManager>();
             let tx = db.transaction()?;
             let doc_id = storage::insert_scratch_with_body(&tx, body)?;
-            let tab = WindowTab {
-                doc_id,
-                read_only: false,
-            };
+            let tab = WindowTab::new(doc_id, false);
             match app.get_webview_window(QUICK) {
                 None => {
                     let layout = prepare_quick_with_tab(&tx, tab)?;
@@ -870,11 +1032,7 @@ pub fn agent_draft(
                     )?;
                     focus(app, &window)?;
                     manager.quick_parked.store(false, Ordering::Release);
-                    manager
-                        .closed
-                        .lock()
-                        .expect("closed history lock poisoned")
-                        .retain(|entry| !matches!(entry, Closed::Quick));
+                    clear_quick_history(db);
                     app.emit("windows-changed", ())?;
                     return Ok((doc_id, QUICK.to_owned()));
                 }
@@ -895,14 +1053,11 @@ pub fn agent_draft(
         };
         let tx = db.transaction()?;
         let doc_id = storage::insert_scratch_with_body(&tx, body)?;
-        let tab = WindowTab {
-            doc_id,
-            read_only: false,
-        };
+        let tab = WindowTab::new(doc_id, false);
         if let Some(target) = target {
             let mut layout = session::require(&tx, &target)?;
             layout.insert_tab(tab, layout.tabs.len());
-            session::save(&tx, &layout)?;
+            session::save(&tx, &mut layout)?;
             session::raise(&tx, &target)?;
             tx.commit()?;
             emit_session(app, &layout)?;
@@ -975,10 +1130,7 @@ pub async fn open_paths(
                         app,
                         db,
                         folder,
-                        doc_id.map(|doc_id| WindowTab {
-                            doc_id,
-                            read_only: options.read_only,
-                        }),
+                        doc_id.map(|doc_id| WindowTab::new(doc_id, options.read_only)),
                         true,
                     )?
                     .id
@@ -1038,11 +1190,45 @@ pub fn update_layout(
         let tx = db.transaction()?;
         let mut layout = session::require(&tx, id)?;
         edit(&tx, &mut layout)?;
-        session::save(&tx, &layout)?;
+        session::save(&tx, &mut layout)?;
         tx.commit()?;
         emit_session(app, &layout)?;
         Ok(layout)
     })
+}
+
+/// Attach a document to a window, reusing a viewport that already shows it.
+///
+/// Opening the same file twice from `Ctrl+O`, a folder search hit, `Alt+←/→`, a drop or
+/// `quany open` must switch to the existing viewport; only an explicit clone creates a
+/// second view of one document.
+fn attach_tab(layout: &mut WindowSession, doc_id: i64, read_only: bool) -> Result<()> {
+    match layout.tabs.iter().find(|tab| tab.doc_id == doc_id) {
+        Some(existing) => {
+            let tab_id = existing.tab_id;
+            layout.activate(tab_id)
+        }
+        None => {
+            layout.insert_tab(WindowTab::new(doc_id, read_only), layout.tabs.len());
+            Ok(())
+        }
+    }
+}
+
+/// Add a brand new viewport of a tab this window already holds, right after the original.
+fn clone_viewport(layout: &mut WindowSession, tab_id: i64) -> Result<()> {
+    let position = layout.tab_index(tab_id)?;
+    let source = layout.tabs[position].clone();
+    // A clone is a brand new viewport of the same document, so it starts unpersisted and
+    // inherits both the reading position and the read-only flag.
+    layout.insert_tab(
+        WindowTab {
+            tab_id: 0,
+            ..source
+        },
+        position + 1,
+    );
+    Ok(())
 }
 
 pub fn attach_document(
@@ -1054,8 +1240,8 @@ pub fn attach_document(
 ) -> Result<WindowSession> {
     let tx = db.transaction()?;
     let mut layout = session::require(&tx, id)?;
-    layout.insert_tab(WindowTab { doc_id, read_only }, layout.tabs.len());
-    session::save(&tx, &layout)?;
+    attach_tab(&mut layout, doc_id, read_only)?;
+    session::save(&tx, &mut layout)?;
     tx.commit()?;
     emit_session(app, &layout)?;
     Ok(layout)
@@ -1074,7 +1260,7 @@ pub fn bind_folder(app: &AppHandle, id: &str, folder: Option<PathBuf>) -> Result
         let tx = db.transaction()?;
         let mut layout = session::require(&tx, id)?;
         let previous = std::mem::replace(&mut layout.folder, folder);
-        session::save(&tx, &layout)?;
+        session::save(&tx, &mut layout)?;
         tx.commit()?;
         if previous != layout.folder {
             app.state::<WindowManager>().cancel_search(id);
@@ -1215,7 +1401,7 @@ fn save_parked_quick(db: &rusqlite::Connection, layout: &mut WindowSession) -> R
             }
         }
         for &id in &removed {
-            layout.remove_tab(id)?;
+            layout.remove_document(id);
         }
     }
     session::save(db, layout)?;
@@ -1251,11 +1437,11 @@ fn park_quick(app: &AppHandle) -> Result<()> {
         tx.commit()?;
         let manager = app.state::<WindowManager>();
         for id in removed {
-            manager.forget_document(id);
+            manager.forget_document(db, id);
         }
         hide_quick(app, &layout)?;
         if !layout.tabs.is_empty() || layout.folder.is_some() {
-            manager.record(Closed::Quick);
+            manager.record(db, Closed::Quick);
         }
         Ok(())
     })
@@ -1268,7 +1454,7 @@ pub fn save_layouts(app: &AppHandle) -> Result<()> {
             if listed_window(app, &layout.id) {
                 capture_geometry(app, &mut layout)?;
                 remember_quick(&tx, &layout)?;
-                session::save(&tx, &layout)?;
+                session::save(&tx, &mut layout)?;
             }
         }
         tx.commit()?;
@@ -1276,27 +1462,144 @@ pub fn save_layouts(app: &AppHandle) -> Result<()> {
     })
 }
 
-pub fn close_tab(app: &AppHandle, id: &str, doc_id: i64) -> Result<WindowSession> {
+/// Write the live geometry of one window back without broadcasting `windows-changed`, so a
+/// drag or resize never causes the other windows to repaint mid-gesture.
+pub fn persist_geometry(app: &AppHandle, id: &str, ticket: u64) -> Result<()> {
+    let manager = app.state::<WindowManager>();
+    {
+        let mut pending = manager
+            .geometry
+            .lock()
+            .expect("geometry ticket lock poisoned");
+        if pending.get(id) != Some(&ticket) || app.get_webview_window(id).is_none() {
+            return Ok(());
+        }
+        pending.remove(id);
+    }
+    app.state::<Library>().access(|Session { db, .. }| {
+        let tx = db.transaction()?;
+        let mut layout = session::require(&tx, id)?;
+        capture_geometry(app, &mut layout)?;
+        remember_quick(&tx, &layout)?;
+        session::save(&tx, &mut layout)?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Ask the debounce scheduler to persist geometry after the window settles.
+pub fn schedule_geometry(app: &AppHandle, id: &str) {
+    let manager = app.state::<WindowManager>();
+    let ticket = {
+        let mut pending = manager
+            .geometry
+            .lock()
+            .expect("geometry ticket lock poisoned");
+        let ticket = pending.entry(id.to_owned()).or_insert(0);
+        *ticket += 1;
+        *ticket
+    };
+    let app = app.clone();
+    let id = id.to_owned();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(GEOMETRY_DEBOUNCE).await;
+        if let Err(error) = on_main(&app, move |app| persist_geometry(app, &id, ticket)).await {
+            eprintln!("Could not persist window geometry: {error}");
+        }
+    });
+}
+
+/// Every live main editor window, with the geometry it has right now.
+fn editor_group(app: &AppHandle, db: &rusqlite::Connection) -> Result<Vec<WindowSession>> {
+    let mut layouts: Vec<WindowSession> = session::list(db)?
+        .into_iter()
+        .filter(|layout| {
+            layout.kind == WindowKind::Editor && app.get_webview_window(&layout.id).is_some()
+        })
+        .collect();
+    for layout in &mut layouts {
+        // A window that is already tearing down cannot report its placement; keep the stored one.
+        let _ = capture_geometry(app, layout);
+    }
+    Ok(layouts)
+}
+
+/// Snapshot the whole multi-window layout before a run of closes can lose it. `closing` marks
+/// a main editor that is about to disappear; hiding or exiting the last window only counts
+/// when another main editor was closed moments ago.
+pub fn guard_burst(app: &AppHandle, db: &rusqlite::Connection, closing: bool) -> Result<()> {
+    let manager = app.state::<WindowManager>();
+    let mut guard = manager.burst.lock().expect("burst guard lock poisoned");
+    if !closing && !guard.within_burst(Instant::now()) {
+        return Ok(());
+    }
+    let mut captured = Vec::new();
+    let baseline = guard.close(Instant::now(), || {
+        captured = editor_group(app, db).unwrap_or_default();
+        captured.clone()
+    });
+    let Some(baseline) = baseline else {
+        return Ok(());
+    };
+    if baseline.len() < 2 {
+        return Ok(());
+    }
+    storage::insert_layout_snapshot(
+        db,
+        storage::AUTO_SNAPSHOT_NAME,
+        "auto",
+        &serde_json::to_string(&baseline)?,
+    )?;
+    Ok(())
+}
+
+/// Hiding or exiting the last window still belongs to a burst that just closed another main
+/// editor, so the baseline captured then must survive.
+pub fn guard_burst_on_last_window(app: &AppHandle) -> Result<()> {
+    app.state::<Library>()
+        .access(|Session { db, .. }| guard_burst(app, db, false))
+}
+
+pub fn clone_tab(app: &AppHandle, id: &str, tab_id: i64) -> Result<WindowSession> {
+    app.state::<lifecycle::Coordinator>().ensure_idle()?;
+    app.state::<Library>().access(|Session { db, .. }| {
+        let tx = db.transaction()?;
+        let mut layout = session::require(&tx, id)?;
+        clone_viewport(&mut layout, tab_id)?;
+        session::save(&tx, &mut layout)?;
+        tx.commit()?;
+        emit_session(app, &layout)?;
+        Ok(layout)
+    })
+}
+
+pub fn close_tab(app: &AppHandle, id: &str, tab_id: i64) -> Result<WindowSession> {
     app.state::<lifecycle::Coordinator>().ensure_idle()?;
     app.state::<Library>().access(|Session { db, tracked }| {
         let tx = db.transaction()?;
         let mut layout = session::require(&tx, id)?;
-        let (position, tab) = layout.remove_tab(doc_id)?;
-        session::save(&tx, &layout)?;
+        let (position, tab) = layout.remove_tab(tab_id)?;
+        let doc_id = tab.doc_id;
+        session::save(&tx, &mut layout)?;
         let empty = storage::pref::<bool>(&tx, "silent_empty_draft")?
             && storage::delete_empty_scratch(&tx, doc_id)?;
         tx.commit()?;
         if session::recipients(db, doc_id)?.is_empty() {
             tracked.untrack(doc_id);
         }
+        let manager = app.state::<WindowManager>();
         if empty {
-            app.state::<WindowManager>().forget_document(doc_id);
+            manager.forget_document(db, doc_id);
         } else {
-            app.state::<WindowManager>().record(Closed::Tab {
-                window_id: id.to_owned(),
-                position,
-                tab,
-            });
+            // A reopened tab is a fresh viewport, never a recycled row id.
+            manager.record(
+                db,
+                Closed::Tab {
+                    window_id: id.to_owned(),
+                    position,
+                    tab: WindowTab { tab_id: 0, ..tab },
+                },
+            );
         }
         emit_session(app, &layout)?;
         Ok(layout)
@@ -1307,6 +1610,9 @@ pub fn close_window(app: &AppHandle, id: &str) -> Result<()> {
     app.state::<Library>().access(|Session { db, tracked }| {
         let tx = db.transaction()?;
         let mut layout = session::require(&tx, id)?;
+        if layout.kind == WindowKind::Editor {
+            guard_burst(app, &tx, true)?;
+        }
         capture_geometry(app, &mut layout)?;
         session::erase(&tx, id)?;
         let mut remove = Vec::new();
@@ -1319,9 +1625,10 @@ pub fn close_window(app: &AppHandle, id: &str) -> Result<()> {
         }
         tx.commit()?;
         destroy(app, &layout)?;
+        let manager = app.state::<WindowManager>();
         for doc_id in remove {
-            app.state::<WindowManager>().forget_document(doc_id);
-            layout.remove_tab(doc_id)?;
+            manager.forget_document(db, doc_id);
+            layout.remove_document(doc_id);
         }
         for tab in &layout.tabs {
             if session::recipients(db, tab.doc_id)?.is_empty() {
@@ -1329,61 +1636,182 @@ pub fn close_window(app: &AppHandle, id: &str) -> Result<()> {
             }
         }
         if !layout.tabs.is_empty() || layout.folder.is_some() {
-            app.state::<WindowManager>().record(Closed::Window(layout));
+            // The rows are gone with the window, but their ids stay on the snapshot so the
+            // reopened window resolves the same active viewport.
+            manager.record(db, Closed::Window(layout));
         }
         Ok(())
     })
 }
 
+/// A stored window that can still be rebuilt, together with the viewport index that was
+/// active before the stale `tab_id`s were cleared.
+struct RebuildWindow {
+    layout: WindowSession,
+    active_pos: Option<usize>,
+}
+
+/// Turn one stored window into something that can be rebuilt: drop viewports whose document
+/// is gone, remember which viewport was active, and hand every tab back as unpersisted so
+/// [`session::save`] allocates fresh row ids. `None` means the window would come back empty.
+fn plan_rebuild(db: &rusqlite::Connection, stored: &WindowSession) -> Option<RebuildWindow> {
+    let mut layout = stored.clone();
+    layout
+        .tabs
+        .retain(|tab| storage::document_summary(db, tab.doc_id).is_ok());
+    if layout.tabs.is_empty() && layout.folder.is_none() {
+        return None;
+    }
+    let active_pos = layout
+        .active_tab
+        .and_then(|id| layout.tabs.iter().position(|tab| tab.tab_id == id))
+        .or_else(|| (!layout.tabs.is_empty()).then_some(0));
+    for tab in &mut layout.tabs {
+        tab.tab_id = 0;
+    }
+    layout.active_tab = None;
+    layout.sync_active();
+    Some(RebuildWindow { layout, active_pos })
+}
+
+/// Plan a whole snapshot. An empty plan is an error, so a snapshot whose documents were all
+/// deleted can never wipe out the windows that are open right now.
+fn plan_rebuild_all(
+    db: &rusqlite::Connection,
+    stored: Vec<WindowSession>,
+) -> Result<Vec<RebuildWindow>> {
+    let plan: Vec<RebuildWindow> = stored
+        .iter()
+        .filter_map(|layout| plan_rebuild(db, layout))
+        .collect();
+    if plan.is_empty() {
+        return Err("Nothing in that layout snapshot can be restored".into());
+    }
+    Ok(plan)
+}
+
+/// Persist a planned window, restoring the viewport index that was active before the rebuild.
+fn save_rebuilt(db: &mut rusqlite::Connection, plan: RebuildWindow) -> Result<WindowSession> {
+    let RebuildWindow {
+        mut layout,
+        active_pos,
+    } = plan;
+    let tx = db.transaction()?;
+    // The first save hands every viewport its real row id; the second records which of them
+    // is active now that those ids exist.
+    session::save(&tx, &mut layout)?;
+    if let Some(tab_id) = active_pos
+        .and_then(|pos| layout.tabs.get(pos))
+        .map(|tab| tab.tab_id)
+    {
+        layout.activate(tab_id)?;
+    }
+    session::save(&tx, &mut layout)?;
+    session::raise(&tx, &layout.id)?;
+    tx.commit()?;
+    Ok(layout)
+}
+
+/// Whether a stored close-history entry still has something to reopen.
+fn entry_is_live(db: &rusqlite::Connection, entry: &Closed) -> bool {
+    match entry {
+        Closed::Tab { tab, .. } => storage::document_summary(db, tab.doc_id).is_ok(),
+        Closed::Window(closed) => plan_rebuild(db, closed).is_some(),
+        Closed::Quick => true,
+    }
+}
+
+/// Pop the newest close-history entry that can still be reopened. Entries whose documents were
+/// deleted meanwhile are dropped for good instead of being pushed back, so `Ctrl+Shift+T` can
+/// never wedge itself on a stale row.
+fn pop_reopenable(db: &rusqlite::Connection) -> Result<Option<Closed>> {
+    loop {
+        let Some((_, _, payload)) = storage::pop_closed_history(db)? else {
+            return Ok(None);
+        };
+        // An unreadable row is stale too, so it must not end the search either.
+        let Ok(entry) = serde_json::from_str::<Closed>(&payload) else {
+            continue;
+        };
+        if entry_is_live(db, &entry) {
+            return Ok(Some(entry));
+        }
+    }
+}
+
 pub fn reopen_last_closed(app: &AppHandle, into: &str) -> Result<Option<WindowSession>> {
     app.state::<lifecycle::Coordinator>().ensure_idle()?;
     let manager = app.state::<WindowManager>();
-    let entry = manager
-        .closed
-        .lock()
-        .expect("closed history lock poisoned")
-        .pop();
-    let Some(entry) = entry else { return Ok(None) };
-    let result = app.state::<Library>().access(|Session { db, tracked }| {
-        let layout = match &entry {
-            Closed::Tab {
-                window_id,
-                position,
-                tab,
-            } => {
-                let id = if listed_window(app, window_id) {
-                    window_id
-                } else {
-                    into
-                };
-                let tx = db.transaction()?;
-                let mut layout = session::require(&tx, id)?;
-                tracked.track(&tx, tab.doc_id)?;
-                layout.insert_tab(tab.clone(), *position);
-                session::save(&tx, &layout)?;
-                tx.commit()?;
-                emit_session(app, &layout)?;
-                focus(app, &live(app, id)?)?;
-                layout
-            }
-            Closed::Window(closed) => {
-                let layout = closed.clone();
-                let tx = db.transaction()?;
-                for tab in &layout.tabs {
-                    tracked.track(&tx, tab.doc_id)?;
-                }
-                session::save(&tx, &layout)?;
-                focus(app, &commit_window(app, tx, &layout)?)?;
-                layout
-            }
-            Closed::Quick => revive_quick(app, db, &live(app, QUICK)?)?,
+    loop {
+        let entry = app
+            .state::<Library>()
+            .access(|Session { db, .. }| pop_reopenable(db))?;
+        let Some(entry) = entry else {
+            return Ok(None);
         };
-        Ok(Some(layout))
-    });
-    if result.is_err() {
-        manager.record(entry);
+        // After a restart the quick window may not exist yet. `summon_quick` takes the library
+        // lock itself, so it has to run outside the `access` below.
+        if matches!(entry, Closed::Quick) && app.get_webview_window(QUICK).is_none() {
+            summon_quick(app)?;
+            return app
+                .state::<Library>()
+                .access(|Session { db, .. }| Ok(Some(session::require(db, QUICK)?)));
+        }
+        let result = app.state::<Library>().access(|Session { db, tracked }| {
+            let layout = match &entry {
+                Closed::Tab {
+                    window_id,
+                    position,
+                    tab,
+                } => {
+                    let id = if listed_window(app, window_id) {
+                        window_id
+                    } else {
+                        into
+                    };
+                    let tx = db.transaction()?;
+                    let mut layout = session::require(&tx, id)?;
+                    tracked.track(&tx, tab.doc_id)?;
+                    layout.insert_tab(tab.clone(), *position);
+                    session::save(&tx, &mut layout)?;
+                    tx.commit()?;
+                    emit_session(app, &layout)?;
+                    focus(app, &live(app, id)?)?;
+                    layout
+                }
+                Closed::Window(closed) => {
+                    let Some(mut plan) = plan_rebuild(db, closed) else {
+                        return Ok(None);
+                    };
+                    // The old label may still be tearing down, so a live one must not be reused.
+                    if app.get_webview_window(&plan.layout.id).is_some() {
+                        plan.layout.id = manager.next_id();
+                    }
+                    for tab in &plan.layout.tabs {
+                        tracked.track(db, tab.doc_id)?;
+                    }
+                    let layout = save_rebuilt(db, plan)?;
+                    focus(app, &commit_saved_window(app, &layout)?)?;
+                    layout
+                }
+                Closed::Quick => revive_quick(app, db, &live(app, QUICK)?)?,
+            };
+            Ok(Some(layout))
+        });
+        match result {
+            Ok(Some(layout)) => return Ok(Some(layout)),
+            // A stale entry was already dropped from the history; try the next one.
+            Ok(None) => continue,
+            Err(error) => {
+                // Put the entry back so a transient failure does not silently eat it.
+                let _ = app.state::<Library>().access(|Session { db, .. }| {
+                    manager.record(db, entry);
+                    Ok(())
+                });
+                return Err(error);
+            }
+        }
     }
-    result
 }
 
 pub fn set_pinned(app: &AppHandle, id: &str, pinned: bool) -> Result<WindowSession> {
@@ -1398,7 +1826,7 @@ pub fn set_pinned(app: &AppHandle, id: &str, pinned: bool) -> Result<WindowSessi
 pub fn detach_tab(
     app: &AppHandle,
     source_id: &str,
-    doc_id: i64,
+    tab_id: i64,
     x: i32,
     y: i32,
     inherit_folder: bool,
@@ -1419,7 +1847,7 @@ pub fn detach_tab(
             maximized: false,
             ..g.clone()
         });
-        let close_source = session::move_tab(&tx, &mut source, &mut target, doc_id, 0)?;
+        let close_source = session::move_tab(&tx, &mut source, &mut target, tab_id, 0)?;
         if close_source {
             remember_quick(&tx, &source)?;
         }
@@ -1454,21 +1882,21 @@ fn move_tab_between_windows(
     db: &rusqlite::Connection,
     source: &mut WindowSession,
     target: &mut WindowSession,
-    doc_id: i64,
+    tab_id: i64,
     position: usize,
 ) -> Result<bool> {
     if source.tabs.len() == 1 && source.kind == WindowKind::Quick {
         capture_geometry(app, source)?;
         remember_quick(db, source)?;
     }
-    session::move_tab(db, source, target, doc_id, position)
+    session::move_tab(db, source, target, tab_id, position)
 }
 
 pub fn transfer_tab(
     app: &AppHandle,
     source_id: &str,
     target_id: &str,
-    doc_id: i64,
+    tab_id: i64,
     position: usize,
 ) -> Result<WindowSession> {
     app.state::<lifecycle::Coordinator>().ensure_idle()?;
@@ -1484,14 +1912,14 @@ pub fn transfer_tab(
         let mut source = session::require(&tx, source_id)?;
         let mut target = session::require(&tx, target_id)?;
         let close_source =
-            move_tab_between_windows(app, &tx, &mut source, &mut target, doc_id, position)?;
+            move_tab_between_windows(app, &tx, &mut source, &mut target, tab_id, position)?;
         tx.commit()?;
         finish_transfer(app, &source, &target, &window, close_source)?;
         Ok(target)
     })
 }
 
-fn promote_quick_tab(app: &AppHandle, doc_id: i64) -> Result<()> {
+pub fn promote_quick_tab(app: &AppHandle, tab_id: i64) -> Result<()> {
     app.state::<Library>().access(|Session { db, .. }| {
         let tx = db.transaction()?;
         let mut source = session::require(&tx, QUICK)?;
@@ -1502,7 +1930,7 @@ fn promote_quick_tab(app: &AppHandle, doc_id: i64) -> Result<()> {
         });
         let position = target.tabs.len();
         let close_source =
-            move_tab_between_windows(app, &tx, &mut source, &mut target, doc_id, position)?;
+            move_tab_between_windows(app, &tx, &mut source, &mut target, tab_id, position)?;
         let window = if create {
             commit_window(app, tx, &target)?
         } else {
@@ -1511,6 +1939,104 @@ fn promote_quick_tab(app: &AppHandle, doc_id: i64) -> Result<()> {
             window
         };
         finish_transfer(app, &source, &target, &window, close_source)
+    })
+}
+
+/// Store the current editor layout under a user-chosen name.
+pub fn save_layout_snapshot(app: &AppHandle, name: &str) -> Result<storage::LayoutSnapshotSummary> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("A layout snapshot needs a name".into());
+    }
+    app.state::<lifecycle::Coordinator>().ensure_idle()?;
+    app.state::<Library>().access(|Session { db, .. }| {
+        let layouts = editor_group(app, db)?;
+        if layouts.is_empty() {
+            return Err("No editor window is open".into());
+        }
+        let (id, created) =
+            storage::insert_layout_snapshot(db, name, "named", &serde_json::to_string(&layouts)?)?;
+        Ok(storage::LayoutSnapshotSummary {
+            id,
+            name: name.to_owned(),
+            kind: "named".to_owned(),
+            created,
+            windows: layouts.len(),
+        })
+    })
+}
+
+pub fn list_layout_snapshots(app: &AppHandle) -> Result<Vec<storage::LayoutSnapshotSummary>> {
+    app.state::<Library>()
+        .access(|Session { db, .. }| Ok(storage::list_layout_snapshots(db)?))
+}
+
+pub fn delete_layout_snapshot(app: &AppHandle, snapshot_id: i64) -> Result<()> {
+    app.state::<Library>()
+        .access(|Session { db, .. }| Ok(storage::delete_layout_snapshot(db, snapshot_id)?))
+}
+
+/// Read a snapshot and check it still has something to rebuild, without touching any window.
+/// [`lifecycle::restore_layout`] runs this before it flushes, so a stale snapshot can never
+/// cost the user the windows that are open right now.
+pub fn validate_layout_snapshot(app: &AppHandle, snapshot_id: i64) -> Result<()> {
+    app.state::<Library>().access(|Session { db, .. }| {
+        let Some(payload) = storage::read_layout_snapshot(db, snapshot_id)? else {
+            return Err("That layout snapshot no longer exists".into());
+        };
+        let stored: Vec<WindowSession> = serde_json::from_str(&payload)?;
+        plan_rebuild_all(db, stored).map(drop)
+    })
+}
+
+/// Rebuild every window of a snapshot. Documents that no longer exist are skipped rather
+/// than failing the whole restore, and `position_window` clamps each frame onto a monitor
+/// that is still attached.
+///
+/// The caller must already hold a flush guard and must not be inside another flush round,
+/// so this deliberately does not call `Coordinator::ensure_idle`.
+pub fn restore_layout_snapshot(
+    app: &AppHandle,
+    snapshot_id: i64,
+    guard: lifecycle::FlushGuard,
+) -> Result<()> {
+    let manager = app.state::<WindowManager>();
+    app.state::<Library>().access(|Session { db, tracked }| {
+        // Release the flush guard before the library lock unlocks so newly constructed windows
+        // waiting on `window_bootstrap` never race `Coordinator::register_ready`.
+        let _guard = guard;
+        let Some(payload) = storage::read_layout_snapshot(db, snapshot_id)? else {
+            return Err("That layout snapshot no longer exists".into());
+        };
+        let stored: Vec<WindowSession> = serde_json::from_str(&payload)?;
+        let mut plan = plan_rebuild_all(db, stored)?;
+        // Every restored window gets a brand new label: the old WebView2 instances are still
+        // tearing down, and reusing their labels would race the destroy below.
+        for window in &mut plan {
+            window.layout.id = manager.next_id();
+        }
+        let total = plan.len();
+        // Go through the full teardown so each old window unregisters and releases its
+        // `WorkspaceWatch` reference instead of leaking both.
+        let old: Vec<WindowSession> = session::list(db)?
+            .into_iter()
+            .filter(|layout| {
+                layout.kind == WindowKind::Editor && app.get_webview_window(&layout.id).is_some()
+            })
+            .collect();
+        for window in &old {
+            session::erase(db, &window.id)?;
+            destroy(app, window)?;
+        }
+        for (index, window) in plan.into_iter().enumerate() {
+            for tab in &window.layout.tabs {
+                tracked.track(db, tab.doc_id)?;
+            }
+            let layout = save_rebuilt(db, window)?;
+            let native = commit_saved_window(app, &layout)?;
+            show_when_ready(app, &native, index + 1 == total)?;
+        }
+        Ok(())
     })
 }
 
@@ -1527,7 +2053,7 @@ pub fn merge_all_windows(app: &AppHandle, target_id: &str) -> Result<WindowSessi
             session::merge_tabs(&mut target, source);
             session::erase(&tx, &source.id)?;
         }
-        session::save(&tx, &target)?;
+        session::save(&tx, &mut target)?;
         tx.commit()?;
         for source in &others {
             destroy(app, source)?;
@@ -1608,6 +2134,36 @@ pub fn probe_tab_drop(app: &AppHandle, source_id: &str) -> Result<TabDropTarget>
     })
 }
 
+pub fn clear_preview(app: &AppHandle, source: &str, target: Option<&str>) -> Result<()> {
+    let manager = app.state::<WindowManager>();
+    let mut previews = manager.previews.lock().expect("tab previews lock poisoned");
+    if previews.get(source).map(String::as_str) == target {
+        return Ok(());
+    }
+    if let Some(old) = previews.remove(source) {
+        app.emit_to(
+            EventTarget::webview_window(old),
+            "tab-merge-preview",
+            TabMergePreview {
+                source_window: source,
+                active: false,
+            },
+        )?;
+    }
+    if let Some(target) = target {
+        previews.insert(source.to_owned(), target.to_owned());
+        app.emit_to(
+            EventTarget::webview_window(target),
+            "tab-merge-preview",
+            TabMergePreview {
+                source_window: source,
+                active: true,
+            },
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1631,6 +2187,7 @@ mod tests {
                 db,
                 &storage::StageDocument {
                     doc_id: id,
+                    tab_id: 0,
                     base_version: 0,
                     token: "bootstrap".into(),
                     utf16_length: 0,
@@ -1643,12 +2200,13 @@ mod tests {
                         cursor_start: 1,
                         cursor_end: 3,
                         scroll_top: 40.0,
+                        scroll_pos: None,
                     },
                 },
                 false,
             )?;
-            session::save(db, &layout)?;
-            session::save(db, &WindowSession::new(QUICK.into(), WindowKind::Quick))?;
+            session::save(db, &mut layout)?;
+            session::save(db, &mut WindowSession::new(QUICK.into(), WindowKind::Quick))?;
             storage::set_pref(db, "ui_scale", &UiScale::Large)?;
             assert!(manager
                 .bootstrap(&coordinator, &library, db, "editor-2", capabilities, |_| {
@@ -1678,8 +2236,9 @@ mod tests {
                 ),
                 (1, 3, 40.0)
             );
-            layout.remove_tab(id)?;
-            session::save(db, &layout)?;
+            let tab_id = layout.tabs[0].tab_id;
+            layout.remove_tab(tab_id)?;
+            session::save(db, &mut layout)?;
             let empty =
                 manager.bootstrap(&coordinator, &library, db, &layout.id, capabilities, |_| {
                     true
@@ -1709,15 +2268,9 @@ mod tests {
             )?;
             let shared = quick.add_scratch(db)?;
             let mut main = WindowSession::new("editor-1".into(), WindowKind::Editor);
-            main.insert_tab(
-                WindowTab {
-                    doc_id: shared,
-                    read_only: false,
-                },
-                0,
-            );
-            session::save(db, &main)?;
-            session::save(db, &quick)?;
+            main.insert_tab(WindowTab::new(shared, false), 0);
+            session::save(db, &mut main)?;
+            session::save(db, &mut quick)?;
             let tx = db.transaction()?;
             assert_eq!(save_parked_quick(&tx, &mut quick)?, [empty]);
             tx.commit()?;
@@ -1728,8 +2281,28 @@ mod tests {
             let (retained, refilled) = refill_parked_quick(db)?;
             assert!(!refilled);
             assert_eq!(retained.active_doc, Some(shared));
-            assert!(!session::move_tab(db, &mut quick, &mut main, shared, 0)?);
-            assert!(session::move_tab(db, &mut quick, &mut main, written, 1)?);
+            let shared_tab = retained
+                .tabs
+                .iter()
+                .find(|tab| tab.doc_id == shared)
+                .map(|tab| tab.tab_id)
+                .expect("shared tab");
+            let written_tab = retained
+                .tabs
+                .iter()
+                .find(|tab| tab.doc_id == written)
+                .map(|tab| tab.tab_id)
+                .expect("written tab");
+            assert!(!session::move_tab(
+                db, &mut quick, &mut main, shared_tab, 0
+            )?);
+            assert!(session::move_tab(
+                db,
+                &mut quick,
+                &mut main,
+                written_tab,
+                1
+            )?);
             assert!(session::require(db, QUICK)?.tabs.is_empty());
             let (revived, refilled) = refill_parked_quick(db)?;
             assert!(refilled);
@@ -1750,29 +2323,17 @@ mod tests {
         library.access(|Session { db, .. }| {
             // Empty library: the quick window does not exist yet.
             let doc_id = storage::insert_scratch_with_body(db, "草稿正文")?;
-            let layout = prepare_quick_with_tab(
-                db,
-                WindowTab {
-                    doc_id,
-                    read_only: false,
-                },
-            )?;
+            let layout = prepare_quick_with_tab(db, WindowTab::new(doc_id, false))?;
             assert_eq!(layout.tabs.len(), 1);
             assert_eq!(layout.tabs[0].doc_id, doc_id);
             assert_eq!(layout.active_doc, Some(doc_id));
             assert_eq!(session::require(db, QUICK)?.tabs.len(), 1);
 
             // Parked quick window with an empty tab list.
-            let parked = WindowSession::new(QUICK.into(), WindowKind::Quick);
-            session::save(db, &parked)?;
+            let mut parked = WindowSession::new(QUICK.into(), WindowKind::Quick);
+            session::save(db, &mut parked)?;
             let second = storage::insert_scratch_with_body(db, "第二条")?;
-            let layout = prepare_quick_with_tab(
-                db,
-                WindowTab {
-                    doc_id: second,
-                    read_only: false,
-                },
-            )?;
+            let layout = prepare_quick_with_tab(db, WindowTab::new(second, false))?;
             assert_eq!(layout.tabs.len(), 1);
             assert_eq!(layout.tabs[0].doc_id, second);
             assert_eq!(session::require(db, QUICK)?.tabs.len(), 1);
@@ -1790,7 +2351,7 @@ mod tests {
                 ("editor-2", WindowKind::Editor),
                 (QUICK, WindowKind::Quick),
             ] {
-                session::save(db, &WindowSession::new(id.into(), kind))?;
+                session::save(db, &mut WindowSession::new(id.into(), kind))?;
             }
             session::raise(db, "editor-1")?;
             session::raise(db, QUICK)?;
@@ -1838,34 +2399,256 @@ mod tests {
             assert!(!is_editor_window(label));
         }
     }
-}
 
-pub fn clear_preview(app: &AppHandle, source: &str, target: Option<&str>) -> Result<()> {
-    let manager = app.state::<WindowManager>();
-    let mut previews = manager.previews.lock().expect("tab previews lock poisoned");
-    if previews.get(source).map(String::as_str) == target {
-        return Ok(());
+    /// Closing windows one after another must keep the layout that existed before the *first*
+    /// close, so a burst never degrades into a snapshot that already lost a window.
+    #[test]
+    fn a_burst_of_closes_keeps_the_original_baseline() {
+        let start = Instant::now();
+        let mut guard = BurstGuard::default();
+        assert!(!guard.within_burst(start));
+
+        let baseline = guard
+            .close(start, || vec![session("editor-1"), session("editor-2")])
+            .expect("the first close starts a burst");
+        assert_eq!(baseline.len(), 2);
+        assert!(guard.within_burst(start + Duration::from_secs(1)));
+
+        // A second close inside the window must not replace the baseline with a smaller layout.
+        let again = guard.close(start + Duration::from_secs(2), || vec![session("editor-1")]);
+        assert!(again.is_none(), "the baseline must survive the burst");
+        assert!(guard.within_burst(start + Duration::from_secs(2)));
+
+        // Hiding or exiting the last window still belongs to the burst.
+        assert!(guard.within_burst(start + Duration::from_secs(6)));
+
+        // Once the window lapses, the next close captures a fresh layout.
+        assert!(!guard.within_burst(start + Duration::from_secs(30)));
+        let refreshed = guard
+            .close(start + Duration::from_secs(30), || {
+                vec![session("editor-1")]
+            })
+            .expect("a new burst captures a new baseline");
+        assert_eq!(refreshed.len(), 1);
     }
-    if let Some(old) = previews.remove(source) {
-        app.emit_to(
-            EventTarget::webview_window(old),
-            "tab-merge-preview",
-            TabMergePreview {
-                source_window: source,
-                active: false,
-            },
-        )?;
+
+    fn session(id: &str) -> WindowSession {
+        WindowSession::new(id.to_owned(), WindowKind::Editor)
     }
-    if let Some(target) = target {
-        previews.insert(source.to_owned(), target.to_owned());
-        app.emit_to(
-            EventTarget::webview_window(target),
-            "tab-merge-preview",
-            TabMergePreview {
-                source_window: source,
-                active: true,
-            },
-        )?;
+
+    /// `Ctrl+O`, a folder search hit, `Alt+←/→`, a drop and `quany open` all funnel through
+    /// `attach_document`, so reopening a file this window already shows must switch to the
+    /// existing viewport instead of piling up copies of it.
+    #[test]
+    fn reopening_an_open_document_reuses_its_viewport_and_only_a_clone_adds_a_second() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        library.access(|Session { db, .. }| {
+            let doc_id = storage::insert_scratch(db)?;
+            let mut layout = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            attach_tab(&mut layout, doc_id, false)?;
+            session::save(db, &mut layout)?;
+            let tab_id = layout.tabs[0].tab_id;
+            assert!(tab_id > 0, "the first save assigns a real viewport id");
+
+            for _ in 0..3 {
+                attach_tab(&mut layout, doc_id, false)?;
+                session::save(db, &mut layout)?;
+                assert_eq!(
+                    layout.tabs.len(),
+                    1,
+                    "an open document must not spawn a tab"
+                );
+                assert_eq!(
+                    layout.active_tab,
+                    Some(tab_id),
+                    "the existing view is activated"
+                );
+                assert_eq!(layout.active_doc, Some(doc_id));
+            }
+
+            // A different document still gets a tab of its own.
+            let other = storage::insert_scratch(db)?;
+            attach_tab(&mut layout, other, true)?;
+            session::save(db, &mut layout)?;
+            assert_eq!(layout.tabs.len(), 2);
+            assert_eq!(layout.active_tab, Some(layout.tabs[1].tab_id));
+
+            // Only an explicit clone creates a second viewport of one document.
+            clone_viewport(&mut layout, tab_id)?;
+            session::save(db, &mut layout)?;
+            assert_eq!(layout.tabs.len(), 3);
+            assert_eq!(layout.tabs[1].doc_id, doc_id);
+            assert_ne!(layout.tabs[1].tab_id, tab_id);
+            assert!(layout.tabs[1].tab_id > 0);
+            assert_eq!(
+                layout
+                    .tabs
+                    .iter()
+                    .filter(|tab| tab.doc_id == doc_id)
+                    .count(),
+                2
+            );
+            // A clone never disturbs the viewport it was made from.
+            assert!(clone_viewport(&mut layout, 999_999).is_err());
+            Ok(())
+        })
     }
-    Ok(())
+
+    /// The active viewport has to survive as an *index*: the stored `tab_id`s are recycled by
+    /// the rebuild, and a deleted document must be skipped rather than failing the restore.
+    #[test]
+    fn a_restored_layout_keeps_its_active_viewport_and_skips_deleted_documents() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        library.access(|Session { db, .. }| {
+            let first = storage::insert_scratch(db)?;
+            let second = storage::insert_scratch(db)?;
+            let mut stored = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            stored.insert_tab(WindowTab::new(first, false), 0);
+            stored.insert_tab(WindowTab::new(second, false), 1);
+            session::save(db, &mut stored)?;
+            // The *second* viewport was the one on screen, so a naive `sync_active` after the
+            // ids are cleared would silently fall back to the first.
+            let active = stored.tabs[1].tab_id;
+            stored.activate(active)?;
+            let stored_tab_ids: Vec<i64> = stored.tabs.iter().map(|tab| tab.tab_id).collect();
+
+            // A window whose only document was deleted, and one with nothing left at all.
+            let mut gone = WindowSession::new("editor-2".into(), WindowKind::Editor);
+            gone.insert_tab(WindowTab::new(999_999, false), 0);
+            let mut also_gone = WindowSession::new("editor-3".into(), WindowKind::Editor);
+            also_gone.insert_tab(WindowTab::new(999_998, false), 0);
+
+            let mut plan = plan_rebuild_all(db, vec![stored.clone(), gone, also_gone])?;
+            assert_eq!(plan.len(), 1, "windows with nothing left are skipped");
+            assert_eq!(plan[0].layout.tabs.len(), 2);
+            assert_eq!(
+                plan[0].active_pos,
+                Some(1),
+                "the active viewport is remembered"
+            );
+            assert!(plan[0].layout.tabs.iter().all(|tab| tab.tab_id == 0));
+            assert_eq!(plan[0].layout.active_tab, None);
+
+            // Restoring assigns fresh row ids and puts the remembered viewport back on screen.
+            plan[0].layout.id = "editor-9".into();
+            let rebuilt = save_rebuilt(db, plan.remove(0))?;
+            assert!(rebuilt.tabs.iter().all(|tab| tab.tab_id > 0));
+            assert!(rebuilt
+                .tabs
+                .iter()
+                .all(|tab| !stored_tab_ids.contains(&tab.tab_id)));
+            assert_eq!(rebuilt.active_tab, Some(rebuilt.tabs[1].tab_id));
+            assert_eq!(rebuilt.active_doc, Some(second));
+            assert_eq!(
+                session::require(db, "editor-9")?.active_tab,
+                Some(rebuilt.tabs[1].tab_id)
+            );
+
+            // A snapshot with nothing recoverable is refused instead of wiping the live windows.
+            let mut emptied = WindowSession::new("editor-4".into(), WindowKind::Editor);
+            emptied.insert_tab(WindowTab::new(999_997, false), 0);
+            assert!(plan_rebuild_all(db, vec![emptied]).is_err());
+            // An empty window with a folder still has something to restore.
+            let mut folder = WindowSession::new("editor-5".into(), WindowKind::Editor);
+            folder.folder = Some(dir.path().to_path_buf());
+            let plan = plan_rebuild_all(db, vec![folder])?;
+            assert_eq!(plan.len(), 1);
+            assert_eq!(plan[0].active_pos, None);
+            Ok(())
+        })
+    }
+
+    /// A close-history row pointing at a deleted document used to be pushed back on top of the
+    /// stack, which wedged `Ctrl+Shift+T` on it forever.
+    #[test]
+    fn stale_close_history_entries_are_dropped_instead_of_wedging_reopen() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        library.access(|Session { db, .. }| {
+            let live_doc = storage::insert_scratch(db)?;
+            let mut window = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            window.insert_tab(WindowTab::new(live_doc, false), 0);
+            session::save(db, &mut window)?;
+            let tab_id = window.tabs[0].tab_id;
+
+            let stale_tab = Closed::Tab {
+                window_id: "editor-1".into(),
+                position: 0,
+                tab: WindowTab::new(999_999, false),
+            };
+            let mut stale_window = WindowSession::new("editor-7".into(), WindowKind::Editor);
+            stale_window.insert_tab(WindowTab::new(999_998, false), 0);
+            let good = Closed::Tab {
+                window_id: "editor-1".into(),
+                position: 0,
+                tab: WindowTab {
+                    tab_id,
+                    doc_id: live_doc,
+                    read_only: false,
+                    place: storage::Place::default(),
+                },
+            };
+            for entry in [&stale_tab, &Closed::Window(stale_window)] {
+                storage::push_closed_history(db, entry.kind(), &serde_json::to_string(entry)?)?;
+            }
+            // An unreadable row is stale too and must not end the search either.
+            storage::push_closed_history(db, "tab", "{ this is not json")?;
+            storage::push_closed_history(db, good.kind(), &serde_json::to_string(&good)?)?;
+
+            let popped = pop_reopenable(db)?.expect("the live entry survives");
+            assert!(matches!(popped, Closed::Tab { tab, .. } if tab.doc_id == live_doc));
+            // The newest entry was the live one, so the stale rows are still below it...
+            assert_eq!(storage::closed_history(db)?.len(), 3);
+
+            // ...and the next search drains them instead of looping on the top one.
+            assert!(pop_reopenable(db)?.is_none());
+            assert!(
+                storage::closed_history(db)?.is_empty(),
+                "the stale rows were consumed, not pushed back"
+            );
+            // An exhausted history terminates instead of looping.
+            assert!(pop_reopenable(db)?.is_none());
+
+            // A window whose documents all vanished is discarded rather than returned.
+            let mut gone = WindowSession::new("editor-8".into(), WindowKind::Editor);
+            gone.insert_tab(WindowTab::new(999_997, false), 0);
+            storage::push_closed_history(
+                db,
+                "window",
+                &serde_json::to_string(&Closed::Window(gone))?,
+            )?;
+            assert!(pop_reopenable(db)?.is_none());
+            assert!(storage::closed_history(db)?.is_empty());
+            Ok(())
+        })
+    }
+
+    /// A stored window keeps its activation across the rebuild of its viewport ids.
+    #[test]
+    fn a_reopened_window_remembers_which_viewport_was_active() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        library.access(|Session { db, .. }| {
+            let first = storage::insert_scratch(db)?;
+            let second = storage::insert_scratch(db)?;
+            let mut closed = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            closed.insert_tab(WindowTab::new(first, false), 0);
+            closed.insert_tab(WindowTab::new(second, false), 1);
+            session::save(db, &mut closed)?;
+            let active = closed.tabs[1].tab_id;
+            closed.activate(active)?;
+            // Closing the window drops its rows, exactly as `close_window` does.
+            session::erase(db, "editor-1")?;
+
+            let plan = plan_rebuild(db, &closed).expect("the window can still be rebuilt");
+            assert_eq!(plan.active_pos, Some(1));
+            let rebuilt = save_rebuilt(db, plan)?;
+            assert_eq!(rebuilt.active_doc, Some(second));
+            assert_eq!(rebuilt.tabs.len(), 2);
+            Ok(())
+        })
+    }
 }

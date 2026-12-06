@@ -9,13 +9,17 @@ import type { Shortcuts } from "./shortcuts";
 import { WindowControls } from "./window-controls";
 
 export interface TabLabel {
+  /** Stable viewport id; the tab strip is keyed on this, never on the document id. */
   id: number;
+  docId: number;
   name: string;
   path: string | null;
   draft: boolean;
   format: DocumentExtension | null;
   dirty: boolean;
   readOnly: boolean;
+  /** Faint locator shown only while the document has two or more open viewports. */
+  viewHint?: string;
 }
 
 interface Props {
@@ -124,7 +128,7 @@ export const Titlebar = memo(function Titlebar(props: Props) {
   useLayoutEffect(() => {
     if (props.active === null) return;
     const list = ribbon.current!;
-    const reveal = () => list.querySelector('[data-doc="' + props.active + '"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const reveal = () => list.querySelector('[data-tab="' + props.active + '"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
     reveal();
     const observer = new ResizeObserver(reveal);
     observer.observe(list);
@@ -156,8 +160,8 @@ export const Titlebar = memo(function Titlebar(props: Props) {
     }
     const inside = x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
     const rect = ribbon.current!.getBoundingClientRect();
-    const tabs = [...ribbon.current!.querySelectorAll<HTMLElement>("[data-doc]")]
-      .filter(tab => Number(tab.dataset.doc) !== drag.tab.id);
+    const tabs = [...ribbon.current!.querySelectorAll<HTMLElement>("[data-tab]")]
+      .filter(tab => Number(tab.dataset.tab) !== drag.tab.id);
     let before: number | null = null;
     let hint = t("拖动标签", "Move tab");
     if (inside) {
@@ -172,7 +176,7 @@ export const Titlebar = memo(function Titlebar(props: Props) {
         return x < bounds.left + bounds.width / 2;
       });
       drag.position = position < 0 ? tabs.length : position;
-      before = position < 0 ? null : Number(tabs[position]!.dataset.doc);
+      before = position < 0 ? null : Number(tabs[position]!.dataset.tab);
       hint = t("松手调序", "Release to reorder");
     } else {
       hint = drag.target?.kind === "merge-into" ? t("松手合并", "Release to merge")
@@ -228,7 +232,7 @@ export const Titlebar = memo(function Titlebar(props: Props) {
       <div className="ribbon" ref={ribbon} data-tauri-drag-region>
         <div className="tab-list" role="tablist" aria-label={t("文档标签", "Document tabs")}>
           {props.tabs.map(tab => (
-            <div key={tab.id} data-doc={tab.id}
+            <div key={tab.id} data-tab={tab.id}
               className={["tab", tab.dirty && "is-dirty", props.active === tab.id && "active", props.tabs.length === 1 && "single", tab.draft && "scratch", ghost?.before === tab.id && "drop-before"].filter(Boolean).join(" ")}
               onPointerDown={event => start(event, tab)}
               onAuxClick={event => { if (event.button === 1) { event.preventDefault(); props.closeTab(tab.id); } }}
@@ -242,6 +246,7 @@ export const Titlebar = memo(function Titlebar(props: Props) {
                   className="tab-name" onClick={event => { if (event.detail === 0) props.activate(tab.id); }}>
                   {tab.draft ? tab.name : stripExtension(tab.name)}
                 </button>}
+              {tab.viewHint && <span className="tab-view" aria-hidden="true">{tab.viewHint}</span>}
               <button className="tab-close" type="button" aria-label={t("关闭", "Close") + " " + tab.name}
                 title={t("关闭标签", "Close tab")} onClick={() => props.closeTab(tab.id)}><X /></button>
             </div>

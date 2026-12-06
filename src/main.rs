@@ -6,6 +6,7 @@ mod bridge;
 mod chunks;
 mod commands;
 mod document_watch;
+mod events;
 mod files;
 mod folders;
 mod fonts;
@@ -56,7 +57,9 @@ fn main() {
         .append_invoke_initialization_script(
             "\n;window.addEventListener('contextmenu', event => event.preventDefault(), true);",
         )
-        .manage(profile);
+        .manage(profile)
+        .manage(events::EventBus::new())
+        .manage(events::StatusSlots::new());
     if single_instance {
         builder =
             builder.plugin(tauri_plugin_single_instance::init(
@@ -142,10 +145,11 @@ fn main() {
             commands::read_document,
             commands::create_scratch,
             commands::activate_tab,
+            commands::clone_tab,
             commands::move_tab,
             commands::set_tab_read_only,
             commands::stage_document,
-            commands::bookmark_document,
+            commands::bookmark_tab,
             commands::publish_document,
             commands::reload_document_from_disk,
             commands::overwrite_document_to_disk,
@@ -173,6 +177,11 @@ fn main() {
             commands::set_window_pinned,
             commands::summon_quick,
             commands::summon_main,
+            commands::summon_all_editors,
+            commands::save_layout_snapshot,
+            commands::list_layout_snapshots,
+            commands::restore_layout_snapshot,
+            commands::delete_layout_snapshot,
             commands::promote_quick_tab,
             commands::open_settings,
             commands::probe_tab_drop,
@@ -200,6 +209,7 @@ fn main() {
             commands::open_themes_dir,
             commands::export_theme_template,
             commands::reload_themes,
+            commands::list_external_status,
         ])
         .build(context);
     match built {

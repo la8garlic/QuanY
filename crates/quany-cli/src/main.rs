@@ -1,6 +1,6 @@
 mod connection;
 
-use quany_protocol::{AgentCommand, Failure, Target, BODY_LIMIT};
+use quany_protocol::{AgentCommand, EventTopic, Failure, Target, BODY_LIMIT};
 use serde_json::Value;
 use std::{
     env,
@@ -24,6 +24,8 @@ Usage: quany [--json] [--workspace DIR] [--timeout MS] [--dev] COMMAND
   draft [--quick | --new-window] [--text TEXT | --file FILE | --stdin]
   write (--doc ID | --active | --quick) --base-version V
         (--text TEXT | --file FILE | --stdin) [--publish]
+  watch [--topics activity,document,status]
+  status-slot --source ID (--text TEXT [--ttl SEC] | --clear)
   --help
   --version
 
@@ -32,6 +34,7 @@ Use -- before paths that begin with a dash.";
 
 enum Action {
     Command(AgentCommand),
+    Watch(Vec<EventTopic>),
     Help,
     Version,
 }
@@ -56,6 +59,11 @@ struct Options {
     create: bool,
     publish: bool,
     quick: bool,
+    topics: Option<Vec<EventTopic>>,
+    source: Option<String>,
+    status_text: Option<String>,
+    ttl: Option<u64>,
+    clear: bool,
 }
 
 enum Input {
@@ -112,6 +120,35 @@ fn set<T>(slot: &mut Option<T>, value: T, message: &str) -> Result<(), Failure> 
     Ok(())
 }
 
+/// Parse a comma-separated topic list. An empty list means "every topic".
+fn topics(value: OsString) -> Result<Vec<EventTopic>, Failure> {
+    let raw = utf8(value)?;
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    raw.split(',')
+        .map(|name| match name.trim() {
+            "activity" => Ok(EventTopic::Activity),
+            "document" => Ok(EventTopic::Document),
+            "status" => Ok(EventTopic::Status),
+            other => Err(usage(format!("Unknown event topic {other}"))),
+        })
+        .collect()
+}
+
+/// Mirrors the bridge-side rule so a typo fails fast without a round trip.
+fn valid_source(source: &str) -> bool {
+    let mut bytes = source.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && source.len() <= 32
+        && bytes.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+        })
+}
+
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure> {
     let mut args = args.into_iter();
     let mut command = None;
@@ -138,7 +175,16 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                 if command.is_none()
                     && matches!(
                         flag,
-                        Some("status" | "list" | "read" | "open" | "draft" | "write")
+                        Some(
+                            "status"
+                                | "list"
+                                | "read"
+                                | "open"
+                                | "draft"
+                                | "write"
+                                | "watch"
+                                | "status-slot"
+                        )
                     )
                 {
                     command = Some(utf8(arg)?);
@@ -202,6 +248,27 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                     (Some("write"), Some("--base-version")) => {
                         options.base = Some(number("--base-version", value()?)?)
                     }
+                    (Some("watch"), Some("--topics")) => set(
+                        &mut options.topics,
+                        topics(value()?)?,
+                        "Specify --topics once",
+                    )?,
+                    (Some("status-slot"), Some("--source")) => {
+                        let source = utf8(value()?)?;
+                        if !valid_source(&source) {
+                            return Err(usage("--source must match ^[a-z0-9][a-z0-9_-]{0,31}$"));
+                        }
+                        set(&mut options.source, source, "Specify one source")?
+                    }
+                    (Some("status-slot"), Some("--text")) => set(
+                        &mut options.status_text,
+                        utf8(value()?)?,
+                        "Specify --text or --clear, not both",
+                    )?,
+                    (Some("status-slot"), Some("--ttl")) => {
+                        options.ttl = Some(number("--ttl", value()?)?)
+                    }
+                    (Some("status-slot"), Some("--clear")) => options.clear = true,
                     (Some("open"), Some("--")) => {
                         for path in args {
                             options
@@ -261,6 +328,33 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                 ))?,
                 publish: options.publish,
             },
+            Some("watch") => {
+                return Ok(Arguments {
+                    action: Action::Watch(options.topics.unwrap_or_default()),
+                    json,
+                    workspace,
+                    timeout: Duration::from_millis(timeout.max(1)),
+                    dev,
+                })
+            }
+            Some("status-slot") => {
+                let source = options
+                    .source
+                    .ok_or_else(|| usage("status-slot requires --source"))?;
+                if options.clear == options.status_text.is_some() {
+                    return Err(usage(
+                        "status-slot requires exactly one of --text or --clear",
+                    ));
+                }
+                if options.clear && options.ttl.is_some() {
+                    return Err(usage("--ttl only applies together with --text"));
+                }
+                AgentCommand::SetStatus {
+                    source,
+                    text: options.status_text,
+                    ttl_secs: options.ttl,
+                }
+            }
             _ => return Err(usage("Specify a command or run quany --help")),
         }),
     };
@@ -289,6 +383,17 @@ fn run(arguments: Arguments) -> Result<(), Failure> {
         Action::Help => writeln!(stdout, "{HELP}").map_err(io_failure),
         Action::Version => {
             writeln!(stdout, "quany {}", env!("CARGO_PKG_VERSION")).map_err(io_failure)
+        }
+        Action::Watch(topics) => {
+            let mut subscription = connection::subscribe(workspace, dev, timeout, topics)?;
+            // Print each newline-delimited frame as it lands so a pipe consumer sees it live.
+            while let Some(event) = subscription.next_event()? {
+                serde_json::to_writer(&mut stdout, &event)
+                    .map_err(|error| Failure::new("io_error", error.to_string()))?;
+                stdout.write_all(b"\n").map_err(io_failure)?;
+                stdout.flush().map_err(io_failure)?;
+            }
+            Ok(())
         }
         Action::Command(command) => {
             let plain_body = !json && matches!(command, AgentCommand::Read { .. });
@@ -341,7 +446,7 @@ fn json_requested(args: &[OsString]) -> bool {
             Some("--") => break,
             Some(
                 "--workspace" | "--timeout" | "--doc" | "--path" | "--line" | "--base-version"
-                | "--text" | "--file",
+                | "--text" | "--file" | "--topics" | "--source" | "--ttl",
             ) => {
                 args.next();
             }
@@ -420,6 +525,71 @@ mod tests {
         assert!(args(&["open", "manuscript.txt", "--line", "0"]).is_err());
         assert!(matches!(args(&["--help"])?.action, Action::Help));
         assert!(matches!(args(&["--version"])?.action, Action::Version));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_watch_topics() -> Result<(), Failure> {
+        // No --topics means every topic.
+        assert!(matches!(args(&["watch"])?.action, Action::Watch(ref topics) if topics.is_empty()));
+        assert!(matches!(
+            args(&["watch", "--topics", "activity"])?.action,
+            Action::Watch(ref topics) if *topics == [EventTopic::Activity]
+        ));
+        assert!(matches!(
+            args(&["watch", "--topics", "activity, document", "--json"])?.action,
+            Action::Watch(ref topics)
+            if *topics == [EventTopic::Activity, EventTopic::Document]
+        ));
+        assert!(matches!(
+            args(&["watch", "--topics", "activity,document,status"])?.action,
+            Action::Watch(ref topics) if topics.len() == 3
+        ));
+        // An explicit empty list is also "every topic".
+        assert!(
+            matches!(args(&["watch", "--topics", ""])?.action, Action::Watch(ref topics) if topics.is_empty())
+        );
+        assert!(args(&["watch", "--topics", "bogus"]).is_err());
+        assert!(args(&["watch", "--topics", "activity", "--topics", "document"]).is_err());
+        // Global options still apply.
+        let parsed = args(&["--json", "--workspace", "ws", "watch"])?;
+        assert!(parsed.json);
+        assert_eq!(
+            parsed.workspace.as_deref(),
+            Some(std::path::Path::new("ws"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_status_slot_arguments() -> Result<(), Failure> {
+        assert!(matches!(
+            args(&["status-slot", "--source", "typing-speed", "--text", "今日 2,450 字 · 68 字/分", "--ttl", "15"])?.action,
+            Action::Command(AgentCommand::SetStatus {
+                ref source, text: Some(ref text), ttl_secs: Some(15),
+            }) if source == "typing-speed" && text == "今日 2,450 字 · 68 字/分"
+        ));
+        // --ttl is optional and defaults to the bridge-side value.
+        assert!(matches!(
+            args(&["status-slot", "--source", "a", "--text", "x"])?.action,
+            Action::Command(AgentCommand::SetStatus { ttl_secs: None, .. })
+        ));
+        assert!(matches!(
+            args(&["status-slot", "--source", "a", "--clear"])?.action,
+            Action::Command(AgentCommand::SetStatus { text: None, .. })
+        ));
+        // Exactly one of --text or --clear, and a source, are required.
+        assert!(args(&["status-slot", "--source", "a"]).is_err());
+        assert!(args(&["status-slot", "--source", "a", "--text", "x", "--clear"]).is_err());
+        assert!(args(&["status-slot", "--text", "x"]).is_err());
+        assert!(args(&["status-slot", "--source", "a", "--clear", "--ttl", "5"]).is_err());
+        // The source rule is enforced before any round trip.
+        for bad in ["Bad", "has space", "-lead", "", "dot.dot"] {
+            assert!(
+                args(&["status-slot", "--source", bad, "--clear"]).is_err(),
+                "accepted {bad}"
+            );
+        }
         Ok(())
     }
 }

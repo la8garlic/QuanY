@@ -12,8 +12,30 @@ CLI 优先连接同级或上一级目录的便携稿本，再查安装版。显�
 | open PATH... | 打开 TXT 或文件夹。--line N 从 1 开始，另支持 --new-window、--read-only 和 --create。 |
 | draft | 用 --text TEXT、--file FILE 或 --stdin 提供正文。可选 --quick 或 --new-window。 |
 | write | 选择 --active、--doc ID 或 --quick，传入 --base-version V 和一种正文来源。--publish 会尝试同步到已关联的磁盘文件。 |
+| watch | 订阅只读事件流并把每条 NDJSON 事件实时打印到 stdout。--topics activity,document,status 可缩小范围，省略或传空串表示订阅全部主题。 |
+| status-slot | 用 --source ID 指定槽位来源，--text TEXT 写入纯文本（可选 --ttl SEC，默认 30，范围 1–3600），--clear 清除。--text 与 --clear 必须二选一。 |
 
 --json 将成功结果输出到 stdout，错误对象输出到 stderr。read 的 JSON 包含 body、doc_version、encoding、pending、place、line_count 和 char_count。普通 read 只输出原始 UTF-8 正文。open 返回 window_id、doc_ids 和逐路径的 opened 列表，draft 返回 doc_id、doc_version 和 window_id，write 返回 doc_id、doc_version、pending 和 published。正文上限为 4 MiB。Agent 写入默认留在稿本的恢复稿中，手动保存、继续编辑或使用 --publish 后可同步到磁盘。
+
+## 事件流与状态栏槽位
+
+watch 把连接升级为长连接，首帧是订阅握手，之后持续推送换行分隔的 JSON 事件。Ctrl+C 即可退出。watch 不会拉起 GUI，目标稿本未运行时返回 not_running（退出码 3）。
+
+| 事件 | 字段 | 含义 |
+| --- | --- | --- |
+| subscribed | protocol_version, topics | 订阅建立后的握手帧。 |
+| activity | ts_ms, window_id, doc_id, inserted_chars, deleted_utf16, doc_version | 一次编辑落库后的字数增量。 |
+| document_focus | ts_ms, window_id, doc_id | 窗口的激活文档发生切换。 |
+| document_saved | ts_ms, doc_id, is_draft, pending | 文档保存落盘完成。 |
+| lagged | dropped | 本订阅者落后过多，桥接已丢弃旧事件。 |
+
+**隐私边界：事件流只携带元数据与字数增量，从不包含任何文档正文。** 外部程序无法据此读取未发布的稿件内容。字数增量在编辑器内由 patch 直接以 O(edits) 算出，不会重读全文。
+
+订阅者按主题过滤；control 帧（subscribed 与 lagged）始终下发。桥接为订阅连接单独保留 16 个并发名额，与 8 个短连接 RPC 名额互不挤占。单个订阅者最多落后 256 条事件，超出后收到 lagged 而非拖慢编辑器；写出单帧超过 2 秒即断开该订阅者。事件流是纯推送，订阅者不会对编辑器写入或 IPC 造成任何反压。
+
+status-slot 只能写入纯文本：source 必须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`，最多同时存在 4 个不同 source，text 上限 64 个字符且控制字符会被折叠为空格。不开放任何 HTML、CSS 或 DOM 注入，前端按纯文本转义渲染。槽位到期后自动清除，因此外部脚本异常崩溃也不会留下永久脏文本。
+
+可运行的完整示例见 `examples/typing-speed.py`（仅用 Python 3 标准库）：订阅 activity 事件，实时统计本次会话净增字数、活跃码字时长与字速，每 2 秒回写状态栏，Ctrl+C 时自动清理槽位。运行前请先启动泉涌，并确保 quany 在 PATH 中或用 --cli 指定路径。
 
 | 退出码 | 含义 |
 | --- | --- |

@@ -1,5 +1,6 @@
 use quany_protocol::{
-    AgentCommand, Failure, Manifest, Request, Response, FRAME_LIMIT, MANIFEST, PIPE_PREFIX, VERSION,
+    AgentCommand, BridgeEvent, EventTopic, Failure, Manifest, Request, Response, FRAME_LIMIT,
+    MANIFEST, PIPE_PREFIX, VERSION,
 };
 use serde_json::Value;
 use std::{
@@ -293,12 +294,8 @@ fn send(pipe: File, info: Manifest, command: AgentCommand) -> Result<Value, Fail
     }
 }
 
-pub fn request(
-    workspace: Option<PathBuf>,
-    dev: bool,
-    limit: Duration,
-    command: AgentCommand,
-) -> Result<Value, Failure> {
+/// Resolve every profile the CLI could talk to, together with the deadline clock.
+fn discover(workspace: Option<PathBuf>, dev: bool) -> Result<(Instant, Discovery), Failure> {
     let started = Instant::now();
     let workspace = workspace
         .or_else(|| env::var_os("QUANY_DATA_DIR").map(PathBuf::from))
@@ -314,10 +311,32 @@ pub fn request(
         &cli,
         env::var_os("LOCALAPPDATA").map(PathBuf::from),
     );
+    Ok((started, discovery))
+}
+
+/// Connect to the first running profile. `Ok(None)` means nothing is listening.
+fn open(
+    discovery: &Discovery,
+    started: Instant,
+    limit: Duration,
+) -> Result<Option<(File, Manifest)>, Failure> {
     for profile in &discovery.profiles {
-        if let Some((pipe, manifest)) = connect(profile, started, limit)? {
-            return send(pipe, manifest, command);
+        if let Some(found) = connect(profile, started, limit)? {
+            return Ok(Some(found));
         }
+    }
+    Ok(None)
+}
+
+pub fn request(
+    workspace: Option<PathBuf>,
+    dev: bool,
+    limit: Duration,
+    command: AgentCommand,
+) -> Result<Value, Failure> {
+    let (started, discovery) = discover(workspace, dev)?;
+    if let Some((pipe, manifest)) = open(&discovery, started, limit)? {
+        return send(pipe, manifest, command);
     }
     if !matches!(
         command,
@@ -348,17 +367,83 @@ pub fn request(
             Err(fs::TryLockError::Error(error)) => return Err(io_error(error)),
         }
     }
-    if let Some((pipe, manifest)) = connect(profile, started, limit)? {
+    if let Some((pipe, manifest)) = open(&discovery, started, limit)? {
         drop(gate);
         return send(pipe, manifest, command);
     }
     launch_gui(profile, exe)?;
     loop {
-        if let Some((pipe, manifest)) = connect(profile, started, limit)? {
+        if let Some((pipe, manifest)) = open(&discovery, started, limit)? {
             drop(gate);
             return send(pipe, manifest, command);
         }
         pause(started, limit)?;
+    }
+}
+
+/// A live event stream. Unlike [`request`], subscribing never starts the GUI: a watcher has
+/// nothing to show until the editor is already running, so an offline profile is an error.
+pub struct Subscription {
+    reader: BufReader<File>,
+}
+
+pub fn subscribe(
+    workspace: Option<PathBuf>,
+    dev: bool,
+    limit: Duration,
+    topics: Vec<EventTopic>,
+) -> Result<Subscription, Failure> {
+    let (started, discovery) = discover(workspace, dev)?;
+    let (mut pipe, info) = open(&discovery, started, limit)?.ok_or_else(not_running)?;
+    let bytes = serde_json::to_vec(&Request {
+        token: info.token,
+        command: AgentCommand::Subscribe { topics },
+    })
+    .map_err(|error| Failure::new("invalid_request", error.to_string()))?;
+    if bytes.len() >= FRAME_LIMIT {
+        return Err(Failure::new(
+            "invalid_request",
+            "Request exceeds the bridge frame limit",
+        ));
+    }
+    pipe.write_all(&bytes).map_err(io_error)?;
+    pipe.write_all(b"\n").map_err(io_error)?;
+    pipe.flush().map_err(io_error)?;
+    Ok(Subscription {
+        reader: BufReader::new(pipe),
+    })
+}
+
+impl Subscription {
+    /// Block until the next event arrives. `Ok(None)` means the editor closed the stream.
+    pub fn next_event(&mut self) -> Result<Option<BridgeEvent>, Failure> {
+        let mut line = Vec::new();
+        let read = self
+            .reader
+            .by_ref()
+            .take(FRAME_LIMIT as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(io_error)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        if line.len() > FRAME_LIMIT || line.last() != Some(&b'\n') {
+            return Err(Failure::new(
+                "invalid_response",
+                "Expected a bounded newline-terminated bridge event",
+            ));
+        }
+        match serde_json::from_slice::<BridgeEvent>(&line) {
+            Ok(event) => Ok(Some(event)),
+            // A refused upgrade arrives as an ordinary error frame, e.g. too_many_subscribers.
+            Err(_) => match serde_json::from_slice::<Response>(&line) {
+                Ok(Response::Err { error }) => Err(error),
+                _ => Err(Failure::new(
+                    "invalid_response",
+                    "Unexpected bridge frame on the event stream",
+                )),
+            },
+        }
     }
 }
 
