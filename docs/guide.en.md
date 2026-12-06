@@ -9,16 +9,67 @@ Download [QuanY-Setup.exe](https://github.com/la8garlic/QuanY/releases/latest/do
 
 In the installed edition, choose **Settings → Windows & files → Default TXT app** to open Windows settings and associate `.txt` with **泉涌 QuanY**. Opening individual TXT files from Explorer routes them to a standalone editor window. Dropping a file opens a tab. Dropping a folder can bind an empty editor or open a separate folder window.
 
-## Tabs, windows and the drawer
+## Tabs, windows and navigation
 
 - Press **Ctrl+T** to open a draft. Press **F2** or double-click a tab to rename it in place. A linked document takes its tab label from the filename.
 - Drag a tab to reorder it, out of the title bar to detach it, or onto another title bar to merge. Use the pin to keep a window on top and **Ctrl+Shift+T** to reopen a closed tab or window.
-- Press **Ctrl+Alt+J** or click the tray icon for the pinned quick-capture window. Press **Ctrl+Alt+M** to summon the most recently active editor.
-- Press **Ctrl+B** for Files and Outline. Folder mode groups files by their directories and lets you create a file with the plus button. Standalone mode lists open files and drafts. Click a file that is open elsewhere to focus that window, or choose **New window** to open a separate view.
+- Press **Ctrl+B** for the navigation hub. Folder mode groups files by their directories and lets you create a file with the plus button. Standalone mode lists open files and drafts. Click a file that is open elsewhere to focus that window, or choose **New window** to open a separate view.
+- **Torn-out panels**: both the folder listing and the outline can be torn into their own small windows that follow the main editor they came from; the paper-edge ruler in the main window steps aside once the outline has its own window. A torn-out folder window is functionally identical to the hub — creating a file, showing a file in Explorer and tearing out a comparison window all work.
 - Choose read-only reading from a tab’s context menu. Press Space to page down and Shift+Space to page up.
 - **Several views of one document**: choose **Clone current tab (same-document view)** from a tab’s context menu, the **⋯** menu or the palette to open a second synchronized view in the same window, or drag that view out into its own window for side-by-side reading. Each view keeps its own scroll position, read-only state and undo history. When one document is open in several views, its tab shows the line that view is on (such as `L2964`), follows the scroll position once the caret is elsewhere, and the status bar shows how many views are synced.
 - **Changes from other windows and agents**: when another window or an external agent or CLI tool (see the [CLI guide](cli.en.md)) edits the same document, the changed lines flash briefly and keep a thin marker in the left margin. When the changes are off screen or in more than one place, a review pill appears in the lower right; step through the changes with it and press **Esc** to dismiss it. Agent edits use a warm amber tone, and the pill’s **Compare** button opens version snapshots while **Revert** puts those lines back exactly.
 - **Window layout snapshots and raising the group**: open **Window layout snapshots…** from the palette or **⋯** to name and save the position, tabs and reading place of every editor window, then restore or delete a saved layout in one step. **Show all editor windows** brings every editor window to the front together.
+
+## The editor’s right-click menu
+
+Right-click the text and the menu offers only what can actually work at that spot. Global commands (new draft, settings, themes) stay in **Ctrl+K**, and a submenu never nests more than one level deep.
+
+**With no selection** (seven fixed rows, plus at most one contextual group):
+
+- Pointer on a link: **Open link** / **Copy link** are added.
+- Otherwise, pointer on a heading line: **Collapse this section** / **Expand this section** is added.
+- The fixed rows: Paste, Paste without formatting (Ctrl+Shift+V), Open a comparison view here, Lock / unlock this viewport read-only, Find and replace (Ctrl+F), Open snapshots, Select all (Ctrl+A).
+
+**With a selection** (a faint read-only summary line on top, such as “328 words · 4 paragraphs selected”):
+
+- Cut / Copy / Paste.
+- **Search for the selection ▸**: find in this document; search the bound folder (the whole row is absent when no folder is bound, and the selected text is filled in and searched immediately).
+- **Text tools ▸** (hidden entirely when read-only): collapse extra blank lines; normalize spacing and punctuation. A `.md` file also offers bold / quote / code block / list; a `.txt` file never shows those Markdown rows.
+- **Send to an external pipe ▸**: appears only when a configured pipe declares the current format.
+- Pop out as a reference card.
+
+## Paste without formatting, section folding and reference cards
+
+- **Paste without formatting (Ctrl+Shift+V)** normalizes line endings, strips zero-width characters and trailing blanks, collapses runs of three or more blank lines down to one, and conservatively rejoins Chinese sentences that a hard wrap cut in half. Lists, headings, quotes, tables and fenced code are left exactly as they are. The insert is a single transaction, so one **Ctrl+Z** takes it back.
+- **Section folding**: a `.md` file folds an ATX heading (`#` to `######`) up to the next heading of the same or a shallower level; a `.txt` file folds its chapter rules (第 X 章 / 节 / 回 / 卷 / 幕). Folding takes no gutter width — the hidden range simply shows a “…” placeholder in the text — and is toggled from the right-click menu.
+- **Reference cards**: pop a selection out into a minimal always-on-top window whose title bar shows the source document and line (such as `00_全书大纲 · L42`), with one-click copy, a pin toggle and close. The excerpt lives only in the host’s memory, so closing the window releases it; at most 24 cards stay open at once.
+
+## External pipes
+
+An external pipe hands the selected text to a local command-line tool and writes back what the tool produced. Pipes are configured in `pipes.json` in the data directory, written by you and never by the front end. The webview only names a `pipe_id` and hands over the selection; the command line, its arguments and its timeout are looked up by the host, so no IPC payload can ever reach a process spawn.
+
+```json
+[
+  {
+    "id": "tidy-prose",
+    "name": "Tidy prose",
+    "command": "python",
+    "args": ["D:\\tools\\tidy.py"],
+    "timeout_ms": 15000,
+    "formats": ["txt", "md"]
+  }
+]
+```
+
+- `id` must match `^[a-z0-9][a-z0-9_-]{0,31}$` and be unique; `name` is the menu label, at most 32 characters.
+- `command` and `args` are passed item by item — never through a shell, never as a concatenated string.
+- `timeout_ms` defaults to 15 seconds and is clamped to 1–60 seconds; a timed-out tool is killed explicitly.
+- `formats` accepts only `txt` and `md`, and decides which kind of manuscript shows this pipe.
+- At most 12 pipes. A malformed row is skipped with a note on stderr and never fails the whole file.
+- Input is capped at 1 MiB, standard output at 2 MiB and standard error at 64 KiB.
+- No level of the menu exceeds nine rows, so the right-click menu lists at most the first nine pipes that match the current format.
+
+A version snapshot is taken before the run. When the tool answers, only the minimal change inside the selection is written back as a single undoable step (**Ctrl+Z**), and the changed lines get the warm amber review marks plus the lower-right review pill naming the pipe, with **Compare**, **Revert** and step-through. When the output equals the original selection, the editor reports “No changes” and leaves the text alone.
 
 ## Find, navigate and recover
 

@@ -7,14 +7,16 @@ Discovery checks for a portable library next to the CLI or one level above it, t
 | Command | Usage |
 | --- | --- |
 | status | Show app version, runtime mode, library directory, and the active window and document. |
-| list | List windows, parked quick capture, and document tabs with doc_id, doc_version, pending, read_only, and conflict. |
-| read | Read the active document by default, or use --active, --doc ID, --quick, or --path FILE. |
+| list | List windows and document tabs with doc_id, doc_version, pending, read_only, and conflict. |
+| read | Read the active document by default, or use --active, --doc ID, or --path FILE. |
 | open PATH... | Open TXT files or folders. Use --line N for a 1-based line, and optionally --new-window, --read-only, or --create. |
-| draft | Create a scratch document with --text TEXT, --file FILE, or --stdin. Optionally use --quick or --new-window. |
-| write | Choose --active, --doc ID, or --quick, supply --base-version V, and select one body source. --publish attempts to save to the linked file. --source ID labels the author of the edit. |
-| patch | Apply incremental edits on top of --base-version V with one JSON edit array on --stdin. Edits the active document by default, or use --active, --doc ID, or --quick. Optionally --source ID and --publish. |
+| draft | Create a scratch document with --text TEXT, --file FILE, or --stdin. Optionally use --new-window. |
+| write | Choose --active or --doc ID, supply --base-version V, and select one body source. --publish attempts to save to the linked file. --source ID labels the author of the edit. |
+| patch | Apply incremental edits on top of --base-version V with one JSON edit array on --stdin. Edits the active document by default, or use --active or --doc ID. Optionally --source ID and --publish. |
 | watch | Subscribe to the read-only event stream and print every NDJSON event to stdout as it arrives. Narrow it with --topics activity,document,status; omit it or pass an empty string for every topic. |
 | status-slot | Use --source ID to name the slot, --text TEXT to write plain text (optionally --ttl SEC, default 30, range 1–3600), or --clear to remove it. Exactly one of --text or --clear is required. |
+
+This CLI is the out-of-process interface for agents and scripts, and it is not the same thing as the editor’s external pipes. Pipes are configured by you in `pipes.json` in the data directory: they hand a selection to a local command-line tool and write the result back. Their format and limits are described in the [user guide](guide.en.md#external-pipes).
 
 --json writes successful results to stdout and error objects to stderr. read includes body, doc_version, encoding, pending, place, line_count, and char_count. Plain read outputs the UTF-8 body alone. open returns window_id, doc_ids, and the per-path opened entries. draft returns doc_id, doc_version, and window_id. write returns doc_id, doc_version, snapshot_seq, pending, and published; patch returns doc_id, doc_version, applied_edits, snapshot_seq, pending, and published. The body limit is 4 MiB. Agent writes remain staged until you save, continue editing, or request --publish.
 
