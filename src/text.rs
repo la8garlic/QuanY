@@ -1,5 +1,5 @@
 //! WebView 编辑统一使用 LF；写回文件时沿用原编码和换行约定。
-use crate::files::Result;
+use crate::error::Result;
 use crate::language::tr;
 use std::collections::HashMap;
 

@@ -1,16 +1,25 @@
 use crate::{
-    archive, chunks, format,
+    archive, chunks,
+    db::documents,
+    error::{Error, Result},
+    format,
     language::tr,
     storage,
     text::{Encoding, Text},
     tracking::{self, TrackedFiles},
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::Connection;
+
+/// The external-change holds live in the document repository; re-exported here because the save
+/// path and the disk watcher describe them from this module.
+pub use crate::db::documents::has_external_hold;
+/// Taking a hold is only exercised from the tests in this module.
+#[cfg(test)]
+pub use crate::db::documents::hold_external;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
-    error::Error,
     fs::{self, File},
     io::{self, Read, Write},
     os::windows::fs::OpenOptionsExt,
@@ -18,8 +27,6 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
-
-pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 pub struct OpenedFile {
     pub id: i64,
@@ -37,27 +44,26 @@ pub fn open_disk_file(
     let mut file = File::open(&path)?;
     let mut raw = Vec::new();
     file.read_to_end(&mut raw)?;
-    let existing: Option<(i64, bool, Vec<u8>)> = db
-        .query_row(
-            "SELECT id,pending,baseline FROM documents WHERE path=?1",
-            [path.to_string_lossy()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
+    let existing = documents::find_linked(db, &path)?;
     let tx = db.transaction()?;
     let (id, reloaded_version) = match existing {
-        Some((id, false, baseline)) if baseline != raw => (id, Some(reload(&tx, id, &raw, false)?)),
-        Some((id, _, _)) => (id, None),
+        Some(documents::LinkedDocument {
+            id,
+            pending: false,
+            baseline,
+        }) if baseline != raw => (id, Some(reload(&tx, id, &raw, false)?)),
+        Some(linked) => (linked.id, None),
         None => {
             let text = Text::read(&raw)?;
-            tx.execute("INSERT INTO documents(path,baseline,encoding,body,modified) VALUES(?1,?2,?3,?4,unixepoch())",
-                params![path.to_string_lossy(), raw, text.encoding.as_str(), text.body])?;
-            (tx.last_insert_rowid(), None)
+            (
+                documents::insert_linked(&tx, &path, &raw, text.encoding, &text.body)?,
+                None,
+            )
         }
     };
     tx.commit()?;
     // Keep the existing identity for pending edits if another file occupies the old path.
-    if !existing_pending(db, id)? {
+    if !documents::is_pending(db, id)? {
         tracked.track_file(id, &path, file)?;
     } else {
         tracked.track(db, id)?;
@@ -66,30 +72,6 @@ pub fn open_disk_file(
         id,
         reloaded_version,
     })
-}
-
-fn existing_pending(db: &Connection, id: i64) -> rusqlite::Result<bool> {
-    db.query_row("SELECT pending FROM documents WHERE id=?1", [id], |r| {
-        r.get(0)
-    })
-}
-
-fn check_owner(db: &Connection, path: &Path, id: Option<i64>) -> Result<()> {
-    let owner: Option<i64> = db
-        .query_row(
-            "SELECT id FROM documents WHERE path=?1",
-            [path.to_string_lossy()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if owner.is_some() && owner != id {
-        return Err(tr(
-            "此路径已关联另一篇文档。",
-            "Another document already uses this path.",
-        )
-        .into());
-    }
-    Ok(())
 }
 
 fn parent(path: &Path) -> Result<&Path> {
@@ -114,11 +96,7 @@ fn bind(
 ) -> Result<()> {
     let tx = db.transaction()?;
     chunks::replace_body(&tx, id, body)?;
-    tx.execute(
-        "UPDATE documents SET path=?2,baseline=?3,encoding=?4,pending=0 WHERE id=?1",
-        params![id, path.to_string_lossy(), bytes, encoding.as_str()],
-    )?;
-    clear_publish_holds(&tx, id)?;
+    documents::rebind(&tx, id, path, bytes, encoding)?;
     tx.commit()?;
     Ok(())
 }
@@ -183,11 +161,8 @@ fn write_document(
     } else {
         chosen
     };
-    check_owner(db, target, Some(id))?;
-    let base: Option<Vec<u8>> =
-        db.query_row("SELECT baseline FROM documents WHERE id=?1", [id], |r| {
-            r.get(0)
-        })?;
+    documents::owner_of_path(db, target, Some(id))?;
+    let base = documents::baseline(db, id)?;
     let body = chunks::read_body(db, id)?;
     if body.contains('\0') {
         return Err(tr(
@@ -220,14 +195,14 @@ fn write_document(
 
     if same_link {
         if !overwrite && has_external_hold(db, id)? {
-            return Err(Box::new(ExternalChange));
+            return Err(Error::external_change(target, false));
         }
         let baseline = base.as_deref().expect("linked document has a baseline");
         let temp = stage(target, &bytes)?;
         // Allow replacement by this process while preventing in-place writes during validation.
         let mut original = match open_for_read(target) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(Box::new(ExternalChange));
+                return Err(Error::external_change(target, true));
             }
             result => result?,
         };
@@ -241,7 +216,7 @@ fn write_document(
             return Err(io::Error::from(io::ErrorKind::Interrupted).into());
         }
         if !overwrite && disk != baseline && disk != bytes.as_ref() {
-            return Err(Box::new(ExternalChange));
+            return Err(Error::external_change(target, false));
         }
         if overwrite {
             let tx = db.transaction()?;
@@ -279,7 +254,7 @@ fn write_document(
             }
             let commit = (|| -> Result<()> {
                 if fs::read(&backup)? != disk {
-                    return Err(Box::new(ExternalChange));
+                    return Err(Error::external_change(target, false));
                 }
                 bind(db, id, target, &bytes, &body, encoding)
             })();
@@ -302,20 +277,6 @@ fn write_document(
     Ok(storage::document_summary(db, id)?)
 }
 
-#[derive(Debug)]
-pub struct ExternalChange;
-
-impl std::fmt::Display for ExternalChange {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(tr(
-            "磁盘上的原文件已变化，恢复稿已保留。",
-            "The original file on disk changed. Your recovery copy is kept.",
-        ))
-    }
-}
-
-impl Error for ExternalChange {}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ExternalConflict {
     pub doc_id: i64,
@@ -336,31 +297,6 @@ impl ExternalConflict {
             fingerprint: None,
         }
     }
-}
-
-pub fn has_external_hold(db: &Connection, id: i64) -> rusqlite::Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM document_sync WHERE doc_id=?1 AND external_hold=1)",
-        [id],
-        |r| r.get(0),
-    )
-}
-
-pub fn hold_external(db: &Connection, id: i64) -> rusqlite::Result<()> {
-    db.execute(
-        "INSERT INTO document_sync(doc_id,external_hold) VALUES(?1,1)
-         ON CONFLICT(doc_id) DO UPDATE SET external_hold=1",
-        [id],
-    )?;
-    Ok(())
-}
-
-fn clear_publish_holds(db: &Connection, id: i64) -> rusqlite::Result<()> {
-    db.execute(
-        "UPDATE document_sync SET external_hold=0,agent_hold=0 WHERE doc_id=?1",
-        [id],
-    )?;
-    Ok(())
 }
 
 pub enum DiskCheck {
@@ -412,12 +348,7 @@ fn reload(db: &Connection, id: i64, bytes: &[u8], force_checkpoint: bool) -> Res
         archive::save_body(db, id, &previous)?;
     }
     chunks::replace_body(db, id, &text.body)?;
-    db.execute(
-        "UPDATE documents SET baseline=?2,encoding=?3,modified=unixepoch(),pending=0 WHERE id=?1",
-        params![id, bytes, text.encoding.as_str()],
-    )?;
-    db.execute("DELETE FROM stage_receipts WHERE doc_id=?1", [id])?;
-    clear_publish_holds(db, id)?;
+    documents::reset_after_reload(db, id, bytes, text.encoding)?;
     Ok(storage::advance_version(db, id, !force_checkpoint)?)
 }
 
@@ -442,10 +373,7 @@ pub fn check_disk(
         }
         result => result?,
     };
-    let baseline: Vec<u8> =
-        db.query_row("SELECT baseline FROM documents WHERE id=?1", [id], |r| {
-            r.get(0)
-        })?;
+    let baseline = documents::baseline(db, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     if !force && bytes == baseline {
         if needs_identity {
             tracked.track_file(id, &path, file)?;
@@ -483,11 +411,11 @@ pub fn overwrite_disk(
 }
 
 fn rollback_replacement(
-    error: Box<dyn Error + Send + Sync>,
+    error: Error,
     target: &Path,
     backup: &Path,
     backup_dir: tempfile::TempDir,
-) -> Box<dyn Error + Send + Sync> {
+) -> Error {
     if let Err(restore) = fs::rename(backup, target) {
         let backup_dir = backup_dir.keep();
         return format!(
@@ -500,7 +428,7 @@ fn rollback_replacement(
 }
 
 fn rollback<E: std::fmt::Display>(
-    error: Box<dyn Error + Send + Sync>,
+    error: Error,
     recovery: std::result::Result<(), E>,
 ) -> Result<()> {
     match recovery {
@@ -528,13 +456,9 @@ pub fn create_file_in_folder(
         name,
         format::default_extension(),
     )?);
-    check_owner(db, &target, None)?;
+    documents::owner_of_path(db, &target, None)?;
     let tx = db.transaction()?;
-    tx.execute(
-        "INSERT INTO documents(path,baseline,body,modified) VALUES(?1,x'','',unixepoch())",
-        [target.to_string_lossy()],
-    )?;
-    let id = tx.last_insert_rowid();
+    let id = documents::insert_empty_linked(&tx, &target)?;
     let file = stage(&target, &[])?
         .persist_noclobber(&target)
         .map_err(|error| error.error)?;
@@ -556,17 +480,17 @@ pub fn rename_linked(
     let source = tracked
         .save_path(db, id)?
         .ok_or(tr("请先保存草稿。", "Save this scratch document first."))?;
-    let new_name = format::validate_filename(new_name, format::default_extension())?;
+    let fallback = format::from_path(&source)
+        .map(format::DocumentFormat::extension)
+        .unwrap_or_else(format::default_extension);
+    let new_name = format::validate_filename(new_name, fallback)?;
     let target = parent(&source)?.join(new_name);
     if source == target {
         return Ok(storage::document_summary(db, id)?);
     }
-    check_owner(db, &target, Some(id))?;
+    documents::owner_of_path(db, &target, Some(id))?;
     let tx = db.transaction()?;
-    tx.execute(
-        "UPDATE documents SET path=?2,modified=unixepoch() WHERE id=?1",
-        params![id, target.to_string_lossy()],
-    )?;
+    documents::relink_path(&tx, id, &target)?;
     // MoveFileW refuses to overwrite a different destination and handles in-place case changes.
     winsafe::MoveFile(&source.to_string_lossy(), &target.to_string_lossy())?;
     if let Err(error) = tx.commit() {
@@ -597,14 +521,8 @@ pub fn delete_document_permanently(
     }
     let tx = db.transaction()?;
     // The cascading delete drops every viewport of this document, so each window that was
-    // showing one has to fall back to a sibling tab before the rows disappear.
-    tx.execute(
-        "UPDATE windows SET active_tab=(SELECT tab_id FROM window_tabs
-        WHERE window_id=windows.id AND doc_id<>?1 ORDER BY position LIMIT 1)
-        WHERE active_tab IN (SELECT tab_id FROM window_tabs WHERE doc_id=?1)",
-        [id],
-    )?;
-    tx.execute("DELETE FROM documents WHERE id=?1", [id])?;
+    // showing one falls back to a sibling tab before the rows disappear.
+    documents::delete_with_viewports(&tx, id)?;
     {
         let temporary = tempfile::tempdir_in(parent(&path)?)?;
         let parked = temporary.path().join("deleting");
@@ -621,6 +539,264 @@ pub fn delete_document_permanently(
     }
     tracked.untrack(id);
     Ok(())
+}
+
+/// The result of a workspace file operation: where the item now lives, relative to the bound
+/// folder, and which documents had their stored path rewritten.
+pub struct WorkspaceChange {
+    pub relative: PathBuf,
+    pub documents: Vec<i64>,
+}
+
+fn relative_to(root: &Path, path: &Path) -> Result<PathBuf> {
+    let root = dunce::canonicalize(root)?;
+    let path = dunce::canonicalize(path)?;
+    path.strip_prefix(&root)
+        .map(Path::to_path_buf)
+        .map_err(|_| {
+            tr(
+                "路径不在工作区内。",
+                "The path is outside the workspace folder.",
+            )
+            .into()
+        })
+}
+
+/// Every linked document stored below `dir`, with the path it currently holds.
+fn documents_within(db: &Connection, dir: &Path) -> Result<Vec<(i64, PathBuf)>> {
+    let mut found = Vec::new();
+    for document in documents::list_documents(db)? {
+        let Some(path) = document.path else {
+            continue;
+        };
+        let path = PathBuf::from(path);
+        if crate::folders::is_within(&path, dir) {
+            found.push((document.id, path));
+        }
+    }
+    Ok(found)
+}
+
+fn no_op(relative: &Path) -> WorkspaceChange {
+    WorkspaceChange {
+        relative: relative.to_owned(),
+        documents: Vec::new(),
+    }
+}
+
+/// Create a directory inside the bound workspace. The name is validated with the same Windows
+/// component rules a file name gets, so a reserved device name can never be created.
+pub fn create_directory_in_folder(
+    root: &Path,
+    parent: Option<&Path>,
+    name: &str,
+) -> Result<PathBuf> {
+    let root = dunce::canonicalize(root)?;
+    let base = match parent {
+        Some(parent) => dunce::canonicalize(parent)?,
+        None => root.clone(),
+    };
+    if base != root && !crate::folders::is_within(&base, &root) {
+        return Err(tr("目录不在工作区内。", "The folder is outside the workspace.").into());
+    }
+    let target = base.join(format::validate_directory_name(name)?);
+    if target.try_exists()? {
+        return Err(tr("同名目录已存在。", "That folder already exists.").into());
+    }
+    fs::create_dir(&target)?;
+    Ok(target)
+}
+
+/// Rename a file or a whole subtree, keeping the SQLite path of every document below it in sync
+/// inside the same transaction as the move.
+pub fn rename_workspace_path(
+    db: &mut Connection,
+    tracked: &mut TrackedFiles,
+    root: &Path,
+    relative: &Path,
+    new_name: &str,
+) -> Result<WorkspaceChange> {
+    let source = crate::folders::path_in_folder(root, relative)?;
+    if source == dunce::canonicalize(root)? {
+        return Err(tr(
+            "不能重命名工作区根目录。",
+            "The workspace root cannot be renamed.",
+        )
+        .into());
+    }
+    let target = if source.is_dir() {
+        parent(&source)?.join(format::validate_directory_name(new_name)?)
+    } else {
+        format::ensure_supported_extension(&source)?;
+        let extension = source
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or(format::default_extension());
+        parent(&source)?.join(format::validate_filename(new_name, extension)?)
+    };
+    if source == target {
+        return Ok(no_op(relative));
+    }
+    if !same_path(&source, &target) && target.try_exists()? {
+        return Err(tr("目标名称已存在。", "That name already exists.").into());
+    }
+    relocate(db, tracked, root, &source, &target)
+}
+
+/// Move a file or a subtree into another directory of the same workspace (`None` is the root).
+pub fn move_workspace_path(
+    db: &mut Connection,
+    tracked: &mut TrackedFiles,
+    root: &Path,
+    relative: &Path,
+    target_dir: Option<&Path>,
+) -> Result<WorkspaceChange> {
+    let source = crate::folders::path_in_folder(root, relative)?;
+    let root = dunce::canonicalize(root)?;
+    if source == root {
+        return Err(tr(
+            "不能移动工作区根目录。",
+            "The workspace root cannot be moved.",
+        )
+        .into());
+    }
+    let destination = match target_dir {
+        Some(directory) => crate::folders::directory_in_folder(&root, directory)?,
+        None => root.clone(),
+    };
+    if source.is_dir() && (destination == source || destination.starts_with(&source)) {
+        return Err(tr(
+            "不能把目录移动到它自己内部。",
+            "A folder cannot be moved inside itself.",
+        )
+        .into());
+    }
+    if destination == parent(&source)? {
+        return Ok(no_op(relative));
+    }
+    let name = source
+        .file_name()
+        .ok_or_else(|| tr("路径缺少名称。", "The path has no name.").to_owned())?;
+    let target = destination.join(name);
+    if target.try_exists()? {
+        return Err(tr(
+            "目标目录中已有同名项目。",
+            "The target folder already holds that name.",
+        )
+        .into());
+    }
+    relocate(db, tracked, root.as_path(), &source, &target)
+}
+
+/// Delete one file or one empty directory. An open document goes through the full permanent
+/// delete so its viewports, history and snapshots disappear with it.
+pub fn delete_workspace_path(
+    db: &mut Connection,
+    tracked: &mut TrackedFiles,
+    root: &Path,
+    relative: &Path,
+    expected: &Path,
+) -> Result<()> {
+    let path = crate::folders::path_in_folder(root, relative)?;
+    if path == dunce::canonicalize(root)? {
+        return Err(tr(
+            "不能删除工作区根目录。",
+            "The workspace root cannot be deleted.",
+        )
+        .into());
+    }
+    let expected = dunce::canonicalize(expected)?;
+    if !same_path(&path, &expected) {
+        return Err(tr(
+            "文件路径已变化，请重新核对后再删除。",
+            "The file path changed. Confirm its current location before deleting.",
+        )
+        .into());
+    }
+    if path.is_dir() {
+        if fs::read_dir(&path)?.next().is_some() {
+            return Err(tr(
+                "目录非空，已取消删除以防误删。",
+                "The folder is not empty; deleting it was cancelled.",
+            )
+            .into());
+        }
+        fs::remove_dir(&path)?;
+        return Ok(());
+    }
+    match documents::find_id_by_path(db, &path)? {
+        Some(id) => delete_document_permanently(db, tracked, id, &path),
+        None => {
+            fs::remove_file(&path)?;
+            Ok(())
+        }
+    }
+}
+
+/// Move `source` to `target` and rewrite every stored path below it in the same transaction.
+fn relocate(
+    db: &mut Connection,
+    tracked: &mut TrackedFiles,
+    root: &Path,
+    source: &Path,
+    target: &Path,
+) -> Result<WorkspaceChange> {
+    if source.is_dir() {
+        let mut plans = Vec::new();
+        for (id, path) in documents_within(db, source)? {
+            let suffix = path.strip_prefix(source).map_err(|_| {
+                tr(
+                    "路径不在工作区内。",
+                    "The path is outside the workspace folder.",
+                )
+                .to_owned()
+            })?;
+            let moved = target.join(suffix);
+            documents::owner_of_path(db, &moved, Some(id))?;
+            plans.push((id, moved));
+        }
+        let tx = db.transaction()?;
+        for (id, path) in &plans {
+            documents::relink_path(&tx, *id, path)?;
+        }
+        fs::rename(source, target)?;
+        if let Err(error) = tx.commit() {
+            rollback(error.into(), fs::rename(target, source))?;
+        }
+        let mut documents = Vec::with_capacity(plans.len());
+        for (id, _) in &plans {
+            tracked.untrack(*id);
+            tracked.track(db, *id)?;
+            documents.push(*id);
+        }
+        return Ok(WorkspaceChange {
+            relative: relative_to(root, target)?,
+            documents,
+        });
+    }
+    let id = documents::find_id_by_path(db, source)?;
+    documents::owner_of_path(db, target, id)?;
+    let tx = db.transaction()?;
+    if let Some(id) = id {
+        documents::relink_path(&tx, id, target)?;
+    }
+    winsafe::MoveFile(&source.to_string_lossy(), &target.to_string_lossy())?;
+    if let Err(error) = tx.commit() {
+        rollback(
+            error.into(),
+            winsafe::MoveFile(&target.to_string_lossy(), &source.to_string_lossy()),
+        )?;
+    }
+    let mut documents = Vec::new();
+    if let Some(id) = id {
+        tracked.untrack(id);
+        tracked.track(db, id)?;
+        documents.push(id);
+    }
+    Ok(WorkspaceChange {
+        relative: relative_to(root, target)?,
+        documents,
+    })
 }
 
 /// Markdown image assets are limited to a whitelist and a hard size ceiling. Anything that
@@ -865,6 +1041,44 @@ mod tests {
         })
     }
 
+    /// Renaming must fall back to the *source* extension, not the hardcoded plain-text one, so a
+    /// Markdown document never silently turns into `.txt`.
+    #[test]
+    fn rename_preserves_source_extension_unless_explicitly_changed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        fs::write(root.path().join("note.md"), "# note")?;
+        fs::write(root.path().join("plain.txt"), "plain")?;
+        library.access(|Session { db, tracked }| {
+            let markdown = open_disk_file(db, tracked, &root.path().join("note.md"))?.id;
+            let plain = open_disk_file(db, tracked, &root.path().join("plain.txt"))?.id;
+            assert_eq!(
+                rename_linked(db, tracked, markdown, "renamed")?
+                    .name
+                    .as_deref(),
+                Some("renamed.md")
+            );
+            assert!(root.path().join("renamed.md").exists());
+            assert!(!root.path().join("note.md").exists());
+            assert_eq!(
+                rename_linked(db, tracked, markdown, "renamed.txt")?
+                    .name
+                    .as_deref(),
+                Some("renamed.txt")
+            );
+            assert!(root.path().join("renamed.txt").exists());
+            assert!(!root.path().join("renamed.md").exists());
+            assert_eq!(
+                rename_linked(db, tracked, plain, "plain-renamed")?
+                    .name
+                    .as_deref(),
+                Some("plain-renamed.txt")
+            );
+            assert!(root.path().join("plain-renamed.txt").exists());
+            Ok(())
+        })
+    }
+
     #[test]
     fn creates_empty_file_and_requires_destination_for_scratch() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -930,11 +1144,148 @@ mod tests {
         })
     }
 
+    fn path_text(path: PathBuf) -> Result<String> {
+        Ok(dunce::canonicalize(path)?.to_string_lossy().into_owned())
+    }
+
+    /// Every workspace mutation must leave SQLite pointing at the file that actually exists,
+    /// including the files inside a renamed or moved folder.
+    #[test]
+    fn workspace_operations_keep_document_paths_in_sync() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        fs::create_dir(root.path().join("卷一"))?;
+        fs::write(root.path().join("卷一").join("章一.md"), "# 一")?;
+        fs::write(root.path().join("草稿.txt"), "草稿")?;
+        fs::write(root.path().join("未打开.txt"), "x")?;
+        library.access(|Session { db, tracked }| {
+            let chapter =
+                open_disk_file(db, tracked, &root.path().join("卷一").join("章一.md"))?.id;
+            let draft = open_disk_file(db, tracked, &root.path().join("草稿.txt"))?.id;
+
+            // A folder is created, and a duplicate or a reserved device name is refused.
+            let created = create_directory_in_folder(root.path(), None, "卷二")?;
+            assert!(created.is_dir());
+            assert!(create_directory_in_folder(root.path(), None, "卷二").is_err());
+            assert!(create_directory_in_folder(root.path(), None, "NUL").is_err());
+
+            // Renaming a file nobody has open touches no document.
+            let change =
+                rename_workspace_path(db, tracked, root.path(), Path::new("未打开.txt"), "已改名")?;
+            assert_eq!(change.relative, Path::new("已改名.txt"));
+            assert!(change.documents.is_empty());
+            assert!(root.path().join("已改名.txt").is_file());
+            assert!(!root.path().join("未打开.txt").exists());
+
+            // Renaming an open file keeps its extension and follows it in `documents`.
+            let change =
+                rename_workspace_path(db, tracked, root.path(), Path::new("草稿.txt"), "终稿")?;
+            assert_eq!(change.relative, Path::new("终稿.txt"));
+            assert_eq!(change.documents, [draft]);
+            let renamed = path_text(root.path().join("终稿.txt"))?;
+            assert_eq!(
+                storage::document_summary(db, draft)?.path.as_deref(),
+                Some(renamed.as_str())
+            );
+
+            // Renaming a folder rewrites every document stored below it.
+            let change =
+                rename_workspace_path(db, tracked, root.path(), Path::new("卷一"), "第一卷")?;
+            assert_eq!(change.relative, Path::new("第一卷"));
+            assert_eq!(change.documents, [chapter]);
+            let chapter_path = root.path().join("第一卷").join("章一.md");
+            let renamed = path_text(chapter_path.clone())?;
+            assert_eq!(
+                storage::document_summary(db, chapter)?.path.as_deref(),
+                Some(renamed.as_str())
+            );
+            assert_eq!(
+                tracked.save_path(db, chapter)?,
+                Some(dunce::canonicalize(&chapter_path)?)
+            );
+
+            // Moving an open file into a subfolder keeps the same document id.
+            let change = move_workspace_path(
+                db,
+                tracked,
+                root.path(),
+                Path::new("终稿.txt"),
+                Some(Path::new("卷二")),
+            )?;
+            assert_eq!(change.relative, Path::new("卷二").join("终稿.txt"));
+            assert_eq!(change.documents, [draft]);
+            assert!(root.path().join("卷二").join("终稿.txt").is_file());
+            assert!(!root.path().join("终稿.txt").exists());
+
+            // A file that is not open is simply deleted.
+            delete_workspace_path(
+                db,
+                tracked,
+                root.path(),
+                Path::new("已改名.txt"),
+                &root.path().join("已改名.txt"),
+            )?;
+            assert!(!root.path().join("已改名.txt").exists());
+
+            // An open file goes through the full permanent delete.
+            let moved = root.path().join("卷二").join("终稿.txt");
+            delete_workspace_path(db, tracked, root.path(), Path::new("卷二/终稿.txt"), &moved)?;
+            assert!(!moved.exists());
+            assert!(storage::document_summary(db, draft).is_err());
+
+            // An empty folder may go; a populated one never does.
+            fs::create_dir(root.path().join("空"))?;
+            delete_workspace_path(
+                db,
+                tracked,
+                root.path(),
+                Path::new("空"),
+                &root.path().join("空"),
+            )?;
+            assert!(!root.path().join("空").exists());
+            assert!(delete_workspace_path(
+                db,
+                tracked,
+                root.path(),
+                Path::new("第一卷"),
+                &root.path().join("第一卷"),
+            )
+            .is_err());
+            assert!(root.path().join("第一卷").join("章一.md").is_file());
+
+            // Traversal, a stale expected path and moving a folder into itself are all refused.
+            for relative in ["..\\outside.txt", "../outside.txt", "C:\\Windows\\win.txt"] {
+                assert!(
+                    rename_workspace_path(db, tracked, root.path(), Path::new(relative), "x")
+                        .is_err(),
+                    "{relative:?}"
+                );
+            }
+            assert!(delete_workspace_path(
+                db,
+                tracked,
+                root.path(),
+                Path::new("第一卷"),
+                &root.path().join("别的"),
+            )
+            .is_err());
+            assert!(move_workspace_path(
+                db,
+                tracked,
+                root.path(),
+                Path::new("第一卷"),
+                Some(Path::new("第一卷")),
+            )
+            .is_err());
+            Ok(())
+        })
+    }
+
     /// Deleting a document cascades away every viewport of it, so each window that had one
     /// active must fall back to a surviving sibling tab — never to a dangling `tab_id`.
     #[test]
     fn deleting_a_multi_viewport_document_retires_every_window_activation() -> Result<()> {
-        use crate::windows::session::{self, WindowKind, WindowSession, WindowTab};
+        use crate::windows::session::{self, WindowSession, WindowTab};
         let root = tempfile::tempdir()?;
         let library = Library::open(root.path(), root.path(), false)?;
         let path = root.path().join("doomed.txt");
@@ -946,13 +1297,13 @@ mod tests {
             let survivor_id = open_disk_file(db, tracked, &keep)?.id;
 
             // editor-1 shows the doomed document twice and keeps a sibling tab behind it.
-            let mut first = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            let mut first = WindowSession::new("editor-1".into());
             first.insert_tab(WindowTab::new(doomed, false), 0);
             first.insert_tab(WindowTab::new(doomed, false), 1);
             first.insert_tab(WindowTab::new(survivor_id, false), 2);
             session::save(db, &mut first)?;
             // editor-2 has only doomed viewports, so its activation must become NULL.
-            let mut second = WindowSession::new("editor-2".into(), WindowKind::Editor);
+            let mut second = WindowSession::new("editor-2".into());
             second.insert_tab(WindowTab::new(doomed, true), 0);
             session::save(db, &mut second)?;
 
@@ -1129,7 +1480,7 @@ mod external_tests {
             assert_eq!(library.document(db, id)?.body, "local");
             assert!(publish(db, tracked, id, None)
                 .expect_err("publish conflict")
-                .is::<ExternalChange>());
+                .is_external_change());
 
             assert!(matches!(
                 check_disk(db, tracked, id, true)?,
@@ -1178,7 +1529,7 @@ mod external_tests {
             assert!(has_external_hold(db, id)?);
             assert!(publish(db, tracked, id, None)
                 .expect_err("publish held")
-                .is::<ExternalChange>());
+                .is_external_change());
             assert_eq!(fs::read(&path)?, b"disk");
             overwrite_disk(db, tracked, id)?;
             assert!(!has_external_hold(db, id)?);

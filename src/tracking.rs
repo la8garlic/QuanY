@@ -1,6 +1,6 @@
 //! 记录活动稿件的卷号和文件 ID。按需短暂打开句柄，让资源管理器仍能移动整个父目录。
-use crate::{files::Result, format, language::tr};
-use rusqlite::{params, Connection};
+use crate::{error::Result, format, language::tr};
+use rusqlite::Connection;
 use std::{
     collections::HashMap,
     fs::File,
@@ -97,11 +97,7 @@ impl TrackedFiles {
         let Some(path) = candidate else {
             return Ok(None);
         };
-        let changed = db.execute(
-            "UPDATE documents SET path=?1 WHERE id=?2 AND path=?3
-            AND NOT EXISTS(SELECT 1 FROM documents WHERE path=?1 AND id<>?2)",
-            params![path.to_string_lossy(), id, tracked.linked.to_string_lossy()],
-        )?;
+        let changed = crate::db::documents::relink_tracked_path(db, id, &path, &tracked.linked)?;
         if changed == 0 {
             return Ok(None);
         }

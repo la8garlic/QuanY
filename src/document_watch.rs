@@ -1,6 +1,8 @@
 use crate::{
-    commands,
-    files::{self, DiskCheck, ExternalConflict, Result},
+    db::documents,
+    error::Result,
+    events::emit::{emit_document, emit_document_reload, emit_metadata, Watch, WatchAccess},
+    files::{self, DiskCheck, ExternalConflict},
     storage::{self, Library, Session},
     windows::lifecycle::Coordinator,
 };
@@ -9,7 +11,7 @@ use rusqlite::Connection;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{mpsc, Mutex},
+    sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Listener, Manager};
@@ -38,18 +40,23 @@ impl DocumentWatch {
                 Ok(_) => (),
                 Err(error) => eprintln!("Document notification: {error}"),
             })?;
-        app.manage(Self {
+        let watch = Arc::new(Self {
             send: send.clone(),
             conflicts: Mutex::default(),
         });
+        // Register the watcher as the event layer's `WatchAccess` seam before anything can
+        // publish a metadata change, so no conflict notification is lost during startup.
+        app.manage(Watch::new(watch.clone()));
+        let listener = send.clone();
         app.listen("windows-changed", move |_| {
-            let _ = send.send(Request::Sync);
+            let _ = listener.send(Request::Sync);
         });
         let handle = app.clone();
+        let worker = watch.clone();
         std::thread::Builder::new()
             .name("document-watch".into())
-            .spawn(move || run(&handle, watcher, receive))?;
-        app.state::<Self>().sync();
+            .spawn(move || run(&handle, watcher, receive, worker))?;
+        watch.sync();
         Ok(())
     }
 
@@ -62,7 +69,7 @@ impl DocumentWatch {
     }
 
     pub fn focus_recheck(&self, db: &Connection, id: i64) -> Result<()> {
-        for window in crate::windows::session::recipients(db, id)? {
+        for window in documents::recipients(db, id)? {
             self.focus(window);
         }
         Ok(())
@@ -82,7 +89,7 @@ impl DocumentWatch {
             .lock()
             .expect("document conflicts lock poisoned");
         if active.get(&conflict.doc_id) != Some(&conflict) {
-            commands::emit_document(
+            emit_document(
                 app,
                 db,
                 conflict.doc_id,
@@ -102,21 +109,36 @@ impl DocumentWatch {
             .expect("document conflicts lock poisoned")
             .remove(&id);
         if removed.is_some() {
-            commands::emit_document(app, db, id, None, "doc-external-cleared", id)?;
+            emit_document(app, db, id, None, "doc-external-cleared", id)?;
         }
         Ok(())
     }
 }
 
-fn open_documents(db: &Connection) -> Result<HashMap<i64, PathBuf>> {
-    let mut query = db.prepare(
-        "SELECT DISTINCT d.id,d.path FROM documents d JOIN window_tabs t ON t.doc_id=d.id
-         WHERE d.path IS NOT NULL",
-    )?;
-    let items = query.query_map([], |row| {
-        Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?)))
-    })?;
-    Ok(items.collect::<rusqlite::Result<_>>()?)
+impl WatchAccess for DocumentWatch {
+    fn sync(&self) {
+        Self::sync(self);
+    }
+
+    fn focus(&self, window: String) {
+        Self::focus(self, window);
+    }
+
+    fn clear(&self, app: &AppHandle, db: &Connection, id: i64) -> Result<()> {
+        Self::clear(self, app, db, id)
+    }
+
+    fn set(&self, app: &AppHandle, db: &Connection, conflict: ExternalConflict) -> Result<()> {
+        Self::set(self, app, db, conflict)
+    }
+
+    fn focus_recheck(&self, db: &Connection, id: i64) -> Result<()> {
+        Self::focus_recheck(self, db, id)
+    }
+
+    fn conflict(&self, id: i64) -> Option<ExternalConflict> {
+        Self::conflict(self, id)
+    }
 }
 
 fn should_skip_focus_check(
@@ -135,7 +157,12 @@ fn should_skip_focus_check(
         })
 }
 
-fn run(app: &AppHandle, mut watcher: RecommendedWatcher, receive: mpsc::Receiver<Request>) {
+fn run(
+    app: &AppHandle,
+    mut watcher: RecommendedWatcher,
+    receive: mpsc::Receiver<Request>,
+    watch: Arc<DocumentWatch>,
+) {
     let mut watching = HashSet::<PathBuf>::new();
     let mut previous = HashMap::<i64, PathBuf>::new();
     let mut stamps = HashMap::<i64, (PathBuf, files::DiskStamp)>::new();
@@ -169,12 +196,11 @@ fn run(app: &AppHandle, mut watcher: RecommendedWatcher, receive: mpsc::Receiver
             };
             request = next;
         }
-        let state = app.state::<DocumentWatch>();
         let library = app.state::<Library>();
         let result = library.access(|Session { db, tracked }| {
-            let current = open_documents(db)?;
+            let current = documents::open_documents(db)?;
             stamps.retain(|id, _| current.contains_key(id));
-            state
+            watch
                 .conflicts
                 .lock()
                 .expect("document conflicts lock poisoned")
@@ -187,7 +213,7 @@ fn run(app: &AppHandle, mut watcher: RecommendedWatcher, receive: mpsc::Receiver
             }
             if app.state::<Coordinator>().ensure_idle().is_err() {
                 previous.clear();
-                state.sync();
+                watch.sync();
                 return Ok(());
             }
             for (&id, path) in &current {
@@ -201,7 +227,7 @@ fn run(app: &AppHandle, mut watcher: RecommendedWatcher, receive: mpsc::Receiver
                     if should_skip_focus_check(
                         changed,
                         retrying,
-                        state.conflict(id).is_some(),
+                        watch.conflict(id).is_some(),
                         stamps.get(&id),
                         path,
                         current_stamp,
@@ -213,7 +239,7 @@ fn run(app: &AppHandle, mut watcher: RecommendedWatcher, receive: mpsc::Receiver
                     let effect = files::check_disk(db, tracked, id, false);
                     let summary = storage::document_summary(db, id)?;
                     if summary.path.as_deref().map(Path::new) != Some(path) {
-                        commands::emit_metadata(app, db, &summary)?;
+                        emit_metadata(app, db, &summary)?;
                     }
                     let active_path = summary
                         .path
@@ -222,22 +248,22 @@ fn run(app: &AppHandle, mut watcher: RecommendedWatcher, receive: mpsc::Receiver
                         .unwrap_or_else(|| path.clone());
                     match effect {
                         Ok(DiskCheck::Reloaded(version)) => {
-                            state.clear(app, db, id)?;
-                            commands::emit_document_reload(app, db, id, version)?;
+                            watch.clear(app, db, id)?;
+                            emit_document_reload(app, db, id, version)?;
                             if let Ok(stamp) = files::disk_stamp(&active_path) {
                                 stamps.insert(id, (active_path, stamp));
                             }
                         }
                         Ok(DiskCheck::Conflict(conflict)) => {
                             stamps.remove(&id);
-                            state.set(app, db, conflict)?
+                            watch.set(app, db, conflict)?
                         }
                         Ok(DiskCheck::Unchanged) if files::has_external_hold(db, id)? => {
                             stamps.remove(&id);
-                            state.set(app, db, ExternalConflict::changed(id, path.clone()))?;
+                            watch.set(app, db, ExternalConflict::changed(id, path.clone()))?;
                         }
-                        Ok(DiskCheck::Unchanged) if state.conflict(id).is_some() => {
-                            state.clear(app, db, id)?;
+                        Ok(DiskCheck::Unchanged) if watch.conflict(id).is_some() => {
+                            watch.clear(app, db, id)?;
                             if let Ok(stamp) = files::disk_stamp(&active_path) {
                                 stamps.insert(id, (active_path, stamp));
                             }
@@ -247,15 +273,11 @@ fn run(app: &AppHandle, mut watcher: RecommendedWatcher, receive: mpsc::Receiver
                                 stamps.insert(id, (active_path, stamp));
                             }
                         }
-                        Err(error)
-                            if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                                matches!(error.raw_os_error(), Some(32 | 33))
-                            }) =>
-                        {
+                        Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
                             stamps.remove(&id);
                             let next = retries.get(&id).copied().unwrap_or(0) + 1;
                             if next <= 3 {
-                                let send = state.send.clone();
+                                let send = watch.send.clone();
                                 tauri::async_runtime::spawn(async move {
                                     tokio::time::sleep(Duration::from_millis(250)).await;
                                     let _ = send.send(Request::Retry(id, next));
@@ -269,7 +291,7 @@ fn run(app: &AppHandle, mut watcher: RecommendedWatcher, receive: mpsc::Receiver
                     }
                 }
             }
-            let current = open_documents(db)?;
+            let current = crate::db::documents::open_documents(db)?;
             let parents: HashSet<_> = current
                 .values()
                 .filter_map(|path| path.parent().map(Path::to_owned))

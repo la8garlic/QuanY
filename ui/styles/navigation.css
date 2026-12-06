@@ -1,0 +1,226 @@
+/**
+ * The fused navigation chrome.
+ *
+ * Everything here belongs to the navigation surfaces: the title bar's folder icon, the Ctrl+K
+ * hub and the folder tree it renders, the paper-edge ruler with its floating table of contents,
+ * the jump flash, and the minimal shell of the standalone outline window. All of it is marked
+ * `data-chrome` in the markup, so one print rule hides it.
+ *
+ * The proportions follow the reference prototype: a 44px sensing band on the right edge, 12×2px
+ * ticks that grow to 22px for the chapter being read, a 236px frosted card, and the 120ms/140ms
+ * hover debounce that keeps the card from flickering.
+ */
+
+/* ------------------------------------------------------------------ title bar */
+
+/* The folder trigger is an ordinary icon button: same size, same skin, no text at all. */
+.folder-trigger.bound { color: var(--accent); }
+.folder-trigger.active { background: var(--accent-soft); color: var(--accent); }
+.folder-trigger svg { width: .9375rem; height: .9375rem; }
+.title-divider { width: 1px; height: .875rem; flex: none; margin-inline: .1875rem; background: var(--border); }
+
+/* --------------------------------------------------------------- folder tree */
+
+.folder-tree { display: flex; flex-direction: column; gap: .0625rem; min-height: 0; }
+.tree-row {
+  display: flex; align-items: center; gap: .125rem; padding-right: .1875rem;
+  border-radius: .4375rem; position: relative;
+}
+.tree-row:hover { background: var(--hover); }
+.tree-row.current { background: var(--accent-soft); }
+.tree-row.active .tree-title { color: var(--accent); font-weight: 600; }
+.tree-twisty {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: 1rem; height: 1.375rem; color: var(--subtle);
+}
+.tree-twisty svg { width: .75rem; height: .75rem; transition: transform 120ms ease; }
+.tree-twisty.open svg { transform: rotate(90deg); }
+.tree-label {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: .375rem; text-align: left;
+  padding: .3125rem .25rem; border-radius: .375rem; font-size: .78125rem;
+}
+.tree-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-meta { flex: none; color: var(--subtle); font-size: .625rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.elsewhere {
+  flex: none; background: var(--hover); color: var(--muted); border-radius: .25rem;
+  padding: .0625rem .25rem; font-size: .625rem;
+}
+/* The row actions take no room at all until the row is hovered, keyboard-selected or focused, so
+   "open elsewhere" and the time/size line sit flush against the right edge the rest of the time. */
+.tree-actions { display: none; flex: none; align-items: center; gap: .125rem; }
+.tree-row:hover .tree-actions, .tree-row.current .tree-actions, .tree-row:focus-within .tree-actions { display: flex; }
+.tree-row:hover .tree-meta, .tree-row.current .tree-meta, .tree-row:focus-within .tree-meta,
+.tree-row:hover .elsewhere, .tree-row.current .elsewhere, .tree-row:focus-within .elsewhere { display: none; }
+.tree-more { width: 1.25rem; height: 1.25rem; flex: none; }
+.tree-more svg { width: .8125rem; height: .8125rem; }
+.tree-inline { padding: .1875rem .25rem; }
+.tree-inline input {
+  width: 100%; border: .0625rem solid var(--accent); border-radius: .375rem;
+  padding: .25rem .4375rem; background: var(--canvas); font-size: .78125rem;
+}
+.tree-header {
+  margin: .75rem .375rem .1875rem; color: var(--subtle); font-size: .6875rem; font-weight: 600;
+}
+.tree-header:first-child { margin-top: .25rem; }
+/* Without a folder the tree offers one quiet inline line, not two full-width bricks. */
+.tree-bind-bar {
+  display: flex; align-items: center; gap: .375rem; flex: none;
+  margin: .375rem; padding: .3125rem .3125rem .3125rem .5rem;
+  border: .0625rem solid var(--line); border-radius: .5rem;
+  background: color-mix(in srgb, var(--chrome) 45%, transparent);
+}
+.tree-bind-hint { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--subtle); font-size: .6875rem; }
+.hub-bind-btn {
+  flex: none; padding: .1875rem .4375rem; border-radius: .3125rem; white-space: nowrap;
+  background: var(--hover); color: var(--muted); font-size: .6875rem;
+}
+.hub-bind-btn:hover { background: var(--accent-soft); color: var(--accent); }
+.tree-empty { margin: 0; padding: .5rem .375rem; color: var(--subtle); font-size: .75rem; }
+
+/* ------------------------------------------------------------- the Ctrl+K hub */
+
+.hub-subhead {
+  display: flex; align-items: center; gap: .5rem; flex: none;
+  padding: .3125rem .5rem .3125rem .875rem; border-bottom: .0625rem solid var(--line);
+}
+.hub-scope {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: .3125rem;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--muted); font-size: .71875rem;
+}
+.hub-scope-icon { width: .8125rem; height: .8125rem; flex: none; color: var(--subtle); }
+.hub-tools { display: flex; align-items: center; gap: .125rem; flex: none; }
+.hub-tools .icon-button { width: 1.5rem; height: 1.5rem; }
+.hub-tools .icon-button svg { width: .875rem; height: .875rem; }
+.hub-create { flex: none; padding: .375rem .625rem; border-bottom: .0625rem solid var(--line); }
+.hub-create input {
+  width: 100%; border: .0625rem solid var(--accent); border-radius: .375rem;
+  padding: .3125rem .5rem; background: var(--canvas);
+}
+.hub-results {
+  min-height: 0; max-height: min(24rem, 56vh); overflow: auto; padding: .3125rem;
+  scrollbar-width: thin;
+}
+.hub-result .mini-chip { opacity: .75; }
+.hub-result:hover .mini-chip, .hub-result .mini-chip:focus-visible { opacity: 1; }
+
+.outline-pop-btn {
+  flex: none; padding: .125rem .4375rem; border-radius: .375rem; white-space: nowrap;
+  background: var(--hover); color: var(--muted); font-size: .6875rem;
+}
+.outline-pop-btn:hover { background: var(--accent-soft); color: var(--accent); }
+.mini-chip {
+  flex: none; padding: .1875rem .3125rem; border-radius: .3125rem; white-space: nowrap;
+  background: var(--hover); color: var(--muted); font-size: .6875rem;
+}
+.mini-chip:hover { background: var(--accent-soft); color: var(--accent); }
+
+@media (max-height: 360px) {
+  .hub-results { flex: 1; max-height: none; }
+  .hub-subhead { padding-block: .1875rem; }
+}
+
+/* ------------------------------------------------- paper-edge ruler and card */
+
+.tick-rail-zone {
+  position: absolute; z-index: var(--z-rail); top: 3.5rem; right: 0; bottom: 2.625rem; width: 2.75rem;
+  display: flex; justify-content: flex-end;
+}
+.tick-rail-zone.avoid-top { top: 4.75rem; }
+.tick-rail-zone.avoid-bottom { bottom: 4.5rem; }
+/* The standalone outline panel owns the outline now, so the whole band steps aside. */
+.tick-rail-zone.suppressed { opacity: 0; pointer-events: none; }
+.tick-stack { position: relative; width: 100%; height: 100%; }
+.tick-line {
+  position: absolute; right: .5rem; width: .75rem; height: .125rem; border-radius: .0625rem;
+  background: var(--ink); opacity: .28;
+  transition: width 120ms ease, background-color 120ms ease, opacity 120ms ease;
+}
+.tick-rail-zone:hover .tick-line { opacity: .45; }
+.tick-line:hover { opacity: .9; }
+.tick-line.active { width: 1.375rem; background: var(--accent); opacity: 1; }
+
+.floating-toc {
+  /* Overlaps the left side of `.tick-rail-zone` (2.75rem wide) so moving horizontally from any
+     tick into the card never crosses a dead gap or triggers pointerleave. Vertical position is
+     set inline to align with the hovered tick. */
+  position: absolute; right: 2rem; top: .5rem;
+  width: 14.75rem; max-height: min(24rem, calc(100% - 1rem));
+  display: flex; flex-direction: column; overflow: hidden;
+  border: .0625rem solid var(--border); border-radius: .75rem; background: var(--panel);
+  box-shadow: var(--shadow); backdrop-filter: blur(1rem);
+  opacity: 0; pointer-events: none; transition: opacity 120ms ease;
+}
+.tick-rail-zone.open .floating-toc { opacity: 1; pointer-events: auto; }
+.card-head {
+  display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex: none;
+  padding: .375rem .4375rem .375rem .6875rem; border-bottom: .0625rem solid var(--line);
+  color: var(--muted); font-size: .71875rem;
+}
+.toc-list { min-height: 0; overflow: auto; padding: .3125rem; scrollbar-width: thin; }
+/* A fixed row height is what lets both cards virtualise a long document. */
+.toc-item {
+  position: relative; display: block; width: 100%; height: 2rem; line-height: 2rem;
+  padding: 0 .625rem 0 .875rem; text-align: left;
+  border-radius: .4375rem; font-size: .78125rem; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+.toc-item.level-1 { color: var(--ink); font-weight: 500; }
+.toc-item:hover { background: var(--hover); color: var(--ink); }
+/* The current heading is a round-ended bar beside the label, never an inset shadow bent by the
+   row's own corner radius — that combination drew a crescent instead of a line. */
+.toc-item.current {
+  background: var(--accent-soft); color: var(--accent); font-weight: 600;
+}
+.toc-item.current::before {
+  content: ""; position: absolute; left: .25rem; top: 50%; transform: translateY(-50%);
+  width: .1875rem; height: .875rem; border-radius: .125rem; background: var(--accent);
+}
+.toc-item.level-2 { padding-left: 1.375rem; }
+.toc-item.level-3 { padding-left: 1.875rem; font-size: .75rem; }
+.toc-item.level-4 { padding-left: 2.375rem; font-size: .75rem; }
+.toc-item.level-5 { padding-left: 2.875rem; font-size: .71875rem; color: var(--subtle); }
+.toc-item.level-6 { padding-left: 3.375rem; font-size: .71875rem; color: var(--subtle); }
+
+/* Which document the standalone outline window is following, above its list. */
+.outline-doc-bar {
+  display: flex; align-items: center; gap: .375rem; flex: none;
+  padding: .375rem .625rem; border-bottom: .0625rem solid var(--line);
+  color: var(--ink); font-size: .75rem; font-weight: 500;
+  background: color-mix(in srgb, var(--chrome) 55%, transparent);
+}
+.outline-doc-bar svg { width: .8125rem; height: .8125rem; flex: none; color: var(--muted); }
+.outline-doc-bar span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.outline-doc-bar.empty { color: var(--subtle); font-weight: 400; }
+
+/* The wash a jump leaves behind: strong enough to find the line, gone in under a second. */
+@keyframes jump-flash {
+  from { background-color: color-mix(in srgb, var(--accent) 28%, transparent); }
+  to { background-color: transparent; }
+}
+.writing .cm-line.cm-jump-flash { animation: jump-flash 850ms ease-out forwards; border-radius: 3px; }
+
+/* The standalone outline window is the only external tool window this application has. */
+.panel-shell { position: relative; display: flex; flex-direction: column; width: 100%; height: 100%; background: var(--canvas); }
+.panel-titlebar {
+  height: 2.125rem; flex: 0 0 2.125rem; display: flex; align-items: center; gap: .375rem;
+  padding-inline: .625rem .25rem; background: var(--chrome); box-shadow: inset 0 -1px var(--line);
+}
+.panel-title {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--muted); font-size: .75rem;
+}
+.panel-actions { display: flex; align-items: center; gap: .0625rem; flex: none; }
+.panel-titlebar .icon-button { width: 1.5rem; height: 1.5rem; }
+.panel-titlebar .icon-button svg { width: .8125rem; height: .8125rem; }
+.panel-body { position: relative; flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; }
+.panel-list { height: 100%; min-height: 0; overflow: auto; padding: .3125rem; scrollbar-width: thin; }
+.panel-foot {
+  flex: none; padding: .3125rem .625rem; border-top: .0625rem solid var(--line);
+  color: var(--subtle); font-size: .6875rem;
+}
+.panel-error {
+  margin: 0; padding: .4375rem .625rem; border-top: .0625rem solid var(--line);
+  color: var(--error); font-size: .6875rem; overflow-wrap: anywhere; user-select: text;
+}

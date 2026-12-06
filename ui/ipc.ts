@@ -1,9 +1,20 @@
 
 /** v2 wire types mirror the registered Rust commands and serde fields. */
 export type Encoding = "utf-8" | "utf-8-bom" | "utf-16-le" | "utf-16-be" | "gb18030";
+
+/**
+ * A viewport (tab) id and a document id are both plain numbers on the wire, but they address
+ * different things: one document can back several viewports. Branding them makes the compiler
+ * reject any mixing, which is exactly the class of bug PR #35 introduced by hand.
+ */
+export type TabId = number & { readonly __brand: "TabId" };
+export type DocId = number & { readonly __brand: "DocId" };
+export const asTabId = (id: number) => id as TabId;
+export const asDocId = (id: number) => id as DocId;
+
 export interface Place { cursor_start: number; cursor_end: number; scroll_top: number; scroll_pos?: number | null }
 export interface DocumentSummary {
-  id: number;
+  id: DocId;
   name: string | null;
   path: string | null;
   is_draft: boolean;
@@ -23,9 +34,9 @@ export interface Edit { from: number; to: number; insert: string }
 /** Who produced a change reaching this window. */
 export type ChangeOrigin = "viewport" | "agent" | "disk";
 export interface StageDocument {
-  doc_id: number;
+  doc_id: DocId;
   /** The viewport that produced the edit; the host moves only this tab's reading place. */
-  tab_id: number;
+  tab_id: TabId;
   base_version: number;
   token: string;
   utf16_length: number;
@@ -33,13 +44,13 @@ export interface StageDocument {
   place: Place;
 }
 export interface DocPatched {
-  doc_id: number;
+  doc_id: DocId;
   doc_version: number;
   edits: Edit[];
   pending: boolean;
   modified: number;
   /** Every window holding the document receives this; only the originating viewport skips it. */
-  source_tab_id: number | null;
+  source_tab_id: TabId | null;
   /** Missing on older hosts: treat as a plain multi-window sync. */
   origin?: ChangeOrigin;
   /** The agent that authored the edit, when it declared one. */
@@ -48,7 +59,7 @@ export interface DocPatched {
   snapshot_seq?: number | null;
 }
 export interface DocReloaded {
-  doc_id: number;
+  doc_id: DocId;
   doc_version: number;
   summary: DocumentSummary;
   origin?: ChangeOrigin;
@@ -56,40 +67,60 @@ export interface DocReloaded {
   snapshot_seq?: number | null;
 }
 export interface ExternalConflict {
-  doc_id: number;
+  doc_id: DocId;
   path: string;
   disk_modified: number | null;
   missing: boolean;
 }
 export interface Point { x: number; y: number }
 export interface Geometry extends Point { width: number; height: number; maximized: boolean }
-export interface WindowTab { tab_id: number; doc_id: number; read_only: boolean; place: Place }
+export interface WindowTab { tab_id: TabId; doc_id: DocId; read_only: boolean; place: Place }
 export interface WindowSession {
   id: string;
-  kind: "editor" | "quick";
   folder: string | null;
   geometry: Geometry | null;
   pinned: boolean;
   /** Stable viewport id; `active_doc` is derived from it for read-only consumers. */
-  active_tab: number | null;
-  active_doc: number | null;
+  active_tab: TabId | null;
+  active_doc: DocId | null;
   z_order: number;
   tabs: WindowTab[];
 }
-export type NewWindow = { kind: "empty" } | { kind: "document"; doc_id: number; read_only: boolean; place?: Place | null } |
-  { kind: "path"; path: string };
+export type NewWindow = { kind: "empty" } | { kind: "document"; doc_id: DocId; read_only: boolean; place?: Place | null } |
+  { kind: "path"; path: string; read_only?: boolean };
 /** One saved multi-window layout. `kind` is `"named"` or `"auto"` (Close-Burst protection). */
 export interface LayoutSnapshotSummary { id: number; name: string; kind: string; created: number; windows: number }
 export type TabDropTarget = { kind: "merge-into"; window_id: string } | ({ kind: "detach-at" } & Point);
 export interface DroppedPath { path: string; kind: "directory" | "document" | "unsupported" }
-export interface FolderView { root: string; directories: string[]; files: string[]; errors: string[] }
+/** Stat data the host reads once per scan, keyed by the same relative path that appears in `files`. */
+export interface FileMeta { modified: number; size_bytes: number }
+export interface FolderView {
+  root: string;
+  directories: string[];
+  files: string[];
+  errors: string[];
+  /** Keyed by relative path; the host always sends a map, even when it is empty. */
+  file_meta: Record<string, FileMeta>;
+}
+/**
+ * One heading of the published outline. Mirrors `src/windows/outline.rs` exactly: the host keeps
+ * the depth, the title and the 1-based line. `pos` and `ratio` are derived in the UI only, so the
+ * wire shape stays `{ level, title, line }` and `publishOutline` strips everything else.
+ */
+export interface OutlineEntry { level: number; title: string; line: number }
+export interface CachedOutline { doc_id: DocId | null; doc_title: string; items: OutlineEntry[]; active_index: number }
 export interface SearchHit { relative: string; line: number; snippet: string; matches: number }
+/**
+ * What the front end may know about an external pipe: enough to build a menu row, and nothing
+ * about the local command line behind it.
+ */
+export interface PipeSummary { id: string; name: string; formats: string[] }
 export interface SearchResult { hits: SearchHit[]; truncated: boolean; skipped_large: number; errors: string[]; cancelled: boolean }
 export interface Revision { seq: number; written: number; created: number }
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type FlushRequest = { request_id: number } & (
   { reason: "close-window" | "merge-windows" | "exit" | "update" | "restore-layout" } |
-  { reason: "promote-quick-tab" | "agent-document"; doc_id: number }
+  { reason: "agent-document"; doc_id: DocId }
 );
 export interface FlushResult { request_id: number; error: string | null }
 export interface RuntimeInfo {
@@ -107,10 +138,10 @@ export interface WindowBootstrap {
   documents: DocumentSummary[];
   capabilities: RuntimeInfo["capabilities"];
   conflicts: ExternalConflict[];
-  jump: { doc_id: number; line: number | null } | null;
+  jump: { doc_id: DocId; line: number | null } | null;
 }
 interface Binding { key: string; issue: string | null }
-export interface StandbySettings { bindings: { quick: Binding; main: Binding }; autostart: boolean }
+export interface StandbySettings { bindings: { main: Binding }; autostart: boolean }
 export type UpdateCheck = { status: "up-to-date"; version: string } |
   { status: "available"; version: string; notes: string | null };
 /** One installed font family, as reported by the host's safe sfnt reader. */
@@ -129,16 +160,17 @@ export interface ResolvedTheme {
 }
 export interface ThemeIssue { file: string; message: string }
 export interface ThemeListing { themes: ResolvedTheme[]; issues: ThemeIssue[]; dir: string }
+/** One plain-text slot an out-of-process plugin owns in the status bar. */
+export interface StatusSlotItem { source: string; text: string }
 interface Events {
   "doc-patched": DocPatched;
   "doc-reloaded": DocReloaded;
   "doc-external-conflict": ExternalConflict;
-  "doc-external-cleared": number;
-  "doc-jump": { doc_id: number; line: number | null };
+  "doc-external-cleared": DocId;
+  "doc-jump": { doc_id: DocId; line: number | null };
   "doc-meta-changed": DocumentSummary;
-  "document-deleted": number;
+  "document-deleted": DocId;
   "window-session-changed": WindowSession;
-  "quick-refilled": [WindowSession, DocumentData];
   "windows-changed": null;
   "tab-merge-preview": { source_window: string; active: boolean };
   "prefs-changed": { key: string; value: Json };
@@ -147,6 +179,11 @@ interface Events {
   "window-flush-finished": number;
   "window-action-error": string;
   "themes-changed": ThemeListing;
+  "external-status-changed": StatusSlotItem[];
+  /** Whether the standalone outline window is on screen, broadcast whenever that changes. */
+  "outline-window-changed": boolean;
+  /** The newest outline a main editor published, for the standalone outline panel. */
+  "outline-changed": CachedOutline;
 }
 
 type DropEvent = { type: "enter" | "drop"; paths: string[]; position: Point } |
@@ -159,6 +196,8 @@ interface DesktopWindow {
   isMaximized(): Promise<boolean>;
   setFullscreen(fullscreen: boolean): Promise<void>;
   isFullscreen(): Promise<boolean>;
+  /** Only the window itself can pin itself; the host command is reserved for main editors. */
+  setAlwaysOnTop(value: boolean): Promise<void>;
   outerPosition(): Promise<Point>;
   listen<T>(name: string, handler: (event: { payload: T }) => void): Promise<() => void>;
   onDragDropEvent(handler: (event: { payload: DropEvent }) => void): Promise<() => void>;
@@ -183,36 +222,32 @@ export function listen<K extends keyof Events>(event: K, receive: (payload: Even
 
 export const ipc = {
   windowBootstrap: () => invoke<WindowBootstrap>("window_bootstrap"),
-  windowFirstFrame: (doc_id: number | null = null) => invoke<void>("window_first_frame", { doc_id }),
+  windowFirstFrame: (doc_id: DocId | null = null) => invoke<void>("window_first_frame", { doc_id }),
   listWindows: () => invoke<WindowSession[]>("list_windows"),
   newWindow: (target: NewWindow) => invoke<WindowSession>("new_standalone_window", { target }),
-  focusDocument: (window_id: string, doc_id: number) => invoke<void>("focus_window_document", { window_id, doc_id }),
+  focusDocument: (window_id: string, doc_id: DocId) => invoke<void>("focus_window_document", { window_id, doc_id }),
   classifyDrop: (paths: string[]) => invoke<DroppedPath[]>("classify_dropped_paths", { paths }),
-  createScratch: () => invoke<number>("create_scratch"),
-  openDocument: (path: string, read_only = false) => invoke<number>("open_document", { path, read_only }),
-  openExisting: (doc_id: number, read_only = false) => invoke<WindowSession>("open_existing_document", { doc_id, read_only }),
+  createScratch: () => invoke<TabId>("create_scratch"),
+  openDocument: (path: string, read_only = false) => invoke<TabId>("open_document", { path, read_only }),
+  openExisting: (doc_id: DocId, read_only = false) => invoke<WindowSession>("open_existing_document", { doc_id, read_only }),
   setFolder: (folder: string | null) => invoke<WindowSession>("set_workspace_folder", { folder }),
-  activateTab: (tab_id: number) => invoke<WindowSession>("activate_tab", { tab_id }),
-  moveTab: (tab_id: number, position: number) => invoke<WindowSession>("move_tab", { tab_id, position }),
-  closeTab: (tab_id: number) => invoke<WindowSession>("close_tab", { tab_id }),
-  /** Open a second viewport of the same document right next to this one. */
-  cloneTab: (tab_id: number) => invoke<WindowSession>("clone_tab", { tab_id }),
+  activateTab: (tab_id: TabId) => invoke<WindowSession>("activate_tab", { tab_id }),
+  moveTab: (tab_id: TabId, position: number) => invoke<WindowSession>("move_tab", { tab_id, position }),
+  closeTab: (tab_id: TabId) => invoke<WindowSession>("close_tab", { tab_id }),
   closeWindow: () => invoke<void>("close_editor_window"),
-  setReadOnly: (tab_id: number, read_only: boolean) => invoke<WindowSession>("set_tab_read_only", { tab_id, read_only }),
+  setReadOnly: (tab_id: TabId, read_only: boolean) => invoke<WindowSession>("set_tab_read_only", { tab_id, read_only }),
   pin: (pinned: boolean) => invoke<WindowSession>("set_window_pinned", { pinned }),
   probeTabDrop: () => invoke<TabDropTarget>("probe_tab_drop", { source_window: desktop.label }),
   cancelTabDrop: () => invoke<void>("cancel_tab_drop"),
-  detachTab: (tab_id: number, point: Point, inherit_folder: boolean) =>
+  detachTab: (tab_id: TabId, point: Point, inherit_folder: boolean) =>
     invoke<WindowSession>("detach_tab", { source_window: desktop.label, tab_id, screen_x: point.x, screen_y: point.y, inherit_folder }),
-  transferTab: (tab_id: number, target_window: string, position: number) =>
+  transferTab: (tab_id: TabId, target_window: string, position: number) =>
     invoke<WindowSession>("transfer_tab", { source_window: desktop.label, target_window, tab_id, position }),
   mergeWindows: () => invoke<WindowSession>("merge_all_windows", { target_window: desktop.label }),
   reopenClosed: () => invoke<WindowSession | null>("reopen_last_closed"),
-  summonQuick: () => invoke<void>("summon_quick"),
   summonMain: () => invoke<void>("summon_main"),
   /** Lift every open main editor to the front at once, ending on the most recent one. */
   summonAllEditors: () => invoke<void>("summon_all_editors"),
-  promoteQuickTab: (tab_id: number) => invoke<void>("promote_quick_tab", { tab_id }),
   saveLayoutSnapshot: (name: string) => invoke<LayoutSnapshotSummary>("save_layout_snapshot", { name }),
   listLayoutSnapshots: () => invoke<LayoutSnapshotSummary[]>("list_layout_snapshots"),
   restoreLayoutSnapshot: (snapshot_id: number) => invoke<void>("restore_layout_snapshot", { snapshot_id }),
@@ -221,35 +256,37 @@ export const ipc = {
   flushDone: (result: FlushResult) => invoke<void>("acknowledge_window_flush", { result }),
   exit: () => invoke<void>("request_app_exit"),
   listDocuments: () => invoke<DocumentSummary[]>("list_documents"),
-  readDocument: (doc_id: number) => invoke<DocumentData>("read_document", { doc_id }),
+  readDocument: (doc_id: DocId) => invoke<DocumentData>("read_document", { doc_id }),
   stage: (patch: StageDocument, external_hold: boolean) =>
     invoke<{ doc_version: number }>("stage_document", { patch, external_hold }),
-  reloadDisk: (doc_id: number) => invoke<void>("reload_document_from_disk", { doc_id }),
-  overwriteDisk: (doc_id: number) => invoke<DocumentSummary>("overwrite_document_to_disk", { doc_id }),
-  publish: (doc_id: number, destination: string | null, automatic: boolean) =>
+  reloadDisk: (doc_id: DocId) => invoke<void>("reload_document_from_disk", { doc_id }),
+  overwriteDisk: (doc_id: DocId) => invoke<DocumentSummary>("overwrite_document_to_disk", { doc_id }),
+  publish: (doc_id: DocId, destination: string | null, automatic: boolean) =>
     invoke<DocumentSummary>("publish_document", { doc_id, destination, automatic }),
-  nameDraft: (doc_id: number, name: string) => invoke<DocumentSummary>("publish_named_draft", { doc_id, name }),
-  rename: (doc_id: number, new_name: string) => invoke<DocumentSummary>("rename_document_file", { doc_id, new_name }),
-  toUtf8: (doc_id: number) => invoke<DocumentSummary>("convert_document_utf8", { doc_id }),
-  followPath: (doc_id: number) => invoke<string | null>("follow_document_path", { doc_id }),
-  adjacentDocument: (doc_id: number, direction: number) => invoke<string | null>("adjacent_document", { doc_id, direction }),
-  reveal: (doc_id: number) => invoke<void>("open_document_location", { doc_id }),
-  deleteDocument: (doc_id: number, expected_path: string) => invoke<void>("delete_document_permanently", { doc_id, expected_path }),
-  bookmarkTab: (tab_id: number, place: Place) => invoke<void>("bookmark_tab", { tab_id, place }),
+  nameDraft: (doc_id: DocId, name: string) => invoke<DocumentSummary>("publish_named_draft", { doc_id, name }),
+  rename: (doc_id: DocId, new_name: string) => invoke<DocumentSummary>("rename_document_file", { doc_id, new_name }),
+  toUtf8: (doc_id: DocId) => invoke<DocumentSummary>("convert_document_utf8", { doc_id }),
+  followPath: (doc_id: DocId) => invoke<string | null>("follow_document_path", { doc_id }),
+  adjacentDocument: (doc_id: DocId, direction: number) => invoke<string | null>("adjacent_document", { doc_id, direction }),
+  reveal: (doc_id: DocId | null = null, relative: string | null = null) =>
+    invoke<void>("open_document_location", { doc_id, relative }),
+  deleteDocument: (doc_id: DocId, expected_path: string) => invoke<void>("delete_document_permanently", { doc_id, expected_path }),
+  bookmarkTab: (tab_id: TabId, place: Place) => invoke<void>("bookmark_tab", { tab_id, place }),
   chooseFolder: (directory: string | null = null) => invoke<string | null>("choose_folder", { directory }),
   choosePath: (save: boolean, name: string | null = null, preferred_format: import("./formats").DocumentExtension | null = null) =>
     invoke<string | null>("choose_document_path", { save, name, preferred_format }),
-  createFile: (name: string, relative_dir: string | null) => invoke<number>("create_file_in_folder", { name, relative_dir }),
-  openWorkspaceDocument: (relative: string, read_only = false) => invoke<number>("open_workspace_document", { relative, read_only }),
+  createFile: (name: string, relative_dir: string | null) =>
+    invoke<TabId>("create_file_in_folder", { name, relative_dir }),
+  openWorkspaceDocument: (relative: string, read_only = false) => invoke<TabId>("open_workspace_document", { relative, read_only }),
   scanFolder: () => invoke<FolderView>("scan_folder"),
   waitFolderChange: (after: number | null) => invoke<number | null>("wait_folder_change", { after }),
   searchFolder: (term: string, onHit: (hit: SearchHit) => void) =>
     invoke<SearchResult>("search_folder_contents", { term, on_hit: new Channel(onHit) }),
   cancelSearch: () => invoke<void>("cancel_folder_search"),
-  revisions: (doc_id: number) => invoke<Revision[]>("list_revisions", { doc_id }),
-  readRevision: (doc_id: number, seq: number) => invoke<string>("read_revision", { doc_id, seq }),
-  createRevision: (doc_id: number) => invoke<void>("create_revision", { doc_id }),
-  recordRecent: (doc_id: number) => invoke<void>("record_recent_document", { doc_id }),
+  revisions: (doc_id: DocId) => invoke<Revision[]>("list_revisions", { doc_id }),
+  readRevision: (doc_id: DocId, seq: number) => invoke<string>("read_revision", { doc_id, seq }),
+  createRevision: (doc_id: DocId) => invoke<void>("create_revision", { doc_id }),
+  recordRecent: (doc_id: DocId) => invoke<void>("record_recent_document", { doc_id }),
   listPrefs: () => invoke<Record<string, Json>>("list_prefs"),
   setPref: (key: string, value: Json) => invoke<void>("set_pref", { key, value }),
   runtimeInfo: () => invoke<RuntimeInfo>("runtime_info"),
@@ -263,9 +300,9 @@ export const ipc = {
   registerTxtHandler: () => invoke<void>("register_txt_handler"),
   openDefaultApps: () => invoke<void>("open_default_apps"),
   /** Read a document-relative image as a `data:` URL. The host confines it to the document folder. */
-  readDocumentAsset: (doc_id: number, relative_path: string) => invoke<string>("read_document_asset", { doc_id, relative_path }),
+  readDocumentAsset: (doc_id: DocId, relative_path: string) => invoke<string>("read_document_asset", { doc_id, relative_path }),
   /** Store a pasted screenshot beside the document and return its `assets/<name>` reference. */
-  saveDocumentImage: (doc_id: number, bytes: number[]) => invoke<string>("save_document_image", { doc_id, bytes }),
+  saveDocumentImage: (doc_id: DocId, bytes: number[]) => invoke<string>("save_document_image", { doc_id, bytes }),
   /** Enumerate installed font families. Cached by the host unless `refresh` is set. */
   listSystemFonts: (refresh = false) => invoke<SystemFont[]>("list_system_fonts", { refresh }),
   listThemes: () => invoke<ThemeListing>("list_themes"),
@@ -274,4 +311,46 @@ export const ipc = {
   exportThemeTemplate: (base_id: string) => invoke<string>("export_theme_template", { base_id }),
   /** Rescan the theme folder and broadcast the result to every open window. */
   reloadThemes: () => invoke<ThemeListing>("reload_themes"),
+  /** Plain-text status bar slots owned by out-of-process plugins. Read-only. */
+  listExternalStatus: () => invoke<StatusSlotItem[]>("list_external_status"),
+
+  /* ------------------------------------------------ the standalone outline window & workspace CRUD */
+
+  /** Open the standalone outline window beside this editor, or focus the one already open. */
+  openOutlineWindow: () => invoke<boolean>("open_outline_window"),
+  /** Destroy the standalone outline window; the answer is always `false` — it is not open. */
+  closeOutlineWindow: () => invoke<boolean>("close_outline_window"),
+  toggleOutlineWindow: () => invoke<boolean>("toggle_outline_window"),
+  isOutlineWindowOpen: () => invoke<boolean>("is_outline_window_open"),
+  /** Push the headings of the visible document to the standalone outline panel. */
+  publishOutline: (
+    doc_id: DocId,
+    doc_title: string,
+    items: readonly OutlineEntry[],
+    active_index: number,
+    force = false,
+  ) => invoke<void>("publish_outline", { doc_id, doc_title, items, active_index, force }),
+  getCachedOutline: () => invoke<CachedOutline>("get_cached_outline"),
+  /** Ask a main editor to scroll to a line; `null` follows whichever editor is active. */
+  jumpWindowLine: (target_window: string | null, doc_id: DocId, line: number) =>
+    invoke<void>("jump_window_line", { target_window, doc_id, line }),
+  createDirectoryInFolder: (name: string, relative_parent: string | null) =>
+    invoke<string>("create_directory_in_folder", { name, relative_parent }),
+  /** `new_name` is the bare name: the host keeps the source extension of a file. */
+  renameWorkspacePath: (relative: string, new_name: string) =>
+    invoke<string>("rename_workspace_path", { relative, new_name }),
+  moveWorkspacePath: (relative: string, target_dir: string | null) =>
+    invoke<string>("move_workspace_path", { relative, target_dir }),
+  /** `expected_path` is the absolute path the confirmation showed, re-checked by the host. */
+  deleteWorkspacePath: (relative: string, expected_path: string) =>
+    invoke<void>("delete_workspace_path", { relative, expected_path }),
+
+  /* ------------------------------------------------ links, cards and external pipes */
+
+  /** Hand an `http(s)` link to the default browser; the host validates the URL before spawning. */
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+  /** The configured command-line tools a selection can be sent through. Read-only. */
+  listExternalPipes: () => invoke<PipeSummary[]>("list_external_pipes"),
+  /** Feed a selection to one pipe on stdin and take back what it wrote on stdout. */
+  runExternalPipe: (pipe_id: string, input: string) => invoke<string>("run_external_pipe", { pipe_id, input }),
 };

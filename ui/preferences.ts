@@ -1,16 +1,19 @@
 
 import { useCallback, useRef, useState } from "react";
 import { setLanguage, type Language } from "./i18n";
-import { ipc, type Json } from "./ipc";
+import { asDocId, ipc, type DocId, type Json } from "./ipc";
 import { defaultShortcuts, readShortcuts, type Shortcuts } from "./shortcuts";
 import { applyThemeById } from "./themes";
 
 const uiScaleFactors = { compact: 0.9, standard: 1, comfortable: 1.15, large: 1.3 } as const;
 export type UiScale = keyof typeof uiScaleFactors;
-export type TrayClickAction = "main" | "quick";
 export type FontPreset = "sans" | "serif" | "mono";
 /** How the editor marks the single visual wrapped line that holds the caret. */
 export type CaretGuide = "off" | "rule" | "margin" | "line";
+/** Which figure the status bar shows: writing words or characters. */
+export type StatusMetric = "words" | "characters";
+/** How a Markdown tab edits: Typora-style live preview, or source beside a live preview. */
+export type MarkdownEditMode = "live" | "split";
 
 export interface Preferences {
   /** Any installed theme id. The host validates it; a missing theme falls back in the UI. */
@@ -30,15 +33,19 @@ export interface Preferences {
   wrap: boolean;
   typewriter: boolean;
   caret_guide: CaretGuide;
+  /** The paper-edge outline ruler on the right edge of the workspace. */
+  margin_outline: boolean;
+  status_metric: StatusMetric;
+  /** Remembered Markdown editing surface; `live` is the Typora-style default. */
+  md_edit_mode: MarkdownEditMode;
   autosave_ms: number;
   inherit_folder: boolean;
   language: Language;
   restore_session: boolean;
   close_to_tray: boolean;
-  tray_click_action: TrayClickAction;
   silent_empty_draft: boolean;
   default_folder: string | null;
-  recent_documents: number[];
+  recent_documents: DocId[];
   shortcuts: Shortcuts;
 }
 
@@ -46,8 +53,11 @@ export const defaultPrefs: Preferences = {
   theme: "night", font: "sans", ui_font: "", writing_font: "", code_font: "",
   ui_scale: "standard", text_size: 16, leading: 1.88,
   paragraph_spacing: "comfortable", width: "reading", wrap: true, typewriter: false, caret_guide: "rule",
+  margin_outline: true,
+  status_metric: "words",
+  md_edit_mode: "live",
   autosave_ms: 650, inherit_folder: true, language: "zh",
-  restore_session: true, close_to_tray: true, tray_click_action: "main", silent_empty_draft: true,
+  restore_session: true, close_to_tray: true, silent_empty_draft: true,
   default_folder: null, recent_documents: [], shortcuts: defaultShortcuts,
 };
 
@@ -94,12 +104,17 @@ export function updatePreference(prefs: Preferences, key: string, value: Json): 
       return typeof value === "number" && value >= 150 && value <= 60000 ? { ...prefs, autosave_ms: value } : prefs;
     case "wrap": return typeof value === "boolean" ? { ...prefs, wrap: value } : prefs;
     case "typewriter": return typeof value === "boolean" ? { ...prefs, typewriter: value } : prefs;
+    case "margin_outline": return typeof value === "boolean" ? { ...prefs, margin_outline: value } : prefs;
     case "caret_guide":
       return value === "off" || value === "rule" || value === "margin" || value === "line"
         ? { ...prefs, caret_guide: value } : prefs;
+    case "status_metric":
+      return value === "words" || value === "characters" ? { ...prefs, status_metric: value } : prefs;
+    case "md_edit_mode":
+      // Mirrors the host's own guard: only these two surfaces exist.
+      return value === "live" || value === "split" ? { ...prefs, md_edit_mode: value } : prefs;
     case "inherit_folder": return typeof value === "boolean" ? { ...prefs, inherit_folder: value } : prefs;
     case "language": return value === "zh" || value === "en" ? { ...prefs, language: value } : prefs;
-    case "tray_click_action": return value === "main" || value === "quick" ? { ...prefs, tray_click_action: value } : prefs;
     case "restore_session":
     case "close_to_tray":
     case "silent_empty_draft":
@@ -107,8 +122,8 @@ export function updatePreference(prefs: Preferences, key: string, value: Json): 
     case "default_folder": return typeof value === "string" ? { ...prefs, default_folder: value } : prefs;
     case "shortcuts": return { ...prefs, shortcuts: readShortcuts(value) };
     case "recent_documents":
-      return Array.isArray(value) ? { ...prefs, recent_documents: value.filter(
-        (id): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0,
+      return Array.isArray(value) ? { ...prefs, recent_documents: value.flatMap(
+        (id): DocId[] => typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? [asDocId(id)] : [],
       ) } : prefs;
     default: return prefs;
   }
@@ -141,7 +156,7 @@ export function applyPreferences(prefs: Preferences) {
 }
 
 export function parsePreferences(stored: Record<string, Json>) {
-  return Object.entries(stored).reduce((prefs, [key, value]) => updatePreference(prefs, key, value), defaultPrefs);
+  return Object.entries(stored).reduce((current, [key, value]) => updatePreference(current, key, value), defaultPrefs);
 }
 
 export async function loadPreferences() {

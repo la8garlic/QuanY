@@ -1,10 +1,10 @@
 use super::{
-    is_editor_window, is_main_editor, on_main, session, WindowManager, WindowSession, QUICK,
-    SETTINGS,
+    is_main_editor, is_outline_window, on_main, session, WindowManager, WindowSession, SETTINGS,
+    TOOL_OUTLINE,
 };
 use crate::{
-    commands,
-    files::Result,
+    error::Result,
+    events::emit::{publish_with_events, with_library},
     storage::{Library, Session},
 };
 use serde::{Deserialize, Serialize};
@@ -41,7 +41,6 @@ pub enum FlushReason {
     Exit,
     Update,
     RestoreLayout,
-    PromoteQuickTab { doc_id: i64 },
     AgentDocument { doc_id: i64 },
 }
 
@@ -109,11 +108,7 @@ impl Coordinator {
         {
             return Err("Window changes are paused while QuanY saves its session".into());
         }
-        manager
-            .ready
-            .lock()
-            .expect("ready window lock poisoned")
-            .insert(id.to_owned());
+        manager.mark_ready(id);
         Ok(())
     }
 
@@ -162,19 +157,6 @@ async fn flush(
         let coordinator = app.state::<Coordinator>();
         coordinator.ensure_idle()?;
         let manager = app.state::<WindowManager>();
-        if let FlushReason::PromoteQuickTab { doc_id } = reason {
-            if !manager.is_ready(QUICK) {
-                return Err("The quick capture window is not ready".into());
-            }
-            app.state::<Library>().access(|Session { db, .. }| {
-                if session::require(db, QUICK)?.active_doc != Some(doc_id) {
-                    return Err(
-                        "Only the active quick capture tab can be moved to the main window".into(),
-                    );
-                }
-                Ok(())
-            })?;
-        }
         let id = coordinator.next_request.fetch_add(1, Ordering::Relaxed) + 1;
         let (send, receive) = mpsc::unbounded_channel();
         let agent_owners = if let FlushReason::AgentDocument { doc_id } = reason {
@@ -188,10 +170,7 @@ async fn flush(
         };
         let windows = {
             let mut round = coordinator.idle_round()?;
-            let mut windows = flush_targets(
-                &manager.ready.lock().expect("ready window lock poisoned"),
-                only.as_deref(),
-            );
+            let mut windows = flush_targets(&manager.ready_ids(), only.as_deref());
             let agent_targets = if let Some((doc_id, owners)) = agent_owners {
                 windows.retain(|id| owners.contains(id));
                 Some((doc_id, owners.into_iter().collect()))
@@ -248,7 +227,7 @@ pub async fn flush_document(
 fn flush_targets(ready: &HashSet<String>, only: Option<&str>) -> Vec<String> {
     ready
         .iter()
-        .filter(|id| is_editor_window(id) && only.is_none_or(|only| only == id.as_str()))
+        .filter(|id| is_main_editor(id) && only.is_none_or(|only| only == id.as_str()))
         .cloned()
         .collect()
 }
@@ -258,20 +237,10 @@ async fn publish_pending(
     only: Option<String>,
     doc_id: Option<i64>,
 ) -> std::result::Result<(), String> {
-    commands::with_library(app.clone(), move |app, _, Session { db, tracked }| {
-        let ids = {
-            let mut query = db.prepare(
-                "SELECT DISTINCT d.id FROM documents d
-                JOIN window_tabs t ON d.id=t.doc_id WHERE d.pending=1 AND d.path IS NOT NULL
-                AND (?1 IS NULL OR t.window_id=?1) AND (?2 IS NULL OR d.id=?2) ORDER BY d.id",
-            )?;
-            let ids = query
-                .query_map(rusqlite::params![only, doc_id], |row| row.get::<_, i64>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            ids
-        };
+    with_library(app.clone(), move |app, _, Session { db, tracked }| {
+        let ids = crate::db::documents::pending_documents(db, only.as_deref(), doc_id)?;
         for id in ids {
-            commands::publish_with_events(app, db, tracked, id, None, true)?;
+            publish_with_events(app, db, tracked, id, None, true)?;
         }
         Ok(())
     })
@@ -281,14 +250,10 @@ async fn publish_pending(
 enum CloseAction {
     Destroy,
     Hide,
-    ParkQuick,
     Exit,
 }
 
 fn close_action(app: &AppHandle, id: &str) -> Result<CloseAction> {
-    if id == QUICK {
-        return Ok(CloseAction::ParkQuick);
-    }
     for (other, window) in app.webview_windows() {
         if other != id && is_main_editor(&other) && window.is_visible()? {
             return Ok(CloseAction::Destroy);
@@ -315,9 +280,11 @@ pub async fn close(app: AppHandle, id: String) -> std::result::Result<(), String
         CloseAction::Hide => {
             super::guard_burst_on_last_window(app)?;
             super::save_layouts(app)?;
-            super::hide(app, &super::live(app, &id)?)
+            // The outline panel cannot outlive the editor it follows, and hiding to the tray is
+            // not an exit, so it is closed here rather than left floating over the desktop.
+            super::outline_window::close_outline(app)?;
+            super::native::hide(app, &super::live(app, &id)?)
         }
-        CloseAction::ParkQuick => super::park_quick(app),
         CloseAction::Destroy => super::close_window(app, &id),
         CloseAction::Exit => unreachable!("exit handled before closing"),
     })
@@ -346,35 +313,6 @@ pub async fn restore_layout(app: AppHandle, snapshot_id: i64) -> std::result::Re
     .await
 }
 
-pub async fn promote_quick_tab(app: AppHandle, tab_id: i64) -> std::result::Result<(), String> {
-    let source = Some(QUICK.to_owned());
-    let doc_id = on_main(&app, move |app| {
-        app.state::<Library>().access(|Session { db, .. }| {
-            let layout = session::require(db, QUICK)?;
-            if layout.active_tab != Some(tab_id) {
-                return Err(
-                    "Only the active quick capture tab can be moved to the main window".into(),
-                );
-            }
-            layout
-                .tabs
-                .iter()
-                .find(|tab| tab.tab_id == tab_id)
-                .map(|tab| tab.doc_id)
-                .ok_or_else(|| "Tab is not open in this window".into())
-        })
-    })
-    .await?;
-    let _guard = flush(
-        &app,
-        FlushReason::PromoteQuickTab { doc_id },
-        source.clone(),
-    )
-    .await?;
-    publish_pending(&app, source, Some(doc_id)).await?;
-    on_main(&app, move |app| super::promote_quick_tab(app, tab_id)).await
-}
-
 async fn prepare(app: &AppHandle, reason: FlushReason) -> std::result::Result<FlushGuard, String> {
     let guard = flush(app, reason, None).await?;
     publish_pending(app, None, None).await?;
@@ -397,10 +335,14 @@ pub async fn exit(app: AppHandle) -> std::result::Result<(), String> {
     on_main(&app, super::guard_burst_on_last_window).await?;
     let _guard = prepare(&app, FlushReason::Exit).await?;
     on_main(&app, |app| {
-        if let Some(window) = app.get_webview_window(SETTINGS) {
-            window.destroy()?;
+        // The outline panel is transient, so a real exit tears it down explicitly instead of
+        // relying on the window manager.
+        for (label, window) in app.webview_windows() {
+            if label == TOOL_OUTLINE {
+                window.destroy()?;
+            }
         }
-        if let Some(window) = app.get_webview_window(QUICK) {
+        if let Some(window) = app.get_webview_window(SETTINGS) {
             window.destroy()?;
         }
         app.state::<Coordinator>()
@@ -428,10 +370,15 @@ pub async fn install_update(
 
 pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     let id = window.label().to_owned();
-    if !is_editor_window(&id) {
+    let app = window.app_handle().clone();
+    if is_outline_window(&id) {
+        on_outline_event(&app, event);
         return;
     }
-    let app = window.app_handle().clone();
+    // Every remaining document window is a main editor; settings is ignored.
+    if !is_main_editor(&id) {
+        return;
+    }
     match event {
         tauri::WindowEvent::CloseRequested { api, .. } => {
             if !app.state::<Coordinator>().exit_allowed() {
@@ -451,13 +398,19 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             }
         }
         tauri::WindowEvent::Focused(true) => {
-            app.state::<crate::document_watch::DocumentWatch>()
-                .focus(id.clone());
+            crate::events::emit::watch(&app).focus(id.clone());
             // A show/focus call can trigger this while a session transaction is in progress.
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = on_main(&app, move |app| {
+                    app.state::<WindowManager>().set_active_editor(&id);
                     app.state::<Library>()
-                        .access(|Session { db, .. }| Ok(session::raise(db, &id)?))
+                        .access(|Session { db, .. }| Ok(session::raise(db, &id)?))?;
+                    // Keep the standalone outline floating above our own editors when the user
+                    // switches between editor windows, without ever stealing keyboard focus.
+                    if let Some(outline) = app.get_webview_window(TOOL_OUTLINE) {
+                        let _ = super::native::raise_without_focus(&outline);
+                    }
+                    Ok(())
                 })
                 .await
                 {
@@ -475,21 +428,47 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     }
 }
 
+/// The outline panel never votes on the application exiting and never flushes: closing it just
+/// destroys it and republishes whether it is open.
+fn on_outline_event(app: &AppHandle, event: &tauri::WindowEvent) {
+    match event {
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            if app.state::<Coordinator>().exit_allowed() {
+                return;
+            }
+            api.prevent_close();
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = on_main(&app, super::outline_window::close_outline).await {
+                    eprintln!("Could not close the outline window: {error}");
+                }
+            });
+        }
+        tauri::WindowEvent::Destroyed => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = on_main(&app, super::outline_window::on_outline_destroyed).await;
+            });
+        }
+        _ => (),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn quick_promotion_flush_targets_one_document_in_the_source_window() -> Result<()> {
-        let ready = HashSet::from(["editor-1".into(), QUICK.into()]);
-        assert_eq!(flush_targets(&ready, Some(QUICK)), [QUICK]);
+    fn agent_document_flush_serialises_its_document_and_targets_one_window() -> Result<()> {
+        let ready = HashSet::from(["editor-1".into(), "editor-2".into()]);
+        assert_eq!(flush_targets(&ready, Some("editor-1")), ["editor-1"]);
         let request = FlushRequest {
             request_id: 8,
-            reason: FlushReason::PromoteQuickTab { doc_id: 42 },
+            reason: FlushReason::AgentDocument { doc_id: 42 },
         };
         assert_eq!(
             serde_json::to_value(request)?,
-            serde_json::json!({"request_id": 8,"reason":"promote-quick-tab","doc_id":42})
+            serde_json::json!({"request_id": 8,"reason":"agent-document","doc_id":42})
         );
         let exit = FlushRequest {
             request_id: 9,
@@ -503,16 +482,23 @@ mod tests {
     }
 
     #[test]
-    fn settings_does_not_participate_in_editor_close_or_flush() {
-        let ready = HashSet::from(["editor-1".into(), "quick".into(), SETTINGS.into()]);
+    fn settings_and_the_outline_panel_do_not_participate_in_editor_close_or_flush() {
+        let ready = HashSet::from([
+            "editor-1".into(),
+            "editor-2".into(),
+            SETTINGS.into(),
+            TOOL_OUTLINE.into(),
+        ]);
         let mut targets = flush_targets(&ready, None);
         targets.sort_unstable();
-        assert_eq!(targets, ["editor-1", "quick"]);
+        assert_eq!(targets, ["editor-1", "editor-2"]);
         assert!(flush_targets(&ready, Some(SETTINGS)).is_empty());
-        assert!(!is_editor_window(SETTINGS));
+        assert!(flush_targets(&ready, Some(TOOL_OUTLINE)).is_empty());
         assert!(is_main_editor("editor-1"));
-        assert!(!is_main_editor(QUICK));
         assert!(!is_main_editor(SETTINGS));
+        assert!(!is_main_editor(TOOL_OUTLINE));
+        assert!(is_outline_window(TOOL_OUTLINE));
+        assert!(!is_outline_window(SETTINGS));
     }
 
     #[test]
@@ -522,20 +508,21 @@ mod tests {
         *coordinator.round.lock().expect("round") = Some(Round {
             id: 4,
             agent_targets: None,
-            pending: HashSet::from(["editor-1".into(), "quick".into()]),
+            pending: HashSet::from(["editor-1".into(), "editor-3".into()]),
             send,
         });
         assert!(coordinator.ensure_idle().is_err());
-        assert!(coordinator.ensure_editable("quick", 42).is_ok());
+        assert!(coordinator.ensure_editable("editor-3", 42).is_ok());
         assert!(coordinator
             .acknowledge(
-                "quick",
+                "editor-3",
                 FlushResult {
                     request_id: 3,
                     error: None
                 }
             )
             .is_err());
+        // A window that is not awaiting a flush cannot acknowledge one.
         assert!(coordinator
             .acknowledge(
                 "editor-2",
@@ -546,17 +533,17 @@ mod tests {
             )
             .is_err());
         coordinator.acknowledge(
-            "quick",
+            "editor-3",
             FlushResult {
                 request_id: 4,
                 error: None,
             },
         )?;
         assert!(receive.try_recv()?.is_ok());
-        assert!(coordinator.ensure_editable("quick", 42).is_err());
+        assert!(coordinator.ensure_editable("editor-3", 42).is_err());
         assert!(coordinator
             .acknowledge(
-                "quick",
+                "editor-3",
                 FlushResult {
                     request_id: 4,
                     error: None

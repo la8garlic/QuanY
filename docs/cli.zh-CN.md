@@ -7,14 +7,16 @@ CLI 优先连接同级或上一级目录的便携稿本，再查安装版。显�
 | 命令 | 用法 |
 | --- | --- |
 | status | 返回运行版本、运行形态、稿本目录、活跃窗口与文档摘要。 |
-| list | 列出窗口、速记窗停放状态与标签。标签包含 doc_id、doc_version、pending、read_only 和 conflict。 |
-| read | 默认读取活跃文档，也可用 --active、--doc ID、--quick 或 --path FILE。 |
+| list | 列出窗口与标签。标签包含 doc_id、doc_version、pending、read_only 和 conflict。 |
+| read | 默认读取活跃文档，也可用 --active、--doc ID 或 --path FILE。 |
 | open PATH... | 打开 TXT 或文件夹。--line N 从 1 开始，另支持 --new-window、--read-only 和 --create。 |
-| draft | 用 --text TEXT、--file FILE 或 --stdin 提供正文。可选 --quick 或 --new-window。 |
-| write | 选择 --active、--doc ID 或 --quick，传入 --base-version V 和一种正文来源。--publish 会尝试同步到已关联的磁盘文件。--source ID 会标记改稿来源。 |
-| patch | 在 --base-version V 的基础上做增量修改，--stdin 传入 JSON 编辑数组。默认改活跃文档，也可用 --active、--doc ID 或 --quick。可选 --source ID 与 --publish。 |
+| draft | 用 --text TEXT、--file FILE 或 --stdin 提供正文。可选 --new-window。 |
+| write | 选择 --active 或 --doc ID，传入 --base-version V 和一种正文来源。--publish 会尝试同步到已关联的磁盘文件。--source ID 会标记改稿来源。 |
+| patch | 在 --base-version V 的基础上做增量修改，--stdin 传入 JSON 编辑数组。默认改活跃文档，也可用 --active 或 --doc ID。可选 --source ID 与 --publish。 |
 | watch | 订阅只读事件流并把每条 NDJSON 事件实时打印到 stdout。--topics activity,document,status 可缩小范围，省略或传空串表示订阅全部主题。 |
 | status-slot | 用 --source ID 指定槽位来源，--text TEXT 写入纯文本（可选 --ttl SEC，默认 30，范围 1–3600），--clear 清除。--text 与 --clear 必须二选一。 |
+
+本 CLI 是给 Agent 与脚本用的进程外接口，与编辑器里的「外部管道」不是同一件事：外部管道由你在数据目录的 `pipes.json` 中配置，把选区交给本机命令行工具处理后写回稿件，写法与限制见[使用指南](guide.zh-CN.md#外部管道)。
 
 --json 将成功结果输出到 stdout，错误对象输出到 stderr。read 的 JSON 包含 body、doc_version、encoding、pending、place、line_count 和 char_count。普通 read 只输出原始 UTF-8 正文。open 返回 window_id、doc_ids 和逐路径的 opened 列表，draft 返回 doc_id、doc_version 和 window_id，write 返回 doc_id、doc_version、snapshot_seq、pending 和 published，patch 返回 doc_id、doc_version、applied_edits、snapshot_seq、pending 和 published。正文上限为 4 MiB。Agent 写入默认留在稿本的恢复稿中，手动保存、继续编辑或使用 --publish 后可同步到磁盘。
 

@@ -1,7 +1,9 @@
 
 import { Annotation, Compartment, EditorSelection, EditorState, StateEffect, StateField, type Extension, type Text, type TransactionSpec } from "@codemirror/state";
 import { history, historyKeymap, insertNewline, standardKeymap } from "@codemirror/commands";
-import { Decoration, drawSelection, EditorView, keymap, layer, placeholder, RectangleMarker, ViewPlugin, type DecorationSet, type ViewUpdate } from "@codemirror/view";
+import { Decoration, EditorView, keymap, layer, placeholder, RectangleMarker, ViewPlugin, type DecorationSet, type ViewUpdate } from "@codemirror/view";
+import { headingFoldExtension } from "./editor/heading-fold";
+import type { DocumentExtension } from "./formats";
 import { t } from "./i18n";
 import type { CaretGuide } from "./preferences";
 import { documentCounts } from "./statistics";
@@ -9,7 +11,7 @@ import type { Place } from "./ipc";
 
 export const remoteSync = Annotation.define<boolean>();
 const wrapping = new Compartment(), access = new Compartment(), labels = new Compartment(), spacing = new Compartment();
-const typewriter = new Compartment(), caretGuide = new Compartment();
+const typewriter = new Compartment(), caretGuide = new Compartment(), folding = new Compartment();
 /** Holds the Markdown live preview for `.md` tabs and stays empty (`[]`) for `.txt`. */
 export const markdown = new Compartment();
 const readRules = (readOnly: boolean) => [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)];
@@ -275,21 +277,107 @@ const remoteFeedback = StateField.define<RemoteFeedback>({
 /** Registered once for every viewport: empty decoration sets cost nothing while no sync happens. */
 export const remoteChangeFeedback: Extension = remoteFeedback;
 
-export function writingState(doc: string | Text, place: Place, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, caretGuideMode: CaretGuide, updates: Extension, markdownExt: Extension) {
+/* ------------------------------------------------------------- jump flash */
+
+/**
+ * The line a jump landed on gets one soft accent wash, the way the prototype flashes the section
+ * block it scrolled to. It is a plain line decoration in a state field, so it scrolls with the
+ * document, survives an edit made while it fades, and never touches the selection.
+ */
+export const setJumpFlash = StateEffect.define<{ positions: readonly number[]; token: number }>();
+/** Ignored unless `token` still matches, so a stale timer can never clear a newer flash. */
+export const clearJumpFlash = StateEffect.define<number>();
+const flashLine = Decoration.line({ class: "cm-jump-flash" });
+
+interface JumpFlash { positions: number[]; set: DecorationSet; token: number }
+
+const jumpFlashField = StateField.define<JumpFlash>({
+  create: () => ({ positions: [], set: Decoration.none, token: 0 }),
+  update(value, transaction) {
+    let positions = value.positions, token = value.token, touched = false;
+    if (transaction.docChanged) {
+      positions = positions.map(position => transaction.changes.mapPos(position, -1));
+      touched = true;
+    }
+    for (const effect of transaction.effects) {
+      if (effect.is(setJumpFlash)) {
+        positions = [...effect.value.positions];
+        token = effect.value.token;
+        touched = true;
+      } else if (effect.is(clearJumpFlash)) {
+        if (effect.value === token) { positions = []; token = 0; touched = true; }
+      }
+    }
+    if (!touched) return value;
+    return { positions, token, set: lineSet(flashLine, transaction.newDoc, positions) };
+  },
+  provide: field => EditorView.decorations.from(field, (value: JumpFlash) => value.set),
+});
+
+/** Registered once for every viewport: an empty field costs nothing until a jump happens. */
+export const jumpFlashFeedback: Extension = jumpFlashField;
+
+let flashToken = 0;
+
+/** Wash the given document positions for one pulse. A disposed view is simply ignored. */
+export function flashLines(view: EditorView, positions: readonly number[]) {
+  if (!positions.length) return;
+  const token = ++flashToken;
+  try {
+    view.dispatch({ effects: setJumpFlash.of({ positions, token }) });
+    window.setTimeout(() => {
+      try { view.dispatch({ effects: clearJumpFlash.of(token) }); } catch { /* the view is gone */ }
+    }, 850);
+  } catch { /* the view is gone */ }
+}
+
+/** One extension per format, built once so the compartment can compare them by identity. */
+const foldExtensions: Partial<Record<DocumentExtension, Extension>> = {};
+function foldExtensionFor(format: DocumentExtension): Extension {
+  return (foldExtensions[format] ??= headingFoldExtension(format));
+}
+
+/**
+ * Native browser selection (`::selection`) renders crisp, text-hugging highlights without
+ * CodeMirror's `drawSelection()` full-width solid blocks, but Chromium hides native selection the
+ * moment the editor loses focus (such as typing in the Find bar or opening a right-click menu).
+ * This lightweight inline mark keeps the selection visible while unfocused — still hugging only
+ * the selected characters on each line, never painting blank trailing space.
+ */
+const unfocusedMark = Decoration.mark({ class: "cm-unfocused-selection" });
+
+function unfocusedDecorations(view: EditorView): DecorationSet {
+  if (view.hasFocus) return Decoration.none;
+  const { from, to } = view.state.selection.main;
+  return from < to ? Decoration.set([unfocusedMark.range(from, to)]) : Decoration.none;
+}
+
+const unfocusedSelection = ViewPlugin.fromClass(class {
+  decorations: DecorationSet;
+  constructor(view: EditorView) { this.decorations = unfocusedDecorations(view); }
+  update(update: ViewUpdate) {
+    if (update.selectionSet || update.docChanged || update.focusChanged) {
+      this.decorations = unfocusedDecorations(update.view);
+    }
+  }
+}, { decorations: value => value.decorations });
+
+export function writingState(doc: string | Text, place: Place, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, caretGuideMode: CaretGuide, updates: Extension, markdownExt: Extension, format: DocumentExtension = "txt") {
   return EditorState.create({
     doc,
     selection: EditorSelection.single(Math.min(doc.length, place.cursor_start), Math.min(doc.length, place.cursor_end)),
     extensions: [
-      documentCounts, keys, history(), drawSelection(), spacing.of(spaced ? paragraphSpacing : []), updates,
+      documentCounts, keys, history(), unfocusedSelection, spacing.of(spaced ? paragraphSpacing : []), updates,
       typewriter.of(typewriterMode ? typewriterScroll : []),
       caretGuide.of(caretGuideExtension(caretGuideMode)),
+      folding.of(foldExtensionFor(format)),
       labels.of(labelRules()), access.of(readRules(readOnly)), wrapping.of(wrap ? EditorView.lineWrapping : []),
-      markdown.of(markdownExt), remoteChangeFeedback,
+      markdown.of(markdownExt), remoteChangeFeedback, jumpFlashFeedback,
     ],
   });
 }
 
-export function writingConfiguration(state: EditorState, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, caretGuideMode: CaretGuide, relabel: boolean, markdownExt: Extension): TransactionSpec | undefined {
+export function writingConfiguration(state: EditorState, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, caretGuideMode: CaretGuide, relabel: boolean, markdownExt: Extension, format: DocumentExtension = "txt"): TransactionSpec | undefined {
   const effects = [];
   if (state.readOnly !== readOnly) effects.push(access.reconfigure(readRules(readOnly)));
   if ((wrapping.get(state) === EditorView.lineWrapping) !== wrap) {
@@ -306,6 +394,10 @@ export function writingConfiguration(state: EditorState, readOnly: boolean, wrap
   }
   if (markdown.get(state) !== markdownExt) {
     effects.push(markdown.reconfigure(markdownExt));
+  }
+  // A draft can be flipped between `.txt` and `.md`, and the two fold different headings.
+  if (folding.get(state) !== foldExtensionFor(format)) {
+    effects.push(folding.reconfigure(foldExtensionFor(format)));
   }
   if (relabel) effects.push(labels.reconfigure(labelRules()));
   return effects.length ? { effects } : undefined;

@@ -1,4 +1,4 @@
-use crate::{files::Result, language::tr};
+use crate::{error::Result, language::tr};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
@@ -84,22 +84,15 @@ pub fn ensure_supported_extension(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn validate_filename(input: &str, fallback_ext: &str) -> Result<String> {
-    let valid = |name: &str| {
-        !name.is_empty()
-            && !name.ends_with(['.', ' '])
-            && !name
-                .chars()
-                .any(|ch| ch.is_control() || r#"<>:"/\|?*"#.contains(ch))
-            && name.encode_utf16().count() <= 64
-    };
+/// A name Windows refuses to create, whatever its extension: `CON`, `NUL`, `COM1`, `LPT9`, …
+fn reserved_device(input: &str) -> bool {
     let device = input
         .split('.')
         .next()
-        .expect("split always yields one part")
+        .unwrap_or_default()
         .trim_end_matches(' ')
         .to_ascii_uppercase();
-    let reserved = matches!(
+    matches!(
         device.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
     ) || ["COM", "LPT"].into_iter().any(|prefix| {
@@ -109,14 +102,27 @@ pub fn validate_filename(input: &str, fallback_ext: &str) -> Result<String> {
                 "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
             )
         })
-    });
+    })
+}
+
+/// Characters and shapes Windows rejects in any path component.
+fn valid_component(name: &str) -> bool {
+    !name.is_empty()
+        && !name.ends_with(['.', ' '])
+        && !name
+            .chars()
+            .any(|ch| ch.is_control() || r#"<>:"/\|?*"#.contains(ch))
+        && name.encode_utf16().count() <= 64
+}
+
+pub fn validate_filename(input: &str, fallback_ext: &str) -> Result<String> {
     let path = Path::new(input);
     let name = if path.extension().is_none() {
         format!("{input}.{fallback_ext}")
     } else {
         input.to_owned()
     };
-    if reserved || !valid(input) || !valid(&name) {
+    if reserved_device(input) || !valid_component(input) || !valid_component(&name) {
         return Err(tr(
             "文件名无效或超过 64 个 UTF-16 码元。",
             "Invalid filename or longer than 64 UTF-16 code units.",
@@ -125,6 +131,19 @@ pub fn validate_filename(input: &str, fallback_ext: &str) -> Result<String> {
     }
     ensure_supported_extension(Path::new(&name))?;
     Ok(name)
+}
+
+/// Validate a folder name: the same component rules as a file name, but without an extension
+/// and without the supported-extension check.
+pub fn validate_directory_name(input: &str) -> Result<String> {
+    if reserved_device(input) || !valid_component(input) {
+        return Err(tr(
+            "目录名无效或超过 64 个 UTF-16 码元。",
+            "Invalid folder name or longer than 64 UTF-16 code units.",
+        )
+        .into());
+    }
+    Ok(input.to_owned())
 }
 
 #[cfg(test)]
@@ -165,6 +184,20 @@ mod tests {
         }
         assert!(validate_filename(&"a".repeat(60), default_extension()).is_ok());
         assert!(validate_filename(&"a".repeat(61), default_extension()).is_err());
+    }
+
+    #[test]
+    fn folder_names_reject_device_names_and_illegal_characters() {
+        assert_eq!(validate_directory_name("第一卷").expect("folder"), "第一卷");
+        assert!(validate_directory_name("notes.draft").is_ok());
+        for name in [
+            "", ".", "a.", "a ", "a/b", "a\\b", "a:b", "a?", "con", "NUL", "COM1", "LPT9",
+            "con.dir", "a\u{7f}",
+        ] {
+            assert!(validate_directory_name(name).is_err(), "{name:?}");
+        }
+        assert!(validate_directory_name(&"a".repeat(64)).is_ok());
+        assert!(validate_directory_name(&"a".repeat(65)).is_err());
     }
 
     #[test]

@@ -2,7 +2,8 @@
 import type { Text } from "@codemirror/state";
 import { closesFence, openFence, type Fence } from "./markdown-syntax";
 
-export interface OutlineItem { level: 1 | 2; title: string; pos: number; line: number }
+export interface OutlineItem { level: 1 | 2 | 3 | 4 | 5 | 6; title: string; pos: number; line: number; ratio: number }
+type RawOutlineItem = Omit<OutlineItem, "ratio">;
 export type DocumentExtension = "txt" | "md";
 interface DocumentFormat {
   extension: DocumentExtension;
@@ -15,45 +16,61 @@ const chineseNumber = "[\\d０-９〇零一二两三四五六七八九十百千�
 const chapter = new RegExp("^第\\s*" + chineseNumber + "\\s*[章节回卷幕]");
 const section = new RegExp("^" + chineseNumber + "、");
 
-function plainOutline(doc: Text): readonly OutlineItem[] {
-  const existing = outlineBlocks.get(doc);
-  if (existing) return existing;
-  const items: OutlineItem[] = [];
+/**
+ * Where a heading sits in the document, 0..1. The margin ruler positions its ticks from this, so
+ * a heading near the end of a long file lands near the bottom of the rail instead of being
+ * spread evenly.
+ */
+function withRatio(items: readonly RawOutlineItem[], doc: Text): readonly OutlineItem[] {
+  const span = Math.max(1, doc.length);
+  return items.map(item => ({ ...item, ratio: item.pos / span }));
+}
+
+function plainItems(doc: Text): RawOutlineItem[] {
+  const items: RawOutlineItem[] = [];
   if (doc.children) {
     let pos = 0, lines = 0;
     for (const child of doc.children) {
-      for (const item of plainOutline(child)) {
+      for (const item of plainItems(child)) {
         items.push({ ...item, pos: item.pos + pos, line: item.line + lines });
       }
       pos += child.length + 1;
       lines += child.lines;
     }
-  } else {
-    let pos = 0, line = 1;
-    for (const raw of doc.iterLines()) {
-      const title = raw.trim();
-      const markdown = /^(#{1,2})\s+(.+)$/.exec(title);
-      if (markdown) {
-        items.push({ level: markdown[1] === "#" ? 1 : 2, title: markdown[2]!, pos, line });
-      } else if (chapter.test(title) || section.test(title)) {
-        items.push({ level: chapter.test(title) ? 1 : 2, title, pos, line });
-      }
-      pos += raw.length + 1;
-      line++;
-    }
+    return items;
   }
+  let pos = 0, line = 1;
+  for (const raw of doc.iterLines()) {
+    const title = raw.trim();
+    const markdown = /^(#{1,2})\s+(.+)$/.exec(title);
+    if (markdown) {
+      items.push({ level: markdown[1] === "#" ? 1 : 2, title: markdown[2]!, pos, line });
+    } else if (chapter.test(title) || section.test(title)) {
+      items.push({ level: chapter.test(title) ? 1 : 2, title, pos, line });
+    }
+    pos += raw.length + 1;
+    line++;
+  }
+  return items;
+}
+
+/** Plain text keeps two levels: `第 N 章` / `一、` and the two shallowest Markdown headings. */
+function plainOutline(doc: Text): readonly OutlineItem[] {
+  const existing = outlineBlocks.get(doc);
+  if (existing) return existing;
+  const items = withRatio(plainItems(doc), doc);
   outlineBlocks.set(doc, items);
   return items;
 }
 
 /**
- * Markdown outline: every ATX heading from `#` to `######`. The outline panel only has two
- * visual levels, so h1/h2 keep their level and h3–h6 fold into level 2.
+ * Markdown outline: every ATX heading from `#` to `######`, each keeping its real depth so the
+ * outline panel, the margin ruler and the standalone outline window can indent them honestly.
  */
 function markdownOutline(doc: Text): readonly OutlineItem[] {
   const existing = markdownOutlines.get(doc);
   if (existing) return existing;
-  const items: OutlineItem[] = [];
+  const items: RawOutlineItem[] = [];
   let pos = 0, line = 1;
   let fence: Fence | null = null;
   for (const raw of doc.iterLines()) {
@@ -62,24 +79,51 @@ function markdownOutline(doc: Text): readonly OutlineItem[] {
     } else {
       fence = openFence(raw);
       if (!fence) {
-        const heading = /^ {0,3}(#{1,6})[ \t]+(.+)$/.exec(raw);
-        if (heading) {
-          const title = heading[2]!.replace(/[ \t]+#+[ \t]*$/, "").trim();
-          if (title) items.push({ level: heading[1] === "#" ? 1 : 2, title, pos, line });
-        }
+        const heading = markdownHeading(raw);
+        if (heading) items.push({ level: heading.level as OutlineItem["level"], title: heading.title, pos, line });
       }
     }
     pos += raw.length + 1;
     line++;
   }
-  markdownOutlines.set(doc, items);
-  return items;
+  const outlined = withRatio(items, doc);
+  markdownOutlines.set(doc, outlined);
+  return outlined;
 }
 
 const plainText: DocumentFormat = { extension: "txt", parseOutline: plainOutline };
 const markdown: DocumentFormat = { extension: "md", parseOutline: markdownOutline };
 const formats = [plainText, markdown];
 export const defaultExtension = plainText.extension;
+
+/**
+ * A Markdown ATX heading as the outline and the folding engine both read it.
+ *
+ * They share this rule, so a heading that appears in the margin ruler is exactly a heading that
+ * can be collapsed.
+ */
+export function markdownHeading(line: string): { level: number; title: string } | null {
+  const heading = /^ {0,3}(#{1,6})[ \t]+(.+)$/.exec(line);
+  if (!heading) return null;
+  const title = heading[2]!.replace(/[ \t]+#+[ \t]*$/, "").trim();
+  return title ? { level: heading[1]!.length, title } : null;
+}
+
+/** The depth of a Markdown ATX heading, or `null` when the line is not one. */
+export function markdownHeadingLevel(line: string): number | null {
+  return markdownHeading(line)?.level ?? null;
+}
+
+/**
+ * The depth of a plain-text chapter heading — `第 N 章/节/回/卷/幕` is level 1, `一、` is level 2 —
+ * or `null` when the line is ordinary prose.
+ */
+export function plainHeadingLevel(line: string): 1 | 2 | null {
+  const title = line.trim();
+  if (chapter.test(title)) return 1;
+  if (section.test(title)) return 2;
+  return null;
+}
 
 export function fileName(path: string) {
   return path.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1)!;

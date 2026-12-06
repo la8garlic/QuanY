@@ -1,0 +1,90 @@
+/**
+ * The writing surface and the two things drawn over it.
+ *
+ * CodeMirror owns the mechanics; what is here is the paper sheet, the caret guide layer and the
+ * remote-change feedback. All three are plain line decorations inside `.cm-scroller`, so they
+ * scroll with the text and never need a second scroll listener.
+ */
+
+.workspace { position: relative; flex: 1; min-height: 0; }
+.writing, .writing .cm-editor { width: 100%; height: 100%; }
+.writing .cm-editor { background: var(--canvas); color: var(--ink); }
+.writing .cm-editor.cm-focused { outline: none; }
+.writing .cm-scroller {
+  overflow: auto; font: var(--text-size)/var(--leading) var(--writing-font); scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent; letter-spacing: .014em;
+}
+.writing .cm-content {
+  flex: 0 0 auto; min-width: 0; min-height: 100%;
+  width: min(var(--sheet-max), calc(100% - 2 * var(--gutter)));
+  margin-inline: auto; padding: 31px 0 68px;
+  caret-color: var(--accent); user-select: text;
+}
+.writing .cm-content:not(.cm-lineWrapping) {
+  width: max-content;
+  min-width: min(var(--sheet-max), calc(100% - 2 * var(--gutter)));
+}
+.writing .cm-line { padding-inline: 0; }
+.writing .cm-line.paragraph-start { padding-top: var(--paragraph-gap); }
+.writing .cm-placeholder { color: var(--subtle); opacity: .85; }
+.writing-empty .cm-placeholder { visibility: hidden; }
+/* Native text selection: hugs the glyphs tightly on every line instead of painting a full-width
+   solid block across empty trailing space and blank lines. Keep contrast high in both modes. */
+.writing .cm-content::selection, .writing .cm-content ::selection {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+  color: inherit;
+}
+:is(:root[data-theme="night"], :root[data-theme-mode="dark"]) .writing .cm-content::selection,
+:is(:root[data-theme="night"], :root[data-theme-mode="dark"]) .writing .cm-content ::selection {
+  background: color-mix(in srgb, var(--accent) 34%, transparent);
+  color: inherit;
+}
+.writing .cm-unfocused-selection {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-radius: 2px;
+}
+:is(:root[data-theme="night"], :root[data-theme-mode="dark"]) .writing .cm-unfocused-selection {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+/* Caret guide: marks only the visual wrapped line that holds the caret, never the whole paragraph.
+   The layer lives inside `.cm-scroller`, so it scrolls with the content without any jitter. */
+.writing .cm-caretGuideLayer { pointer-events: none; }
+.writing .cm-caretGuideRule {
+  background: repeating-linear-gradient(to right, var(--accent) 0 5px, transparent 5px 10px);
+}
+.writing .cm-caretGuideSide { opacity: .55; }
+.writing .cm-caretGuideBody { opacity: .26; }
+.writing .cm-caretGuideLeft { -webkit-mask-image: linear-gradient(to left, #000 0%, rgba(0, 0, 0, .14) 100%); mask-image: linear-gradient(to left, #000 0%, rgba(0, 0, 0, .14) 100%); }
+.writing .cm-caretGuideRight { -webkit-mask-image: linear-gradient(to right, #000 0%, rgba(0, 0, 0, .14) 100%); mask-image: linear-gradient(to right, #000 0%, rgba(0, 0, 0, .14) 100%); }
+.writing .cm-caretGuideTick {
+  background: repeating-linear-gradient(to right, var(--accent) 0 3px, transparent 3px 6px);
+  border-radius: 1px; opacity: .72;
+}
+.writing .cm-caretGuideEdge { background: var(--accent); opacity: .65; border-radius: 1px; }
+.writing .cm-caretGuideWash { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+/* An unfocused window keeps a fainter guide so two windows can be compared side by side. */
+.writing .cm-editor:not(.cm-focused) .cm-caretGuideLayer { opacity: .45; }
+
+/* Remote/agent changes use the "saved" hue, so they can never be mistaken for the local caret
+   guide above. The pulse is a short wash that fades on its own; the mark is the quiet, persistent
+   hairline that says "someone else changed this line". An agent rewrite switches both to the
+   warmer draft hue, which matches the pill that offers to compare or undo it. */
+@keyframes remote-pulse {
+  from { background-color: color-mix(in srgb, var(--saved) 15%, transparent); }
+  to { background-color: transparent; }
+}
+@keyframes remote-pulse-agent {
+  from { background-color: color-mix(in srgb, var(--draft) 18%, transparent); }
+  to { background-color: transparent; }
+}
+.writing .cm-remote-pulse { animation: remote-pulse 1.6s ease-out forwards; border-radius: 3px; }
+.writing .cm-remote-pulse-agent { animation-name: remote-pulse-agent; }
+.writing .cm-line.cm-remote-mark { position: relative; }
+.writing .cm-line.cm-remote-mark::before {
+  content: ""; position: absolute; left: -10px; top: 3px; bottom: 3px; width: 2px;
+  border-radius: 1px; background: var(--saved); opacity: .72; pointer-events: none;
+}
+.writing .cm-line.cm-remote-mark-agent::before { background: var(--draft); }
+/* A spaced paragraph already opens with blank space; the hairline must not run through it. */
+.writing .cm-line.paragraph-start.cm-remote-mark::before { top: calc(var(--paragraph-gap) + 3px); }

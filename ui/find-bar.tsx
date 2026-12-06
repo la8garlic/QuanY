@@ -48,7 +48,7 @@ export function FindBar({ view, request, close }: { view: EditorView; request: F
   }, [find, query, regex]);
 
   return (
-    <section className="findbar" aria-label={t("查找和替换", "Find and replace")}>
+    <section className="findbar" aria-label={t("查找和替换", "Find and replace")} data-chrome>
       <div className="find-row">
         <Search className="find-glyph" />
         <input ref={field} value={query} placeholder={t("查找正文…", "Find in document…")} aria-label={t("查找", "Find")}

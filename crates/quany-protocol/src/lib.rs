@@ -54,7 +54,6 @@ pub enum AgentCommand {
         create: bool,
     },
     Draft {
-        quick: bool,
         new_window: bool,
         body: String,
     },
@@ -187,7 +186,6 @@ impl BridgeEvent {
 pub enum Target {
     Active,
     Doc(i64),
-    Quick,
     Path(PathBuf),
 }
 
@@ -256,11 +254,10 @@ mod tests {
         );
         assert_eq!(
             request(AgentCommand::Draft {
-                quick: false,
                 new_window: true,
                 body: "稿".into(),
             }),
-            r#"{"token":"t","method":"draft","params":{"quick":false,"new_window":true,"body":"稿"}}"#
+            r#"{"token":"t","method":"draft","params":{"new_window":true,"body":"稿"}}"#
         );
     }
 
@@ -326,7 +323,7 @@ mod tests {
         assert_eq!(
             BridgeEvent::DocumentFocus {
                 ts_ms: 1,
-                window_id: "quick".into(),
+                window_id: "editor-2".into(),
                 doc_id: None,
             }
             .topic(),
@@ -489,7 +486,7 @@ mod tests {
     #[test]
     fn patch_omits_an_absent_source_and_round_trips() {
         let command = AgentCommand::Patch {
-            target: Target::Quick,
+            target: Target::Active,
             base_version: 0,
             edits: vec![PatchEdit::Range {
                 from: 0,
@@ -502,7 +499,7 @@ mod tests {
         let wire = request(command);
         assert_eq!(
             wire,
-            r#"{"token":"t","method":"patch","params":{"target":{"kind":"quick"},"base_version":0,"edits":[{"from":0,"to":0,"insert":"开头"}],"publish":false}}"#
+            r#"{"token":"t","method":"patch","params":{"target":{"kind":"active"},"base_version":0,"edits":[{"from":0,"to":0,"insert":"开头"}],"publish":false}}"#
         );
         let round: Request = serde_json::from_str(&wire).expect("a patch round-trips");
         assert!(matches!(
@@ -512,7 +509,7 @@ mod tests {
         ));
         // An `edits` list is mandatory: a patch that touches nothing is a caller bug, not a no-op.
         assert!(serde_json::from_str::<Request>(
-            r#"{"token":"t","method":"patch","params":{"target":{"kind":"quick"},"base_version":0,"publish":false}}"#
+            r#"{"token":"t","method":"patch","params":{"target":{"kind":"active"},"base_version":0,"publish":false}}"#
         )
         .is_err());
     }

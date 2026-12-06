@@ -16,7 +16,10 @@
     "noEmit": true
   },
   "include": [
-    "ui/*.ts",
-    "ui/*.tsx"
+    "ui/**/*.ts",
+    "ui/**/*.tsx"
+  ],
+  "exclude": [
+    "ui/**/*.check.ts"
   ]
 }

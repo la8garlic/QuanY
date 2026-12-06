@@ -191,7 +191,7 @@
 .md-reader {
   position: absolute;
   inset: 0;
-  z-index: 5;
+  z-index: var(--z-reader);
   overflow-y: auto;
   background: var(--canvas);
   scrollbar-width: thin;
@@ -436,7 +436,7 @@
 .md-lightbox {
   position: fixed;
   inset: 0;
-  z-index: 90;
+  z-index: var(--z-lightbox);
   display: grid;
   place-items: center;
   padding: 4vh 4vw;
@@ -544,3 +544,91 @@
 
 .status-chip.md-mode { gap: .25rem; }
 .status-chip.md-mode.on { background: var(--accent-soft); color: var(--accent); }
+.status-chip.md-kind { gap: .25rem; }
+.status-chip.md-kind.split { background: var(--accent-soft); color: var(--accent); }
+
+/* ---------- Split view: honest source, dimmed ---------- */
+
+/* Punctuation keeps every glyph and every pixel of width; only its ink drops back. No rule in
+   this block may use display/font-size/line-height on a marker, so the caret never jumps. */
+.writing .md-src-mark { color: var(--subtle); opacity: .62; }
+.writing .md-src-strong { font-weight: 680; }
+.writing .md-src-em { font-style: italic; }
+.writing .md-src-strike { color: var(--muted); text-decoration: line-through; }
+.writing .md-src-code {
+  padding: .04em .2em;
+  border-radius: .22em;
+  background: var(--code-bg, var(--hover));
+  font-family: var(--code-font);
+  letter-spacing: 0;
+  font-variant-ligatures: contextual;
+}
+.writing .cm-line.md-src-code-line {
+  background: var(--code-bg, var(--hover));
+  font-family: var(--code-font);
+  letter-spacing: 0;
+  font-variant-ligatures: contextual;
+}
+.writing .cm-line.md-src-quote { box-shadow: inset .14rem 0 0 var(--border); color: var(--muted); }
+/* Headings differ by weight and accent only: never by size or padding, which would reflow the
+   page the moment the caret moves between lines. */
+.writing .cm-line.md-src-h1 { font-weight: 700; color: var(--accent); }
+.writing .cm-line.md-src-h2 { font-weight: 680; color: var(--accent); }
+.writing .cm-line.md-src-h3 { font-weight: 650; color: var(--ink); }
+.writing .cm-line.md-src-h4 { font-weight: 620; color: var(--ink); }
+.writing .cm-line.md-src-h5 { font-weight: 620; color: var(--muted); }
+.writing .cm-line.md-src-h6 { font-weight: 620; color: var(--muted); }
+
+/* ---------- Split view: the two panes and the 4px divider ---------- */
+
+.workspace.md-split { display: flex; align-items: stretch; }
+.workspace.md-split > .writing {
+  flex-grow: 0;
+  flex-shrink: 0;
+  flex-basis: calc(var(--split-ratio, .5) * 100%);
+  min-width: 0;
+  height: 100%;
+}
+/* A split pane is narrower than the window, so the writing sheet keeps a small gutter there. */
+.workspace.md-split > .writing .cm-content { width: min(var(--sheet-max), calc(100% - 32px)); }
+.workspace.md-split > .writing .cm-content:not(.cm-lineWrapping) {
+  width: max-content;
+  min-width: min(var(--sheet-max), calc(100% - 32px));
+}
+.md-split-divider {
+  flex: 0 0 4px;
+  align-self: stretch;
+  background: var(--line);
+  cursor: col-resize;
+  transition: background-color 120ms ease;
+  touch-action: none;
+}
+.md-split-divider:hover, .md-split-divider.dragging { background: var(--accent); }
+.md-split-divider:focus-visible { outline: .0625rem solid var(--accent); outline-offset: -1px; }
+.md-split-pane {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--canvas);
+}
+.md-preview.md-split-preview {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+.md-split-preview .md-reader-sheet { padding: 26px 0 72px; width: min(var(--sheet-max), calc(100% - 32px)); }
+@media (max-width: 900px) {
+  .md-split-preview .md-reader-sheet { padding-top: 18px; }
+}
+
+@media print {
+  .workspace.md-split { display: block; }
+  .workspace.md-split > .writing, .md-split-divider { display: none; }
+  .md-split-pane { display: block; height: auto; overflow: visible; }
+  .md-preview.md-split-preview { position: static; overflow: visible; height: auto; background: #fff; }
+  .md-split-preview .md-reader-sheet { width: auto; padding: 0; color: #000; }
+}

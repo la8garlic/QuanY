@@ -190,3 +190,66 @@ export function collectChangedHunks(changes: ChangeSet, doc: Text): RemoteHunk[]
   });
   return hunks;
 }
+
+/* ------------------------------------------------------------ snapshot review diff */
+
+export type DiffLineKind = "add" | "remove" | "same";
+
+/** One rendered row of a snapshot comparison. `line` is 1-based in the text it belongs to. */
+export interface DiffRow {
+  kind: DiffLineKind;
+  text: string;
+  line: number;
+}
+
+export interface LineDiff {
+  rows: DiffRow[];
+  /** True when the change is larger than the preview window and rows were cut. */
+  truncated: boolean;
+}
+
+/** Rows a snapshot preview renders at most; the panel scrolls, the diff itself stays light. */
+const SNAPSHOT_ROWS = 500;
+/** Hard ceiling on the Myers edit distance for a preview, so a rewrite falls back cheaply. */
+const SNAPSHOT_MAX_D = 512;
+
+/**
+ * Line-level diff between two snapshot bodies, for the read-only comparison panel.
+ *
+ * It shares the Myers implementation above with remote synchronisation instead of keeping a
+ * second O(N·M) LCS table: the panel only ever renders the first `maxRows` rows, so the shared
+ * head and tail are trimmed and each side is clipped before the edit script is computed.
+ */
+export function lineDiff(before: string, after: string, maxRows = SNAPSHOT_ROWS): LineDiff {
+  const oldLines = before.split("\n"), newLines = after.split("\n");
+  let start = 0, oldEnd = oldLines.length, newEnd = newLines.length;
+  while (start < oldEnd && start < newEnd && oldLines[start] === newLines[start]) start++;
+  while (oldEnd > start && newEnd > start && oldLines[oldEnd - 1] === newLines[newEnd - 1]) { oldEnd--; newEnd--; }
+  if (start === oldEnd && start === newEnd) return { rows: [], truncated: false };
+  const half = Math.max(1, Math.floor(maxRows / 2));
+  const old = oldLines.slice(start, Math.min(oldEnd, start + half));
+  const next = newLines.slice(start, Math.min(newEnd, start + half));
+  const truncated = start + old.length < oldEnd || start + next.length < newEnd;
+  const rows: DiffRow[] = [];
+  const ops = shortestEdit(old, next, Math.min(SNAPSHOT_MAX_D, old.length + next.length));
+  if (!ops) {
+    // Too many edits to describe precisely: show the clipped block as one removal then one add.
+    for (let i = 0; i < old.length; i++) rows.push({ kind: "remove", text: old[i]!, line: start + i + 1 });
+    for (let j = 0; j < next.length; j++) rows.push({ kind: "add", text: next[j]!, line: start + j + 1 });
+    return { rows, truncated };
+  }
+  let i = 0, j = 0;
+  for (const op of ops) {
+    if (op === 0) {
+      rows.push({ kind: "same", text: next[j]!, line: start + j + 1 });
+      i++; j++;
+    } else if (op === -1) {
+      rows.push({ kind: "remove", text: old[i]!, line: start + i + 1 });
+      i++;
+    } else {
+      rows.push({ kind: "add", text: next[j]!, line: start + j + 1 });
+      j++;
+    }
+  }
+  return { rows, truncated };
+}

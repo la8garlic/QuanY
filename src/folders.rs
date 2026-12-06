@@ -1,8 +1,8 @@
-use crate::{files::Result, format, text::Text};
+use crate::{error::Result, format, text::Text};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::Read,
     os::windows::fs::MetadataExt,
@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 use tokio::sync::watch;
 
@@ -119,12 +119,23 @@ impl WorkspaceWatch {
     }
 }
 
+/// The size and last write time of one scanned file, so the folder panel can show them without
+/// asking the filesystem again for every entry.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct FileMeta {
+    /// Unix seconds; `0` when the filesystem does not report a usable timestamp.
+    pub modified: i64,
+    pub size_bytes: u64,
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct Folder {
     pub root: PathBuf,
     pub directories: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     pub errors: Vec<String>,
+    /// Keyed by the same relative path that appears in `files`.
+    pub file_meta: BTreeMap<PathBuf, FileMeta>,
 }
 
 struct Walk<'a> {
@@ -135,7 +146,7 @@ struct Walk<'a> {
 
 enum Entry {
     Directory(PathBuf),
-    File(PathBuf),
+    File(PathBuf, FileMeta),
     Error(String),
 }
 
@@ -179,7 +190,15 @@ impl Iterator for Walk<'_> {
                     return Some(Entry::Directory(relative));
                 }
                 if metadata.is_file() && format::is_supported_path(&path) {
-                    return Some(Entry::File(relative.to_owned()));
+                    let meta = FileMeta {
+                        modified: metadata
+                            .modified()
+                            .ok()
+                            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                            .map_or(0, |elapsed| elapsed.as_secs() as i64),
+                        size_bytes: metadata.len(),
+                    };
+                    return Some(Entry::File(relative.to_owned(), meta));
                 }
             } else {
                 let directory = self.directories.pop()?;
@@ -200,11 +219,15 @@ pub fn scan_folder(root: &Path) -> Folder {
         directories: Vec::new(),
         files: Vec::new(),
         errors: Vec::new(),
+        file_meta: BTreeMap::new(),
     };
     for entry in Walk::new(root) {
         match entry {
             Entry::Directory(path) => folder.directories.push(path),
-            Entry::File(path) => folder.files.push(path),
+            Entry::File(path, meta) => {
+                folder.file_meta.insert(path.clone(), meta);
+                folder.files.push(path);
+            }
             Entry::Error(error) => folder.errors.push(error),
         }
     }
@@ -250,7 +273,7 @@ pub fn search_folder_contents(
             break;
         }
         let relative = match entry {
-            Entry::File(relative) => relative,
+            Entry::File(relative, _) => relative,
             Entry::Directory(_) => continue,
             Entry::Error(error) => {
                 result.errors.push(error);
@@ -317,7 +340,10 @@ pub fn search_folder_contents(
     Ok(result)
 }
 
-fn path_in_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
+/// Resolve a workspace-relative path and prove the canonical result still lives inside `root`.
+/// This is the single boundary check every file-system command goes through: `..` segments,
+/// absolute paths, drive letters and junctions are all refused before anything is touched.
+pub(crate) fn path_in_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
     if relative.as_os_str().is_empty()
         || relative
             .components()
@@ -330,6 +356,17 @@ fn path_in_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
         return Err("Path is outside the workspace folder".into());
     }
     Ok(path)
+}
+
+/// Whether `path` is strictly below `dir`. Windows paths are case-insensitive, so is this.
+pub(crate) fn is_within(path: &Path, dir: &Path) -> bool {
+    let prefix = format!(
+        "{}\\",
+        dir.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase()
+    );
+    path.to_string_lossy().to_lowercase().starts_with(&prefix)
 }
 
 pub fn document_in_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
@@ -519,6 +556,37 @@ mod tests {
             search_folder_contents(root.path(), "中文", 1, &generation, |_| unreachable!())?;
         assert!(result.cancelled);
         assert!(result.hits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn scan_reports_file_metadata_and_refuses_to_escape_the_root() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("章一.txt"), "正文")?;
+        let folder = scan_folder(root.path());
+        let meta = folder
+            .file_meta
+            .get(Path::new("章一.txt"))
+            .expect("metadata for every scanned file");
+        assert_eq!(meta.size_bytes, "正文".len() as u64);
+        assert!(meta.modified > 0, "a real file has a write time");
+        assert_eq!(folder.files, [Path::new("章一.txt")]);
+        for relative in [
+            "",
+            "..\\outside.txt",
+            "../outside.txt",
+            "C:\\Windows\\win.txt",
+            "\\\\server\\share\\a.txt",
+        ] {
+            assert!(
+                path_in_folder(root.path(), Path::new(relative)).is_err(),
+                "{relative:?} must be refused"
+            );
+        }
+        assert_eq!(
+            path_in_folder(root.path(), Path::new("章一.txt"))?,
+            dunce::canonicalize(root.path().join("章一.txt"))?
+        );
         Ok(())
     }
 

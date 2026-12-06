@@ -1,37 +1,29 @@
 import { Fragment, useEffect, useState } from "react";
+import { ipc, listen, type StatusSlotItem } from "./ipc";
 
 /**
  * External status bar slot. External processes write a short plain-text string through the
  * agent bridge and it appears here, to the left of the word count.
  *
- * This talks to Tauri directly instead of going through `./ipc` so the shared IPC module
- * stays untouched. Text is rendered as ordinary React children, so it is escaped by default;
- * no markup, styling or DOM can be injected from outside.
+ * The read and the change event both go through `./ipc`, so every backend call in the renderer
+ * passes the same validated boundary. Text is rendered as ordinary React children, so it is
+ * escaped by default; no markup, styling or DOM can be injected from outside.
  */
-
-interface StatusSlotItem {
-  source: string;
-  text: string;
-}
-
-const { invoke } = window.__TAURI__.core;
-const desktop = window.__TAURI__.webviewWindow.getCurrentWebviewWindow();
-
 export function ExternalStatus() {
   const [slots, setSlots] = useState<StatusSlotItem[]>([]);
 
   useEffect(() => {
     let live = true;
     // A failed read just leaves the slot empty; it must never disturb the editor.
-    invoke<StatusSlotItem[]>("list_external_status")
+    ipc.listExternalStatus()
       .then(items => { if (live) setSlots(items); })
       .catch(() => undefined);
-    const unlisten = desktop.listen<StatusSlotItem[]>("external-status-changed", ({ payload }) => {
+    const unlisten = listen("external-status-changed", payload => {
       if (live) setSlots(payload);
     });
     return () => {
       live = false;
-      unlisten.then(stop => stop()).catch(() => undefined);
+      void unlisten.then(stop => stop(), () => undefined);
     };
   }, []);
 

@@ -12,13 +12,17 @@ function Highlight({ snippet, term }: { snippet: string; term: string }) {
   return parts.map((part, index) => index % 2 ? <mark key={index}>{part}</mark> : part);
 }
 
-export function FolderSearch({ folder, choose, open, close }: {
+export function FolderSearch({ folder, choose, browse, open, close, initialQuery = "" }: {
   folder: string | null;
   choose(): Promise<void>;
+  /** Hand the same slot back to the folder browser. */
+  browse(): void;
   open(hit: SearchHit): Promise<void>;
   close(): void;
+  /** Seeded by "search the folder for this selection", so the search starts without typing. */
+  initialQuery?: string;
 }) {
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialQuery);
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [result, setResult] = useState<SearchResult | null>(null);
   const [error, setError] = useState("");
@@ -75,6 +79,7 @@ export function FolderSearch({ folder, choose, open, close }: {
         <div className="spotlight-input"><Search />
           <input ref={input} value={query} onChange={event => setQuery(event.target.value)}
             aria-label={title} placeholder={t("在文件夹内查找正文…", "Find text across this folder…")} />
+          <button type="button" className="search-browse-btn" title={t("切回目录浏览", "Back to browsing the folder")} onClick={browse}>{t("目录浏览", "Browse")}</button>
           <button type="button" className="icon-button" aria-label={t("关闭", "Close")} onClick={close}><X /></button>
         </div>
         <div className="search-results" aria-busy={working}>

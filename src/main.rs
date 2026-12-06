@@ -5,7 +5,9 @@ mod association;
 mod bridge;
 mod chunks;
 mod commands;
+mod db;
 mod document_watch;
+mod error;
 mod events;
 mod files;
 mod folders;
@@ -13,6 +15,7 @@ mod fonts;
 mod format;
 mod language;
 mod launch;
+mod patch;
 mod runtime;
 mod standby;
 mod storage;
@@ -98,24 +101,25 @@ fn main() {
                 &profile.default_folder,
                 profile.mode == RuntimeMode::Portable,
             )
-            .unwrap_or_else(|error| startup_error(error.as_ref()));
+            .unwrap_or_else(|error| startup_error(&error));
             app.manage(library);
             app.manage(folders::WorkspaceWatch::default());
             app.manage(updater::PendingUpdate::default());
             app.manage(windows::WindowManager::default());
+            app.manage(windows::OutlineCache::default());
             app.manage(windows::lifecycle::Coordinator::default());
             document_watch::DocumentWatch::start(app.handle())
-                .unwrap_or_else(|error| startup_error(error.as_ref()));
-            let restore = || -> files::Result<()> {
+                .unwrap_or_else(|error| startup_error(&error));
+            let restore = || -> error::Result<()> {
                 standby::install(app)?;
                 windows::restore(app.handle(), visible)?;
                 Ok(())
             };
             if let Err(error) = restore() {
-                startup_error(error.as_ref());
+                startup_error(&error);
             }
             bridge::Bridge::start(app.handle(), &profile)
-                .unwrap_or_else(|error| startup_error(error.as_ref()));
+                .unwrap_or_else(|error| startup_error(&error));
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) =
@@ -145,7 +149,6 @@ fn main() {
             commands::read_document,
             commands::create_scratch,
             commands::activate_tab,
-            commands::clone_tab,
             commands::move_tab,
             commands::set_tab_read_only,
             commands::stage_document,
@@ -167,6 +170,10 @@ fn main() {
             commands::publish_named_draft,
             commands::set_workspace_folder,
             commands::create_file_in_folder,
+            commands::create_directory_in_folder,
+            commands::rename_workspace_path,
+            commands::move_workspace_path,
+            commands::delete_workspace_path,
             commands::open_workspace_document,
             commands::scan_folder,
             commands::wait_folder_change,
@@ -175,15 +182,20 @@ fn main() {
             commands::close_tab,
             commands::close_editor_window,
             commands::set_window_pinned,
-            commands::summon_quick,
             commands::summon_main,
             commands::summon_all_editors,
             commands::save_layout_snapshot,
             commands::list_layout_snapshots,
             commands::restore_layout_snapshot,
             commands::delete_layout_snapshot,
-            commands::promote_quick_tab,
             commands::open_settings,
+            commands::open_outline_window,
+            commands::close_outline_window,
+            commands::toggle_outline_window,
+            commands::is_outline_window_open,
+            commands::publish_outline,
+            commands::get_cached_outline,
+            commands::jump_window_line,
             commands::probe_tab_drop,
             commands::cancel_tab_drop,
             commands::detach_tab,
@@ -202,6 +214,7 @@ fn main() {
             commands::choose_document_path,
             commands::open_data_dir,
             commands::open_document_location,
+            commands::open_external_url,
             commands::read_document_asset,
             commands::save_document_image,
             commands::list_system_fonts,
@@ -210,6 +223,8 @@ fn main() {
             commands::export_theme_template,
             commands::reload_themes,
             commands::list_external_status,
+            commands::list_external_pipes,
+            commands::run_external_pipe,
         ])
         .build(context);
     match built {

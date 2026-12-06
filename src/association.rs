@@ -140,7 +140,7 @@ pub async fn register_txt_handler(
     window: WebviewWindow,
     profile: State<'_, RuntimeProfile>,
 ) -> Result<(), String> {
-    if !crate::windows::is_editor_window(window.label()) || !profile.capabilities.file_association {
+    if !crate::windows::is_main_editor(window.label()) || !profile.capabilities.file_association {
         return Ok(());
     }
     tauri::async_runtime::spawn_blocking(register_once)

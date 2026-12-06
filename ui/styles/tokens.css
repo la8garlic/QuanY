@@ -1,0 +1,157 @@
+/**
+ * Design tokens.
+ *
+ * Every colour, font stack, paper metric and stacking level the window uses is declared here,
+ * once. The four built-in themes are plain blocks below so the very first frame is painted from
+ * the stylesheet alone; an installed JSON theme writes the same variables inline afterwards.
+ */
+
+:root {
+  color-scheme: light;
+  /* The interface uses rem. CodeMirror keeps its own pixel-sized font and paper layout. */
+  --ui-scale: 1;
+  font-size: calc(16px * var(--ui-scale));
+  --canvas: #fffdf9;
+  --chrome: #ebe5d9;
+  --ink: #292620;
+  --muted: #70685d;
+  --subtle: #80776a;
+  --line: #4136241a;
+  --border: #3a2d1e29;
+  --hover: #493c2411;
+  --tab: #fffdf9;
+  --tab-shadow: 0 .0625rem .1875rem #382b191c;
+  --panel: #faf6eff8;
+  --shadow: 0 .875rem 2.625rem #3a2d2126, 0 .125rem .5rem #3a2d2114;
+  --accent: #9e4c33;
+  --accent-soft: #a650361b;
+  --draft: #ae6e1c;
+  --saved: #4e9061;
+  --error: #9d3c30;
+  --format-md-ink: #194e99;
+  --format-md-bg: #2563eb22;
+  --format-txt-ink: #943824;
+  --format-txt-bg: #ae41221c;
+  --ui-font: "Segoe UI Variable Text", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  /* Code never inherits a CJK-first stack: Chromium's `monospace` fallback resolves to NSimSun
+     (新宋体) on Chinese Windows, so every code surface names its fonts explicitly. */
+  --code-font: "Cascadia Code", "Cascadia Mono", "JetBrains Mono", "Fira Code", "Maple Mono",
+    "Sarasa Mono SC", Consolas, "Microsoft YaHei UI", "PingFang SC", monospace;
+  --writing-font: "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Segoe UI Variable Text",
+    "Microsoft YaHei UI", system-ui, sans-serif;
+  --text-size: 16px;
+  --leading: 1.88;
+  --paragraph-gap: .35em;
+  --sheet-max: 680px;
+  --gutter: clamp(16px, 7vw, 56px);
+}
+
+:root[data-theme="night"] {
+  color-scheme: dark;
+  --canvas: #1f1f1f;
+  --chrome: #121212;
+  --ink: #e7e3db;
+  --muted: #aaa299;
+  --subtle: #8e877e;
+  --line: #ffffff13;
+  --border: #ffffff1c;
+  --hover: #ffffff10;
+  --tab: #2b2a28;
+  --tab-shadow: 0 .0625rem .25rem #0006;
+  --panel: #262524f6;
+  --shadow: 0 .875rem 2.5rem #0007, 0 .125rem .5rem #0005;
+  --accent: #e0a686;
+  --accent-soft: #e0a68625;
+  --draft: #e2ad58;
+  --saved: #75a783;
+  --error: #efa592;
+}
+
+:root[data-theme="mist"] {
+  color-scheme: light;
+  --canvas: #f0eee9;
+  --chrome: #dcd8cf;
+  --ink: #2c2a26;
+  --muted: #666159;
+  --subtle: #787268;
+  --line: #2c2a2618;
+  --border: #2c2a2626;
+  --hover: #2c2a2610;
+  --tab: #f6f4ef;
+  --tab-shadow: 0 .0625rem .1875rem #2c2a261c;
+  --panel: #f4f2edf8;
+  --shadow: 0 .875rem 2.625rem #2c2a2626, 0 .125rem .5rem #2c2a2614;
+  --accent: #7d5a45;
+  --accent-soft: #7d5a451f;
+  --draft: #96682a;
+  --saved: #4f7f5c;
+  --error: #8f4034;
+}
+
+:root[data-theme="sage"] {
+  color-scheme: light;
+  --canvas: #e8efe8;
+  --chrome: #cfe0d0;
+  --ink: #233026;
+  --muted: #55655a;
+  --subtle: #66776b;
+  --line: #23302618;
+  --border: #23302626;
+  --hover: #23302610;
+  --tab: #eef4ee;
+  --tab-shadow: 0 .0625rem .1875rem #2330261c;
+  --panel: #edf3edf8;
+  --shadow: 0 .875rem 2.625rem #23302626, 0 .125rem .5rem #23302614;
+  --accent: #3f6b52;
+  --accent-soft: #3f6b521f;
+  --draft: #8a6a2c;
+  --saved: #3f7a55;
+  --error: #8f4034;
+}
+
+:root[data-font="serif"] {
+  --writing-font: "Source Han Serif SC", "Noto Serif SC", "LXGW WenKai", "Songti SC", "STSong", Georgia, serif;
+}
+:root[data-font="mono"] { --writing-font: var(--code-font); }
+
+/* A JSON theme may be dark without being `night`, so every dark-only rule keys off the
+   mode as well as the id. The stylesheet blocks above stay as the zero-flicker first frame;
+   once the host answers, applyTheme() writes the same variables inline. */
+:root[data-theme-mode="dark"] {
+  color-scheme: dark;
+  --tab-shadow: 0 .0625rem .25rem #0006;
+  --shadow: 0 .875rem 2.5rem #0007, 0 .125rem .5rem #0005;
+}
+:is(:root[data-theme="night"], :root[data-theme-mode="dark"]) {
+  --format-md-ink: #9ec4ff;
+  --format-md-bg: #75a6ff29;
+  --format-txt-ink: #f5ad98;
+  --format-txt-bg: #f6836629;
+}
+:root[data-width="full"] { --sheet-max: 100%; }
+:root[data-paragraphs="compact"] { --paragraph-gap: 0em; }
+:root[data-paragraphs="loose"] { --paragraph-gap: .7em; }
+@media (max-width: 380px), (max-height: 280px) {
+  :root { font-size: calc(16px * min(var(--ui-scale, 1), 1)); }
+}
+@media (max-width: 310px), (max-height: 220px) {
+  :root { font-size: calc(16px * min(var(--ui-scale, 1), .9)); }
+}
+
+
+/* Stacking order, highest last. Chrome never picks a number of its own. */
+:root {
+  --z-reader: 5;
+  --z-pill: 15;
+  --z-rail: 18;
+  --z-panel: 21;
+  --z-confirm: 25;
+  --z-toast: 26;
+  --z-banner: 30;
+  --z-focus-exit: 40;
+  --z-popup: 50;
+  --z-overlay: 60;
+  --z-drop: 70;
+  --z-ghost: 90;
+  --z-lightbox: 95;
+}

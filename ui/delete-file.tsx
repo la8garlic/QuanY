@@ -2,9 +2,11 @@
 import { X } from "lucide-react";
 import { useState } from "react";
 import { errorText, t } from "./i18n";
+import type { DocId } from "./ipc";
 import { Overlay } from "./overlay";
 
-export interface DeleteFileTarget { id: number; path: string }
+/** `id` is `null` for a path that is not an open document, such as an empty workspace folder. */
+export interface DeleteFileTarget { id: DocId | null; path: string }
 
 export function DeleteFile({ target, confirm, close }: {
   target: DeleteFileTarget;
