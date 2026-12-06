@@ -45,14 +45,6 @@ impl UiScale {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TrayClickAction {
-    #[default]
-    Main,
-    Quick,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DocumentSummary {
     pub id: i64,
@@ -525,11 +517,6 @@ fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
         ("default_folder", serde_json::to_value(default_folder)?),
         ("language", serde_json::json!("zh")),
         ("ui_scale", serde_json::to_value(UiScale::default())?),
-        (
-            "tray_click_action",
-            serde_json::to_value(TrayClickAction::default())?,
-        ),
-        ("quick_geometry", serde_json::Value::Null),
         ("restore_session", serde_json::json!(true)),
         ("close_to_tray", serde_json::json!(true)),
         ("silent_empty_draft", serde_json::json!(true)),
@@ -540,6 +527,142 @@ fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
             params![key, serde_json::to_string(&value)?],
         )?;
     }
+    tx.commit()?;
+    migrate_remove_quick(db)?;
+    Ok(())
+}
+
+/// Preferences that only ever existed for the removed quick capture window. Named once, here,
+/// so the migration can drop them without scattering their names across the crate.
+const LEGACY_QUICK_PREFS: [&str; 3] = ["quick_geometry", "hotkey_quick", "tray_click_action"];
+
+/// Fold a legacy quick-capture window (and every preference that only existed for it) into the
+/// main editors, then delete it.
+///
+/// Nothing the author wrote may be lost: every non-empty draft and every linked file moves to
+/// the most recently raised editor, keeping its read-only flag and reading place. Empty drafts
+/// simply disappear when the author opted into `silent_empty_draft`. The whole migration runs
+/// in one transaction and is idempotent, so a library that never had a quick window is
+/// untouched apart from the stale preference and history rows being cleaned up.
+fn migrate_remove_quick(db: &mut Connection) -> Result<()> {
+    let tx = db.transaction()?;
+    let quick: Vec<String> = {
+        let mut statement = tx.prepare("SELECT id FROM windows WHERE kind='quick' OR id='quick'")?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let silent_empty_draft: bool = tx
+        .query_row(
+            "SELECT value FROM prefs WHERE key='silent_empty_draft'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or(true);
+    for window_id in &quick {
+        let tabs: Vec<(i64, bool, u32, u32, f64, Option<u32>)> = {
+            let mut statement = tx.prepare(
+                "SELECT doc_id,read_only,cursor_start,cursor_end,scroll_top,scroll_pos
+                 FROM window_tabs WHERE window_id=?1 ORDER BY position",
+            )?;
+            let rows = statement
+                .query_map([window_id], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        // Detach the viewports first: `delete_empty_scratch` only removes a draft once no
+        // window references it any more.
+        tx.execute("DELETE FROM window_tabs WHERE window_id=?1", [window_id])?;
+        let mut kept = Vec::new();
+        for tab in tabs {
+            if silent_empty_draft && delete_empty_scratch(&tx, tab.0)? {
+                continue;
+            }
+            kept.push(tab);
+        }
+        if kept.is_empty() {
+            continue;
+        }
+        let target: Option<String> = tx
+            .query_row(
+                "SELECT id FROM windows WHERE kind='editor' ORDER BY z_order DESC, id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let target = match target {
+            Some(id) => id,
+            None => {
+                tx.execute(
+                    "INSERT INTO windows(id,kind,folder,maximized,pinned,active_tab,z_order)
+                     VALUES('editor-1','editor',NULL,0,0,NULL,1)",
+                    [],
+                )?;
+                "editor-1".to_owned()
+            }
+        };
+        let start: i64 = tx.query_row(
+            "SELECT coalesce(max(position), -1) + 1 FROM window_tabs WHERE window_id=?1",
+            [&target],
+            |row| row.get(0),
+        )?;
+        let active: Option<i64> = tx.query_row(
+            "SELECT active_tab FROM windows WHERE id=?1",
+            [&target],
+            |row| row.get(0),
+        )?;
+        let mut first_moved = None;
+        for (offset, tab) in kept.into_iter().enumerate() {
+            let (doc_id, read_only, cursor_start, cursor_end, scroll_top, scroll_pos) = tab;
+            tx.execute(
+                "INSERT INTO window_tabs(window_id,doc_id,position,read_only,cursor_start,cursor_end,scroll_top,scroll_pos)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    target,
+                    doc_id,
+                    start + offset as i64,
+                    read_only,
+                    cursor_start,
+                    cursor_end,
+                    scroll_top,
+                    scroll_pos
+                ],
+            )?;
+            if first_moved.is_none() {
+                first_moved = Some(tx.last_insert_rowid());
+            }
+        }
+        if active.is_none() {
+            if let Some(tab_id) = first_moved {
+                tx.execute(
+                    "UPDATE windows SET active_tab=?2 WHERE id=?1",
+                    params![target, tab_id],
+                )?;
+            }
+        }
+    }
+    tx.execute("DELETE FROM windows WHERE kind='quick' OR id='quick'", [])?;
+    tx.execute("DELETE FROM closed_history WHERE kind='quick'", [])?;
+    tx.execute(
+        "DELETE FROM prefs WHERE key IN (?1,?2,?3)",
+        params![
+            LEGACY_QUICK_PREFS[0],
+            LEGACY_QUICK_PREFS[1],
+            LEGACY_QUICK_PREFS[2]
+        ],
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -553,23 +676,18 @@ pub fn initialize_hotkeys(db: &mut Connection, dev: bool) -> Result<()> {
             [],
         )? == 1;
     let unassigned = serde_json::to_string("")?;
-    for (key, default) in [
-        ("hotkey_quick", "Ctrl+Alt+J"),
-        ("hotkey_main", "Ctrl+Alt+M"),
-    ] {
-        let default = serde_json::to_string(default)?;
-        if reset_defaults {
-            tx.execute(
-                "UPDATE prefs SET value=?1 WHERE key=?2 AND value=?3",
-                params![unassigned, key, default],
-            )?;
-        }
-        let value = if dev { &unassigned } else { &default };
+    let default = serde_json::to_string("Ctrl+Alt+M")?;
+    if reset_defaults {
         tx.execute(
-            "INSERT OR IGNORE INTO prefs VALUES(?1,?2)",
-            params![key, value],
+            "UPDATE prefs SET value=?1 WHERE key='hotkey_main' AND value=?2",
+            params![unassigned, default],
         )?;
     }
+    let value = if dev { &unassigned } else { &default };
+    tx.execute(
+        "INSERT OR IGNORE INTO prefs VALUES('hotkey_main',?1)",
+        params![value],
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -584,7 +702,7 @@ pub fn pref<T: serde::de::DeserializeOwned>(db: &Connection, key: &str) -> Resul
 pub fn prefs(db: &Connection) -> Result<BTreeMap<String, serde_json::Value>> {
     let mut statement = db.prepare(
         "SELECT key,value FROM prefs
-         WHERE key NOT IN ('portable_location','quick_geometry','dev_hotkey_defaults_reset')",
+         WHERE key NOT IN ('portable_location','dev_hotkey_defaults_reset')",
     )?;
     let mut rows = statement.query([])?;
     let mut result = BTreeMap::new();
@@ -974,27 +1092,132 @@ mod tests {
         })
     }
 
+    fn foreign_key_check_is_empty(db: &Connection) -> Result<()> {
+        let broken: Vec<String> = {
+            let mut statement = db.prepare("PRAGMA foreign_key_check")?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        assert!(broken.is_empty(), "foreign_key_check reported {broken:?}");
+        Ok(())
+    }
+
+    /// Removing the quick capture window must never cost the author a word: non-empty drafts
+    /// and linked files move into the existing main editor, and every quick-only preference
+    /// and history row is dropped.
     #[test]
-    fn tray_click_defaults_to_main_and_preserves_a_quick_capture_preference() -> Result<()> {
+    fn migrates_legacy_quick_window_without_losing_nonempty_drafts() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut db = Connection::open_in_memory()?;
+        db.execute_batch("PRAGMA foreign_keys=ON;")?;
         initialize(&mut db, dir.path())?;
-        db.execute("DELETE FROM prefs WHERE key='tray_click_action'", [])?;
+
+        let empty = insert_scratch(&db)?;
+        let written = insert_scratch_with_body(&db, "速记正文")?;
+        db.execute(
+            "INSERT INTO documents(path,body,modified) VALUES('kept.txt','disk',0)",
+            [],
+        )?;
+        let linked = db.last_insert_rowid();
+
+        db.execute(
+            "INSERT INTO windows(id,kind,folder,maximized,pinned,active_tab,z_order)
+             VALUES('editor-1','editor',NULL,0,0,NULL,3)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO windows(id,kind,folder,maximized,pinned,active_tab,z_order)
+             VALUES('quick','quick',NULL,0,1,NULL,9)",
+            [],
+        )?;
+        for (doc_id, position, read_only, cursor_start) in
+            [(empty, 0, 0, 0), (written, 1, 1, 7), (linked, 2, 0, 3)]
+        {
+            db.execute(
+                "INSERT INTO window_tabs(window_id,doc_id,position,read_only,cursor_start,cursor_end,scroll_top)
+                 VALUES('quick',?1,?2,?3,?4,?4,42.0)",
+                params![doc_id, position, read_only, cursor_start],
+            )?;
+        }
+        for key in LEGACY_QUICK_PREFS {
+            set_pref(&db, key, &serde_json::Value::String("legacy".into()))?;
+        }
+        push_closed_history(&db, "quick", "{}")?;
+
         initialize(&mut db, dir.path())?;
-        assert_eq!(
-            pref::<TrayClickAction>(&db, "tray_click_action")?,
-            TrayClickAction::Main
+
+        assert!(
+            document_summary(&db, empty).is_err(),
+            "the empty draft is discarded"
         );
-        assert_eq!(pref::<String>(&db, "tray_click_action")?, "main");
-        set_pref(&db, "tray_click_action", &TrayClickAction::Quick)?;
-        initialize(&mut db, dir.path())?;
+        assert_eq!(chunks::read_body(&db, written)?, "速记正文");
+        let layout = session::require(&db, "editor-1")?;
         assert_eq!(
-            pref::<TrayClickAction>(&db, "tray_click_action")?,
-            TrayClickAction::Quick
+            layout.tabs.iter().map(|tab| tab.doc_id).collect::<Vec<_>>(),
+            [written, linked]
         );
-        assert_eq!(pref::<String>(&db, "tray_click_action")?, "quick");
-        assert!(serde_json::from_value::<TrayClickAction>(serde_json::json!("full")).is_err());
-        Ok(())
+        assert!(layout.tabs[0].read_only);
+        assert_eq!(layout.tabs[0].place.cursor_start, 7);
+        assert_eq!(layout.tabs[0].place.scroll_top, 42.0);
+        // The target window had no active tab, so the first moved viewport takes over.
+        assert_eq!(layout.active_tab, Some(layout.tabs[0].tab_id));
+        assert_eq!(layout.active_doc, Some(written));
+        assert!(session::find(&db, "quick")?.is_none());
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM prefs WHERE key IN (?1,?2,?3)",
+                params![
+                    LEGACY_QUICK_PREFS[0],
+                    LEGACY_QUICK_PREFS[1],
+                    LEGACY_QUICK_PREFS[2]
+                ],
+                |row| row.get::<_, i64>(0)
+            )?,
+            0
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM closed_history WHERE kind='quick'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )?,
+            0
+        );
+        foreign_key_check_is_empty(&db)
+    }
+
+    /// A library that only ever had the quick window still keeps its one real draft.
+    #[test]
+    fn migrates_legacy_quick_window_into_a_fresh_editor_when_none_exists() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch("PRAGMA foreign_keys=ON;")?;
+        initialize(&mut db, dir.path())?;
+
+        let written = insert_scratch_with_body(&db, "只此一窗")?;
+        db.execute(
+            "INSERT INTO windows(id,kind,folder,maximized,pinned,active_tab,z_order)
+             VALUES('quick','quick',NULL,0,1,NULL,4)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO window_tabs(window_id,doc_id,position) VALUES('quick',?1,0)",
+            [written],
+        )?;
+
+        initialize(&mut db, dir.path())?;
+
+        let layout = session::require(&db, "editor-1")?;
+        assert_eq!(layout.kind, WindowKind::Editor);
+        assert_eq!(layout.tabs.len(), 1);
+        assert_eq!(layout.tabs[0].doc_id, written);
+        assert_eq!(layout.active_tab, Some(layout.tabs[0].tab_id));
+        assert_eq!(layout.active_doc, Some(written));
+        assert!(session::find(&db, "quick")?.is_none());
+        assert_eq!(chunks::read_body(&db, written)?, "只此一窗");
+        foreign_key_check_is_empty(&db)
     }
 
     #[test]
@@ -1197,9 +1420,10 @@ mod tests {
             assert!(!session::move_tab(&tx, &mut first, &mut second, a_tab, 0)?);
             tx.commit()?;
             assert!(session::require(db, &second.id)?.tabs[0].read_only);
-            let mut quick = WindowSession::new("quick".into(), WindowKind::Quick);
-            quick.add_scratch(db)?;
-            session::save(db, &mut quick)?;
+            let mut third = WindowSession::new("editor-3".into(), WindowKind::Editor);
+            third.folder = Some(Path::new(r"C:\速记").to_owned());
+            third.add_scratch(db)?;
+            session::save(db, &mut third)?;
             let layouts = session::list(db)?;
             assert_eq!(session::route(&layouts, None), Some("editor-2"));
             assert_eq!(
@@ -1212,8 +1436,8 @@ mod tests {
             tx.commit()?;
             assert!(session::find(db, "editor-2")?.is_none());
             assert_eq!(session::require(db, "editor-1")?.active_doc, Some(a));
-            session::merge_tabs(&mut first, &quick);
-            session::merge_tabs(&mut first, &quick);
+            session::merge_tabs(&mut first, &third);
+            session::merge_tabs(&mut first, &third);
             // Merging is no longer deduplicated by document: the same document may back
             // several viewports, so merging the same source twice yields two of them.
             assert_eq!(first.tabs.len(), 4);

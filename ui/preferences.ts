@@ -1,13 +1,12 @@
 
 import { useCallback, useRef, useState } from "react";
 import { setLanguage, type Language } from "./i18n";
-import { ipc, type Json } from "./ipc";
+import { asDocId, ipc, type DocId, type Json } from "./ipc";
 import { defaultShortcuts, readShortcuts, type Shortcuts } from "./shortcuts";
 import { applyThemeById } from "./themes";
 
 const uiScaleFactors = { compact: 0.9, standard: 1, comfortable: 1.15, large: 1.3 } as const;
 export type UiScale = keyof typeof uiScaleFactors;
-export type TrayClickAction = "main" | "quick";
 export type FontPreset = "sans" | "serif" | "mono";
 /** How the editor marks the single visual wrapped line that holds the caret. */
 export type CaretGuide = "off" | "rule" | "margin" | "line";
@@ -35,10 +34,9 @@ export interface Preferences {
   language: Language;
   restore_session: boolean;
   close_to_tray: boolean;
-  tray_click_action: TrayClickAction;
   silent_empty_draft: boolean;
   default_folder: string | null;
-  recent_documents: number[];
+  recent_documents: DocId[];
   shortcuts: Shortcuts;
 }
 
@@ -47,7 +45,7 @@ export const defaultPrefs: Preferences = {
   ui_scale: "standard", text_size: 16, leading: 1.88,
   paragraph_spacing: "comfortable", width: "reading", wrap: true, typewriter: false, caret_guide: "rule",
   autosave_ms: 650, inherit_folder: true, language: "zh",
-  restore_session: true, close_to_tray: true, tray_click_action: "main", silent_empty_draft: true,
+  restore_session: true, close_to_tray: true, silent_empty_draft: true,
   default_folder: null, recent_documents: [], shortcuts: defaultShortcuts,
 };
 
@@ -99,7 +97,6 @@ export function updatePreference(prefs: Preferences, key: string, value: Json): 
         ? { ...prefs, caret_guide: value } : prefs;
     case "inherit_folder": return typeof value === "boolean" ? { ...prefs, inherit_folder: value } : prefs;
     case "language": return value === "zh" || value === "en" ? { ...prefs, language: value } : prefs;
-    case "tray_click_action": return value === "main" || value === "quick" ? { ...prefs, tray_click_action: value } : prefs;
     case "restore_session":
     case "close_to_tray":
     case "silent_empty_draft":
@@ -107,8 +104,8 @@ export function updatePreference(prefs: Preferences, key: string, value: Json): 
     case "default_folder": return typeof value === "string" ? { ...prefs, default_folder: value } : prefs;
     case "shortcuts": return { ...prefs, shortcuts: readShortcuts(value) };
     case "recent_documents":
-      return Array.isArray(value) ? { ...prefs, recent_documents: value.filter(
-        (id): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0,
+      return Array.isArray(value) ? { ...prefs, recent_documents: value.flatMap(
+        (id): DocId[] => typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? [asDocId(id)] : [],
       ) } : prefs;
     default: return prefs;
   }

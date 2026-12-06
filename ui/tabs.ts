@@ -5,7 +5,7 @@ import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { errorText, t } from "./i18n";
 import { collectChangedHunks, snapshotDiff, type RemoteHunk } from "./diff";
 import { documentExtension, type DocumentExtension } from "./formats";
-import { ipc, type ChangeOrigin, type DocPatched, type DocReloaded, type DocumentData, type DocumentSummary, type Edit, type ExternalConflict, type FlushRequest, type Place, type WindowSession } from "./ipc";
+import { ipc, type ChangeOrigin, type DocId, type DocPatched, type DocReloaded, type DocumentData, type DocumentSummary, type Edit, type ExternalConflict, type FlushRequest, type Place, type TabId, type WindowSession } from "./ipc";
 import type { Preferences } from "./preferences";
 import { manuscriptStats } from "./statistics";
 import { clearRemotePulse, remoteSync, setRemoteMarks, setRemotePulse, writingConfiguration, writingState, type RemoteTone } from "./writing";
@@ -52,8 +52,8 @@ interface StageBatch {
 
 /** One viewport onto a document. Several sessions may share a `docId` and differ by `tabId`. */
 interface TabSession {
-  tabId: number;
-  docId: number;
+  tabId: TabId;
+  docId: DocId;
   docVersion: number;
   editorState: EditorState;
   savedBody: Text;
@@ -88,7 +88,7 @@ interface TabSession {
   remoteSnapshotSeq: number | null;
   /** The Markdown live preview extension for this document, or `noMarkdown` for `.txt`. */
   markdownExt: Extension;
-  markdownAssetId?: number | null;
+  markdownAssetId?: DocId | null;
 }
 
 interface LoadingTab { promise: Promise<TabSession>; remote: Remote[] }
@@ -110,7 +110,7 @@ export interface RemoteChangesSummary {
 export interface ActiveBody {
   subscribeBody(receive: () => void): () => void;
   getBody(): Text | null;
-  getFormat(id: number): DocumentExtension;
+  getFormat(id: DocId): DocumentExtension;
   subscribeCursor(receive: () => void): () => void;
   getCursorPos(): number;
 }
@@ -127,11 +127,11 @@ function toEdits(changes: ChangeSet) {
 export class TabPool implements ActiveBody {
   readonly view: EditorView;
   /** Keyed by `tabId`: two viewports of the same document are two independent sessions. */
-  private readonly sessions = new Map<number, TabSession>();
-  private readonly summaries = new Map<number, DocumentSummary>();
-  private readonly draftFormats = new Map<number, DocumentExtension>();
-  private readonly loading = new Map<number, LoadingTab>();
-  private readonly locks = new Map<number, number>();
+  private readonly sessions = new Map<TabId, TabSession>();
+  private readonly summaries = new Map<DocId, DocumentSummary>();
+  private readonly draftFormats = new Map<DocId, DocumentExtension>();
+  private readonly loading = new Map<TabId, LoadingTab>();
+  private readonly locks = new Map<TabId, number>();
   private readonly updates = EditorView.updateListener.of(update => this.onUpdate(update));
   private readonly statsListeners = new Set<() => void>();
   private readonly bodyListeners = new Set<() => void>();
@@ -146,10 +146,10 @@ export class TabPool implements ActiveBody {
   private stats: ReturnType<typeof manuscriptStats> | null = null;
   private layout: WindowSession | null = null;
   private shown: TabSession | null = null;
-  private freezeRequest: { id: number; doc: number | null } | null = null;
-  private readonly conflicts = new Map<number, ExternalConflict>();
-  private readonly dismissed = new Set<number>();
-  private readonly externalHolds = new Set<number>();
+  private freezeRequest: { id: number; doc: DocId | null } | null = null;
+  private readonly conflicts = new Map<DocId, ExternalConflict>();
+  private readonly dismissed = new Set<DocId>();
+  private readonly externalHolds = new Set<DocId>();
   private activation = 0;
   private bookmarkTimer: number | undefined;
   private bodyTimer: number | undefined;
@@ -162,7 +162,7 @@ export class TabPool implements ActiveBody {
     private prefs: Preferences,
     private readonly structureChanged: () => void,
     private readonly metadata: (summary: DocumentSummary) => void,
-    private readonly report: (error: unknown, docId: number | null) => void,
+    private readonly report: (error: unknown, docId: DocId | null) => void,
   ) {
     this.view = new EditorView({ parent, state: this.emptyState() });
     this.view.scrollDOM.addEventListener("scroll", this.onScroll, { passive: true });
@@ -187,12 +187,12 @@ export class TabPool implements ActiveBody {
   get active() { return this.shown?.tabId === this.layout?.active_tab ? this.shown : null; }
   get frozen() { return this.freezeRequest?.doc === null; }
 
-  private frozenTab(tabId: number) {
+  private frozenTab(tabId: TabId) {
     const session = this.sessions.get(tabId);
     return this.frozen || (session !== undefined && this.freezeRequest?.doc === session.docId);
   }
 
-  conflict(id: number) {
+  conflict(id: DocId) {
     return this.dismissed.has(id) ? undefined : this.conflicts.get(id);
   }
 
@@ -204,16 +204,16 @@ export class TabPool implements ActiveBody {
     this.structureChanged();
   }
 
-  showConflict(id: number) {
+  showConflict(id: DocId) {
     if (this.dismissed.delete(id)) this.structureChanged();
   }
 
-  dismissConflict(id: number) {
+  dismissConflict(id: DocId) {
     this.dismissed.add(id);
     this.structureChanged();
   }
 
-  clearConflict(id: number) {
+  clearConflict(id: DocId) {
     this.externalHolds.delete(id);
     this.dismissed.delete(id);
     if (this.conflicts.delete(id)) this.structureChanged();
@@ -244,19 +244,19 @@ export class TabPool implements ActiveBody {
 
   readonly getBody = () => this.active?.editorState.doc ?? null;
 
-  bodyFor(docId: number) {
+  bodyFor(docId: DocId) {
     for (const session of this.sessions.values()) if (session.docId === docId) return session.editorState.doc;
     return undefined;
   }
 
-  getFormat(id: number): DocumentExtension {
+  getFormat(id: DocId): DocumentExtension {
     const summary = this.summaries.get(id);
     return summary?.is_draft ? this.draftFormats.get(id) ?? "txt" : documentExtension(summary?.path ?? null);
   }
 
-  draftFormat(id: number) { return this.draftFormats.get(id); }
+  draftFormat(id: DocId) { return this.draftFormats.get(id); }
 
-  toggleDraftFormat(docId: number) {
+  toggleDraftFormat(docId: DocId) {
     const summary = this.summaries.get(docId);
     if (!summary?.is_draft) return;
     this.draftFormats.set(docId, this.getFormat(docId) === "md" ? "txt" : "md");
@@ -273,17 +273,17 @@ export class TabPool implements ActiveBody {
 
   readonly getCursorPos = () => this.active?.editorState.selection.main.head ?? 0;
 
-  dirty(tabId: number) {
+  dirty(tabId: TabId) {
     const session = this.sessions.get(tabId);
     return session !== undefined && !session.pendingChanges.empty;
   }
 
-  focus(tabId: number) {
+  focus(tabId: TabId) {
     if (this.activeTabId === tabId) this.view.focus();
   }
 
   /** Line shown as the faint locator next to a multi-view tab: caret line when visible, else top visible line. */
-  getTabLine(tabId: number): number | null {
+  getTabLine(tabId: TabId): number | null {
     const session = this.sessions.get(tabId);
     if (session) {
       if (session.viewLine !== null) return session.viewLine;
@@ -300,7 +300,7 @@ export class TabPool implements ActiveBody {
   }
 
   /** The visible viewport of a document, or the first one that has it open. */
-  tabIdForDoc(docId: number): number | null {
+  tabIdForDoc(docId: DocId): TabId | null {
     if (this.shown?.docId === docId) return this.shown.tabId;
     for (const session of this.sessions.values()) if (session.docId === docId) return session.tabId;
     return this.layout?.tabs.find(tab => tab.doc_id === docId)?.tab_id ?? null;
@@ -506,7 +506,7 @@ export class TabPool implements ActiveBody {
     for (const receive of this.cursorListeners) receive();
   }
 
-  private createSession(tabId: number, data: DocumentData, readOnly: boolean, remote: Remote[]): TabSession {
+  private createSession(tabId: TabId, data: DocumentData, readOnly: boolean, remote: Remote[]): TabSession {
     const doc = Text.of(data.body.split("\n"));
     const scrollPos = data.place.scroll_pos == null
       ? null
@@ -527,11 +527,11 @@ export class TabPool implements ActiveBody {
     };
   }
 
-  private docIdOf(tabId: number) {
+  private docIdOf(tabId: TabId) {
     return this.layout?.tabs.find(tab => tab.tab_id === tabId)?.doc_id ?? null;
   }
 
-  private load(tabId: number) {
+  private load(tabId: TabId) {
     const cached = this.sessions.get(tabId);
     if (cached) return Promise.resolve(cached);
     const current = this.loading.get(tabId);
@@ -646,7 +646,7 @@ export class TabPool implements ActiveBody {
    * "Open a synced copy" uses this so the new window lands where the caret really is, not
    * where it was at the last bookmark.
    */
-  placeFor(tabId: number): Place | null {
+  placeFor(tabId: TabId): Place | null {
     const session = this.sessions.get(tabId);
     if (session) return this.place(session);
     return this.layout?.tabs.find(tab => tab.tab_id === tabId)?.place ?? null;
@@ -691,7 +691,7 @@ export class TabPool implements ActiveBody {
     this.metadata(summary);
   }
 
-  discardDeleted(docId: number) {
+  discardDeleted(docId: DocId) {
     this.clearConflict(docId);
     for (const [tabId, session] of this.sessions) {
       if (session.docId !== docId) continue;
@@ -928,7 +928,7 @@ export class TabPool implements ActiveBody {
   }
 
   /** Unreviewed remote changes of one viewport, or `null` when there is nothing to review. */
-  getRemoteChanges(tabId: number): RemoteChangesSummary | null {
+  getRemoteChanges(tabId: TabId): RemoteChangesSummary | null {
     const session = this.sessions.get(tabId);
     if (!session || !session.remoteHunks.length) return null;
     return {
@@ -947,7 +947,7 @@ export class TabPool implements ActiveBody {
    * Centres the next (or previous) hunk. Only the scroll position moves — never the selection —
    * so a reader typing elsewhere keeps both their caret and their draft exactly where they were.
    */
-  jumpRemoteChange(tabId: number, step: 1 | -1) {
+  jumpRemoteChange(tabId: TabId, step: 1 | -1) {
     const session = this.sessions.get(tabId);
     if (!session || !session.remoteHunks.length || this.shown !== session) return;
     const total = session.remoteHunks.length;
@@ -965,7 +965,7 @@ export class TabPool implements ActiveBody {
     this.structureChanged();
   }
 
-  clearRemoteChanges(tabId: number) {
+  clearRemoteChanges(tabId: TabId) {
     const session = this.sessions.get(tabId);
     if (!session) return;
     this.clearDismiss(session);
@@ -991,7 +991,7 @@ export class TabPool implements ActiveBody {
    * `input.restore` inside an isolated undo group: the caret and every untouched line stay put, and
    * the rebuilt text is staged and saved like anything the reader typed themselves.
    */
-  async revertRemoteChanges(tabId: number): Promise<boolean> {
+  async revertRemoteChanges(tabId: TabId): Promise<boolean> {
     const session = this.sessions.get(tabId);
     if (!session || this.shown !== session || session.readOnly || this.frozenTab(tabId) || this.locks.has(tabId)) return false;
     const seq = session.remoteSnapshotSeq;
@@ -1160,7 +1160,7 @@ export class TabPool implements ActiveBody {
   }
 
   /** Stage and publish one viewport. */
-  async save(tabId: number, destination: string | null = null, publish = true, automatic = false) {
+  async save(tabId: TabId, destination: string | null = null, publish = true, automatic = false) {
     const session = this.sessions.get(tabId);
     const docId = session?.docId ?? this.docIdOf(tabId);
     if (docId === null) return;
@@ -1184,7 +1184,7 @@ export class TabPool implements ActiveBody {
   }
 
   /** Stage every viewport of a document, then publish the document once. */
-  async saveDoc(docId: number, destination: string | null = null, publish = true, automatic = false) {
+  async saveDoc(docId: DocId, destination: string | null = null, publish = true, automatic = false) {
     const tabIds = (this.layout?.tabs ?? []).filter(tab => tab.doc_id === docId).map(tab => tab.tab_id);
     for (const tabId of tabIds) await this.save(tabId, null, false, automatic);
     if (!publish) return;
@@ -1207,7 +1207,7 @@ export class TabPool implements ActiveBody {
     if (destination !== null && !saved.pending) this.clearConflict(session.docId);
   }
 
-  async resolveConflict(docId: number, overwrite: boolean) {
+  async resolveConflict(docId: DocId, overwrite: boolean) {
     await this.withLockedDoc(docId, async () => {
       await this.saveDoc(docId, null, false);
       if (overwrite) this.updateMetadata(await ipc.overwriteDisk(docId));
@@ -1216,7 +1216,7 @@ export class TabPool implements ActiveBody {
     });
   }
 
-  async withLockedTab<T>(tabId: number, action: () => Promise<T>) {
+  async withLockedTab<T>(tabId: TabId, action: () => Promise<T>) {
     this.locks.set(tabId, (this.locks.get(tabId) ?? 0) + 1);
     const current = this.sessions.get(tabId);
     if (current) this.configure(current);
@@ -1232,7 +1232,7 @@ export class TabPool implements ActiveBody {
   }
 
   /** Freeze every viewport of a document while a document-level action runs. */
-  async withLockedDoc<T>(docId: number, action: () => Promise<T>) {
+  async withLockedDoc<T>(docId: DocId, action: () => Promise<T>) {
     const tabIds = (this.layout?.tabs ?? []).filter(tab => tab.doc_id === docId).map(tab => tab.tab_id);
     for (const tabId of tabIds) this.locks.set(tabId, (this.locks.get(tabId) ?? 0) + 1);
     for (const session of this.sessions.values()) {
@@ -1256,7 +1256,7 @@ export class TabPool implements ActiveBody {
     this.freezeRequest = { id: request.request_id, doc: agent ? request.doc_id : null };
     if (!agent || this.activeId === request.doc_id) clearTimeout(this.bookmarkTimer);
     const targets = [...this.sessions.values()].filter(session =>
-      (request.reason !== "promote-quick-tab" && request.reason !== "agent-document") || session.docId === request.doc_id);
+      request.reason !== "agent-document" || session.docId === request.doc_id);
     for (const session of agent ? targets : this.sessions.values()) {
       clearTimeout(session.timer);
       session.timer = undefined;

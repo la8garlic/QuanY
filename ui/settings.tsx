@@ -2,7 +2,7 @@
 import { FolderOpen, Info, Keyboard, Palette, PanelTop, RefreshCw, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
 import { FontPicker, type FontGroup } from "./font-picker";
-import { errorText, interfaceSizeName, runtimeName, t, trayActionName } from "./i18n";
+import { errorText, interfaceSizeName, runtimeName, t } from "./i18n";
 import { desktop, ipc, listen, type ResolvedTheme, type RuntimeInfo, type StandbySettings, type SystemFont, type ThemeListing, type UpdateCheck } from "./ipc";
 import { defaultPrefs, loadPreferences, usePreferences, type CaretGuide, type Preferences, type UiScale } from "./preferences";
 import { defaultShortcuts, isAssignable, physicalChord, shortcutActions, shortcutLabel, type ShortcutAction } from "./shortcuts";
@@ -10,7 +10,7 @@ import { loadThemes, reloadThemes, watchThemes } from "./themes";
 
 type Section = "appearance" | "windows" | "shortcuts" | "about";
 const interfaceSizes: readonly UiScale[] = ["compact", "standard", "comfortable", "large"];
-type GlobalKey = "hotkey_main" | "hotkey_quick";
+type GlobalKey = "hotkey_main";
 type RecordKey = ShortcutAction | GlobalKey;
 type ReleaseState = { phase: "available" | "verified"; release: Extract<UpdateCheck, { status: "available" }> } |
   { phase: "current"; version: string } | null;
@@ -157,7 +157,7 @@ export function Settings() {
       listen("standby-changed", refresh),
       listen("prefs-changed", change => {
         syncPref(change);
-        if (change.key === "hotkey_main" || change.key === "hotkey_quick") refresh();
+        if (change.key === "hotkey_main") refresh();
       }),
     ];
     void Promise.all(watches).then(async () => {
@@ -207,19 +207,18 @@ export function Settings() {
     if (event.key === "Escape") { if (!busy) record(null); return; }
     if (busy || ["Control", "Alt", "Shift", "Meta"].includes(event.key)) return;
     const chord = physicalChord(event.nativeEvent);
-    const global = recording === "hotkey_main" || recording === "hotkey_quick";
+    const global = recording === "hotkey_main";
     if (!isAssignable(chord, global)) {
       setError(t("请选择带修饰键的组合键或可用功能键，避开系统和编辑保留键。", "Choose a modified shortcut or an available function key. System and editing keys are reserved."));
       return;
     }
     if (shortcutActions.some(action => action !== recording && prefs.shortcuts[action] === chord)
-      || (recording !== "hotkey_main" && standby?.bindings.main.key === chord)
-      || (recording !== "hotkey_quick" && standby?.bindings.quick.key === chord)) {
+      || (recording !== "hotkey_main" && standby?.bindings.main.key === chord)) {
       setError(t("该组合键已分配给其他操作。", "That shortcut is already assigned."));
       return;
     }
     run(async () => {
-      if (recording === "hotkey_main" || recording === "hotkey_quick") await ipc.setPref(recording, chord);
+      if (recording === "hotkey_main") await ipc.setPref(recording, chord);
       else await change("shortcuts", { ...prefs.shortcuts, [recording]: chord });
       record(null);
     });
@@ -404,17 +403,10 @@ export function Settings() {
       break;
     case "shortcuts": {
       const autostart = t("登录 Windows 后在托盘启动", "Start in the tray at Windows sign-in");
-      const trayClick = t("单击托盘图标", "Tray icon click");
       const globalKeys = [
         ["hotkey_main", t("全局唤起主窗口", "Summon main window"), standby?.bindings.main],
-        ["hotkey_quick", t("全局唤起置顶速记窗", "Summon quick capture"), standby?.bindings.quick],
       ] as const;
       contents = <>
-        <Row label={trayClick}>
-          <Options label={trayClick} value={prefs.tray_click_action}
-            choices={[["main", trayActionName("main")], ["quick", trayActionName("quick")]]}
-            select={value => changeTo("tray_click_action", value)} />
-        </Row>
         <Row label={autostart} help={info && !info.capabilities.autostart ? needsInstall : undefined}>
           <Switch label={autostart} checked={standby?.autostart ?? false} disabled={!info?.capabilities.autostart || !standby || busy}
             select={value => run(async () => {

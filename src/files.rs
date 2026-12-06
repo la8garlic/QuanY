@@ -556,7 +556,10 @@ pub fn rename_linked(
     let source = tracked
         .save_path(db, id)?
         .ok_or(tr("请先保存草稿。", "Save this scratch document first."))?;
-    let new_name = format::validate_filename(new_name, format::default_extension())?;
+    let fallback = format::from_path(&source)
+        .map(format::DocumentFormat::extension)
+        .unwrap_or_else(format::default_extension);
+    let new_name = format::validate_filename(new_name, fallback)?;
     let target = parent(&source)?.join(new_name);
     if source == target {
         return Ok(storage::document_summary(db, id)?);
@@ -861,6 +864,38 @@ mod tests {
                 storage::document_summary(db, other)?.name.as_deref(),
                 Some("other.txt")
             );
+            Ok(())
+        })
+    }
+
+    /// Renaming must fall back to the *source* extension, not the hardcoded plain-text one, so a
+    /// Markdown document never silently turns into `.txt`.
+    #[test]
+    fn rename_preserves_source_extension_unless_explicitly_changed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        fs::write(root.path().join("note.md"), "# note")?;
+        fs::write(root.path().join("plain.txt"), "plain")?;
+        library.access(|Session { db, tracked }| {
+            let markdown = open_disk_file(db, tracked, &root.path().join("note.md"))?.id;
+            let plain = open_disk_file(db, tracked, &root.path().join("plain.txt"))?.id;
+            assert_eq!(
+                rename_linked(db, tracked, markdown, "renamed")?.name.as_deref(),
+                Some("renamed.md")
+            );
+            assert!(root.path().join("renamed.md").exists());
+            assert!(!root.path().join("note.md").exists());
+            assert_eq!(
+                rename_linked(db, tracked, markdown, "renamed.txt")?.name.as_deref(),
+                Some("renamed.txt")
+            );
+            assert!(root.path().join("renamed.txt").exists());
+            assert!(!root.path().join("renamed.md").exists());
+            assert_eq!(
+                rename_linked(db, tracked, plain, "plain-renamed")?.name.as_deref(),
+                Some("plain-renamed.txt")
+            );
+            assert!(root.path().join("plain-renamed.txt").exists());
             Ok(())
         })
     }

@@ -326,7 +326,7 @@ fn inventory(
             }))
         }).collect::<Result<Vec<_>>>()?;
         Ok(json!({"window_id": layout.id, "kind": layout.kind, "active_doc": layout.active_doc,
-            "visible": shown, "parked": layout.id == windows::QUICK && !shown,
+            "visible": shown,
             "folder": layout.folder, "tabs": tabs}))
     }).collect()
 }
@@ -356,10 +356,6 @@ fn target_doc(db: &Connection, target: Target, layouts: &[(WindowSession, bool)]
                     .rev()
                     .find(|(layout, _)| layout.kind == windows::session::WindowKind::Editor)
             })
-            .and_then(|(layout, _)| layout.active_doc),
-        Target::Quick => layouts
-            .iter()
-            .find(|(layout, _)| layout.id == windows::QUICK)
             .and_then(|(layout, _)| layout.active_doc),
         Target::Path(path) => {
             let path = dunce::canonicalize(&path).or_else(|error| {
@@ -838,20 +834,10 @@ async fn dispatch(
             let doc_ids: Vec<_> = opened.iter().filter_map(|entry| entry.doc_id).collect();
             Ok(json!({"window_id": window_id, "doc_ids": doc_ids, "opened": opened}))
         }
-        AgentCommand::Draft {
-            quick,
-            new_window,
-            body,
-        } => {
-            if quick && new_window {
-                return Err(Failure::new(
-                    "invalid_request",
-                    "Use either quick capture or a new window",
-                ));
-            }
+        AgentCommand::Draft { new_window, body } => {
             let body = normalize_body(body)?;
             let (doc_id, window_id) = windows::on_main(app, move |app| {
-                windows::agent_draft(app, quick, new_window, &body)
+                windows::agent_draft(app, new_window, &body)
             })
             .await
             .map_err(app_error)?;
@@ -867,7 +853,7 @@ async fn dispatch(
             if matches!(target, Target::Path(_)) {
                 return Err(Failure::new(
                     "invalid_request",
-                    "Write requires an active, quick or document ID target",
+                    "Write requires an active or document ID target",
                 ));
             }
             let source = checked_source(source)?;
@@ -919,7 +905,7 @@ async fn dispatch(
             if matches!(target, Target::Path(_)) {
                 return Err(Failure::new(
                     "invalid_request",
-                    "Patch requires an active, quick or document ID target",
+                    "Patch requires an active or document ID target",
                 ));
             }
             if edits.is_empty() || edits.len() > MAX_PATCH_EDITS {
@@ -1146,7 +1132,6 @@ mod tests {
                     &manifest,
                     token,
                     AgentCommand::Draft {
-                        quick: false,
                         new_window: false,
                         body: "原稿".into(),
                     },

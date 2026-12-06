@@ -322,8 +322,6 @@ svg { flex: none; width: 1rem; height: 1rem; stroke-width: 1.7; }
 /* A spaced paragraph already opens with blank space; the hairline must not run through it. */
 .writing .cm-line.paragraph-start.cm-remote-mark::before { top: calc(var(--paragraph-gap) + 3px); }
 
-.quick { --gutter: 19px; }
-.quick .writing .cm-content { padding-block: 20px 35px; }
 @media (max-width: 440px) {
   .tab { gap: .1875rem; padding-inline: .4375rem .1875rem; }
   .title-actions .palette-button, .title-actions .pin-button:not(.selected) { display: none; }

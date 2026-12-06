@@ -3,7 +3,7 @@ import { ChevronDown, FolderOpen, Plus, RefreshCw, Search, Settings, X } from "l
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode, type RefObject } from "react";
 import { fileName, joinPath, parentPath, parseOutline, pathKey, stripExtension, suggestNextSequentialName, type DocumentExtension, type OutlineItem } from "./formats";
 import { t, type locale } from "./i18n";
-import { ipc, type DocumentSummary, type FolderView, type WindowSession } from "./ipc";
+import { ipc, type DocId, type DocumentSummary, type FolderView, type WindowSession } from "./ipc";
 import type { ActiveBody } from "./tabs";
 
 export interface DrawerFile {
@@ -15,7 +15,7 @@ export interface DrawerFile {
 interface Props {
   layout: WindowSession;
   windows: WindowSession[];
-  documents: ReadonlyMap<number, DocumentSummary>;
+  documents: ReadonlyMap<DocId, DocumentSummary>;
   activeFormat: DocumentExtension;
   body: ActiveBody;
   locale: typeof locale;

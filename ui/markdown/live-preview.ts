@@ -10,6 +10,7 @@ import { TreeFragment } from "@lezer/common";
 import { EditorState, Facet, StateField, type Extension, type Range } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, WidgetType, type ViewUpdate } from "@codemirror/view";
 import { t } from "../i18n";
+import type { DocId } from "../ipc";
 import { hydrateInline, imageSource, renderMarkdown } from "./reader";
 import { highlightCode } from "./highlight";
 import { mathSpans } from "./math";
@@ -17,7 +18,7 @@ import { ICONS, copyText, currentTheme, mountChart, renderMath, renderMermaid, w
 
 /* ------------------------------------------------------------------ helpers */
 
-const assetDocument = Facet.define<number | null, number | null>({ combine: values => values[0] ?? null });
+const assetDocument = Facet.define<DocId | null, DocId | null>({ combine: values => values[0] ?? null });
 
 const hidden = Decoration.mark({ class: "md-mark-hidden" });
 const strongMark = Decoration.mark({ class: "md-strong" });
@@ -64,7 +65,7 @@ class MathWidget extends WidgetType {
 }
 
 class ImageWidget extends WidgetType {
-  constructor(readonly src: string, readonly alt: string, readonly docId: number | null, readonly from: number) { super(); }
+  constructor(readonly src: string, readonly alt: string, readonly docId: DocId | null, readonly from: number) { super(); }
   eq(other: ImageWidget) { return other.src === this.src && other.alt === this.alt && other.docId === this.docId && other.from === this.from; }
   toDOM(view: EditorView) {
     const host = document.createElement("span");
@@ -167,7 +168,7 @@ class TableWidget extends WidgetType {
    *  for several live elements at once, so a single shared flag would let one
    *  element's destroy() cancel another's hydration. */
   private readonly live = new WeakSet<HTMLElement>();
-  constructor(readonly source: string, readonly from: number, readonly docId: number | null) { super(); }
+  constructor(readonly source: string, readonly from: number, readonly docId: DocId | null) { super(); }
   eq(other: TableWidget) { return other.source === this.source && other.from === this.from && other.docId === this.docId; }
   toDOM(view: EditorView) {
     const table = document.createElement("div");
@@ -332,7 +333,7 @@ const blockDecorations = StateField.define<DecorationSet>({
   provide: field => EditorView.decorations.from(field),
 });
 
-function buildInlineDecorations(view: EditorView, docId: number | null): DecorationSet {
+function buildInlineDecorations(view: EditorView, docId: DocId | null): DecorationSet {
   const { state } = view;
   const doc = state.doc;
   const active = activeLineCheck(state);
@@ -461,7 +462,7 @@ function buildInlineDecorations(view: EditorView, docId: number | null): Decorat
   return Decoration.set(ranges, true);
 }
 
-function livePreview(docId: number | null) {
+function livePreview(docId: DocId | null) {
   return ViewPlugin.fromClass(class {
     decorations: DecorationSet;
     constructor(view: EditorView) { this.decorations = buildInlineDecorations(view, docId); }
@@ -479,7 +480,7 @@ function livePreview(docId: number | null) {
  * The full Markdown editing extension: the GFM syntax tree plus live preview decorations.
  * KaTeX, Mermaid and ECharts stay behind dynamic import() inside ./renderers.
  */
-export function markdownExtension(docId: number | null): Extension {
+export function markdownExtension(docId: DocId | null): Extension {
   return [
     markdown({ base: markdownLanguage, addKeymap: false, completeHTMLTags: false, pasteURLAsLink: false }),
     EditorState.tabSize.of(4),

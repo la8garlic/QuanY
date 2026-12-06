@@ -4,14 +4,14 @@ import { memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, ty
 import { useFloatingPosition } from "./floating-position";
 import { stripExtension, type DocumentExtension } from "./formats";
 import { t } from "./i18n";
-import { ipc, type TabDropTarget } from "./ipc";
+import { ipc, asTabId, type DocId, type TabDropTarget, type TabId } from "./ipc";
 import type { Shortcuts } from "./shortcuts";
 import { WindowControls } from "./window-controls";
 
 export interface TabLabel {
   /** Stable viewport id; the tab strip is keyed on this, never on the document id. */
-  id: number;
-  docId: number;
+  id: TabId;
+  docId: DocId;
   name: string;
   path: string | null;
   draft: boolean;
@@ -24,26 +24,26 @@ export interface TabLabel {
 
 interface Props {
   tabs: TabLabel[];
-  active: number | null;
+  active: TabId | null;
   pinned: boolean;
   drawerOpen: boolean;
   shortcuts: Shortcuts;
   mergePreview: boolean;
   frozen: boolean;
-  renaming: number | null;
-  activate(id: number): void;
-  closeTab(id: number): void;
+  renaming: TabId | null;
+  activate(id: TabId): void;
+  closeTab(id: TabId): void;
   create(): void;
   toggleDrawer(): void;
   palette(): void;
   togglePinned(): void;
   more(event: MouseEvent<HTMLButtonElement>): void;
   tabMenu(event: MouseEvent<HTMLDivElement>, tab: TabLabel): void;
-  beginRename(id: number): void;
+  beginRename(id: TabId): void;
   cancelRename(): void;
-  rename(id: number, name: string): Promise<void>;
-  reorder(id: number, position: number): Promise<void>;
-  drop(id: number, target: TabDropTarget): Promise<void>;
+  rename(id: TabId, name: string): Promise<void>;
+  reorder(id: TabId, position: number): Promise<void>;
+  drop(id: TabId, target: TabDropTarget): Promise<void>;
   closeWindow(): void;
   report(error: unknown): void;
 }
@@ -67,7 +67,7 @@ interface Drag {
   probe: Promise<void> | null;
   lastProbe: number;
 }
-interface Ghost { x: number; y: number; name: string; hint: string; before: number | null; end: boolean }
+interface Ghost { x: number; y: number; name: string; hint: string; before: TabId | null; end: boolean }
 
 function TabGhost({ x, y, name, hint }: Ghost) {
   const card = useFloatingPosition(x, y, "drag");
@@ -161,8 +161,8 @@ export const Titlebar = memo(function Titlebar(props: Props) {
     const inside = x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
     const rect = ribbon.current!.getBoundingClientRect();
     const tabs = [...ribbon.current!.querySelectorAll<HTMLElement>("[data-tab]")]
-      .filter(tab => Number(tab.dataset.tab) !== drag.tab.id);
-    let before: number | null = null;
+      .filter(tab => asTabId(Number(tab.dataset.tab)) !== drag.tab.id);
+    let before: TabId | null = null;
     let hint = t("拖动标签", "Move tab");
     if (inside) {
       if (!drag.inside) {
@@ -176,7 +176,7 @@ export const Titlebar = memo(function Titlebar(props: Props) {
         return x < bounds.left + bounds.width / 2;
       });
       drag.position = position < 0 ? tabs.length : position;
-      before = position < 0 ? null : Number(tabs[position]!.dataset.tab);
+      before = position < 0 ? null : asTabId(Number(tabs[position]!.dataset.tab));
       hint = t("松手调序", "Release to reorder");
     } else {
       hint = drag.target?.kind === "merge-into" ? t("松手合并", "Release to merge")

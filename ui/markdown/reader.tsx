@@ -10,7 +10,7 @@ import { markdownLanguage } from "@codemirror/lang-markdown";
 import { marked } from "marked";
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft } from "lucide-react";
-import { ipc } from "../ipc";
+import { ipc, type DocId } from "../ipc";
 import { t } from "../i18n";
 import { mathSpans } from "./math";
 import { highlightCode } from "./highlight";
@@ -249,13 +249,13 @@ function openLightbox(content: HTMLElement, onClose: () => void) {
 
 interface Live { dispose(): void }
 
-export function imageSource(docId: number | null, src: string) {
+export function imageSource(docId: DocId | null, src: string) {
   if (/^(data:|https?:)/i.test(src)) return Promise.resolve(src);
   if (docId === null) return Promise.resolve(null);
   return ipc.readDocumentAsset(docId, src.replace(/^\.\//, "")).catch(() => null);
 }
 
-export function hydrateInline(root: HTMLElement, docId: number | null, cancelled: () => boolean,
+export function hydrateInline(root: HTMLElement, docId: DocId | null, cancelled: () => boolean,
   measure = () => {}, openImage?: (image: HTMLImageElement) => void) {
   for (const node of root.querySelectorAll<HTMLElement>("[data-math]")) {
     void renderMath(decodeURIComponent(node.dataset.math!), node.dataset.display === "1").then(html => {
@@ -290,7 +290,7 @@ export function hydrateInline(root: HTMLElement, docId: number | null, cancelled
   }
 }
 
-function hydrate(root: HTMLElement, docId: number | null, theme: string, live: Live[], cancelled: () => boolean) {
+function hydrate(root: HTMLElement, docId: DocId | null, theme: string, live: Live[], cancelled: () => boolean) {
   const showOverlay = (content: HTMLElement, onClose: () => void) => {
     const close = openLightbox(content, onClose);
     live.push({ dispose: () => { if (content.isConnected) close(); } });
@@ -336,7 +336,7 @@ function hydrate(root: HTMLElement, docId: number | null, theme: string, live: L
 
 export interface MarkdownReaderProps {
   body: string;
-  docId: number | null;
+  docId: DocId | null;
   /** Scroll fraction (0..1) to restore when the reader opens. */
   scrollFraction?: number;
   /** Chord shown next to the exit button, so the way back is discoverable. */

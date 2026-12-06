@@ -980,12 +980,6 @@ pub async fn set_window_pinned(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn summon_quick(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
-    windows::require_editor(&window)?;
-    windows::on_main(&app, windows::summon_quick).await
-}
-
-#[tauri::command(rename_all = "snake_case")]
 pub async fn summon_main(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
     windows::require_editor(&window)?;
     windows::on_main(&app, windows::summon_main).await
@@ -995,14 +989,6 @@ pub async fn summon_main(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
 pub async fn summon_all_editors(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
     windows::require_editor(&window)?;
     windows::on_main(&app, windows::summon_all_editors).await
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub async fn promote_quick_tab(app: AppHandle, window: WebviewWindow, tab_id: i64) -> Ipc<()> {
-    if window.label() != windows::QUICK {
-        return Err("Only the quick capture window can promote its active tab".to_owned());
-    }
-    lifecycle::promote_quick_tab(app, tab_id).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1191,29 +1177,19 @@ pub async fn list_prefs(app: AppHandle, window: WebviewWindow) -> Ipc<BTreeMap<S
 pub async fn set_pref(app: AppHandle, window: WebviewWindow, key: String, value: Value) -> Ipc<()> {
     windows::require_app_window(&window)?;
     match key.as_str() {
-        "portable_location" | "quick_geometry" | "recent_documents" => {
+        "portable_location" | "recent_documents" => {
             return Err("This preference is managed by the runtime".to_owned())
         }
-        "hotkey_quick" | "hotkey_main" => {
+        "hotkey_main" => {
             let key_value = serde_json::from_value(value).map_err(|error| error.to_string())?;
-            let target = if key == "hotkey_quick" {
-                standby::Target::Quick
-            } else {
-                standby::Target::Main
-            };
             return windows::on_main(&app, move |app| {
-                standby::bind(app, key_value, target).map(drop)
+                standby::bind_main(app, key_value).map(drop)
             })
             .await;
         }
         "language" => {
             let language = serde_json::from_value(value).map_err(|error| error.to_string())?;
             return windows::on_main(&app, move |app| standby::set_language(app, language)).await;
-        }
-        "tray_click_action" => {
-            let click = serde_json::from_value(value).map_err(|error| error.to_string())?;
-            return windows::on_main(&app, move |app| standby::set_tray_click_action(app, click))
-                .await;
         }
         "ui_scale" => {
             serde_json::from_value::<storage::UiScale>(value.clone())

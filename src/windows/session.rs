@@ -7,14 +7,12 @@ use std::path::{Path, PathBuf};
 #[serde(rename_all = "lowercase")]
 pub enum WindowKind {
     Editor,
-    Quick,
 }
 
 impl WindowKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Editor => "editor",
-            Self::Quick => "quick",
         }
     }
 }
@@ -73,7 +71,7 @@ impl WindowSession {
             kind,
             folder: None,
             geometry: None,
-            pinned: kind == WindowKind::Quick,
+            pinned: false,
             active_tab: None,
             active_doc: None,
             z_order: 0,
@@ -177,8 +175,13 @@ impl WindowSession {
 fn row_session(row: &Row<'_>) -> rusqlite::Result<WindowSession> {
     let kind = match row.get_ref(1)?.as_str()? {
         "editor" => WindowKind::Editor,
-        "quick" => WindowKind::Quick,
-        other => panic!("Invalid stored window kind: {other}"),
+        other => {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                format!("Invalid stored window kind: {other}").into(),
+            ))
+        }
     };
     let x: Option<i32> = row.get(3)?;
     let geometry = if let Some(x) = x {
@@ -437,7 +440,7 @@ pub fn move_tab(
     target.insert_tab(tab, position);
     save(db, target)?;
     let empty = source.tabs.is_empty();
-    if empty && source.kind == WindowKind::Editor {
+    if empty {
         erase(db, &source.id)?;
     } else {
         save(db, source)?;

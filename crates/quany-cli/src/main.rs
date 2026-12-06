@@ -21,12 +21,12 @@ Usage: quany [--json] [--workspace DIR] [--timeout MS] [--dev] COMMAND
 
   status
   list
-  read [--active | --doc ID | --quick | --path FILE]
+  read [--active | --doc ID | --path FILE]
   open PATH... [--line N] [--new-window] [--read-only] [--create]
-  draft [--quick | --new-window] [--text TEXT | --file FILE | --stdin]
-  write (--doc ID | --active | --quick) --base-version V
+  draft [--new-window] [--text TEXT | --file FILE | --stdin]
+  write (--doc ID | --active) --base-version V
         (--text TEXT | --file FILE | --stdin) [--publish] [--source ID]
-  patch [--doc ID | --active | --quick] --base-version V --stdin
+  patch [--doc ID | --active] --base-version V --stdin
         [--publish] [--source ID]
   watch [--topics activity,document,status]
   status-slot --source ID (--text TEXT [--ttl SEC] | --clear)
@@ -69,7 +69,6 @@ struct Options {
     read_only: bool,
     create: bool,
     publish: bool,
-    quick: bool,
     topics: Option<Vec<EventTopic>>,
     source: Option<String>,
     status_text: Option<String>,
@@ -227,11 +226,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                         Target::Active,
                         "Specify one document selector",
                     )?,
-                    (Some("read" | "write" | "patch"), Some("--quick")) => set(
-                        &mut options.target,
-                        Target::Quick,
-                        "Specify one document selector",
-                    )?,
                     (Some("read" | "write" | "patch"), Some("--doc")) => {
                         let id = number("--doc", value()?)?;
                         if id <= 0 {
@@ -261,7 +255,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                     (Some("open" | "draft"), Some("--new-window")) => options.new_window = true,
                     (Some("open"), Some("--read-only")) => options.read_only = true,
                     (Some("open"), Some("--create")) => options.create = true,
-                    (Some("draft"), Some("--quick")) => options.quick = true,
                     (Some("draft" | "write"), Some("--text")) => set(
                         &mut options.input,
                         Input::Text(utf8(value()?)?),
@@ -340,11 +333,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                 create: options.create,
             },
             Some("open") => return Err(usage("Open requires 1–64 paths")),
-            Some("draft") if options.quick && options.new_window => {
-                return Err(usage("Use either --quick or --new-window"))
-            }
             Some("draft") => AgentCommand::Draft {
-                quick: options.quick,
                 new_window: options.new_window,
                 body: body(options.input)?,
             },
@@ -580,7 +569,7 @@ mod tests {
             "--base-version",
             "3",
             "--text",
-            "--quick",
+            "--untitled",
             "--publish",
             "--workspace",
             "isolated",
@@ -596,10 +585,10 @@ mod tests {
         assert!(
             matches!(parsed.action, Action::Command(AgentCommand::Write {
             target: Target::Doc(27), base_version: 3, ref body, publish: true, source: None,
-        }) if body == "--quick")
+        }) if body == "--untitled")
         );
-        assert!(args(&["read", "--active", "--quick"]).is_err());
-        assert!(args(&["draft", "--quick", "--new-window"]).is_err());
+        assert!(args(&["read", "--active", "--doc", "3"]).is_err());
+        assert!(args(&["draft", "--text", "a", "--file", "b"]).is_err());
         assert!(args(&["write", "--active", "--text", "no version"]).is_err());
         assert!(args(&["write", "--active", "--base-version", "0"]).is_err());
         assert!(args(&["open", "manuscript.txt", "--line", "0"]).is_err());
@@ -703,9 +692,9 @@ mod tests {
             }
         ));
         assert!(matches!(
-            args(&["patch", "--quick", "--base-version", "2", "--stdin"])?.action,
+            args(&["patch", "--active", "--base-version", "2", "--stdin"])?.action,
             Action::Patch {
-                target: Target::Quick,
+                target: Target::Active,
                 base_version: 2,
                 ..
             }
@@ -715,7 +704,7 @@ mod tests {
             "patch",
             "--doc",
             "1",
-            "--quick",
+            "--active",
             "--base-version",
             "1",
             "--stdin"

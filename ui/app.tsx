@@ -7,8 +7,8 @@ import { ExternalStatus } from "./external-status";
 import type { FindRequest } from "./find-bar";
 import { useFloatingPosition } from "./floating-position";
 import { documentExtension, draftSaveName, inferDraftFormat, parentPath, stripExtension, type OutlineItem } from "./formats";
-import { encodingName, errorText, locale, promoteQuickTabName, t, trayActionName } from "./i18n";
-import { desktop, ipc, listen, type DocumentData, type DocumentSummary, type RuntimeInfo, type SearchHit, type TabDropTarget, type WindowSession } from "./ipc";
+import { encodingName, errorText, locale, t } from "./i18n";
+import { desktop, ipc, listen, type DocId, type DocumentData, type DocumentSummary, type RuntimeInfo, type SearchHit, type TabDropTarget, type TabId, type WindowSession } from "./ipc";
 import { defaultPrefs, parsePreferences, usePreferences, type CaretGuide, type FontPreset, type Preferences } from "./preferences";
 import { TabPool, type RemoteChangesSummary } from "./tabs";
 import { Titlebar, type TabLabel } from "./titlebar";
@@ -32,7 +32,7 @@ const MarkdownReader = lazy(() => import("./markdown").then(module => ({ default
 type Control = "commands" | "folder-search" | "snapshots" | "layouts";
 interface MenuItem { label: string; run(): void; shortcut?: string; disabled?: boolean }
 interface Menu { x: number; y: number; items: (MenuItem | null)[]; kind?: "more" }
-interface Failure { message: string; docId: number | null }
+interface Failure { message: string; docId: DocId | null }
 
 /** The caret guide cycles rule -> margin -> line -> off -> rule from the command palette. */
 const caretGuideCycle: readonly CaretGuide[] = ["rule", "margin", "line", "off"];
@@ -195,21 +195,20 @@ export function App() {
   const [layout, setLayout] = useState<WindowSession | null>(null);
   const [capabilities, setCapabilities] = useState<RuntimeInfo["capabilities"] | null>(null);
   const firstFrameSent = useRef(false);
-  const [quickRefill, setQuickRefill] = useState<number | null>(null);
   const [windows, setWindows] = useState<WindowSession[]>([]);
-  const [documents, setDocuments] = useState<ReadonlyMap<number, DocumentSummary>>(new Map());
+  const [documents, setDocuments] = useState<ReadonlyMap<DocId, DocumentSummary>>(new Map());
   const applyEditorPrefs = useCallback((next: Preferences) => pool.current!.setPreferences(next), []);
   const { prefs, currentPrefs, receivePrefs, syncPref, changePreference } = usePreferences(applyEditorPrefs);
   const [drawer, setDrawer] = useState(false);
   /** The viewport being renamed, keyed by `tab_id` just like the titlebar's `TabLabel.id`. */
-  const [renaming, setRenaming] = useState<number | null>(null);
+  const [renaming, setRenaming] = useState<TabId | null>(null);
   const [find, setFind] = useState<FindRequest | null>(null);
   const [menu, setMenu] = useState<Menu | null>(null);
   const [notice, setNotice] = useState<Failure | null>(null);
   const [toast, setToast] = useState("");
   const [mergePreview, setMergePreview] = useState(false);
   const [externalDrag, setExternalDrag] = useState(false);
-  const [convert, setConvert] = useState<number | null>(null);
+  const [convert, setConvert] = useState<DocId | null>(null);
   const [control, setControl] = useState<Control | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteFileTarget | null>(null);
   const [focusMode, setFocusMode] = useState(false);
@@ -228,22 +227,22 @@ export function App() {
   const toastTimer = useRef<number | undefined>(undefined);
   const zoomTimer = useRef<number | undefined>(undefined);
   /** Both targets address a viewport, never a document. */
-  const focusTarget = useRef<number | null>(null);
-  const jumpTarget = useRef<{ id: number; line: number } | null>(null);
+  const focusTarget = useRef<TabId | null>(null);
+  const jumpTarget = useRef<{ id: TabId; line: number } | null>(null);
   const inventoryTimer = useRef<number | undefined>(undefined);
   const inventoryGeneration = useRef(0);
-  const latestMeta = useRef(new Map<number, number>());
+  const latestMeta = useRef(new Map<DocId, number>());
   const metaClock = useRef(0);
   const incomingDrops = useRef<(paths: string[]) => Promise<void>>(async () => {});
   const hotkeys = useRef<(event: KeyboardEvent) => void>(() => {});
 
-  const report = useCallback((error: unknown, docId: number | null = null) => {
+  const report = useCallback((error: unknown, docId: DocId | null = null) => {
     const message = errorText(error);
     setNotice(previous => docId === null && previous?.docId != null && message.includes(previous.message)
       ? previous : { message, docId });
   }, []);
 
-  function run(action: () => Promise<unknown>, docId: number | null = null) {
+  function run(action: () => Promise<unknown>, docId: DocId | null = null) {
     void action().catch(error => report(error, docId));
   }
 
@@ -350,11 +349,6 @@ export function App() {
     pool.current = mounted;
     const listening = [
       listen("window-session-changed", layout => afterBootstrap(() => receiveLayout(layout))),
-      listen("quick-refilled", ([layout, doc]) => afterBootstrap(() => {
-        metadata(doc.summary);
-        receiveLayout(layout, doc);
-        setQuickRefill(doc.summary.id);
-      })),
       listen("windows-changed", () => afterBootstrap(refreshInventory)),
       listen("doc-patched", patch => afterBootstrap(() => mounted.patched(patch))),
       listen("doc-reloaded", patch => afterBootstrap(() => mounted.reloaded(patch))),
@@ -465,12 +459,12 @@ export function App() {
     return () => window.removeEventListener("wheel", wheel);
   }, []);
 
-  function focus(tabId: number) {
+  function focus(tabId: TabId) {
     if (pool.current!.active?.tabId === tabId) pool.current!.focus(tabId);
     else focusTarget.current = tabId;
   }
 
-  function activate(tabId: number) {
+  function activate(tabId: TabId) {
     if (pool.current!.frozen) return;
     focus(tabId);
     if (windowState.current!.active_tab !== tabId) run(() => ipc.activateTab(tabId));
@@ -489,22 +483,18 @@ export function App() {
   async function chooseFolder(showDrawer = true) {
     const folder = await ipc.chooseFolder(windowState.current!.folder);
     if (folder) {
-      if (windowState.current!.kind === "quick") await ipc.newWindow({ kind: "path", path: folder });
-      else {
-        await ipc.setFolder(folder);
-        if (showDrawer) setDrawer(true);
-      }
+      await ipc.setFolder(folder);
+      if (showDrawer) setDrawer(true);
     }
   }
 
   async function bindParent() {
     const path = pool.current!.active?.summary.path;
     if (!path) await chooseFolder();
-    else if (windowState.current!.kind === "quick") await ipc.newWindow({ kind: "path", path: parentPath(path) });
     else await ipc.setFolder(parentPath(path));
   }
 
-  function save(id: number, as = false) {
+  function save(id: DocId, as = false) {
     run(async () => {
       const editor = pool.current!;
       const doc = documents.get(id);
@@ -525,7 +515,7 @@ export function App() {
   }
 
   /** `tabId` addresses a viewport; the document it shows has to be looked up from it. */
-  async function rename(tabId: number, name: string) {
+  async function rename(tabId: TabId, name: string) {
     const docId = windowState.current?.tabs.find(entry => entry.tab_id === tabId)?.doc_id ?? null;
     if (docId === null) { setRenaming(null); return; }
     const editor = pool.current!;
@@ -540,7 +530,7 @@ export function App() {
     focus(tabId);
   }
 
-  function closeTab(tabId: number) {
+  function closeTab(tabId: TabId) {
     const docId = windowState.current!.tabs.find(tab => tab.tab_id === tabId)?.doc_id ?? null;
     run(async () => {
       const editor = pool.current!;
@@ -549,15 +539,14 @@ export function App() {
         await editor.save(tabId, null, true, true);
         const next = await ipc.closeTab(tabId);
         if (next.tabs.length === 0 && !next.folder) {
-          if (next.kind === "quick" || windows.some(window => window.id !== next.id && window.kind === "editor")) {
-            await ipc.closeWindow();
-          } else focus(await ipc.createScratch());
+          if (windows.some(window => window.id !== next.id && window.kind === "editor")) await ipc.closeWindow();
+          else focus(await ipc.createScratch());
         }
       });
     }, docId);
   }
 
-  function readOnly(tabId: number, value: boolean) {
+  function readOnly(tabId: TabId, value: boolean) {
     const docId = windowState.current!.tabs.find(tab => tab.tab_id === tabId)?.doc_id ?? null;
     run(async () => {
       const editor = pool.current!;
@@ -570,7 +559,7 @@ export function App() {
   }
 
   /** Open a second viewport of the same document in this window. */
-  function cloneTab(tabId: number) {
+  function cloneTab(tabId: TabId) {
     run(async () => {
       const editor = pool.current!;
       await editor.save(tabId, null, false);
@@ -579,7 +568,7 @@ export function App() {
     });
   }
 
-  async function dropTab(tabId: number, target: TabDropTarget) {
+  async function dropTab(tabId: TabId, target: TabDropTarget) {
     const editor = pool.current!;
     await editor.withLockedTab(tabId, async () => {
       await editor.save(tabId, null, true, true);
@@ -591,12 +580,12 @@ export function App() {
     });
   }
 
-  async function detach(tabId: number) {
+  async function detach(tabId: TabId) {
     const pos = await desktop.outerPosition();
     await dropTab(tabId, { kind: "detach-at", x: pos.x + 54, y: pos.y + 46 });
   }
 
-  function openElsewhere(tabId: number, readOnly: boolean) {
+  function openElsewhere(tabId: TabId, readOnly: boolean) {
     const tab = windowState.current!.tabs.find(entry => entry.tab_id === tabId);
     if (!tab) return;
     run(async () => {
@@ -727,7 +716,7 @@ export function App() {
   }
 
 
-  function moveToLine(editor: TabPool, tabId: number, line: number) {
+  function moveToLine(editor: TabPool, tabId: TabId, line: number) {
     if (editor.active?.tabId !== tabId) return;
     const view = editor.view;
     const at = view.state.doc.line(Math.min(line, view.state.doc.lines)).from;
@@ -748,7 +737,7 @@ export function App() {
     else jumpTarget.current = { id: tabId, line: hit.line };
   }
 
-  async function checkpoint(id: number) {
+  async function checkpoint(id: DocId) {
     await pool.current!.saveDoc(id, null, false);
     await ipc.createRevision(id);
   }
@@ -831,11 +820,6 @@ export function App() {
   /** Unreviewed remote/agent changes on the visible viewport, or `null` when there are none. */
   const remoteChanges = activeTabId === null ? null : pool.current?.getRemoteChanges(activeTabId) ?? null;
   const canMerge = windows.some(window => window.id !== desktop.label && window.kind === "editor");
-  const quickMainCommands: (PaletteCommand & { disabled?: boolean })[] = layout?.kind === "quick" ? [
-    { id: "main-window", title: trayActionName("main"), quick: true, run: () => run(ipc.summonMain) },
-    { id: "promote-quick-tab", title: promoteQuickTabName(), quick: true, disabled: activeTabId === null,
-      run: () => run(() => ipc.promoteQuickTab(activeTabId!)) },
-  ] : [];
   const actions: Record<ShortcutAction, () => void> = {
     palette: () => openControl("commands"),
     settings: () => run(ipc.openSettings),
@@ -855,12 +839,10 @@ export function App() {
 
   function paletteCommands() {
     const commands: PaletteCommand[] = [
-      ...quickMainCommands.filter(command => !command.disabled),
       shortcutCommand("scratch", true), shortcutCommand("open", true),
       shortcutCommand("window"), shortcutCommand("reopen"), shortcutCommand("drawer"),
       shortcutCommand("folderSearch", true), shortcutCommand("settings", true),
       { id: "open-folder", title: t("打开文件夹", "Open folder"), run: openFolder },
-      { id: "quick", title: t("呼出置顶速记窗", "Summon quick capture"), run: () => run(ipc.summonQuick) },
       { id: "pin", title: layout!.pinned ? t("取消窗口置顶", "Unpin window") : t("置顶当前窗口", "Pin window"),
         run: () => run(() => ipc.pin(!layout!.pinned)) },
       { id: "theme", title: currentMode() === "dark" ? t("切换为宣纸白", "Switch to Rice paper") : t("切换为深夜黑", "Switch to Midnight"),
@@ -942,8 +924,6 @@ export function App() {
     const location = event.currentTarget.getBoundingClientRect();
     if (menu?.kind === "more") { setMenu(null); return; }
     setMenu({ x: location.right, y: location.bottom, kind: "more", items: [
-      ...quickMainCommands.map(({ title, run, disabled }) => ({ label: title, run, disabled })),
-      ...(quickMainCommands.length ? [null] : []),
       { label: shortcutLabel("palette"), shortcut: prefs.shortcuts.palette, run: actions.palette },
       { label: layout!.pinned ? t("取消置顶", "Unpin window") : t("窗口置顶", "Pin window"),
         run: () => run(() => ipc.pin(!layout!.pinned)) },
@@ -1032,13 +1012,10 @@ export function App() {
   };
   const editor = pool.current;
   const active = editor?.active;
-  const mountedDoc = active?.docId ?? null;
-  const quick = layout?.kind === "quick";
   const bodyMounted = layout !== null && editor?.activeTabId === layout.active_tab;
   useLayoutEffect(() => {
     if (!capabilities || !bodyMounted || firstFrameSent.current) return;
     const frame = window.setTimeout(() => {
-      if (quick && mountedDoc !== null) editor!.focus(mountedDoc);
       firstFrameSent.current = true;
       void ipc.windowFirstFrame().then(() => {
         if (capabilities.file_association) {
@@ -1047,13 +1024,7 @@ export function App() {
       }).catch(report);
     }, 0);
     return () => clearTimeout(frame);
-  }, [bodyMounted, capabilities, editor, mountedDoc, quick, report]);
-  useLayoutEffect(() => {
-    if (quickRefill === null || quickRefill !== mountedDoc) return;
-    editor!.focus(quickRefill);
-    setQuickRefill(null);
-    void ipc.windowFirstFrame(quickRefill).catch(report);
-  }, [editor, mountedDoc, quickRefill, report]);
+  }, [bodyMounted, capabilities, report]);
 
   const currentWindows = useMemo(
     () => layout ? [...windows.filter(window => window.id !== layout.id), layout] : windows,
@@ -1073,7 +1044,7 @@ export function App() {
   const layoutTabs = layout?.tabs;
   /** How many viewports of each document are open across every window. */
   const viewCounts = useMemo(() => {
-    const counts = new Map<number, number>();
+    const counts = new Map<DocId, number>();
     for (const window of currentWindows) {
       for (const tab of window.tabs) counts.set(tab.doc_id, (counts.get(tab.doc_id) ?? 0) + 1);
     }
@@ -1113,7 +1084,7 @@ export function App() {
     beginRename: setRenaming,
     cancelRename: useEvent(() => setRenaming(null)),
     rename: useEvent(rename),
-    reorder: useEvent(async (tabId: number, position: number) => { await ipc.moveTab(tabId, position); }),
+    reorder: useEvent(async (tabId: TabId, position: number) => { await ipc.moveTab(tabId, position); }),
     drop: useEvent(dropTab),
     closeWindow: useEvent(() => run(ipc.closeWindow)),
     report,
@@ -1137,7 +1108,7 @@ export function App() {
   const showEncoding = active && active.summary.encoding !== "utf-8";
 
   return (
-    <main className={"shell" + (externalDrag ? " os-drop" : "") + (layout?.kind === "quick" ? " quick" : "") + (focusMode ? " focus-mode" : "")}
+    <main className={"shell" + (externalDrag ? " os-drop" : "") + (focusMode ? " focus-mode" : "")}
       onPointerDown={event => {
         const target = event.target as Element;
         if (menu && !target.closest(".popup,.title-actions")) setMenu(null);
@@ -1178,8 +1149,8 @@ export function App() {
               const id = convert;
               setConvert(null);
               run(async () => {
-                await editor!.withLockedTab(id, async () => {
-                  await editor!.save(id, null, false);
+                await editor!.withLockedDoc(id, async () => {
+                  await editor!.saveDoc(id, null, false);
                   editor!.updateMetadata(await ipc.toUtf8(id));
                 });
               }, id);
@@ -1206,7 +1177,7 @@ export function App() {
           {notice.docId !== null && <div>
             <button type="button" onClick={() => {
               const id = notice.docId!;
-              run(async () => { await pool.current!.save(id); setNotice(null); }, id);
+              run(async () => { await pool.current!.saveDoc(id); setNotice(null); }, id);
             }}>{t("重试", "Retry")}</button>
             <button type="button" onClick={() => save(notice.docId!, true)}>{t("另存为", "Save as")}</button>
           </div>}
@@ -1253,7 +1224,7 @@ export function App() {
             onClick={toggleReading}>{reading ? <PencilLine /> : <BookOpen />}
             {reading ? t("编辑源码", "Edit source") : t("阅读视图", "Reading view")}</button>}
           {active?.readOnly && <button type="button" className="status-chip locked" title={t("点击恢复编辑", "Click to resume editing")}
-            onClick={() => readOnly(active.docId, false)}><LockKeyhole />{t("只读阅读", "Read only")}</button>}
+            onClick={() => readOnly(active.tabId, false)}><LockKeyhole />{t("只读阅读", "Read only")}</button>}
           {syncCount > 1 && <span className="sync-chip">· {syncCount}{t(" 视口同步", " views synced")}</span>}
           {showEncoding && <button type="button" className="status-chip encoding" title={t("转换为 UTF-8", "Convert to UTF-8")}
             onClick={() => setConvert(active.docId)}>{encodingName(active.summary.encoding)}</button>}

@@ -4,7 +4,7 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternal
 import type { DrawerFile } from "./drawer";
 import { fileName, joinPath, parseOutline, pathKey, stripExtension } from "./formats";
 import { errorText, t } from "./i18n";
-import { ipc, type DocumentSummary, type FolderView, type WindowSession } from "./ipc";
+import { ipc, type DocId, type DocumentSummary, type FolderView, type WindowSession } from "./ipc";
 import { Overlay } from "./overlay";
 import type { ActiveBody } from "./tabs";
 
@@ -22,8 +22,8 @@ export interface PaletteCommand {
 interface Props {
   layout: WindowSession;
   windows: WindowSession[];
-  documents: ReadonlyMap<number, DocumentSummary>;
-  recent: number[];
+  documents: ReadonlyMap<DocId, DocumentSummary>;
+  recent: DocId[];
   body: ActiveBody;
   commands: PaletteCommand[];
   open(file: DrawerFile): void;

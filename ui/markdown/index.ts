@@ -10,7 +10,7 @@ export { MarkdownReader, readerScrollFraction, type MarkdownReaderProps } from "
 export { contentKey, mountChart, renderMath, renderMermaid, type ChartHandle, type ChartLang } from "./renderers";
 
 import { EditorView } from "@codemirror/view";
-import { ipc } from "../ipc";
+import { ipc, type DocId } from "../ipc";
 import { t } from "../i18n";
 
 /** Clipboard images arrive as File objects; the host only stores PNG, JPEG and WebP. */
@@ -27,7 +27,7 @@ async function toBytes(file: File) {
 export async function pasteClipboardImage(
   view: EditorView,
   event: ClipboardEvent,
-  docId: number | null,
+  docId: DocId | null,
   canWrite: boolean,
   report: (error: unknown) => void,
 ): Promise<boolean> {

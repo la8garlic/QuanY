@@ -2,9 +2,10 @@
 import { X } from "lucide-react";
 import { useState } from "react";
 import { errorText, t } from "./i18n";
+import type { DocId } from "./ipc";
 import { Overlay } from "./overlay";
 
-export interface DeleteFileTarget { id: number; path: string }
+export interface DeleteFileTarget { id: DocId; path: string }
 
 export function DeleteFile({ target, confirm, close }: {
   target: DeleteFileTarget;

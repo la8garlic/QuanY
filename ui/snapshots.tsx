@@ -2,7 +2,7 @@
 import { Plus, X } from "lucide-react";
 import { useDeferredValue, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { errorText, locale, t } from "./i18n";
-import { ipc, type Revision } from "./ipc";
+import { ipc, type DocId, type Revision } from "./ipc";
 import type { ActiveBody } from "./tabs";
 
 type DiffLine = { kind: "add" | "remove" | "same"; text: string; line: number };
@@ -43,7 +43,7 @@ function preview(previous: string, current: string) {
 }
 
 export function Snapshots({ docId, body, readOnly, mark, restore, close }: {
-  docId: number;
+  docId: DocId;
   body: ActiveBody;
   readOnly: boolean;
   mark(): Promise<void>;
