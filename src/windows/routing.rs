@@ -7,11 +7,11 @@
 use super::{
     commit_window, destroy, emit_session,
     history::{self, Closed},
-    is_reference_window, live,
+    live,
     manager::{listed_window, WindowManager},
     native::{capture_geometry, focus, show_when_ready},
     new_editor, on_main, session,
-    session::{Geometry, WindowKind, WindowSession, WindowTab},
+    session::{Geometry, WindowSession, WindowTab},
     spawn_window, update_layout, DocumentJump,
 };
 use crate::{
@@ -28,9 +28,6 @@ use tauri::{AppHandle, Emitter, Manager};
 pub fn restore(app: &AppHandle, visible: bool) -> Result<()> {
     let manager = app.state::<WindowManager>();
     app.state::<Library>().access(|Session { db, tracked }| {
-        // Comparison windows are transient: a run never brings them back, and any row a crashed
-        // run left behind is dropped before the session is restored.
-        session::erase_references(db)?;
         let sessions = session::list(db)?;
         let restore: bool = storage::pref(db, "restore_session")?;
         let max = sessions
@@ -41,12 +38,9 @@ pub fn restore(app: &AppHandle, visible: bool) -> Result<()> {
         manager.remember_editor_id(max);
         if !restore {
             let tx = db.transaction()?;
-            session::erase_editors(&tx)?;
+            session::erase_all(&tx)?;
             if storage::pref::<bool>(&tx, "silent_empty_draft")? {
-                for layout in sessions
-                    .iter()
-                    .filter(|layout| layout.kind == WindowKind::Editor)
-                {
+                for layout in &sessions {
                     for tab in &layout.tabs {
                         storage::delete_empty_scratch(&tx, tab.doc_id)?;
                     }
@@ -56,10 +50,7 @@ pub fn restore(app: &AppHandle, visible: bool) -> Result<()> {
             new_editor(app, db, None, None, visible)?;
             return Ok(());
         }
-        let mut editors = sessions
-            .iter()
-            .filter(|layout| layout.kind == WindowKind::Editor)
-            .peekable();
+        let mut editors = sessions.iter().peekable();
         if editors.peek().is_none() {
             new_editor(app, db, None, None, visible)?;
         }
@@ -106,7 +97,7 @@ fn recent_main(
     Ok(session::list(db)?
         .into_iter()
         .rev()
-        .find(|layout| layout.kind == WindowKind::Editor && is_live(&layout.id)))
+        .find(|layout| is_live(&layout.id)))
 }
 
 /// Ids of the live main editor windows, in `z_order` order. Runs on a `db` the caller already
@@ -114,9 +105,7 @@ fn recent_main(
 fn live_editor_ids(app: &AppHandle, db: &rusqlite::Connection) -> Result<Vec<String>> {
     Ok(session::list(db)?
         .into_iter()
-        .filter(|layout| {
-            layout.kind == WindowKind::Editor && app.get_webview_window(&layout.id).is_some()
-        })
+        .filter(|layout| app.get_webview_window(&layout.id).is_some())
         .map(|layout| layout.id)
         .collect())
 }
@@ -203,7 +192,6 @@ pub fn agent_windows(
     let manager = app.state::<WindowManager>();
     Ok(session::list(db)?
         .into_iter()
-        .filter(|layout| layout.kind == WindowKind::Editor)
         .map(|layout| {
             let shown = manager.is_visible(&layout.id);
             (layout, shown)
@@ -476,27 +464,13 @@ pub fn bind_folder(app: &AppHandle, id: &str, folder: Option<PathBuf>) -> Result
     })
 }
 
-/// Drop the comparison windows of a host that is being torn down, in the same transaction that
-/// drops the host's own rows.
-fn erase_panels(app: &AppHandle, tx: &rusqlite::Transaction<'_>, host_id: &str) -> Result<()> {
-    for label in super::spatial::labels_of_host(app, host_id) {
-        if is_reference_window(&label) {
-            session::erase(tx, &label)?;
-        }
-    }
-    Ok(())
-}
-
 pub fn close_window(app: &AppHandle, id: &str) -> Result<()> {
     app.state::<Library>().access(|Session { db, tracked }| {
         let tx = db.transaction()?;
         let mut layout = session::require(&tx, id)?;
-        if layout.kind == WindowKind::Editor {
-            history::guard_burst(app, &tx, true)?;
-        }
+        history::guard_burst(app, &tx, true)?;
         capture_geometry(app, &mut layout)?;
         session::erase(&tx, id)?;
-        erase_panels(app, &tx, id)?;
         let mut remove = Vec::new();
         if storage::pref::<bool>(&tx, "silent_empty_draft")? {
             for tab in &layout.tabs {
@@ -539,8 +513,7 @@ pub fn detach_tab(
         let tx = db.transaction()?;
         let mut source = session::require(&tx, source_id)?;
         capture_geometry(app, &mut source)?;
-        let mut target =
-            WindowSession::new(app.state::<WindowManager>().next_id(), WindowKind::Editor);
+        let mut target = WindowSession::new(app.state::<WindowManager>().next_id());
         if inherit_folder {
             target.folder.clone_from(&source.folder);
         }
@@ -608,12 +581,11 @@ pub fn merge_all_windows(app: &AppHandle, target_id: &str) -> Result<WindowSessi
         let mut target = session::require(&tx, target_id)?;
         let others: Vec<_> = session::list(&tx)?
             .into_iter()
-            .filter(|layout| layout.kind == WindowKind::Editor && layout.id != target_id)
+            .filter(|layout| layout.id != target_id)
             .collect();
         for source in &others {
             session::merge_tabs(&mut target, source);
             session::erase(&tx, &source.id)?;
-            erase_panels(app, &tx, &source.id)?;
         }
         session::save(&tx, &mut target)?;
         tx.commit()?;
@@ -637,7 +609,7 @@ mod tests {
         let library = Library::open(dir.path(), dir.path(), false)?;
         library.access(|Session { db, .. }| {
             for id in ["editor-1", "editor-2", "editor-3"] {
-                session::save(db, &mut WindowSession::new(id.into(), WindowKind::Editor))?;
+                session::save(db, &mut WindowSession::new(id.into()))?;
             }
             session::raise(db, "editor-1")?;
             session::raise(db, "editor-3")?;
@@ -665,7 +637,7 @@ mod tests {
         let library = Library::open(dir.path(), dir.path(), false)?;
         library.access(|Session { db, .. }| {
             let doc_id = storage::insert_scratch(db)?;
-            let mut layout = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            let mut layout = WindowSession::new("editor-1".into());
             attach_tab(&mut layout, doc_id, false)?;
             session::save(db, &mut layout)?;
             let tab_id = layout.tabs[0].tab_id;

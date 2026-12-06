@@ -16,7 +16,12 @@ use std::{collections::BTreeMap, path::PathBuf};
 /// Preferences that only exist for the runtime to own; a renderer must never write them.
 const RESERVED: [&str; 2] = ["portable_location", "recent_documents"];
 /// Preferences that switch window behaviour and therefore must stay strictly boolean.
-const BOOLEANS: [&str; 3] = ["restore_session", "close_to_tray", "silent_empty_draft"];
+const BOOLEANS: [&str; 4] = [
+    "restore_session",
+    "close_to_tray",
+    "silent_empty_draft",
+    "margin_outline",
+];
 /// Font preferences whose value is spliced into a CSS font list.
 const FONTS: [&str; 3] = ["ui_font", "writing_font", "code_font"];
 
@@ -28,10 +33,8 @@ pub fn pref<T: DeserializeOwned>(db: &Connection, key: &str) -> Result<T> {
 }
 
 pub fn prefs(db: &Connection) -> Result<BTreeMap<String, Value>> {
-    let mut statement = db.prepare(
-        "SELECT key,value FROM prefs
-         WHERE key NOT IN ('portable_location','dev_hotkey_defaults_reset')",
-    )?;
+    let mut statement =
+        db.prepare("SELECT key,value FROM prefs WHERE key != 'portable_location'")?;
     let mut rows = statement.query([])?;
     let mut result = BTreeMap::new();
     while let Some(row) = rows.next()? {
@@ -141,23 +144,11 @@ pub fn validate(key: &str, value: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Seed the global-shortcut preference, resetting an earlier Dev default exactly once.
+/// Seed the global-shortcut preference, leaving an existing binding alone.
 pub fn initialize_hotkeys(db: &mut Connection, dev: bool) -> Result<()> {
     let tx = db.transaction()?;
-    // Reset the defaults written by earlier v2 Dev builds once, preserving custom bindings.
-    let reset_defaults = dev
-        && tx.execute(
-            "INSERT OR IGNORE INTO prefs VALUES('dev_hotkey_defaults_reset','true')",
-            [],
-        )? == 1;
     let unassigned = serde_json::to_string("")?;
     let default = serde_json::to_string("Ctrl+Alt+M")?;
-    if reset_defaults {
-        tx.execute(
-            "UPDATE prefs SET value=?1 WHERE key='hotkey_main' AND value=?2",
-            params![unassigned, default],
-        )?;
-    }
     let value = if dev { &unassigned } else { &default };
     tx.execute(
         "INSERT OR IGNORE INTO prefs VALUES('hotkey_main',?1)",

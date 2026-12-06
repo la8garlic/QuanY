@@ -47,22 +47,20 @@ pub use documents::{
 pub use pipe::{list_external_pipes, run_external_pipe};
 pub use prefs::{list_external_status, list_prefs, record_recent_document, set_pref};
 pub use windows::{
-    acknowledge_window_flush, activate_tab, cancel_tab_drop, clone_tab, close_aux_window,
-    close_editor_window, close_tab, create_scratch, delete_layout_snapshot, detach_tab,
-    focus_window_document, get_active_editor_context, get_cached_outline, get_reference_card,
-    jump_window_line, list_aux_windows, list_layout_snapshots, list_windows, merge_all_windows,
-    move_tab, new_standalone_window, open_reference_card, open_reference_window, open_settings,
-    open_tool_window, probe_tab_drop, publish_outline, reopen_last_closed, request_app_exit,
-    reset_pure_layout, restore_layout_snapshot, save_layout_snapshot, set_tab_read_only,
-    set_window_pinned, summon_all_editors, summon_main, transfer_tab, window_bootstrap,
-    window_first_frame,
+    acknowledge_window_flush, activate_tab, cancel_tab_drop, clone_tab, close_editor_window,
+    close_outline_window, close_tab, create_scratch, delete_layout_snapshot, detach_tab,
+    focus_window_document, get_cached_outline, is_outline_window_open, jump_window_line,
+    list_layout_snapshots, list_windows, merge_all_windows, move_tab, new_standalone_window,
+    open_outline_window, open_settings, probe_tab_drop, publish_outline, reopen_last_closed,
+    request_app_exit, restore_layout_snapshot, save_layout_snapshot, set_tab_read_only,
+    set_window_pinned, summon_all_editors, summon_main, toggle_outline_window, transfer_tab,
+    window_bootstrap, window_first_frame,
 };
 pub use workspace::{
     cancel_folder_search, choose_document_path, choose_folder, create_directory_in_folder,
     create_file_in_folder, delete_workspace_path, move_workspace_path, open_external_url,
-    open_file_in_editor, open_paths, open_workspace_document, rename_workspace_path, scan_folder,
-    scan_folder_for_window, search_folder_contents, set_workspace_folder, wait_folder_change,
-    wait_folder_change_for_window,
+    open_paths, open_workspace_document, rename_workspace_path, scan_folder,
+    search_folder_contents, set_workspace_folder, wait_folder_change,
 };
 
 // `#[tauri::command]` also emits hidden symbols next to each function (the `__cmd__*` handler and
@@ -73,39 +71,14 @@ pub use workspace::{
 #[doc(hidden)]
 pub use {appearance::*, assets::*, documents::*, pipe::*, prefs::*, windows::*, workspace::*};
 
-use crate::{
-    error::{Error, Result},
-    events::emit::with_library,
-    storage::Session,
-    // `windows` is already this module's own child, so the crate-wide one needs another name.
-    windows::{self as win, session},
-};
+use crate::error::Result;
 use std::{
     env,
     path::{Path, PathBuf},
     process::Command,
 };
-use tauri::AppHandle;
 
 type Ipc<T> = std::result::Result<T, String>;
-
-/// The main editor a panel or a secondary window acts on: the one it named, or the editor that
-/// last had focus. Tool panels call this so a `target_window` of `None` follows the user.
-pub(super) async fn editor_target(app: AppHandle, requested: Option<String>) -> Ipc<String> {
-    with_library(app, move |app, _, Session { db, .. }| {
-        if let Some(requested) = requested {
-            if !win::is_main_editor(&requested) {
-                return Err(Error::from("The target must be a main editor window"));
-            }
-            session::require(db, &requested)?;
-            return Ok(requested);
-        }
-        win::active_context(app, db)?
-            .map(|context| context.window_id)
-            .ok_or_else(|| Error::from("No editor window is available"))
-    })
-    .await
-}
 
 /// Reveal a path in Explorer, optionally selecting it, without ever waiting on the shell.
 pub(super) fn explorer(path: &Path, select: bool) -> Result<()> {

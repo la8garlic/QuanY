@@ -138,19 +138,6 @@ pub struct Folder {
     pub file_meta: BTreeMap<PathBuf, FileMeta>,
 }
 
-impl Folder {
-    /// A folder that could not be scanned because no workspace is bound to the window.
-    pub fn unbound() -> Self {
-        Self {
-            root: PathBuf::new(),
-            directories: Vec::new(),
-            files: Vec::new(),
-            errors: Vec::new(),
-            file_meta: BTreeMap::new(),
-        }
-    }
-}
-
 struct Walk<'a> {
     root: &'a Path,
     directories: Vec<PathBuf>,

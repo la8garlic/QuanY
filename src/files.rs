@@ -1285,7 +1285,7 @@ mod tests {
     /// active must fall back to a surviving sibling tab — never to a dangling `tab_id`.
     #[test]
     fn deleting_a_multi_viewport_document_retires_every_window_activation() -> Result<()> {
-        use crate::windows::session::{self, WindowKind, WindowSession, WindowTab};
+        use crate::windows::session::{self, WindowSession, WindowTab};
         let root = tempfile::tempdir()?;
         let library = Library::open(root.path(), root.path(), false)?;
         let path = root.path().join("doomed.txt");
@@ -1297,13 +1297,13 @@ mod tests {
             let survivor_id = open_disk_file(db, tracked, &keep)?.id;
 
             // editor-1 shows the doomed document twice and keeps a sibling tab behind it.
-            let mut first = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            let mut first = WindowSession::new("editor-1".into());
             first.insert_tab(WindowTab::new(doomed, false), 0);
             first.insert_tab(WindowTab::new(doomed, false), 1);
             first.insert_tab(WindowTab::new(survivor_id, false), 2);
             session::save(db, &mut first)?;
             // editor-2 has only doomed viewports, so its activation must become NULL.
-            let mut second = WindowSession::new("editor-2".into(), WindowKind::Editor);
+            let mut second = WindowSession::new("editor-2".into());
             second.insert_tab(WindowTab::new(doomed, true), 0);
             session::save(db, &mut second)?;
 

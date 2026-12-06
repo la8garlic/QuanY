@@ -21,14 +21,14 @@
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'",
       "capabilities": [{
         "identifier": "application-windows",
-        "windows": ["editor-*", "settings", "tool-dir", "tool-outline", "ref-*", "ref-card-*"],
+        "windows": ["editor-*", "settings", "tool-outline"],
         "permissions": ["core:event:allow-listen", "core:event:allow-unlisten",
           "core:window:allow-close", "core:window:allow-start-dragging",
           "core:window:allow-set-always-on-top", "core:window:allow-set-focus",
           "core:window:allow-outer-position", "core:window:allow-outer-size"]
       }, {
         "identifier": "editor",
-        "windows": ["editor-*", "ref-*", "ref-card-*"],
+        "windows": ["editor-*"],
         "permissions": ["core:window:allow-hide", "core:window:allow-minimize", "core:window:allow-is-maximized",
           "core:window:allow-toggle-maximize", "core:window:allow-internal-toggle-maximize",
           "core:window:allow-set-always-on-top", "core:window:allow-outer-position", "core:window:allow-outer-size",

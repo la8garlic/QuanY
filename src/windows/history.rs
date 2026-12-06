@@ -12,7 +12,7 @@ use super::{
     manager::WindowManager,
     native::{capture_geometry, focus, show_when_ready},
     session,
-    session::{WindowKind, WindowSession, WindowTab},
+    session::{WindowSession, WindowTab},
 };
 use crate::{
     error::Result,
@@ -301,9 +301,7 @@ pub fn reopen_last_closed(app: &AppHandle, into: &str) -> Result<Option<WindowSe
 fn editor_group(app: &AppHandle, db: &rusqlite::Connection) -> Result<Vec<WindowSession>> {
     let mut layouts: Vec<WindowSession> = session::list(db)?
         .into_iter()
-        .filter(|layout| {
-            layout.kind == WindowKind::Editor && app.get_webview_window(&layout.id).is_some()
-        })
+        .filter(|layout| app.get_webview_window(&layout.id).is_some())
         .collect();
     for layout in &mut layouts {
         // A window that is already tearing down cannot report its placement; keep the stored one.
@@ -427,9 +425,7 @@ pub fn restore_layout_snapshot(
         // `WorkspaceWatch` reference instead of leaking both.
         let old: Vec<WindowSession> = session::list(db)?
             .into_iter()
-            .filter(|layout| {
-                layout.kind == WindowKind::Editor && app.get_webview_window(&layout.id).is_some()
-            })
+            .filter(|layout| app.get_webview_window(&layout.id).is_some())
             .collect();
         for window in &old {
             session::erase(db, &window.id)?;
@@ -453,7 +449,7 @@ mod tests {
     use crate::storage::Place;
 
     fn session(id: &str) -> WindowSession {
-        WindowSession::new(id.to_owned(), WindowKind::Editor)
+        WindowSession::new(id.to_owned())
     }
 
     /// Closing windows one after another must keep the layout that existed before the *first*
@@ -497,7 +493,7 @@ mod tests {
         library.access(|Session { db, .. }| {
             let first = storage::insert_scratch(db)?;
             let second = storage::insert_scratch(db)?;
-            let mut stored = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            let mut stored = WindowSession::new("editor-1".into());
             stored.insert_tab(WindowTab::new(first, false), 0);
             stored.insert_tab(WindowTab::new(second, false), 1);
             session::save(db, &mut stored)?;
@@ -508,9 +504,9 @@ mod tests {
             let stored_tab_ids: Vec<i64> = stored.tabs.iter().map(|tab| tab.tab_id).collect();
 
             // A window whose only document was deleted, and one with nothing left at all.
-            let mut gone = WindowSession::new("editor-2".into(), WindowKind::Editor);
+            let mut gone = WindowSession::new("editor-2".into());
             gone.insert_tab(WindowTab::new(999_999, false), 0);
-            let mut also_gone = WindowSession::new("editor-3".into(), WindowKind::Editor);
+            let mut also_gone = WindowSession::new("editor-3".into());
             also_gone.insert_tab(WindowTab::new(999_998, false), 0);
 
             let mut plan = plan_rebuild_all(db, vec![stored.clone(), gone, also_gone])?;
@@ -540,11 +536,11 @@ mod tests {
             );
 
             // A snapshot with nothing recoverable is refused instead of wiping the live windows.
-            let mut emptied = WindowSession::new("editor-4".into(), WindowKind::Editor);
+            let mut emptied = WindowSession::new("editor-4".into());
             emptied.insert_tab(WindowTab::new(999_997, false), 0);
             assert!(plan_rebuild_all(db, vec![emptied]).is_err());
             // An empty window with a folder still has something to restore.
-            let mut folder = WindowSession::new("editor-5".into(), WindowKind::Editor);
+            let mut folder = WindowSession::new("editor-5".into());
             folder.folder = Some(dir.path().to_path_buf());
             let plan = plan_rebuild_all(db, vec![folder])?;
             assert_eq!(plan.len(), 1);
@@ -561,7 +557,7 @@ mod tests {
         let library = Library::open(dir.path(), dir.path(), false)?;
         library.access(|Session { db, .. }| {
             let live_doc = storage::insert_scratch(db)?;
-            let mut window = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            let mut window = WindowSession::new("editor-1".into());
             window.insert_tab(WindowTab::new(live_doc, false), 0);
             session::save(db, &mut window)?;
             let tab_id = window.tabs[0].tab_id;
@@ -571,7 +567,7 @@ mod tests {
                 position: 0,
                 tab: WindowTab::new(999_999, false),
             };
-            let mut stale_window = WindowSession::new("editor-7".into(), WindowKind::Editor);
+            let mut stale_window = WindowSession::new("editor-7".into());
             stale_window.insert_tab(WindowTab::new(999_998, false), 0);
             let good = Closed::Tab {
                 window_id: "editor-1".into(),
@@ -605,7 +601,7 @@ mod tests {
             assert!(pop_reopenable(db)?.is_none());
 
             // A window whose documents all vanished is discarded rather than returned.
-            let mut gone = WindowSession::new("editor-8".into(), WindowKind::Editor);
+            let mut gone = WindowSession::new("editor-8".into());
             gone.insert_tab(WindowTab::new(999_997, false), 0);
             storage::push_closed_history(
                 db,
@@ -626,7 +622,7 @@ mod tests {
         library.access(|Session { db, .. }| {
             let first = storage::insert_scratch(db)?;
             let second = storage::insert_scratch(db)?;
-            let mut closed = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            let mut closed = WindowSession::new("editor-1".into());
             closed.insert_tab(WindowTab::new(first, false), 0);
             closed.insert_tab(WindowTab::new(second, false), 1);
             session::save(db, &mut closed)?;

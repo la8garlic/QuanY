@@ -11,7 +11,7 @@ use crate::{
     archive, chunks,
     events::StatusSlots,
     storage::{self, Library, Session},
-    windows::session::{self, WindowKind, WindowSession},
+    windows::session::{self, WindowSession},
 };
 use quany_protocol::{
     AgentCommand, BridgeEvent, EventTopic, Failure, PatchEdit, Request, Response, Target,
@@ -120,7 +120,7 @@ fn local_pipe_authentication_and_document_exchange() -> Result<()> {
                                 let tx = db.transaction()?;
                                 let id = storage::insert_scratch_with_body(&tx, &body)?;
                                 let mut layout =
-                                    WindowSession::new("editor-1".into(), WindowKind::Editor);
+                                    WindowSession::new("editor-1".into());
                                 layout.insert_tab(session::WindowTab::new(id, false), 0);
                                 session::save(&tx, &mut layout)?;
                                 tx.commit()?;

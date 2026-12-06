@@ -9,7 +9,7 @@
 //! A broken row never breaks the application: every entry is validated on its own and an
 //! invalid one is skipped with a note on stderr, so a typo costs one pipe and not the run.
 use super::Ipc;
-use crate::{events::valid_source, runtime::RuntimeProfile, windows, windows::card::clip};
+use crate::{events::valid_source, runtime::RuntimeProfile, windows};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -288,6 +288,18 @@ async fn read_limited<R: AsyncRead + Unpin>(
     let mut buffer = Vec::new();
     reader.take(limit as u64).read_to_end(&mut buffer).await?;
     Ok(buffer)
+}
+
+/// Truncate to `limit` bytes without ever splitting a character.
+fn clip(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
 }
 
 /// What the user sees when a pipe fails: its own first line of stderr, or the exit code.

@@ -40,7 +40,7 @@ pub(super) fn inventory(
                 "active": layout.active_doc == Some(tab.doc_id), "conflict": conflict(tab.doc_id),
             }))
         }).collect::<Result<Vec<_>>>()?;
-        Ok(json!({"window_id": layout.id, "kind": layout.kind, "active_doc": layout.active_doc,
+        Ok(json!({"window_id": layout.id, "active_doc": layout.active_doc,
             "visible": shown,
             "folder": layout.folder, "tabs": tabs}))
     }).collect()
@@ -73,12 +73,7 @@ pub(super) fn target_doc(
             .iter()
             .rev()
             .find(|(_, shown)| *shown)
-            .or_else(|| {
-                layouts
-                    .iter()
-                    .rev()
-                    .find(|(layout, _)| layout.kind == windows::session::WindowKind::Editor)
-            })
+            .or_else(|| layouts.first())
             .and_then(|(layout, _)| layout.active_doc),
         Target::Path(path) => {
             let path = dunce::canonicalize(&path).or_else(|error| {

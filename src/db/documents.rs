@@ -596,7 +596,7 @@ mod tests {
             let id = insert_scratch(db)?;
             assert!(is_document_open_writable(db, id)?);
             db.execute(
-                "INSERT INTO windows(id,kind,active_tab,z_order) VALUES('editor-1','editor',NULL,0)",
+                "INSERT INTO windows(id,active_tab,z_order) VALUES('editor-1',NULL,0)",
                 [],
             )?;
             db.execute(

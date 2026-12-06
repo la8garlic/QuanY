@@ -3,7 +3,7 @@
 use super::{documents::edit_window, Ipc};
 use crate::{
     error::{Error, Result},
-    events::emit::{emit_metadata, emit_reload, with_library},
+    events::emit::{emit_metadata, with_library},
     files,
     folders::{self, Folder, SearchHit, SearchResult, WorkspaceWatch},
     format,
@@ -96,16 +96,9 @@ pub async fn create_file_in_folder(
     window: WebviewWindow,
     name: String,
     relative_dir: Option<PathBuf>,
-    target_window: Option<String>,
 ) -> Ipc<i64> {
-    windows::require_app_window(&window)?;
-    let label = window.label().to_owned();
-    // A main editor creates the file in its own folder; the directory panel names or follows one.
-    let id = if windows::is_main_editor(&label) {
-        label
-    } else {
-        editor_target(app.clone(), target_window).await?
-    };
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
     with_library(app, move |app, _, Session { db, tracked }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         let root = workspace(db, &id)?;
@@ -253,31 +246,6 @@ pub async fn choose_document_path(
     }))
 }
 
-/// The main editor a panel acts on: the one it named, or the editor that last had focus.
-async fn editor_target(app: AppHandle, requested: Option<String>) -> Ipc<String> {
-    with_library(app, move |app, _, Session { db, .. }| {
-        if let Some(requested) = requested {
-            if !windows::is_main_editor(&requested) {
-                return Err("The target must be a main editor window".into());
-            }
-            session::require(db, &requested)?;
-            return Ok(requested);
-        }
-        windows::active_context(app, db)?
-            .map(|context| context.window_id)
-            .ok_or_else(|| Error::from("No editor window is available"))
-    })
-    .await
-}
-
-/// The folder a tool panel should read, resolved from the editor it follows.
-async fn target_folder(app: AppHandle, target: String) -> Ipc<Option<PathBuf>> {
-    with_library(app, move |_, _, Session { db, .. }| {
-        Ok(session::require(db, &target)?.folder)
-    })
-    .await
-}
-
 fn relative_path(root: &Path, path: &Path) -> Result<String> {
     let root = dunce::canonicalize(root)?;
     let path = dunce::canonicalize(path)?;
@@ -287,98 +255,15 @@ fn relative_path(root: &Path, path: &Path) -> Result<String> {
     Ok(relative.to_string_lossy().replace('\\', "/"))
 }
 
-/// Scan the folder bound to a main editor, so `tool-dir` can show the same tree as the overlay.
-#[tauri::command(rename_all = "snake_case")]
-pub async fn scan_folder_for_window(
-    app: AppHandle,
-    window: WebviewWindow,
-    window_id: Option<String>,
-) -> Ipc<Folder> {
-    windows::require_app_window(&window)?;
-    let target = editor_target(app.clone(), window_id).await?;
-    let Some(folder) = target_folder(app, target).await? else {
-        return Ok(Folder::unbound());
-    };
-    Ok(
-        tauri::async_runtime::spawn_blocking(move || folders::scan_folder(&folder))
-            .await
-            .expect("folder scanner aborted"),
-    )
-}
-
-/// Wait for the next change of the folder bound to a main editor. `None` means the editor has
-/// no folder, so there is nothing to watch.
-#[tauri::command(rename_all = "snake_case")]
-pub async fn wait_folder_change_for_window(
-    app: AppHandle,
-    window: WebviewWindow,
-    window_id: Option<String>,
-    after: Option<u64>,
-) -> Ipc<Option<u64>> {
-    windows::require_app_window(&window)?;
-    let target = editor_target(app.clone(), window_id).await?;
-    let Some(folder) = target_folder(app.clone(), target).await? else {
-        return Ok(None);
-    };
-    Ok(app
-        .state::<WorkspaceWatch>()
-        .wait_folder_change(&folder, after)
-        .await)
-}
-
-/// Open a file the directory panel found directly in a main editor and focus it.
-#[tauri::command(rename_all = "snake_case")]
-pub async fn open_file_in_editor(
-    app: AppHandle,
-    window: WebviewWindow,
-    target_window: Option<String>,
-    path: Option<String>,
-    relative: Option<String>,
-    doc_id: Option<i64>,
-) -> Ipc<i64> {
-    windows::require_app_window(&window)?;
-    let target = editor_target(app.clone(), target_window).await?;
-    let focus = target.clone();
-    let (doc, tab) = with_library(app.clone(), move |app, _, Session { db, tracked }| {
-        app.state::<lifecycle::Coordinator>().ensure_idle()?;
-        let doc = match (doc_id, path, relative) {
-            (Some(doc), _, _) => {
-                tracked.track(db, doc)?;
-                doc
-            }
-            (None, Some(path), _) => {
-                let path = dunce::canonicalize(PathBuf::from(path))?;
-                let file = files::open_disk_file(db, tracked, &path)?;
-                emit_reload(app, db, &file)?;
-                file.id
-            }
-            (None, None, Some(relative)) => {
-                let root = workspace(db, &target)?;
-                let path = folders::document_in_folder(&root, Path::new(&relative))?;
-                let file = files::open_disk_file(db, tracked, &path)?;
-                emit_reload(app, db, &file)?;
-                file.id
-            }
-            (None, None, None) => return Err("No file was given".into()),
-        };
-        let layout = windows::attach_document(app, db, &target, doc, false)?;
-        Ok((doc, layout.active_tab.ok_or("The opened tab is missing")?))
-    })
-    .await?;
-    windows::on_main(&app, move |app| windows::focus_document(app, &focus, doc)).await?;
-    Ok(tab)
-}
-
 #[tauri::command(rename_all = "snake_case")]
 pub async fn create_directory_in_folder(
     app: AppHandle,
     window: WebviewWindow,
     name: String,
     relative_parent: Option<String>,
-    target_window: Option<String>,
 ) -> Ipc<String> {
-    windows::require_app_window(&window)?;
-    let target = editor_target(app.clone(), target_window).await?;
+    windows::require_editor(&window)?;
+    let target = window.label().to_owned();
     with_library(app, move |_, _, Session { db, .. }| {
         let root = workspace(db, &target)?;
         let parent = match relative_parent {
@@ -397,10 +282,9 @@ pub async fn rename_workspace_path(
     window: WebviewWindow,
     relative: String,
     new_name: String,
-    target_window: Option<String>,
 ) -> Ipc<String> {
-    windows::require_app_window(&window)?;
-    let target = editor_target(app.clone(), target_window).await?;
+    windows::require_editor(&window)?;
+    let target = window.label().to_owned();
     with_library(app, move |app, _, Session { db, tracked }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         let root = workspace(db, &target)?;
@@ -420,10 +304,9 @@ pub async fn move_workspace_path(
     window: WebviewWindow,
     relative: String,
     target_dir: Option<String>,
-    target_window: Option<String>,
 ) -> Ipc<String> {
-    windows::require_app_window(&window)?;
-    let target = editor_target(app.clone(), target_window).await?;
+    windows::require_editor(&window)?;
+    let target = window.label().to_owned();
     with_library(app, move |app, _, Session { db, tracked }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         let root = workspace(db, &target)?;
@@ -448,10 +331,9 @@ pub async fn delete_workspace_path(
     window: WebviewWindow,
     relative: String,
     expected_path: String,
-    target_window: Option<String>,
 ) -> Ipc<()> {
-    windows::require_app_window(&window)?;
-    let target = editor_target(app.clone(), target_window).await?;
+    windows::require_editor(&window)?;
+    let target = window.label().to_owned();
     with_library(app, move |app, _, Session { db, tracked }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         let root = workspace(db, &target)?;

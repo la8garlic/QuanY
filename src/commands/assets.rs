@@ -26,25 +26,18 @@ pub fn open_data_dir(
 
 /// Reveal a document in Explorer.
 ///
-/// An open document is revealed through its linked file. A path relative to the folder of a main
-/// editor is revealed without ever being opened, which is what the directory panel needs when it
-/// asks for a file the editor has not loaded.
+/// An open document is revealed through its linked file. A path relative to the folder of this
+/// editor is revealed without ever being opened.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn open_document_location(
     app: AppHandle,
     window: WebviewWindow,
     doc_id: Option<i64>,
     relative: Option<String>,
-    target_window: Option<String>,
 ) -> Ipc<()> {
-    windows::require_app_window(&window)?;
-    let label = window.label().to_owned();
+    windows::require_editor(&window)?;
+    let target = window.label().to_owned();
     if let Some(relative) = relative {
-        let target = if windows::is_main_editor(&label) {
-            label
-        } else {
-            super::editor_target(app.clone(), target_window).await?
-        };
         return with_library(app, move |_, _, Session { db, .. }| {
             let root = session::require(db, &target)?
                 .folder

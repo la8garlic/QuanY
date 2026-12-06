@@ -9,12 +9,8 @@
 //! * [`TabDragPreview`] — which window is currently highlighted as a cross-window drop target.
 //! * [`SearchRegistry`] — the generation counter that cancels a superseded folder search.
 //! * [`GeometryDebouncer`] — the ticket that lets only the newest settle of a drag persist.
-//! * [`CardStore`] — the excerpts of the torn-out reference cards, dropped with their windows.
 //! * `BurstGuard` — the close-burst baseline, in [`super::history`].
-use super::{
-    card::{CardStore, ReferenceCard},
-    session, DocumentJump,
-};
+use super::{session, DocumentJump};
 use crate::{
     error::Result,
     files::ExternalConflict,
@@ -22,12 +18,11 @@ use crate::{
     storage::{self, Library},
     windows::lifecycle::Coordinator,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use session::WindowSession;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, MutexGuard,
@@ -38,25 +33,19 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use super::history::BurstGuard;
 
 pub const SETTINGS: &str = "settings";
-/// The singleton directory panel window. It is a transient tool window: it never enters the
+/// The singleton outline panel window. It is a transient tool window: it never enters the
 /// `windows` table, never flushes and never keeps the application alive.
-pub const TOOL_DIRECTORY: &str = "tool-dir";
-/// The singleton outline panel window, transient for the same reasons as [`TOOL_DIRECTORY`].
 pub const TOOL_OUTLINE: &str = "tool-outline";
-pub const TOOL_WINDOWS: [&str; 2] = [TOOL_DIRECTORY, TOOL_OUTLINE];
 
 #[derive(Default)]
 pub struct WindowManager {
     next_editor: AtomicU64,
-    next_reference: AtomicU64,
-    next_card: AtomicU64,
     state: Mutex<WindowState>,
     frames: FirstFrameGate,
     searches: SearchRegistry,
     drag: TabDragPreview,
     geometry: GeometryDebouncer,
     burst: Mutex<BurstGuard>,
-    cards: CardStore,
 }
 
 /// The three per-window bits that always change together: who bootstrapped, who is on screen and
@@ -238,53 +227,16 @@ impl WindowManager {
         )
     }
 
-    /// The label for the next read-only comparison window.
-    pub fn next_reference_id(&self) -> String {
-        format!(
-            "ref-{}",
-            self.next_reference.fetch_add(1, Ordering::Relaxed) + 1
-        )
-    }
-
-    /// The label for the next torn-out reference card. Cards are pure memory, so the counter is
-    /// never restored: a fresh run starts again at `ref-card-1`.
-    pub fn next_card_id(&self) -> String {
-        format!(
-            "ref-card-{}",
-            self.next_card.fetch_add(1, Ordering::Relaxed) + 1
-        )
-    }
-
-    pub fn store_card(&self, card: ReferenceCard) {
-        self.cards.insert(card);
-    }
-
-    pub fn card(&self, id: &str) -> Option<ReferenceCard> {
-        self.cards.get(id)
-    }
-
-    pub fn card_count(&self) -> usize {
-        self.cards.len()
-    }
-
-    /// Drop a card whose window is gone, so its excerpt can never outlive it.
-    pub fn forget_card(&self, id: &str) {
-        self.cards.remove(id);
-    }
-
-    /// Drop every excerpt at once, which is what an exit does once the card windows are gone.
-    pub fn forget_all_cards(&self) {
-        self.cards.clear();
-    }
-
     /// Keep the id counter ahead of the ids already stored in the library.
     pub(super) fn remember_editor_id(&self, highest: u64) {
         self.next_editor.store(highest, Ordering::Relaxed);
     }
 
-    /// Remember which main editor last held the focus, so `tool-dir` and `tool-outline` can
-    /// follow it.
-    pub(super) fn set_active_editor(&self, window_id: &str) {
+    /// Remember which main editor last held the focus, so `tool-outline` can follow it.
+    ///
+    /// Commands call this too: the editor that asks for the outline panel is by definition the
+    /// one the panel has to follow, even if the OS never sent us a focus event for it.
+    pub fn set_active_editor(&self, window_id: &str) {
         self.lock().active = Some(window_id.to_owned());
     }
 
@@ -379,7 +331,7 @@ impl WindowManager {
         capabilities: RuntimeCapabilities,
         listed: impl Fn(&str) -> bool,
     ) -> Result<WindowBootstrap> {
-        let mut windows = list_windows(db, listed)?;
+        let windows = list_windows(db, listed)?;
         let layout = windows
             .iter()
             .find(|layout| layout.id == id)
@@ -389,9 +341,6 @@ impl WindowManager {
             .active_doc
             .map(|doc_id| library.document(db, doc_id))
             .transpose()?;
-        // A comparison window bootstraps from its own row, but the session it hands the front
-        // end only lists the main editors: panels are not windows the user can switch between.
-        windows.retain(|window| window.kind == session::WindowKind::Editor);
         let snapshot = WindowBootstrap {
             layout,
             prefs: storage::prefs(db)?,
@@ -413,36 +362,19 @@ fn numbered(label: &str, prefix: &str) -> bool {
     })
 }
 
-/// `editor-N`: a normal main editor. It decides the exit policy, participates in
+/// `editor-N`: the only kind of document window. It decides the exit policy, participates in
 /// `merge_all_windows`, the close-burst guard and layout snapshots.
 pub fn is_main_editor(label: &str) -> bool {
     numbered(label, "editor-")
 }
 
-/// `ref-N`: a light read-only comparison window.
-pub fn is_reference_window(label: &str) -> bool {
-    numbered(label, "ref-")
-}
-
-/// A transient tool panel (`tool-dir`, `tool-outline`): no session rows, no flush, no exit vote.
-pub fn is_tool_window(label: &str) -> bool {
-    TOOL_WINDOWS.contains(&label)
-}
-
-/// `ref-card-N`: a torn-out reference note. It renders an excerpt rather than a document, so it
-/// is neither an editor window nor a docked panel: no session row, no flush, no exit vote, and
-/// destroying it only releases the excerpt it holds.
-pub fn is_reference_card(label: &str) -> bool {
-    numbered(label, "ref-card-")
-}
-
-/// Every window that holds document viewports: main editors and reference windows.
-pub fn is_editor_window(label: &str) -> bool {
-    is_main_editor(label) || is_reference_window(label)
+/// `tool-outline`: the one transient tool panel. No session row, no flush, no exit vote.
+pub fn is_outline_window(label: &str) -> bool {
+    label == TOOL_OUTLINE
 }
 
 pub fn is_app_window(label: &str) -> bool {
-    is_editor_window(label) || is_tool_window(label) || is_reference_card(label) || label == SETTINGS
+    is_main_editor(label) || is_outline_window(label) || label == SETTINGS
 }
 
 pub fn require_app_window(window: &WebviewWindow) -> std::result::Result<(), String> {
@@ -453,22 +385,13 @@ pub fn require_app_window(window: &WebviewWindow) -> std::result::Result<(), Str
     }
 }
 
-/// Mutating commands stay reserved to main editors; a read-only comparison window may not
-/// stage, close tabs or rearrange the workspace.
+/// Mutating commands stay reserved to main editors; the outline panel may not stage, close tabs
+/// or rearrange the workspace.
 pub fn require_editor(window: &WebviewWindow) -> std::result::Result<(), String> {
     if is_main_editor(window.label()) {
         Ok(())
     } else {
         Err("This command requires a QuanY editor window".to_owned())
-    }
-}
-
-/// Commands a reference window may call: bootstrapping and reading the document it mirrors.
-pub fn require_document_window(window: &WebviewWindow) -> std::result::Result<(), String> {
-    if is_editor_window(window.label()) {
-        Ok(())
-    } else {
-        Err("This command requires a QuanY document window".to_owned())
     }
 }
 
@@ -487,34 +410,9 @@ pub async fn on_main<T: Send + 'static>(
     receive.await.map_err(|error| error.to_string())?
 }
 
-/// The main editor a panel should follow: which folder it has bound, which document and
-/// viewport are active. Broadcast as `active-editor-changed`, and returned by
-/// `get_active_editor_context` so a freshly opened panel starts from the right place.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ActiveEditorContext {
-    pub window_id: String,
-    pub folder: Option<PathBuf>,
-    pub active_doc: Option<i64>,
-    pub active_tab: Option<i64>,
-}
-
-impl ActiveEditorContext {
-    pub(super) fn of(layout: &WindowSession) -> Self {
-        Self {
-            window_id: layout.id.clone(),
-            folder: layout.folder.clone(),
-            active_doc: layout.active_doc,
-            active_tab: layout.active_tab,
-        }
-    }
-}
-
 /// Resolve the active main editor: the one that last held the focus when it is still live,
 /// otherwise the most recently used live main editor.
-pub fn active_context(
-    app: &AppHandle,
-    db: &rusqlite::Connection,
-) -> Result<Option<ActiveEditorContext>> {
+pub fn active_editor_id(app: &AppHandle, db: &rusqlite::Connection) -> Result<Option<String>> {
     let preferred = app.state::<WindowManager>().active_editor();
     let sessions = session::list(db)?;
     let live_main = |layout: &WindowSession| {
@@ -524,7 +422,7 @@ pub fn active_context(
         .and_then(|id| sessions.iter().find(|layout| layout.id == id))
         .filter(|layout| live_main(layout))
         .or_else(|| sessions.iter().rev().find(|layout| live_main(layout)));
-    Ok(active.map(ActiveEditorContext::of))
+    Ok(active.map(|layout| layout.id.clone()))
 }
 
 #[derive(Serialize)]
@@ -554,10 +452,7 @@ pub(super) fn listed_window(app: &AppHandle, id: &str) -> bool {
 }
 
 pub fn live_sessions(app: &AppHandle, db: &rusqlite::Connection) -> Result<Vec<WindowSession>> {
-    Ok(list_windows(db, |id| listed_window(app, id))?
-        .into_iter()
-        .filter(|layout| layout.kind == session::WindowKind::Editor)
-        .collect())
+    list_windows(db, |id| listed_window(app, id))
 }
 
 pub fn bootstrap(
@@ -590,7 +485,6 @@ pub fn bootstrap(
 mod tests {
     use super::*;
     use crate::storage::{Library, Session};
-    use session::WindowKind;
 
     #[test]
     fn bootstrap_packs_the_active_document_and_registers_only_a_valid_window() -> Result<()> {
@@ -604,7 +498,7 @@ mod tests {
             in_app_update: true,
         };
         library.access(|Session { db, .. }| {
-            let mut layout = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            let mut layout = WindowSession::new("editor-1".into());
             let id = layout.add_scratch(db)?;
             library.stage(
                 db,
@@ -670,86 +564,33 @@ mod tests {
         })
     }
 
+    /// Only `editor-*`, `settings` and `tool-outline` are application windows, and only
+    /// `editor-*` may mutate anything.
     #[test]
-    fn settings_has_app_access_without_editor_access() {
+    fn only_editors_settings_and_the_outline_panel_are_app_windows() {
         for label in ["editor-1", "editor-42"] {
-            assert!(is_app_window(label));
-            assert!(is_editor_window(label));
             assert!(is_main_editor(label));
-            assert!(!is_reference_window(label));
-            assert!(!is_tool_window(label));
+            assert!(is_app_window(label));
+            assert!(!is_outline_window(label));
         }
         assert!(is_app_window(SETTINGS));
-        assert!(!is_editor_window(SETTINGS));
-        for label in ["other", "editor-", "editor-test", "settings-2"] {
-            assert!(!is_app_window(label));
-            assert!(!is_editor_window(label));
+        assert!(!is_main_editor(SETTINGS));
+        assert!(!is_outline_window(SETTINGS));
+        assert!(is_outline_window(TOOL_OUTLINE));
+        assert!(is_app_window(TOOL_OUTLINE));
+        assert!(!is_main_editor(TOOL_OUTLINE));
+        for label in [
+            "other",
+            "editor-",
+            "editor-test",
+            "settings-2",
+            "ref-1",
+            "tool-outline-2",
+        ] {
+            assert!(!is_app_window(label), "{label} must stay outside");
+            assert!(!is_main_editor(label), "{label} must stay outside");
+            assert!(!is_outline_window(label), "{label} must stay outside");
         }
-    }
-
-    /// A reference window holds a document viewport but never votes on exit or merges, and a
-    /// tool window is a panel rather than a document window.
-    #[test]
-    fn reference_and_tool_labels_stay_outside_the_main_editor_guards() {
-        for label in ["ref-1", "ref-27"] {
-            assert!(is_reference_window(label));
-            assert!(is_editor_window(label));
-            assert!(is_app_window(label));
-            assert!(!is_main_editor(label));
-            assert!(!is_tool_window(label));
-        }
-        for label in [TOOL_DIRECTORY, TOOL_OUTLINE] {
-            assert!(is_tool_window(label));
-            assert!(is_app_window(label));
-            assert!(!is_editor_window(label));
-            assert!(!is_main_editor(label));
-            assert!(!is_reference_window(label));
-        }
-        for label in ["ref-", "ref-x", "tool-other", "tool-dir-2"] {
-            assert!(!is_reference_window(label));
-            assert!(!is_tool_window(label));
-            assert!(!is_editor_window(label));
-        }
-    }
-
-    /// A reference card is an application window the front end may talk to, but it is not a
-    /// document window and never counts as a docked panel.
-    #[test]
-    fn reference_card_labels_are_app_windows_without_a_viewport() {
-        for label in ["ref-card-1", "ref-card-42"] {
-            assert!(is_reference_card(label));
-            assert!(is_app_window(label));
-            assert!(!is_editor_window(label));
-            assert!(!is_main_editor(label));
-            assert!(!is_reference_window(label));
-            assert!(!is_tool_window(label));
-        }
-        for label in ["ref-card-", "ref-card-x", "ref-cardx-1", "ref-1"] {
-            assert!(!is_reference_card(label));
-        }
-        // The comparison-window prefix must not swallow card labels, and vice versa.
-        assert!(is_reference_window("ref-7") && !is_reference_card("ref-7"));
-    }
-
-    /// Every card id is fresh, and a destroyed card takes its excerpt with it.
-    #[test]
-    fn cards_get_fresh_ids_and_are_forgotten_when_closed() {
-        let manager = WindowManager::default();
-        let first = manager.next_card_id();
-        let second = manager.next_card_id();
-        assert_eq!((first.as_str(), second.as_str()), ("ref-card-1", "ref-card-2"));
-        manager.store_card(ReferenceCard::new(
-            first.clone(),
-            "标题".into(),
-            "摘录".into(),
-            "draft".into(),
-            3,
-        ));
-        assert_eq!(manager.card_count(), 1);
-        assert_eq!(manager.card(&first).map(|card| card.line), Some(3));
-        manager.forget_card(&first);
-        assert_eq!(manager.card_count(), 0);
-        assert!(manager.card(&first).is_none());
     }
 
     /// The gate keeps the newest focus flag and resolves exactly once.

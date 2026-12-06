@@ -129,7 +129,8 @@ fn set_journal_mode(db: &Connection, mode: &str) -> Result<()> {
     Ok(())
 }
 
-/// Document tables. Identical in every schema version, so a migration never touches them.
+/// Document tables. Every schema version this build ships is identical here, so nothing in
+/// this file is ever migrated.
 const DOCUMENT_SCHEMA: &str = "
     CREATE TABLE documents (
         id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE COLLATE NOCASE,
@@ -153,15 +154,22 @@ const DOCUMENT_SCHEMA: &str = "
         body TEXT NOT NULL, written INTEGER NOT NULL, created INTEGER NOT NULL DEFAULT (unixepoch())
      );
      CREATE INDEX revision_doc ON revisions(doc_id, seq DESC);
+     CREATE TABLE document_sync (
+        doc_id INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL DEFAULT 0,
+        external_version INTEGER,
+        external_hold INTEGER NOT NULL DEFAULT 0,
+        agent_hold INTEGER NOT NULL DEFAULT 0
+     );
      CREATE TABLE prefs (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
-/// v2 window model: one document may back any number of independently placed viewports.
+/// Window model: one document may back any number of independently placed viewports.
 /// `windows.active_tab` deliberately carries no foreign key — the application keeps it
 /// pointing at a `tab_id` owned by the same window.
 const WINDOW_SCHEMA: &str = "
      CREATE TABLE windows (
-        id TEXT PRIMARY KEY, kind TEXT NOT NULL, folder TEXT, x INTEGER, y INTEGER,
+        id TEXT PRIMARY KEY, folder TEXT, x INTEGER, y INTEGER,
         width INTEGER, height INTEGER, maximized INTEGER NOT NULL DEFAULT 0,
         pinned INTEGER NOT NULL DEFAULT 0, active_tab INTEGER,
         z_order INTEGER NOT NULL DEFAULT 0
@@ -187,174 +195,41 @@ const WINDOW_SCHEMA: &str = "
      CREATE INDEX layout_snapshots_kind_created ON layout_snapshots(kind, created DESC);
 ";
 
-struct LegacyWindow {
-    id: String,
-    kind: String,
-    folder: Option<String>,
-    x: Option<i32>,
-    y: Option<i32>,
-    width: Option<u32>,
-    height: Option<u32>,
-    maximized: bool,
-    pinned: bool,
-    active_doc: Option<i64>,
-    z_order: i64,
-}
-
-struct LegacyTab {
-    window_id: String,
-    doc_id: i64,
-    position: i64,
-    read_only: bool,
-}
-
-/// Rebuild the window tables in place. `PRAGMA foreign_keys` is a no-op inside a transaction,
-/// so the constraint checks stay off while the old tables are dropped and repopulated, and the
-/// result is validated with `foreign_key_check` once the pragma is back on.
-fn migrate_v1_to_v2(db: &mut Connection) -> Result<()> {
-    let windows: Vec<LegacyWindow> = {
-        let mut statement = db.prepare(
-            "SELECT id,kind,folder,x,y,width,height,maximized,pinned,active_doc,z_order
-             FROM windows",
-        )?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok(LegacyWindow {
-                    id: row.get(0)?,
-                    kind: row.get(1)?,
-                    folder: row.get(2)?,
-                    x: row.get(3)?,
-                    y: row.get(4)?,
-                    width: row.get(5)?,
-                    height: row.get(6)?,
-                    maximized: row.get(7)?,
-                    pinned: row.get(8)?,
-                    active_doc: row.get(9)?,
-                    z_order: row.get(10)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
-    };
-    let tabs: Vec<LegacyTab> = {
-        let mut statement = db.prepare(
-            "SELECT window_id,doc_id,position,read_only FROM window_tabs
-             ORDER BY window_id,position",
-        )?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok(LegacyTab {
-                    window_id: row.get(0)?,
-                    doc_id: row.get(1)?,
-                    position: row.get(2)?,
-                    read_only: row.get(3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
-    };
-    db.execute_batch("PRAGMA foreign_keys=OFF;")?;
-    let rebuilt = (|| -> Result<()> {
-        let tx = db.transaction()?;
-        tx.execute_batch("DROP TABLE window_tabs; DROP TABLE windows;")?;
-        tx.execute_batch(WINDOW_SCHEMA)?;
-        for window in &windows {
-            tx.execute(
-                "INSERT INTO windows(id,kind,folder,x,y,width,height,maximized,pinned,active_tab,z_order)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,?10)",
-                params![
-                    window.id,
-                    window.kind,
-                    window.folder,
-                    window.x,
-                    window.y,
-                    window.width,
-                    window.height,
-                    window.maximized,
-                    window.pinned,
-                    window.z_order
-                ],
-            )?;
-        }
-        // Every legacy tab keeps the reading position the document itself carried.
-        for tab in &tabs {
-            tx.execute(
-                "INSERT INTO window_tabs(window_id,doc_id,position,read_only,cursor_start,cursor_end,scroll_top)
-                 SELECT ?1,?2,?3,?4,cursor_start,cursor_end,scroll_top FROM documents WHERE id=?2",
-                params![tab.window_id, tab.doc_id, tab.position, tab.read_only],
-            )?;
-        }
-        for window in &windows {
-            let Some(doc_id) = window.active_doc else {
-                continue;
-            };
-            let tab_id: Option<i64> = tx
-                .query_row(
-                    "SELECT tab_id FROM window_tabs WHERE window_id=?1 AND doc_id=?2
-                     ORDER BY position LIMIT 1",
-                    params![window.id, doc_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(tab_id) = tab_id {
-                tx.execute(
-                    "UPDATE windows SET active_tab=?2 WHERE id=?1",
-                    params![window.id, tab_id],
-                )?;
-            }
-        }
-        tx.execute_batch("PRAGMA user_version = 2;")?;
-        tx.commit()?;
-        Ok(())
-    })();
-    // The pragma has to come back on even when the rebuild failed, or the connection would
-    // silently stop enforcing referential integrity for the rest of the process.
-    let restored = db.execute_batch("PRAGMA foreign_keys=ON;");
-    rebuilt?;
-    restored?;
-    let broken: Vec<String> = {
-        let mut statement = db.prepare("PRAGMA foreign_key_check")?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
-    };
-    if !broken.is_empty() {
-        return Err(format!(
-            "Migrating the QuanY library to schema v2 left broken references in: {}",
-            broken.join(", ")
-        )
-        .into());
-    }
-    Ok(())
-}
+/// The only schema version this build knows. Anything else — a brand new database or one left
+/// behind by an older build — is rebuilt from scratch.
+const SCHEMA_VERSION: u32 = 3;
 
 fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
     let version: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    match version {
-        0 => {
+    if version != SCHEMA_VERSION {
+        // `PRAGMA foreign_keys` is a no-op inside a transaction, so the constraint checks have
+        // to be switched off before it starts and back on once it has committed.
+        db.execute_batch("PRAGMA foreign_keys=OFF;")?;
+        let rebuilt = (|| -> Result<()> {
             let tx = db.transaction()?;
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS window_tabs;
+                 DROP TABLE IF EXISTS windows;
+                 DROP TABLE IF EXISTS closed_history;
+                 DROP TABLE IF EXISTS layout_snapshots;
+                 DROP TABLE IF EXISTS document_sync;
+                 DROP TABLE IF EXISTS revisions;
+                 DROP TABLE IF EXISTS stage_receipts;
+                 DROP TABLE IF EXISTS draft_pieces;
+                 DROP TABLE IF EXISTS documents;
+                 DROP TABLE IF EXISTS prefs;",
+            )?;
             tx.execute_batch(DOCUMENT_SCHEMA)?;
             tx.execute_batch(WINDOW_SCHEMA)?;
-            tx.execute_batch("PRAGMA user_version = 2;")?;
+            tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
             tx.commit()?;
-        }
-        1 => migrate_v1_to_v2(db)?,
-        2 => (),
-        _ => return Err(format!("Unsupported QuanY database version {version}").into()),
+            Ok(())
+        })();
+        let restored = db.execute_batch("PRAGMA foreign_keys=ON;");
+        rebuilt?;
+        restored?;
     }
     let tx = db.transaction()?;
-    ensure_column(&tx, "documents", "scroll_pos", "INTEGER")?;
-    ensure_column(&tx, "window_tabs", "scroll_pos", "INTEGER")?;
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS document_sync (
-        doc_id INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
-        version INTEGER NOT NULL DEFAULT 0,
-        external_version INTEGER,
-        external_hold INTEGER NOT NULL DEFAULT 0,
-        agent_hold INTEGER NOT NULL DEFAULT 0
-    )",
-    )?;
     for (key, value) in [
         ("default_folder", serde_json::to_value(default_folder)?),
         ("language", serde_json::json!("zh")),
@@ -362,6 +237,7 @@ fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
         ("restore_session", serde_json::json!(true)),
         ("close_to_tray", serde_json::json!(true)),
         ("silent_empty_draft", serde_json::json!(true)),
+        ("margin_outline", serde_json::json!(true)),
         ("recent_documents", serde_json::json!([])),
     ] {
         tx.execute(
@@ -369,143 +245,6 @@ fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
             params![key, serde_json::to_string(&value)?],
         )?;
     }
-    tx.commit()?;
-    migrate_remove_quick(db)?;
-    Ok(())
-}
-
-/// Preferences that only ever existed for the removed quick capture window. Named once, here,
-/// so the migration can drop them without scattering their names across the crate.
-const LEGACY_QUICK_PREFS: [&str; 3] = ["quick_geometry", "hotkey_quick", "tray_click_action"];
-
-/// Fold a legacy quick-capture window (and every preference that only existed for it) into the
-/// main editors, then delete it.
-///
-/// Nothing the author wrote may be lost: every non-empty draft and every linked file moves to
-/// the most recently raised editor, keeping its read-only flag and reading place. Empty drafts
-/// simply disappear when the author opted into `silent_empty_draft`. The whole migration runs
-/// in one transaction and is idempotent, so a library that never had a quick window is
-/// untouched apart from the stale preference and history rows being cleaned up.
-fn migrate_remove_quick(db: &mut Connection) -> Result<()> {
-    let tx = db.transaction()?;
-    let quick: Vec<String> = {
-        let mut statement =
-            tx.prepare("SELECT id FROM windows WHERE kind='quick' OR id='quick'")?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
-    };
-    let silent_empty_draft: bool = tx
-        .query_row(
-            "SELECT value FROM prefs WHERE key='silent_empty_draft'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .and_then(|value| serde_json::from_str(&value).ok())
-        .unwrap_or(true);
-    for window_id in &quick {
-        let tabs: Vec<(i64, bool, u32, u32, f64, Option<u32>)> = {
-            let mut statement = tx.prepare(
-                "SELECT doc_id,read_only,cursor_start,cursor_end,scroll_top,scroll_pos
-                 FROM window_tabs WHERE window_id=?1 ORDER BY position",
-            )?;
-            let rows = statement
-                .query_map([window_id], |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
-        // Detach the viewports first: `delete_empty_scratch` only removes a draft once no
-        // window references it any more.
-        tx.execute("DELETE FROM window_tabs WHERE window_id=?1", [window_id])?;
-        let mut kept = Vec::new();
-        for tab in tabs {
-            if silent_empty_draft && crate::db::documents::delete_empty_scratch(&tx, tab.0)? {
-                continue;
-            }
-            kept.push(tab);
-        }
-        if kept.is_empty() {
-            continue;
-        }
-        let target: Option<String> = tx
-            .query_row(
-                "SELECT id FROM windows WHERE kind='editor' ORDER BY z_order DESC, id DESC LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let target = match target {
-            Some(id) => id,
-            None => {
-                tx.execute(
-                    "INSERT INTO windows(id,kind,folder,maximized,pinned,active_tab,z_order)
-                     VALUES('editor-1','editor',NULL,0,0,NULL,1)",
-                    [],
-                )?;
-                "editor-1".to_owned()
-            }
-        };
-        let start: i64 = tx.query_row(
-            "SELECT coalesce(max(position), -1) + 1 FROM window_tabs WHERE window_id=?1",
-            [&target],
-            |row| row.get(0),
-        )?;
-        let active: Option<i64> = tx.query_row(
-            "SELECT active_tab FROM windows WHERE id=?1",
-            [&target],
-            |row| row.get(0),
-        )?;
-        let mut first_moved = None;
-        for (offset, tab) in kept.into_iter().enumerate() {
-            let (doc_id, read_only, cursor_start, cursor_end, scroll_top, scroll_pos) = tab;
-            tx.execute(
-                "INSERT INTO window_tabs(window_id,doc_id,position,read_only,cursor_start,cursor_end,scroll_top,scroll_pos)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![
-                    target,
-                    doc_id,
-                    start + offset as i64,
-                    read_only,
-                    cursor_start,
-                    cursor_end,
-                    scroll_top,
-                    scroll_pos
-                ],
-            )?;
-            if first_moved.is_none() {
-                first_moved = Some(tx.last_insert_rowid());
-            }
-        }
-        if active.is_none() {
-            if let Some(tab_id) = first_moved {
-                tx.execute(
-                    "UPDATE windows SET active_tab=?2 WHERE id=?1",
-                    params![target, tab_id],
-                )?;
-            }
-        }
-    }
-    tx.execute("DELETE FROM windows WHERE kind='quick' OR id='quick'", [])?;
-    tx.execute("DELETE FROM closed_history WHERE kind='quick'", [])?;
-    tx.execute(
-        "DELETE FROM prefs WHERE key IN (?1,?2,?3)",
-        params![
-            LEGACY_QUICK_PREFS[0],
-            LEGACY_QUICK_PREFS[1],
-            LEGACY_QUICK_PREFS[2]
-        ],
-    )?;
     tx.commit()?;
     Ok(())
 }
@@ -578,29 +317,13 @@ fn portable_relative_path<'a>(path: &'a Path, previous: &Path) -> Option<&'a Pat
     Some(remaining.as_path())
 }
 
-fn ensure_column(db: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
-    let mut statement = db.prepare(&format!("PRAGMA table_info({table})"))?;
-    let present = statement
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .iter()
-        .any(|name| name == column);
-    if !present {
-        db.execute(
-            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
-            [],
-        )?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         archive,
         chunks::{self, Edit},
-        windows::session::{self, Geometry, WindowKind, WindowSession, WindowTab},
+        windows::session::{self, Geometry, WindowSession, WindowTab},
     };
     use std::path::PathBuf;
 
@@ -632,134 +355,6 @@ mod tests {
             assert_eq!(journal, "wal");
             Ok(())
         })
-    }
-
-    fn foreign_key_check_is_empty(db: &Connection) -> Result<()> {
-        let broken: Vec<String> = {
-            let mut statement = db.prepare("PRAGMA foreign_key_check")?;
-            let rows = statement
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
-        assert!(broken.is_empty(), "foreign_key_check reported {broken:?}");
-        Ok(())
-    }
-
-    /// Removing the quick capture window must never cost the author a word: non-empty drafts
-    /// and linked files move into the existing main editor, and every quick-only preference
-    /// and history row is dropped.
-    #[test]
-    fn migrates_legacy_quick_window_without_losing_nonempty_drafts() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut db = Connection::open_in_memory()?;
-        db.execute_batch("PRAGMA foreign_keys=ON;")?;
-        initialize(&mut db, dir.path())?;
-
-        let empty = insert_scratch(&db)?;
-        let written = insert_scratch_with_body(&db, "速记正文")?;
-        db.execute(
-            "INSERT INTO documents(path,body,modified) VALUES('kept.txt','disk',0)",
-            [],
-        )?;
-        let linked = db.last_insert_rowid();
-
-        db.execute(
-            "INSERT INTO windows(id,kind,folder,maximized,pinned,active_tab,z_order)
-             VALUES('editor-1','editor',NULL,0,0,NULL,3)",
-            [],
-        )?;
-        db.execute(
-            "INSERT INTO windows(id,kind,folder,maximized,pinned,active_tab,z_order)
-             VALUES('quick','quick',NULL,0,1,NULL,9)",
-            [],
-        )?;
-        for (doc_id, position, read_only, cursor_start) in
-            [(empty, 0, 0, 0), (written, 1, 1, 7), (linked, 2, 0, 3)]
-        {
-            db.execute(
-                "INSERT INTO window_tabs(window_id,doc_id,position,read_only,cursor_start,cursor_end,scroll_top)
-                 VALUES('quick',?1,?2,?3,?4,?4,42.0)",
-                params![doc_id, position, read_only, cursor_start],
-            )?;
-        }
-        for key in LEGACY_QUICK_PREFS {
-            set_pref(&db, key, &serde_json::Value::String("legacy".into()))?;
-        }
-        push_closed_history(&db, "quick", "{}")?;
-
-        initialize(&mut db, dir.path())?;
-
-        assert!(
-            document_summary(&db, empty).is_err(),
-            "the empty draft is discarded"
-        );
-        assert_eq!(chunks::read_body(&db, written)?, "速记正文");
-        let layout = session::require(&db, "editor-1")?;
-        assert_eq!(
-            layout.tabs.iter().map(|tab| tab.doc_id).collect::<Vec<_>>(),
-            [written, linked]
-        );
-        assert!(layout.tabs[0].read_only);
-        assert_eq!(layout.tabs[0].place.cursor_start, 7);
-        assert_eq!(layout.tabs[0].place.scroll_top, 42.0);
-        // The target window had no active tab, so the first moved viewport takes over.
-        assert_eq!(layout.active_tab, Some(layout.tabs[0].tab_id));
-        assert_eq!(layout.active_doc, Some(written));
-        assert!(session::find(&db, "quick")?.is_none());
-        assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM prefs WHERE key IN (?1,?2,?3)",
-                params![
-                    LEGACY_QUICK_PREFS[0],
-                    LEGACY_QUICK_PREFS[1],
-                    LEGACY_QUICK_PREFS[2]
-                ],
-                |row| row.get::<_, i64>(0)
-            )?,
-            0
-        );
-        assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM closed_history WHERE kind='quick'",
-                [],
-                |row| row.get::<_, i64>(0)
-            )?,
-            0
-        );
-        foreign_key_check_is_empty(&db)
-    }
-
-    /// A library that only ever had the quick window still keeps its one real draft.
-    #[test]
-    fn migrates_legacy_quick_window_into_a_fresh_editor_when_none_exists() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut db = Connection::open_in_memory()?;
-        db.execute_batch("PRAGMA foreign_keys=ON;")?;
-        initialize(&mut db, dir.path())?;
-
-        let written = insert_scratch_with_body(&db, "只此一窗")?;
-        db.execute(
-            "INSERT INTO windows(id,kind,folder,maximized,pinned,active_tab,z_order)
-             VALUES('quick','quick',NULL,0,1,NULL,4)",
-            [],
-        )?;
-        db.execute(
-            "INSERT INTO window_tabs(window_id,doc_id,position) VALUES('quick',?1,0)",
-            [written],
-        )?;
-
-        initialize(&mut db, dir.path())?;
-
-        let layout = session::require(&db, "editor-1")?;
-        assert_eq!(layout.kind, WindowKind::Editor);
-        assert_eq!(layout.tabs.len(), 1);
-        assert_eq!(layout.tabs[0].doc_id, written);
-        assert_eq!(layout.active_tab, Some(layout.tabs[0].tab_id));
-        assert_eq!(layout.active_doc, Some(written));
-        assert!(session::find(&db, "quick")?.is_none());
-        assert_eq!(chunks::read_body(&db, written)?, "只此一窗");
-        foreign_key_check_is_empty(&db)
     }
 
     #[test]
@@ -802,9 +397,58 @@ mod tests {
             let mut query = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?;
             let names = query.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             assert_eq!(names, ["closed_history", "document_sync", "documents", "draft_pieces", "layout_snapshots", "prefs", "revisions", "stage_receipts", "window_tabs", "windows"]);
-            assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?, 2);
+            assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?, 3);
             assert_eq!(db.query_row("PRAGMA synchronous", [], |r| r.get::<_, u32>(0))?, 1);
             assert_eq!(db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, u32>(0))?, 1);
+            Ok(())
+        })
+    }
+
+    /// A library left behind by an older build is not migrated: it is rebuilt as a clean v3
+    /// library, so a local development run never trips over a stale column or a stale row.
+    #[test]
+    fn an_older_library_is_rebuilt_as_a_clean_v3_library() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("quany.sqlite3");
+        {
+            let db = Connection::open(&path)?;
+            db.execute_batch(
+                "CREATE TABLE documents (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);
+                 CREATE TABLE windows (
+                    id TEXT PRIMARY KEY, kind TEXT NOT NULL, folder TEXT, x INTEGER, y INTEGER,
+                    width INTEGER, height INTEGER, maximized INTEGER NOT NULL DEFAULT 0,
+                    pinned INTEGER NOT NULL DEFAULT 0, active_tab INTEGER,
+                    z_order INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE window_tabs (
+                    tab_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    window_id TEXT NOT NULL REFERENCES windows(id) ON DELETE CASCADE,
+                    doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL
+                 );
+                 INSERT INTO windows(id,kind,z_order) VALUES('editor-1','editor',1);
+                 PRAGMA user_version = 2;",
+            )?;
+        }
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        library.access(|Session { db, .. }| {
+            assert_eq!(
+                db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?,
+                3
+            );
+            let mut columns = db.prepare("PRAGMA table_info(windows)")?;
+            let names = columns
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert!(
+                !names.iter().any(|name| name == "kind"),
+                "the kind column is gone"
+            );
+            assert!(session::list(db)?.is_empty(), "the old rows were dropped");
+            let mut layout = WindowSession::new("editor-1".into());
+            layout.add_scratch(db)?;
+            session::save(db, &mut layout)?;
+            assert_eq!(session::require(db, "editor-1")?.tabs.len(), 1);
             Ok(())
         })
     }
@@ -857,7 +501,7 @@ mod tests {
         let library = Library::open(dir.path(), dir.path(), false)?;
         library.access(|Session { db, .. }| {
             let id = insert_scratch(db)?;
-            let mut editor = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            let mut editor = WindowSession::new("editor-1".into());
             editor.insert_tab(WindowTab::new(id, false), 0);
             session::save(db, &mut editor)?;
             assert!(!delete_empty_scratch(db, id)?);
@@ -894,7 +538,7 @@ mod tests {
             set_pref(db, "default_folder", &r"c:\étage\quany-data\Drafts")?;
             let mut window = WindowSession {
                 folder: Some(Path::new(r"c:\étage\QUANY-DATA\Workspace").into()),
-                ..WindowSession::new("editor-1".into(), WindowKind::Editor)
+                ..WindowSession::new("editor-1".into())
             };
             session::save(db, &mut window)?;
             for path in [
@@ -933,7 +577,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let library = Library::open(dir.path(), dir.path(), false)?;
         library.access(|Session { db, .. }| {
-            let mut first = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            let mut first = WindowSession::new("editor-1".into());
             first.folder = Some(Path::new(r"C:\写作").to_owned());
             let a = first.add_scratch(db)?;
             let b = first.add_scratch(db)?;
@@ -951,7 +595,7 @@ mod tests {
             assert_eq!(loaded.active_doc, Some(b));
             assert_eq!(loaded.geometry.expect("geometry").x, -600);
             assert!(loaded.pinned);
-            let mut second = WindowSession::new("editor-2".into(), WindowKind::Editor);
+            let mut second = WindowSession::new("editor-2".into());
             let a_tab = first
                 .tabs
                 .iter()
@@ -962,7 +606,7 @@ mod tests {
             assert!(!session::move_tab(&tx, &mut first, &mut second, a_tab, 0)?);
             tx.commit()?;
             assert!(session::require(db, &second.id)?.tabs[0].read_only);
-            let mut third = WindowSession::new("editor-3".into(), WindowKind::Editor);
+            let mut third = WindowSession::new("editor-3".into());
             third.folder = Some(Path::new(r"C:\速记").to_owned());
             third.add_scratch(db)?;
             session::save(db, &mut third)?;
@@ -988,104 +632,6 @@ mod tests {
         })
     }
 
-    /// A v1 library must keep every window, tab, reading position and activation.
-    #[test]
-    fn migrates_a_v1_library_to_v2_without_losing_viewports() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("quany.sqlite3");
-        {
-            let db = Connection::open(&path)?;
-            db.execute_batch("PRAGMA foreign_keys=ON;")?;
-            db.execute_batch(DOCUMENT_SCHEMA)?;
-            db.execute_batch(
-                "CREATE TABLE windows (
-                    id TEXT PRIMARY KEY, kind TEXT NOT NULL, folder TEXT, x INTEGER, y INTEGER,
-                    width INTEGER, height INTEGER, maximized INTEGER NOT NULL DEFAULT 0,
-                    pinned INTEGER NOT NULL DEFAULT 0,
-                    active_doc INTEGER REFERENCES documents(id) ON DELETE SET NULL,
-                    z_order INTEGER NOT NULL DEFAULT 0
-                 );
-                 CREATE TABLE window_tabs (
-                    window_id TEXT NOT NULL REFERENCES windows(id) ON DELETE CASCADE,
-                    doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-                    position INTEGER NOT NULL, read_only INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY(window_id, doc_id)
-                 );
-                 PRAGMA user_version = 1;",
-            )?;
-            db.execute(
-                "INSERT INTO documents(id,body,modified,cursor_start,cursor_end,scroll_top)
-                 VALUES(1,'',0,7,9,120.5),(2,'',0,3,3,0)",
-                [],
-            )?;
-            db.execute(
-                "INSERT INTO windows(id,kind,folder,x,y,width,height,maximized,pinned,active_doc,z_order)
-                 VALUES('editor-1','editor',NULL,10,20,800,600,0,0,1,3)",
-                [],
-            )?;
-            db.execute(
-                "INSERT INTO window_tabs(window_id,doc_id,position,read_only)
-                 VALUES('editor-1',1,0,0),('editor-1',2,1,1)",
-                [],
-            )?;
-        }
-        let db = Connection::open(&path)?;
-        db.execute_batch("PRAGMA foreign_keys=ON;")?;
-        let mut db = db;
-        initialize(&mut db, dir.path())?;
-        assert_eq!(
-            db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?,
-            2
-        );
-        assert_eq!(
-            db.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, u32>(0))?,
-            1
-        );
-        let broken: Vec<String> = {
-            let mut statement = db.prepare("PRAGMA foreign_key_check")?;
-            let rows = statement
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
-        assert!(broken.is_empty(), "foreign_key_check reported {broken:?}");
-        let layout = session::require(&db, "editor-1")?;
-        assert_eq!(layout.tabs.len(), 2);
-        assert_eq!(layout.tabs[0].doc_id, 1);
-        assert_eq!(layout.tabs[1].doc_id, 2);
-        assert!(!layout.tabs[0].read_only);
-        assert!(layout.tabs[1].read_only);
-        // Each legacy tab inherits the reading position its document carried.
-        assert_eq!(
-            (
-                layout.tabs[0].place.cursor_start,
-                layout.tabs[0].place.cursor_end,
-                layout.tabs[0].place.scroll_top
-            ),
-            (7, 9, 120.5)
-        );
-        assert_eq!(layout.tabs[1].place.cursor_start, 3);
-        // `active_doc` was 1, so the first tab of that document becomes `active_tab`.
-        assert_eq!(layout.active_tab, Some(layout.tabs[0].tab_id));
-        assert_eq!(layout.active_doc, Some(1));
-        assert_eq!(layout.z_order, 3);
-        assert_eq!(layout.geometry.expect("geometry").width, 800);
-        // The document-level default position survives the migration.
-        let place = db.query_row(
-            "SELECT cursor_start,cursor_end,scroll_top FROM documents WHERE id=1",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, u32>(0)?,
-                    row.get::<_, u32>(1)?,
-                    row.get::<_, f64>(2)?,
-                ))
-            },
-        )?;
-        assert_eq!(place, (7, 9, 120.5));
-        Ok(())
-    }
-
     /// Two viewports of one document must not overwrite each other's reading position, and
     /// repeated saves must never recycle their ids.
     #[test]
@@ -1094,7 +640,7 @@ mod tests {
         let library = Library::open(dir.path(), dir.path(), false)?;
         library.access(|Session { db, .. }| {
             let doc_id = insert_scratch(db)?;
-            let mut layout = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            let mut layout = WindowSession::new("editor-1".into());
             layout.insert_tab(WindowTab::new(doc_id, false), 0);
             session::save(db, &mut layout)?;
             let first = layout.tabs[0].tab_id;
@@ -1169,7 +715,7 @@ mod tests {
         let library = Library::open(dir.path(), dir.path(), false)?;
         library.access(|Session { db, .. }| {
             let doc_id = insert_scratch(db)?;
-            let mut first = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            let mut first = WindowSession::new("editor-1".into());
             first.insert_tab(WindowTab::new(doc_id, false), 0);
             session::save(db, &mut first)?;
             let first_tab = first.tabs[0].tab_id;
@@ -1185,7 +731,7 @@ mod tests {
             )?;
 
             // A viewport that asks for no position of its own inherits the document's.
-            let mut second = WindowSession::new("editor-2".into(), WindowKind::Editor);
+            let mut second = WindowSession::new("editor-2".into());
             second.insert_tab(WindowTab::new(doc_id, false), 0);
             session::save(db, &mut second)?;
             assert_eq!(second.tabs[0].place.cursor_start, 12);
@@ -1198,7 +744,7 @@ mod tests {
             assert_eq!(reloaded.tabs[0].place.scroll_pos, Some(12));
 
             // An explicit position is never overwritten by the document default.
-            let mut third = WindowSession::new("editor-3".into(), WindowKind::Editor);
+            let mut third = WindowSession::new("editor-3".into());
             let mut explicit = WindowTab::new(doc_id, false);
             explicit.place = Place {
                 cursor_start: 3,
@@ -1222,7 +768,7 @@ mod tests {
         let library = Library::open(dir.path(), dir.path(), false)?;
         library.access(|Session { db, .. }| {
             let doc_id = insert_scratch(db)?;
-            let mut layout = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            let mut layout = WindowSession::new("editor-1".into());
             layout.insert_tab(WindowTab::new(doc_id, false), 0);
             layout.insert_tab(WindowTab::new(doc_id, false), 1);
             session::save(db, &mut layout)?;
@@ -1279,7 +825,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let library = Library::open(dir.path(), dir.path(), false)?;
         library.access(|Session { db, .. }| {
-            let mut layout = WindowSession::new("editor-1".into(), WindowKind::Editor);
+            let mut layout = WindowSession::new("editor-1".into());
             layout.insert_tab(WindowTab::new(insert_scratch(db)?, false), 0);
             session::save(db, &mut layout)?;
             let payload = serde_json::to_string(&vec![layout.clone()])?;

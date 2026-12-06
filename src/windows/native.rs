@@ -5,13 +5,10 @@
 //! created or measured has exactly one home, and the routing module above it only decides *which*
 //! window to act on.
 use super::{
-    card::{
-        ReferenceCard, CARD_HEIGHT, CARD_MIN_HEIGHT, CARD_MIN_WIDTH, CARD_WIDTH,
-    },
     live,
     manager::{FirstFrameSignal, ShowStep, WindowManager},
     session::{Geometry, WindowSession},
-    SETTINGS,
+    SETTINGS, TOOL_OUTLINE,
 };
 use crate::{error::Result, language::tr, runtime::RuntimeProfile, storage::UiScale};
 use serde::{Deserialize, Serialize};
@@ -116,109 +113,35 @@ pub(super) fn construct(app: &AppHandle, layout: &WindowSession) -> Result<Webvi
     Ok(window)
 }
 
-/// A light read-only comparison window: one viewport, a minimal title bar, a small default
-/// size and no folder binding. Its position is decided by the spatial coordinator.
-pub(super) fn construct_reference(
-    app: &AppHandle,
-    layout: &WindowSession,
-) -> Result<WebviewWindow> {
+/// The one transient tool panel: the standalone outline window. It carries a hash route instead
+/// of a session row, so the front end renders the panel shell rather than a document.
+pub(super) fn construct_outline(app: &AppHandle) -> Result<WebviewWindow> {
     let profile = app.state::<RuntimeProfile>();
     let mut config = app.config().app.windows[0].clone();
-    config.label.clone_from(&layout.id);
-    config.title = tr("泉涌 · 对照", "QuanY · Reference").into();
+    config.label = TOOL_OUTLINE.to_owned();
+    config.title = tr("泉涌 · 大纲", "QuanY · Outline").into();
     config.visible = false;
     config.focus = false;
     config.center = false;
-    config.width = 420.0;
-    config.height = 520.0;
-    config.min_width = Some(320.0);
-    config.min_height = Some(260.0);
-    config.drag_drop_enabled = false;
-    #[cfg(feature = "custom-protocol")]
-    {
-        config.url = tauri::WebviewUrl::App(env!("QUANY_FRONTEND_ENTRY").into());
-    }
-    let window = WebviewWindowBuilder::from_config(app, &config)?
-        .data_directory(profile.webview_dir.clone())
-        .build()?;
-    await_first_frame(app, &window, None);
-    Ok(window)
-}
-
-/// A transient tool panel (`tool-dir` / `tool-outline`). It carries a hash route instead of a
-/// session row, so the front end renders the panel shell rather than a document.
-pub(super) fn construct_tool(app: &AppHandle, label: &str) -> Result<WebviewWindow> {
-    let (title, width, height, min_width, min_height) = match label {
-        super::TOOL_DIRECTORY => (
-            tr("泉涌 · 目录", "QuanY · Folders"),
-            240.0,
-            460.0,
-            200.0,
-            280.0,
-        ),
-        super::TOOL_OUTLINE => (
-            tr("泉涌 · 大纲", "QuanY · Outline"),
-            240.0,
-            380.0,
-            200.0,
-            240.0,
-        ),
-        other => return Err(format!("Unknown tool window: {other}").into()),
-    };
-    let profile = app.state::<RuntimeProfile>();
-    let mut config = app.config().app.windows[0].clone();
-    config.label = label.to_owned();
-    config.title = title.into();
-    config.visible = false;
-    config.focus = false;
-    config.center = false;
-    config.width = width;
-    config.height = height;
-    config.min_width = Some(min_width);
-    config.min_height = Some(min_height);
+    config.width = 240.0;
+    config.height = 380.0;
+    config.min_width = Some(200.0);
+    config.min_height = Some(240.0);
     config.always_on_top = false;
-    config.skip_taskbar = true;
+    // Keep the outline window discoverable in the taskbar and Alt+Tab so it can never be lost
+    // behind another editor window.
+    config.skip_taskbar = false;
     config.drag_drop_enabled = false;
     #[cfg(feature = "custom-protocol")]
     {
-        config.url =
-            tauri::WebviewUrl::App(format!("{}#{label}", env!("QUANY_FRONTEND_ENTRY")).into());
+        config.url = tauri::WebviewUrl::App(
+            format!("{}#{TOOL_OUTLINE}", env!("QUANY_FRONTEND_ENTRY")).into(),
+        );
     }
     #[cfg(not(feature = "custom-protocol"))]
     {
-        config.url = tauri::WebviewUrl::App(format!("index.html#{label}").into());
+        config.url = tauri::WebviewUrl::App(format!("index.html#{TOOL_OUTLINE}").into());
     }
-    let window = WebviewWindowBuilder::from_config(app, &config)?
-        .data_directory(profile.webview_dir.clone())
-        .build()?;
-    await_first_frame(app, &window, None);
-    Ok(window)
-}
-
-/// A torn-out reference card: a small, undecorated, always-on-top note that renders an excerpt
-/// instead of a document. It carries the card id as a hash query so the front end knows which
-/// excerpt to ask for on its first frame.
-pub(super) fn construct_card(app: &AppHandle, card: &ReferenceCard) -> Result<WebviewWindow> {
-    let profile = app.state::<RuntimeProfile>();
-    let mut config = app.config().app.windows[0].clone();
-    config.label.clone_from(&card.id);
-    config.title = tr("泉涌 · 参考卡", "QuanY · Note").into();
-    config.visible = false;
-    config.focus = false;
-    config.center = false;
-    config.decorations = false;
-    config.width = CARD_WIDTH;
-    config.height = CARD_HEIGHT;
-    config.min_width = Some(CARD_MIN_WIDTH);
-    config.min_height = Some(CARD_MIN_HEIGHT);
-    config.always_on_top = true;
-    config.skip_taskbar = true;
-    config.drag_drop_enabled = false;
-    #[cfg(feature = "custom-protocol")]
-    let entry = env!("QUANY_FRONTEND_ENTRY");
-    #[cfg(not(feature = "custom-protocol"))]
-    let entry = "index.html";
-    config.url = tauri::WebviewUrl::App(format!("{entry}#ref-card?id={}", card.id).into());
     let window = WebviewWindowBuilder::from_config(app, &config)?
         .data_directory(profile.webview_dir.clone())
         .build()?;
@@ -317,6 +240,33 @@ pub(super) fn hide(app: &AppHandle, window: &WebviewWindow) -> Result<()> {
     manager.clear_visible(window.label());
     manager.frames().cancel_request(window.label());
     Ok(())
+}
+
+/// Lift the outline window above the editors without stealing keyboard focus, so switching
+/// between editor windows never buries the outline behind them while leaving non-QuanY apps alone.
+pub(super) fn raise_without_focus(window: &WebviewWindow) -> Result<()> {
+    if !window.is_visible()? || window.is_minimized()? {
+        return Ok(());
+    }
+    let raw = window.hwnd()?.0 as usize;
+    let mut raised = Ok(());
+    winsafe::EnumWindows(|candidate| {
+        if candidate.ptr() as usize == raw {
+            raised = candidate
+                .SetWindowPos(
+                    winsafe::HwndPlace::Place(winsafe::co::HWND_PLACE::TOP),
+                    winsafe::POINT::default(),
+                    winsafe::SIZE::default(),
+                    winsafe::co::SWP::NOMOVE
+                        | winsafe::co::SWP::NOSIZE
+                        | winsafe::co::SWP::NOACTIVATE,
+                )
+                .map_err(Into::into);
+            return false;
+        }
+        true
+    })?;
+    raised
 }
 
 pub(super) fn capture_geometry(app: &AppHandle, layout: &mut WindowSession) -> Result<()> {

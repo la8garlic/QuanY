@@ -20,6 +20,8 @@ pub struct OutlineEntry {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct CachedOutline {
     pub doc_id: Option<i64>,
+    /// Display name of the document the outline belongs to, shown above the panel's list.
+    pub doc_title: String,
     pub items: Vec<OutlineEntry>,
     /// Index into `items`, or `-1` when the cursor is not inside a heading.
     pub active_index: i32,
@@ -34,9 +36,16 @@ impl OutlineCache {
         self.0.lock().expect("outline cache lock poisoned")
     }
 
-    pub fn store(&self, doc_id: i64, items: Vec<OutlineEntry>, active_index: i32) -> CachedOutline {
+    pub fn store(
+        &self,
+        doc_id: i64,
+        doc_title: String,
+        items: Vec<OutlineEntry>,
+        active_index: i32,
+    ) -> CachedOutline {
         let mut cached = self.lock();
         cached.doc_id = Some(doc_id);
+        cached.doc_title = doc_title;
         cached.items = items;
         cached.active_index = active_index;
         cached.clone()
@@ -57,6 +66,7 @@ mod tests {
         assert_eq!(cache.get(), CachedOutline::default());
         let first = cache.store(
             7,
+            "第一章".to_owned(),
             vec![OutlineEntry {
                 level: 1,
                 title: "第一章".into(),
@@ -65,10 +75,13 @@ mod tests {
             0,
         );
         assert_eq!(first.doc_id, Some(7));
+        assert_eq!(first.doc_title, "第一章");
         assert_eq!(cache.get().items.len(), 1);
-        cache.store(9, Vec::new(), -1);
+        cache.store(9, "夜渡".to_owned(), Vec::new(), -1);
         let latest = cache.get();
         assert_eq!(latest.doc_id, Some(9));
+        // The title follows the document: a newer snapshot replaces the older name wholesale.
+        assert_eq!(latest.doc_title, "夜渡");
         assert!(latest.items.is_empty());
         assert_eq!(latest.active_index, -1);
     }

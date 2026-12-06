@@ -3,26 +3,6 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WindowKind {
-    /// A normal, editable main window (`editor-N`).
-    Editor,
-    /// A light read-only comparison window (`ref-N`). It holds one read-only viewport so it
-    /// receives `doc-patched`/`doc-reloaded`, but it never merges, never guards the close burst
-    /// and never decides whether the application exits.
-    Reference,
-}
-
-impl WindowKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Editor => "editor",
-            Self::Reference => "reference",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Geometry {
     pub x: i32,
@@ -58,7 +38,6 @@ impl WindowTab {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct WindowSession {
     pub id: String,
-    pub kind: WindowKind,
     pub folder: Option<PathBuf>,
     pub geometry: Option<Geometry>,
     pub pinned: bool,
@@ -71,10 +50,9 @@ pub struct WindowSession {
 }
 
 impl WindowSession {
-    pub fn new(id: String, kind: WindowKind) -> Self {
+    pub fn new(id: String) -> Self {
         Self {
             id,
-            kind,
             folder: None,
             geometry: None,
             pinned: false,
@@ -178,39 +156,30 @@ impl WindowSession {
     }
 }
 
+/// The window columns, named explicitly so a schema change can never shift a row's meaning.
+const WINDOW_COLUMNS: &str = "id,folder,x,y,width,height,maximized,pinned,active_tab,z_order";
+
 fn row_session(row: &Row<'_>) -> rusqlite::Result<WindowSession> {
-    let kind = match row.get_ref(1)?.as_str()? {
-        "editor" => WindowKind::Editor,
-        "reference" => WindowKind::Reference,
-        other => {
-            return Err(rusqlite::Error::FromSqlConversionFailure(
-                1,
-                rusqlite::types::Type::Text,
-                format!("Invalid stored window kind: {other}").into(),
-            ))
-        }
-    };
-    let x: Option<i32> = row.get(3)?;
+    let x: Option<i32> = row.get(2)?;
     let geometry = if let Some(x) = x {
         Some(Geometry {
             x,
-            y: row.get(4)?,
-            width: row.get(5)?,
-            height: row.get(6)?,
-            maximized: row.get(7)?,
+            y: row.get(3)?,
+            width: row.get(4)?,
+            height: row.get(5)?,
+            maximized: row.get(6)?,
         })
     } else {
         None
     };
     Ok(WindowSession {
         id: row.get(0)?,
-        kind,
-        folder: row.get::<_, Option<String>>(2)?.map(PathBuf::from),
+        folder: row.get::<_, Option<String>>(1)?.map(PathBuf::from),
         geometry,
-        pinned: row.get(8)?,
-        active_tab: row.get(9)?,
+        pinned: row.get(7)?,
+        active_tab: row.get(8)?,
         active_doc: None,
-        z_order: row.get(10)?,
+        z_order: row.get(9)?,
         tabs: Vec::new(),
     })
 }
@@ -242,7 +211,7 @@ fn load_tabs(db: &Connection, session: &mut WindowSession) -> rusqlite::Result<(
 pub fn find(db: &Connection, window_id: &str) -> rusqlite::Result<Option<WindowSession>> {
     let mut session = db
         .query_row(
-            "SELECT * FROM windows WHERE id=?1",
+            &format!("SELECT {WINDOW_COLUMNS} FROM windows WHERE id=?1"),
             [window_id],
             row_session,
         )
@@ -258,7 +227,8 @@ pub fn require(db: &Connection, window_id: &str) -> rusqlite::Result<WindowSessi
 }
 
 pub fn list(db: &Connection) -> rusqlite::Result<Vec<WindowSession>> {
-    let mut statement = db.prepare("SELECT * FROM windows ORDER BY z_order,id")?;
+    let mut statement =
+        db.prepare(&format!("SELECT {WINDOW_COLUMNS} FROM windows ORDER BY z_order,id"))?;
     let mut sessions = statement
         .query_map([], row_session)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -274,17 +244,9 @@ pub fn recipients(db: &Connection, doc_id: i64) -> rusqlite::Result<Vec<String>>
     crate::db::documents::recipients(db, doc_id)
 }
 
-/// Forget every stored editor window, used when a run is restored from a snapshot instead.
-pub fn erase_editors(db: &Connection) -> rusqlite::Result<()> {
-    db.execute("DELETE FROM windows WHERE kind='editor'", [])?;
-    Ok(())
-}
-
-/// Reference windows are transient: they are stored so `doc-patched` reaches them through
-/// `window_tabs`, but a new run never restores them. Any row left behind by a crashed run is
-/// dropped on startup, which also cascades away its viewport.
-pub fn erase_references(db: &Connection) -> rusqlite::Result<()> {
-    db.execute("DELETE FROM windows WHERE kind='reference'", [])?;
+/// Forget every stored window, used when a run is restored from a snapshot instead.
+pub fn erase_all(db: &Connection) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM windows", [])?;
     Ok(())
 }
 
@@ -295,14 +257,13 @@ pub fn save(db: &Connection, session: &mut WindowSession) -> rusqlite::Result<()
     let active_index = session.active_index();
     let geometry = session.geometry.as_ref();
     db.execute(
-        "INSERT INTO windows(id,kind,folder,x,y,width,height,maximized,pinned,active_tab,z_order)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,?10)
+        "INSERT INTO windows(id,folder,x,y,width,height,maximized,pinned,active_tab,z_order)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL,?9)
          ON CONFLICT(id) DO UPDATE SET folder=excluded.folder,x=excluded.x,y=excluded.y,
             width=excluded.width,height=excluded.height,maximized=excluded.maximized,
             pinned=excluded.pinned,z_order=excluded.z_order",
         params![
             session.id,
-            session.kind.as_str(),
             session.folder.as_ref().map(|p| p.to_string_lossy()),
             geometry.map(|g| g.x),
             geometry.map(|g| g.y),
@@ -442,10 +403,7 @@ pub fn route<'a>(sessions: &'a [WindowSession], folder: Option<&Path>) -> Option
     sessions
         .iter()
         .rev()
-        .find(|session| {
-            session.kind == WindowKind::Editor
-                && session.folder.as_deref().map(crate::folders::root_key) == key
-        })
+        .find(|session| session.folder.as_deref().map(crate::folders::root_key) == key)
         .map(|session| session.id.as_str())
 }
 

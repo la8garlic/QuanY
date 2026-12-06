@@ -31,7 +31,7 @@ pub struct StagedDocument {
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn list_documents(app: AppHandle, window: WebviewWindow) -> Ipc<Vec<DocumentSummary>> {
-    windows::require_document_window(&window)?;
+    windows::require_editor(&window)?;
     with_library(app, |_, _, Session { db, .. }| {
         Ok(storage::list_documents(db)?)
     })
@@ -40,7 +40,7 @@ pub async fn list_documents(app: AppHandle, window: WebviewWindow) -> Ipc<Vec<Do
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn read_document(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<Document> {
-    windows::require_document_window(&window)?;
+    windows::require_editor(&window)?;
     with_library(app, move |_, library, Session { db, .. }| {
         library.document(db, doc_id)
     })

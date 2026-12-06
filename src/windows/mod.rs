@@ -13,27 +13,24 @@
 //! | [`routing`] | restore, summon, open, and every tab/window transfer |
 //! | [`lifecycle`] | the close/flush coordinator and update installation |
 //! | [`session`] | the persisted window layout rows |
-//! | [`card`] | the in-memory excerpts of the torn-out reference cards |
-pub mod card;
+//! | [`outline_window`] | the standalone outline panel and its placement |
 pub mod history;
 pub mod lifecycle;
 pub mod manager;
 pub mod native;
 pub mod outline;
+pub mod outline_window;
 pub mod routing;
 pub mod session;
-pub mod spatial;
 
-pub use card::{ReferenceCard, MAX_CARDS};
 pub use history::{
     delete_layout_snapshot, guard_burst_on_last_window, list_layout_snapshots, reopen_last_closed,
     restore_layout_snapshot, save_layout_snapshot, validate_layout_snapshot,
 };
 pub use manager::{
-    active_context, bootstrap, is_editor_window, is_main_editor, is_reference_card,
-    is_reference_window, is_tool_window, live_sessions, on_main, require_app_window,
-    require_document_window, require_editor, ActiveEditorContext, FirstFrameSignal, WindowBootstrap,
-    WindowManager, SETTINGS, TOOL_DIRECTORY, TOOL_OUTLINE,
+    active_editor_id, bootstrap, is_main_editor, is_outline_window, live_sessions, on_main,
+    require_app_window, require_editor, FirstFrameSignal, WindowBootstrap, WindowManager, SETTINGS,
+    TOOL_OUTLINE,
 };
 pub use native::{
     clear_preview, complete_first_frame, open_settings, probe_tab_drop, save_layouts,
@@ -45,8 +42,7 @@ pub use routing::{
     detach_tab, focus_document, jump_to_line, merge_all_windows, open_new_editor, open_paths,
     restore, set_pinned, summon_all_editors, summon_main, transfer_tab, OpenOptions,
 };
-pub use session::{WindowKind, WindowSession, WindowTab};
-pub use spatial::{AuxWindowsState, SpatialCoordinator, ToolKind};
+pub use session::{WindowSession, WindowTab};
 
 use crate::{
     error::Result,
@@ -81,9 +77,9 @@ fn destroy(app: &AppHandle, layout: &WindowSession) -> Result<()> {
     clear_preview(app, &layout.id, None)?;
     window.destroy()?;
     unregister(app, layout);
-    // The tool panels and comparison windows of a host belong to it: they go with it, and never
-    // keep the application alive or trigger the restore path.
-    spatial::close_host_panels(app, &layout.id)?;
+    // The outline panel never keeps the application alive or triggers the restore path, so it
+    // goes with the last editor that is left.
+    outline_window::close_if_no_editors(app, &layout.id)?;
     app.emit("windows-changed", ())?;
     Ok(())
 }
@@ -136,7 +132,7 @@ fn new_editor(
     visible: bool,
 ) -> Result<WindowSession> {
     let tx = db.transaction()?;
-    let mut layout = WindowSession::new(app.state::<WindowManager>().next_id(), WindowKind::Editor);
+    let mut layout = WindowSession::new(app.state::<WindowManager>().next_id());
     layout.folder = folder;
     if let Some(tab) = tab {
         layout.insert_tab(tab, 0);
@@ -173,12 +169,6 @@ pub fn emit_session(app: &AppHandle, layout: &WindowSession) -> Result<()> {
         }
     }
     app.emit("windows-changed", ())?;
-    // Panels follow the active editor, including when only its active tab or folder changed.
-    if is_main_editor(&layout.id)
-        && app.state::<WindowManager>().active_editor().as_deref() == Some(layout.id.as_str())
-    {
-        app.emit("active-editor-changed", ActiveEditorContext::of(layout))?;
-    }
     Ok(())
 }
 

@@ -3,22 +3,21 @@
 use super::Ipc;
 use crate::{
     events::emit::{emit_reload, with_library},
-    files, folders,
+    files,
     storage::{self, Place, Session},
     windows::{
         self as win, lifecycle,
-        session::{self, WindowKind, WindowSession},
-        ActiveEditorContext, AuxWindowsState, CachedOutline, OutlineCache, OutlineEntry,
-        ReferenceCard, TabDropTarget, WindowBootstrap, WindowManager, MAX_CARDS,
+        session::{self, WindowSession},
+        CachedOutline, OutlineCache, OutlineEntry, TabDropTarget, WindowBootstrap, WindowManager,
     },
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn window_bootstrap(app: AppHandle, window: WebviewWindow) -> Ipc<WindowBootstrap> {
-    win::require_document_window(&window)?;
+    win::require_editor(&window)?;
     let id = window.label().to_owned();
     with_library(app, move |app, library, Session { db, .. }| {
         win::bootstrap(app, library, db, &id)
@@ -153,6 +152,9 @@ pub enum NewWindow {
     },
     Path {
         path: PathBuf,
+        /// Open the file read-only, which is what the directory tree's "open read-only" asks for.
+        #[serde(default)]
+        read_only: bool,
     },
 }
 
@@ -179,14 +181,14 @@ pub async fn new_standalone_window(
                 }
                 Ok((None, Some(tab)))
             }
-            NewWindow::Path { path } => {
+            NewWindow::Path { path, read_only } => {
                 let path = dunce::canonicalize(path)?;
                 if path.is_dir() {
                     Ok((Some(path), None))
                 } else {
                     let file = files::open_disk_file(db, tracked, &path)?;
                     emit_reload(app, db, &file)?;
-                    Ok((None, Some(session::WindowTab::new(file.id, false))))
+                    Ok((None, Some(session::WindowTab::new(file.id, read_only))))
                 }
             }
         }
@@ -397,228 +399,66 @@ pub async fn request_app_exit(app: AppHandle, window: WebviewWindow) -> Ipc<()> 
     lifecycle::exit(app).await
 }
 
-/// The two singleton tool panels the top bar can tear out.
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ToolWindowKind {
-    Directory,
-    Outline,
-}
-
-impl From<ToolWindowKind> for win::ToolKind {
-    fn from(kind: ToolWindowKind) -> Self {
-        match kind {
-            ToolWindowKind::Directory => Self::Directory,
-            ToolWindowKind::Outline => Self::Outline,
-        }
-    }
-}
-
 #[tauri::command(rename_all = "snake_case")]
-pub async fn open_tool_window(
-    app: AppHandle,
-    window: WebviewWindow,
-    kind: ToolWindowKind,
-) -> Ipc<()> {
+pub async fn open_outline_window(app: AppHandle, window: WebviewWindow) -> Ipc<bool> {
     win::require_editor(&window)?;
     let host = window.label().to_owned();
-    let kind: win::ToolKind = kind.into();
-    win::on_main(&app, move |app| {
-        win::spatial::open_tool_window(app, &host, kind)
-    })
-    .await
+    // The editor that asks for the panel is the one it has to follow, so it becomes the active
+    // host before the panel is constructed — otherwise a background editor's stale outline wins.
+    app.state::<WindowManager>().set_active_editor(&host);
+    win::on_main(&app, move |app| win::outline_window::open_outline(app, &host)).await
 }
 
-/// The document a comparison window should show: an open document id, an absolute path, or a
-/// path relative to the host's bound folder.
-fn reference_document(
-    db: &mut rusqlite::Connection,
-    tracked: &mut crate::tracking::TrackedFiles,
-    host: &str,
-    doc_id: Option<i64>,
-    path: Option<String>,
-    relative: Option<String>,
-) -> crate::error::Result<i64> {
-    match (doc_id, path, relative) {
-        (Some(doc_id), _, _) => {
-            tracked.track(db, doc_id)?;
-            Ok(doc_id)
-        }
-        (None, Some(path), _) => {
-            let path = dunce::canonicalize(PathBuf::from(path))?;
-            Ok(files::open_disk_file(db, tracked, &path)?.id)
-        }
-        (None, None, Some(relative)) => {
-            let root = session::require(db, host)?
-                .folder
-                .ok_or("Bind a workspace folder first")?;
-            let path = folders::document_in_folder(&root, Path::new(&relative))?;
-            Ok(files::open_disk_file(db, tracked, &path)?.id)
-        }
-        (None, None, None) => Err("Choose a document for the comparison window".into()),
-    }
-}
-
-/// Open a read-only comparison window beside a host editor.
-///
-/// Any application window may ask for one: a main editor opens it beside itself, while a tool
-/// panel or another comparison window names the host through `target_window` or follows the
-/// editor that last had focus. `place` wins over `line`, because a caller that already knows the
-/// exact viewport position should not have it rounded to a line and back.
-// Six documented parameters plus the two Tauri injects: the IPC surface is the contract, so it
-// is kept flat rather than wrapped in a struct the front end would have to learn.
-#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "snake_case")]
-pub async fn open_reference_window(
-    app: AppHandle,
-    window: WebviewWindow,
-    doc_id: Option<i64>,
-    path: Option<String>,
-    relative: Option<String>,
-    line: Option<usize>,
-    place: Option<storage::Place>,
-    target_window: Option<String>,
-) -> Ipc<String> {
+pub async fn close_outline_window(app: AppHandle, window: WebviewWindow) -> Ipc<bool> {
     win::require_app_window(&window)?;
-    let label = window.label().to_owned();
-    let host = if win::is_main_editor(&label) {
-        label
-    } else {
-        super::editor_target(app.clone(), target_window).await?
-    };
-    let placed = place.is_some();
-    let owner = host.clone();
-    let layout = with_library(app.clone(), move |app, _, Session { db, tracked }| {
-        app.state::<lifecycle::Coordinator>().ensure_idle()?;
-        let doc = reference_document(db, tracked, &owner, doc_id, path, relative)?;
-        let mut layout = WindowSession::new(
-            app.state::<WindowManager>().next_reference_id(),
-            WindowKind::Reference,
-        );
-        let mut tab = session::WindowTab::new(doc, true);
-        if let Some(place) = place {
-            tab.place = place;
-        }
-        layout.insert_tab(tab, 0);
-        session::save(db, &mut layout)?;
-        Ok(layout)
-    })
-    .await?;
-    let doc = layout.active_doc;
-    let label = win::on_main(&app, move |app| {
-        win::spatial::open_reference(app, &host, &layout)
-    })
-    .await?;
-    if !placed {
-        if let Some(doc) = doc {
-            let target = label.clone();
-            win::on_main(&app, move |app| win::jump_to_line(app, &target, doc, line)).await?;
-        }
-    }
-    Ok(label)
+    win::on_main(&app, win::outline_window::close_outline).await
 }
 
-/// Tear a selection out into a small always-on-top note and return the id of its card.
-///
-/// A card lives in memory only: no session row, no flush, no exit vote, and closing its window
-/// is what releases the excerpt. The excerpt is stored before the window exists, because the
-/// card page asks for it on its very first frame.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn open_reference_card(
-    app: AppHandle,
-    window: WebviewWindow,
-    title: String,
-    excerpt: String,
-    source_doc: String,
-    line: usize,
-) -> Ipc<String> {
-    win::require_app_window(&window)?;
+pub async fn toggle_outline_window(app: AppHandle, window: WebviewWindow) -> Ipc<bool> {
+    win::require_editor(&window)?;
     let host = window.label().to_owned();
-    win::on_main(&app, move |app| {
-        let manager = app.state::<WindowManager>();
-        if manager.card_count() >= MAX_CARDS {
-            return Err(format!("At most {MAX_CARDS} reference cards can stay open").into());
-        }
-        let id = manager.next_card_id();
-        let card = ReferenceCard::new(id.clone(), title, excerpt, source_doc, line);
-        manager.store_card(card.clone());
-        if let Err(error) = win::spatial::open_card(app, Some(host.as_str()), &card) {
-            manager.forget_card(&id);
-            return Err(error);
-        }
-        Ok(id)
-    })
-    .await
-}
-
-/// The excerpt a card window renders on its first frame.
-#[tauri::command(rename_all = "snake_case")]
-pub fn get_reference_card(
-    app: AppHandle,
-    window: WebviewWindow,
-    card_id: String,
-) -> Ipc<ReferenceCard> {
-    win::require_app_window(&window)?;
-    if !win::is_reference_card(&card_id) {
-        return Err("Only a reference card can be read this way".to_owned());
-    }
-    app.state::<WindowManager>()
-        .card(&card_id)
-        .ok_or_else(|| format!("The reference card {card_id} is gone"))
+    app.state::<WindowManager>().set_active_editor(&host);
+    win::on_main(&app, move |app| win::outline_window::toggle_outline(app, &host)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn close_aux_window(app: AppHandle, window: WebviewWindow, label: String) -> Ipc<()> {
+pub async fn is_outline_window_open(app: AppHandle, window: WebviewWindow) -> Ipc<bool> {
     win::require_app_window(&window)?;
-    if !(win::is_reference_window(&label)
-        || win::is_tool_window(&label)
-        || win::is_reference_card(&label))
-    {
-        return Err("Only a tool, comparison or reference card window can be closed this way".to_owned());
-    }
-    win::on_main(&app, move |app| {
-        win::spatial::discard_auxiliary(app, &label)
-    })
-    .await
+    Ok(win::outline_window::is_open(&app))
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub async fn reset_pure_layout(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
-    win::require_app_window(&window)?;
-    win::on_main(&app, win::spatial::reset).await
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub async fn list_aux_windows(app: AppHandle, window: WebviewWindow) -> Ipc<AuxWindowsState> {
-    win::require_app_window(&window)?;
-    Ok(win::spatial::state(&app))
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub async fn get_active_editor_context(
-    app: AppHandle,
-    window: WebviewWindow,
-) -> Ipc<ActiveEditorContext> {
-    win::require_app_window(&window)?;
-    with_library(app, |app, _, Session { db, .. }| {
-        win::active_context(app, db)?
-            .ok_or_else(|| crate::error::Error::from("No editor window is available"))
-    })
-    .await
-}
-
+/// Mirror an editor's outline into the cache the standalone panel reads.
+///
+/// Every editor window hears `outline-window-changed`, so an unfocused window with an empty draft
+/// would otherwise overwrite the outline of the window the panel is actually following and blank
+/// the panel. Only the active editor may publish unless the caller explicitly forces it, which is
+/// what the focus handler and "open the panel right now" use.
 #[tauri::command(rename_all = "snake_case")]
 pub fn publish_outline(
     app: AppHandle,
     window: WebviewWindow,
     doc_id: i64,
+    doc_title: String,
     items: Vec<OutlineEntry>,
     active_index: i32,
+    force: Option<bool>,
 ) -> Ipc<()> {
     win::require_editor(&window)?;
+    let manager = app.state::<WindowManager>();
+    if force.unwrap_or(false) {
+        manager.set_active_editor(window.label());
+    } else if manager
+        .active_editor()
+        .as_deref()
+        .is_some_and(|active| active != window.label())
+    {
+        return Ok(());
+    }
     let outline = app
         .state::<OutlineCache>()
-        .store(doc_id, items, active_index);
+        .store(doc_id, doc_title, items, active_index);
     app.emit("outline-changed", outline)
         .map_err(|error| error.to_string())?;
     Ok(())
@@ -644,9 +484,7 @@ pub async fn jump_window_line(
             Some(target) => target,
             None => app
                 .state::<crate::storage::Library>()
-                .access(|Session { db, .. }| {
-                    Ok(win::active_context(app, db)?.map(|context| context.window_id))
-                })?
+                .access(|Session { db, .. }| win::active_editor_id(app, db))?
                 .ok_or("No editor window is available")?,
         };
         if !win::is_main_editor(&target) {
