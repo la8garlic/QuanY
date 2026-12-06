@@ -140,6 +140,8 @@ export interface ResolvedTheme {
 }
 export interface ThemeIssue { file: string; message: string }
 export interface ThemeListing { themes: ResolvedTheme[]; issues: ThemeIssue[]; dir: string }
+/** One plain-text slot an out-of-process plugin owns in the status bar. */
+export interface StatusSlotItem { source: string; text: string }
 interface Events {
   "doc-patched": DocPatched;
   "doc-reloaded": DocReloaded;
@@ -157,6 +159,7 @@ interface Events {
   "window-flush-finished": number;
   "window-action-error": string;
   "themes-changed": ThemeListing;
+  "external-status-changed": StatusSlotItem[];
 }
 
 type DropEvent = { type: "enter" | "drop"; paths: string[]; position: Point } |
@@ -282,4 +285,6 @@ export const ipc = {
   exportThemeTemplate: (base_id: string) => invoke<string>("export_theme_template", { base_id }),
   /** Rescan the theme folder and broadcast the result to every open window. */
   reloadThemes: () => invoke<ThemeListing>("reload_themes"),
+  /** Plain-text status bar slots owned by out-of-process plugins. Read-only. */
+  listExternalStatus: () => invoke<StatusSlotItem[]>("list_external_status"),
 };

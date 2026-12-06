@@ -225,7 +225,7 @@ export const Titlebar = memo(function Titlebar(props: Props) {
   }
 
   return (
-    <header ref={bar} className={"titlebar" + (props.mergePreview ? " merge-target" : "")} data-tauri-drag-region>
+    <header ref={bar} className={"titlebar" + (props.mergePreview ? " merge-target" : "")} data-tauri-drag-region data-chrome>
       <button className={"icon-button drawer-toggle" + (props.drawerOpen ? " selected" : "")} type="button"
         title={hint(t("文件与大纲", "Files and outline"), props.shortcuts.drawer)} aria-label={t("文件与大纲", "Files and outline")}
         aria-expanded={props.drawerOpen} onClick={props.toggleDrawer}><PanelLeft /></button>

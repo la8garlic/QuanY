@@ -10,6 +10,8 @@ export type UiScale = keyof typeof uiScaleFactors;
 export type FontPreset = "sans" | "serif" | "mono";
 /** How the editor marks the single visual wrapped line that holds the caret. */
 export type CaretGuide = "off" | "rule" | "margin" | "line";
+/** Which figure the status bar shows: writing words or characters. */
+export type StatusMetric = "words" | "characters";
 
 export interface Preferences {
   /** Any installed theme id. The host validates it; a missing theme falls back in the UI. */
@@ -29,6 +31,7 @@ export interface Preferences {
   wrap: boolean;
   typewriter: boolean;
   caret_guide: CaretGuide;
+  status_metric: StatusMetric;
   autosave_ms: number;
   inherit_folder: boolean;
   language: Language;
@@ -44,6 +47,7 @@ export const defaultPrefs: Preferences = {
   theme: "night", font: "sans", ui_font: "", writing_font: "", code_font: "",
   ui_scale: "standard", text_size: 16, leading: 1.88,
   paragraph_spacing: "comfortable", width: "reading", wrap: true, typewriter: false, caret_guide: "rule",
+  status_metric: "words",
   autosave_ms: 650, inherit_folder: true, language: "zh",
   restore_session: true, close_to_tray: true, silent_empty_draft: true,
   default_folder: null, recent_documents: [], shortcuts: defaultShortcuts,
@@ -95,6 +99,8 @@ export function updatePreference(prefs: Preferences, key: string, value: Json): 
     case "caret_guide":
       return value === "off" || value === "rule" || value === "margin" || value === "line"
         ? { ...prefs, caret_guide: value } : prefs;
+    case "status_metric":
+      return value === "words" || value === "characters" ? { ...prefs, status_metric: value } : prefs;
     case "inherit_folder": return typeof value === "boolean" ? { ...prefs, inherit_folder: value } : prefs;
     case "language": return value === "zh" || value === "en" ? { ...prefs, language: value } : prefs;
     case "restore_session":
@@ -137,8 +143,27 @@ export function applyPreferences(prefs: Preferences) {
   setLanguage(prefs.language);
 }
 
+/** The localStorage key older builds used for the status-bar metric before it became a preference. */
+const LEGACY_METRIC_KEY = "quany.status-metric";
+
+/**
+ * Read the metric a previous build kept in `localStorage`. It only seeds the first SQLite write:
+ * an existing `status_metric` row always wins, so the migration runs at most once per machine.
+ */
+function legacyStatusMetric(): StatusMetric | null {
+  try {
+    const stored = localStorage.getItem(LEGACY_METRIC_KEY);
+    return stored === "characters" || stored === "words" ? stored : null;
+  } catch {
+    return null;
+  }
+}
+
 export function parsePreferences(stored: Record<string, Json>) {
-  return Object.entries(stored).reduce((prefs, [key, value]) => updatePreference(prefs, key, value), defaultPrefs);
+  const prefs = Object.entries(stored).reduce((current, [key, value]) => updatePreference(current, key, value), defaultPrefs);
+  if ("status_metric" in stored) return prefs;
+  const legacy = legacyStatusMetric();
+  return legacy === null ? prefs : { ...prefs, status_metric: legacy };
 }
 
 export async function loadPreferences() {

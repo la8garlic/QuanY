@@ -39,6 +39,25 @@ let listing: ThemeListing | null = null;
 let revision = 0;
 let activeId = "";
 let loading: Promise<ThemeListing> | null = null;
+/** Renderer surfaces (charts, diagrams) that must repaint when the palette is rewritten. */
+const themeListeners = new Set<(themeId: string) => void>();
+
+/**
+ * Follow palette changes without observing DOM attributes.
+ *
+ * Every write goes through [`applyThemeById`], which rewrites all tokens and then bumps the
+ * revision, so this fires only after the new palette is fully readable — a listener may call
+ * `getComputedStyle` and see the new values. Callers that need the mode or the revision should
+ * re-read them rather than trusting the id alone.
+ */
+export function subscribeThemeChange(receive: (themeId: string) => void) {
+  themeListeners.add(receive);
+  return () => { themeListeners.delete(receive); };
+}
+
+function announce(themeId: string) {
+  for (const receive of themeListeners) receive(themeId);
+}
 
 export function installedThemes(): ResolvedTheme[] { return registry; }
 export function themeListing(): ThemeListing | null { return listing; }
@@ -83,16 +102,19 @@ export function applyTheme(theme: ResolvedTheme) {
 export function applyThemeById(id: string): ResolvedTheme | null {
   if (!registry.length) {
     document.documentElement.dataset.theme = id;
+    announce(id);
     return null;
   }
   const wanted = findTheme(id);
   if (wanted) {
     applyTheme(wanted);
+    announce(wanted.id);
     return wanted;
   }
   const fallback = findTheme(currentMode() === "dark" ? FALLBACK_DARK : FALLBACK_LIGHT) ?? registry[0];
   if (!fallback) return null;
   applyTheme(fallback);
+  announce(fallback.id);
   return fallback;
 }
 

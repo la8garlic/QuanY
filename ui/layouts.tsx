@@ -40,7 +40,7 @@ export function Layouts({ close }: { close(): void }) {
   const stamp = (entry: LayoutSnapshotSummary) => entry.created > 0 ? date.format(entry.created * 1000) : "";
 
   return (
-    <section className="layouts" aria-label={t("窗口布局快照", "Window layout snapshots")}>
+    <section className="layouts" aria-label={t("窗口布局快照", "Window layout snapshots")} data-chrome>
       <header><strong>{t("窗口布局快照", "Window layout snapshots")}</strong>
         <button className="icon-button" type="button" aria-label={t("关闭", "Close")} onClick={close}><X /></button>
       </header>

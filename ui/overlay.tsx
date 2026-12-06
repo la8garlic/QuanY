@@ -14,7 +14,7 @@ export function Overlay({ label, variant, close, children }: {
     return () => node.close();
   }, []);
   return (
-    <dialog className={"overlay overlay-" + variant} aria-label={label} ref={dialog}
+    <dialog className={"overlay overlay-" + variant} aria-label={label} ref={dialog} data-chrome
       onClick={event => { if (event.target === event.currentTarget) close(); }}
       onCancel={event => { event.preventDefault(); close(); }}>
       <div className="overlay-panel">{children}</div>

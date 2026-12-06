@@ -1,0 +1,26 @@
+/**
+ * Print.
+ *
+ * CodeMirror renders only the viewport, so `usePrintExpand` gives the editor its full height
+ * before the job starts; everything here is what has to disappear or flatten on paper.
+ */
+
+@media print {
+  :root { color-scheme: light; --canvas: #fff; --chrome: #fff; --ink: #000; --muted: #333; --subtle: #444; --accent: #000; --accent-soft: transparent; }
+  html, body, #root { height: auto; overflow: visible; }
+  body { background: #fff; color: #000; user-select: text; }
+  /* Every piece of chrome is marked with `data-chrome` in the markup, so one rule hides the
+     title bar, the status strip, the drawer, the find bar, every popup, every banner, the
+     snapshot and layout panels, the reader's dialog and the empty-workspace button alike. */
+  [data-chrome] { display: none !important; }
+  .shell, .workspace, .writing, .writing .cm-editor, .writing .cm-scroller {
+    display: block; width: auto; height: auto; overflow: visible; background: #fff; color: #000;
+  }
+  .writing .cm-content { width: auto; max-width: none; margin: 0; padding: 0; min-height: 0; }
+  .writing .cm-line.paragraph-start { padding-top: var(--paragraph-gap); }
+  .writing .cm-cursor, .writing .cm-selectionBackground { display: none; }
+  .cm-caretGuideLayer { display: none; }
+  .writing .cm-remote-pulse { animation: none !important; background: none !important; }
+  /* An agent pulse carries both classes, so this one rule also covers it in print. */
+  .writing .cm-line.cm-remote-mark::before { display: none !important; }
+}

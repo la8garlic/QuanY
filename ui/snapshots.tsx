@@ -1,46 +1,10 @@
 
 import { Plus, X } from "lucide-react";
 import { useDeferredValue, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { lineDiff } from "./diff";
 import { errorText, locale, t } from "./i18n";
 import { ipc, type DocId, type Revision } from "./ipc";
 import type { ActiveBody } from "./tabs";
-
-type DiffLine = { kind: "add" | "remove" | "same"; text: string; line: number };
-const maxRows = 500;
-
-function preview(previous: string, current: string) {
-  const before = previous.split("\n"), after = current.split("\n");
-  let start = 0, oldEnd = before.length, newEnd = after.length;
-  while (start < oldEnd && start < newEnd && before[start] === after[start]) start++;
-  while (oldEnd > start && newEnd > start && before[oldEnd - 1] === after[newEnd - 1]) { oldEnd--; newEnd--; }
-  if (start === oldEnd && start === newEnd) return { rows: [], truncated: false };
-  const old = before.slice(start, Math.min(oldEnd, start + maxRows / 2));
-  const next = after.slice(start, Math.min(newEnd, start + maxRows / 2));
-  const stride = next.length + 1;
-  const lcs = new Uint16Array((old.length + 1) * stride);
-  for (let y = old.length - 1; y >= 0; y--) {
-    for (let x = next.length - 1; x >= 0; x--) {
-      lcs[y * stride + x] = old[y] === next[x]
-        ? 1 + lcs[(y + 1) * stride + x + 1]!
-        : Math.max(lcs[(y + 1) * stride + x]!, lcs[y * stride + x + 1]!);
-    }
-  }
-  const rows: DiffLine[] = [];
-  let i = 0, j = 0;
-  while (i < old.length || j < next.length) {
-    if (i < old.length && j < next.length && old[i] === next[j]) {
-      rows.push({ kind: "same", text: next[j]!, line: start + j + 1 });
-      i++; j++;
-    } else if (i < old.length && (j === next.length || lcs[(i + 1) * stride + j]! >= lcs[i * stride + j + 1]!)) {
-      rows.push({ kind: "remove", text: old[i]!, line: start + i + 1 });
-      i++;
-    } else {
-      rows.push({ kind: "add", text: next[j]!, line: start + j + 1 });
-      j++;
-    }
-  }
-  return { rows, truncated: start + old.length < oldEnd || start + next.length < newEnd };
-}
 
 export function Snapshots({ docId, body, readOnly, mark, restore, close }: {
   docId: DocId;
@@ -72,7 +36,7 @@ export function Snapshots({ docId, body, readOnly, mark, restore, close }: {
     return () => { live = false; };
   }, [docId, selected]);
 
-  const diff = useMemo(() => snapshot === null || current === null ? null : preview(snapshot, current.toString()), [snapshot, current]);
+  const diff = useMemo(() => snapshot === null || current === null ? null : lineDiff(snapshot, current.toString()), [snapshot, current]);
   const date = useMemo(() => new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }), [locale]);
 
   function checkpoint() {
@@ -82,7 +46,7 @@ export function Snapshots({ docId, body, readOnly, mark, restore, close }: {
   }
 
   return (
-    <section className="snapshots" aria-label={t("版本快照", "Snapshots")}>
+    <section className="snapshots" aria-label={t("版本快照", "Snapshots")} data-chrome>
       <header><strong>{t("版本快照", "Snapshots")}</strong>
         <button className="icon-button" type="button" aria-label={t("关闭", "Close")} onClick={close}><X /></button>
       </header>

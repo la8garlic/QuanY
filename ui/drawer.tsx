@@ -250,7 +250,7 @@ export const Drawer = memo(function Drawer(props: Props) {
   }
 
   return (
-    <aside className="drawer" aria-label={t("文件与大纲", "Files and outline")}>
+    <aside className="drawer" aria-label={t("文件与大纲", "Files and outline")} data-chrome>
       <div className="drawer-segments" role="tablist" aria-label={t("抽屉视图", "Drawer view")}>
         <button type="button" role="tab" aria-selected={view === "files"} onClick={() => setView("files")}>{t("文件", "Files")}</button>
         <button type="button" role="tab" aria-selected={view === "outline"} onClick={() => setView("outline")}>{t("大纲", "Outline")}</button>

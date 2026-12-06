@@ -7,6 +7,8 @@
  * trigger a redraw.
  */
 
+import { subscribeThemeChange } from "../themes";
+
 /**
  * A cache key that changes whenever the palette does: the theme id, the light/dark mode
  * and the hot-reload revision. `data-theme-rev` is what lets an edited JSON file of the
@@ -23,19 +25,19 @@ export function isDarkMode() {
   return root.dataset.themeMode ? root.dataset.themeMode === "dark" : root.dataset.theme === "night";
 }
 
+/**
+ * Follow palette changes through the theme engine's own subscription instead of a
+ * `MutationObserver`. The delivery already happens after every token is written, so a chart
+ * re-render only has to look up the CSS variables it needs.
+ */
 export function watchTheme(receive: (theme: string) => void) {
   let theme = currentTheme();
-  const observer = new MutationObserver(() => {
+  return subscribeThemeChange(() => {
     const next = currentTheme();
     if (next === theme) return;
     theme = next;
     receive(next);
   });
-  observer.observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ["data-theme", "data-theme-mode", "data-theme-rev"],
-  });
-  return () => observer.disconnect();
 }
 
 function cssVar(name: string, fallback: string) {
