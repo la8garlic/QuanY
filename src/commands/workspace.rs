@@ -17,9 +17,49 @@ use crate::{
 use rusqlite::Connection;
 use std::{
     path::{Path, PathBuf},
+    process::Command,
     sync::atomic::Ordering,
 };
 use tauri::{ipc::Channel, AppHandle, Manager, WebviewWindow};
+
+/// The longest link this build will ever hand to the shell.
+const URL_LIMIT: usize = 2048;
+
+/// The only thing that may reach the shell: an `http(s)` URL with no whitespace and no control
+/// character, so nothing can be smuggled past the scheme check as a second argument.
+pub fn validate_external_url(url: &str) -> Result<&str> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(Error::validation(
+            "Only an http:// or https:// link can be opened",
+        ));
+    }
+    if trimmed.is_empty() || trimmed.len() > URL_LIMIT {
+        return Err(Error::validation(format!(
+            "A link must be 1 to {URL_LIMIT} characters long"
+        )));
+    }
+    if trimmed.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(Error::validation(
+            "A link cannot contain whitespace or control characters",
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Open a link in the user's default browser. The URL is validated here and passed to Explorer
+/// as one argument of one process, so it never goes through a shell or a command line.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn open_external_url(window: WebviewWindow, url: String) -> Ipc<()> {
+    windows::require_app_window(&window)?;
+    let url = validate_external_url(&url).map_err(|error| error.to_string())?;
+    Command::new("explorer.exe")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn open_paths(
@@ -56,9 +96,16 @@ pub async fn create_file_in_folder(
     window: WebviewWindow,
     name: String,
     relative_dir: Option<PathBuf>,
+    target_window: Option<String>,
 ) -> Ipc<i64> {
-    windows::require_editor(&window)?;
-    let id = window.label().to_owned();
+    windows::require_app_window(&window)?;
+    let label = window.label().to_owned();
+    // A main editor creates the file in its own folder; the directory panel names or follows one.
+    let id = if windows::is_main_editor(&label) {
+        label
+    } else {
+        editor_target(app.clone(), target_window).await?
+    };
     with_library(app, move |app, _, Session { db, tracked }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         let root = workspace(db, &id)?;
@@ -417,4 +464,69 @@ pub async fn delete_workspace_path(
         )
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A web link is the only thing the shell is ever handed, whatever else is asked for.
+    #[test]
+    fn only_http_urls_pass() {
+        assert_eq!(
+            validate_external_url("https://example.com/a?b=c#d").expect("an https link"),
+            "https://example.com/a?b=c#d"
+        );
+        assert_eq!(
+            validate_external_url("  http://example.com  ").expect("a trimmed http link"),
+            "http://example.com"
+        );
+        // The scheme check ignores case, and the rest of the URL is kept verbatim.
+        assert_eq!(
+            validate_external_url("HTTPS://Example.com/Path").expect("an upper-case scheme"),
+            "HTTPS://Example.com/Path"
+        );
+        for refused in [
+            "javascript:alert(1)",
+            "file:///C:/Windows/System32",
+            "cmd:/c del",
+            "data:text/html,<script>",
+            "explorer.exe",
+            "https:",
+            "",
+        ] {
+            assert!(
+                validate_external_url(refused).is_err(),
+                "{refused} must be refused"
+            );
+        }
+    }
+
+    /// Whitespace and control characters are how a second argument would be smuggled in.
+    #[test]
+    fn a_url_must_be_one_clean_argument() {
+        for refused in [
+            "https://example.com/a b",
+            "https://example.com/a\tb",
+            "https://example.com/a\r\nb",
+            "https://example.com/a\nb",
+            "https://example.com/a\u{0}b",
+            "https://example.com/a\u{7}b",
+        ] {
+            assert!(
+                validate_external_url(refused).is_err(),
+                "{refused:?} must be refused"
+            );
+        }
+    }
+
+    /// A link longer than the limit is refused rather than truncated into something else.
+    #[test]
+    fn a_url_has_a_length_limit() {
+        let long = format!("https://example.com/{}", "a".repeat(URL_LIMIT));
+        assert!(validate_external_url(&long).is_err());
+        let edge = format!("https://example.com/{}", "a".repeat(URL_LIMIT - 20));
+        assert_eq!(edge.len(), URL_LIMIT);
+        assert!(validate_external_url(&edge).is_ok());
+    }
 }

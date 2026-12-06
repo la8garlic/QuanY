@@ -9,7 +9,7 @@ use crate::{
         self as win, lifecycle,
         session::{self, WindowKind, WindowSession},
         ActiveEditorContext, AuxWindowsState, CachedOutline, OutlineCache, OutlineEntry,
-        TabDropTarget, WindowBootstrap, WindowManager,
+        ReferenceCard, TabDropTarget, WindowBootstrap, WindowManager, MAX_CARDS,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -125,11 +125,19 @@ pub async fn set_tab_read_only(
     .await
 }
 
+/// Add a second viewport of a tab this window already holds. `place` opens the clone at an exact
+/// position instead of the one the source viewport last wrote back, which is what "open a
+/// comparison viewport right here" needs; omitting it keeps the previous behaviour.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn clone_tab(app: AppHandle, window: WebviewWindow, tab_id: i64) -> Ipc<WindowSession> {
+pub async fn clone_tab(
+    app: AppHandle,
+    window: WebviewWindow,
+    tab_id: i64,
+    place: Option<storage::Place>,
+) -> Ipc<WindowSession> {
     win::require_editor(&window)?;
     let id = window.label().to_owned();
-    win::on_main(&app, move |app| win::clone_tab(app, &id, tab_id)).await
+    win::on_main(&app, move |app| win::clone_tab(app, &id, tab_id, place)).await
 }
 
 #[derive(Deserialize, Serialize)]
@@ -451,6 +459,15 @@ fn reference_document(
     }
 }
 
+/// Open a read-only comparison window beside a host editor.
+///
+/// Any application window may ask for one: a main editor opens it beside itself, while a tool
+/// panel or another comparison window names the host through `target_window` or follows the
+/// editor that last had focus. `place` wins over `line`, because a caller that already knows the
+/// exact viewport position should not have it rounded to a line and back.
+// Six documented parameters plus the two Tauri injects: the IPC surface is the contract, so it
+// is kept flat rather than wrapped in a struct the front end would have to learn.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "snake_case")]
 pub async fn open_reference_window(
     app: AppHandle,
@@ -459,9 +476,17 @@ pub async fn open_reference_window(
     path: Option<String>,
     relative: Option<String>,
     line: Option<usize>,
+    place: Option<storage::Place>,
+    target_window: Option<String>,
 ) -> Ipc<String> {
-    win::require_editor(&window)?;
-    let host = window.label().to_owned();
+    win::require_app_window(&window)?;
+    let label = window.label().to_owned();
+    let host = if win::is_main_editor(&label) {
+        label
+    } else {
+        super::editor_target(app.clone(), target_window).await?
+    };
+    let placed = place.is_some();
     let owner = host.clone();
     let layout = with_library(app.clone(), move |app, _, Session { db, tracked }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
@@ -470,7 +495,11 @@ pub async fn open_reference_window(
             app.state::<WindowManager>().next_reference_id(),
             WindowKind::Reference,
         );
-        layout.insert_tab(session::WindowTab::new(doc, true), 0);
+        let mut tab = session::WindowTab::new(doc, true);
+        if let Some(place) = place {
+            tab.place = place;
+        }
+        layout.insert_tab(tab, 0);
         session::save(db, &mut layout)?;
         Ok(layout)
     })
@@ -480,18 +509,72 @@ pub async fn open_reference_window(
         win::spatial::open_reference(app, &host, &layout)
     })
     .await?;
-    if let Some(doc) = doc {
-        let target = label.clone();
-        win::on_main(&app, move |app| win::jump_to_line(app, &target, doc, line)).await?;
+    if !placed {
+        if let Some(doc) = doc {
+            let target = label.clone();
+            win::on_main(&app, move |app| win::jump_to_line(app, &target, doc, line)).await?;
+        }
     }
     Ok(label)
+}
+
+/// Tear a selection out into a small always-on-top note and return the id of its card.
+///
+/// A card lives in memory only: no session row, no flush, no exit vote, and closing its window
+/// is what releases the excerpt. The excerpt is stored before the window exists, because the
+/// card page asks for it on its very first frame.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn open_reference_card(
+    app: AppHandle,
+    window: WebviewWindow,
+    title: String,
+    excerpt: String,
+    source_doc: String,
+    line: usize,
+) -> Ipc<String> {
+    win::require_app_window(&window)?;
+    let host = window.label().to_owned();
+    win::on_main(&app, move |app| {
+        let manager = app.state::<WindowManager>();
+        if manager.card_count() >= MAX_CARDS {
+            return Err(format!("At most {MAX_CARDS} reference cards can stay open").into());
+        }
+        let id = manager.next_card_id();
+        let card = ReferenceCard::new(id.clone(), title, excerpt, source_doc, line);
+        manager.store_card(card.clone());
+        if let Err(error) = win::spatial::open_card(app, Some(host.as_str()), &card) {
+            manager.forget_card(&id);
+            return Err(error);
+        }
+        Ok(id)
+    })
+    .await
+}
+
+/// The excerpt a card window renders on its first frame.
+#[tauri::command(rename_all = "snake_case")]
+pub fn get_reference_card(
+    app: AppHandle,
+    window: WebviewWindow,
+    card_id: String,
+) -> Ipc<ReferenceCard> {
+    win::require_app_window(&window)?;
+    if !win::is_reference_card(&card_id) {
+        return Err("Only a reference card can be read this way".to_owned());
+    }
+    app.state::<WindowManager>()
+        .card(&card_id)
+        .ok_or_else(|| format!("The reference card {card_id} is gone"))
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn close_aux_window(app: AppHandle, window: WebviewWindow, label: String) -> Ipc<()> {
     win::require_app_window(&window)?;
-    if !(win::is_reference_window(&label) || win::is_tool_window(&label)) {
-        return Err("Only a tool or comparison window can be closed this way".to_owned());
+    if !(win::is_reference_window(&label)
+        || win::is_tool_window(&label)
+        || win::is_reference_card(&label))
+    {
+        return Err("Only a tool, comparison or reference card window can be closed this way".to_owned());
     }
     win::on_main(&app, move |app| {
         win::spatial::discard_auxiliary(app, &label)

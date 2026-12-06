@@ -351,18 +351,25 @@ fn attach_tab(layout: &mut WindowSession, doc_id: i64, read_only: bool) -> Resul
 }
 
 /// Add a brand new viewport of a tab this window already holds, right after the original.
-fn clone_viewport(layout: &mut WindowSession, tab_id: i64) -> Result<()> {
+///
+/// A clone starts unpersisted and inherits both the reading position and the read-only flag.
+/// `place` overrides the inherited position, which is how "open a comparison viewport right
+/// here" reuses the caller's exact line instead of the position last written back.
+fn clone_viewport(
+    layout: &mut WindowSession,
+    tab_id: i64,
+    place: Option<storage::Place>,
+) -> Result<()> {
     let position = layout.tab_index(tab_id)?;
     let source = layout.tabs[position].clone();
-    // A clone is a brand new viewport of the same document, so it starts unpersisted and
-    // inherits both the reading position and the read-only flag.
-    layout.insert_tab(
-        WindowTab {
-            tab_id: 0,
-            ..source
-        },
-        position + 1,
-    );
+    let mut view = WindowTab {
+        tab_id: 0,
+        ..source
+    };
+    if let Some(place) = place {
+        view.place = place;
+    }
+    layout.insert_tab(view, position + 1);
     Ok(())
 }
 
@@ -382,13 +389,18 @@ pub fn attach_document(
     Ok(layout)
 }
 
-pub fn clone_tab(app: &AppHandle, id: &str, tab_id: i64) -> Result<WindowSession> {
+pub fn clone_tab(
+    app: &AppHandle,
+    id: &str,
+    tab_id: i64,
+    place: Option<storage::Place>,
+) -> Result<WindowSession> {
     app.state::<crate::windows::lifecycle::Coordinator>()
         .ensure_idle()?;
     app.state::<Library>().access(|Session { db, .. }| {
         let tx = db.transaction()?;
         let mut layout = session::require(&tx, id)?;
-        clone_viewport(&mut layout, tab_id)?;
+        clone_viewport(&mut layout, tab_id, place)?;
         session::save(&tx, &mut layout)?;
         tx.commit()?;
         emit_session(app, &layout)?;
@@ -683,7 +695,7 @@ mod tests {
             assert_eq!(layout.active_tab, Some(layout.tabs[1].tab_id));
 
             // Only an explicit clone creates a second viewport of one document.
-            clone_viewport(&mut layout, tab_id)?;
+            clone_viewport(&mut layout, tab_id, None)?;
             session::save(db, &mut layout)?;
             assert_eq!(layout.tabs.len(), 3);
             assert_eq!(layout.tabs[1].doc_id, doc_id);
@@ -697,8 +709,18 @@ mod tests {
                     .count(),
                 2
             );
+            // A clone that was given a position opens there instead of inheriting one.
+            let here = storage::Place {
+                cursor_start: 42,
+                cursor_end: 48,
+                scroll_top: 900.0,
+                scroll_pos: Some(17),
+            };
+            clone_viewport(&mut layout, tab_id, Some(here.clone()))?;
+            assert_eq!(layout.tabs[1].place, here);
+            assert_ne!(layout.tabs[0].place, here);
             // A clone never disturbs the viewport it was made from.
-            assert!(clone_viewport(&mut layout, 999_999).is_err());
+            assert!(clone_viewport(&mut layout, 999_999, None).is_err());
             Ok(())
         })
     }

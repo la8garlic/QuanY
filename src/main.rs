@@ -196,6 +196,8 @@ fn main() {
             commands::open_settings,
             commands::open_tool_window,
             commands::open_reference_window,
+            commands::open_reference_card,
+            commands::get_reference_card,
             commands::close_aux_window,
             commands::reset_pure_layout,
             commands::list_aux_windows,
@@ -221,6 +223,7 @@ fn main() {
             commands::choose_document_path,
             commands::open_data_dir,
             commands::open_document_location,
+            commands::open_external_url,
             commands::read_document_asset,
             commands::save_document_image,
             commands::list_system_fonts,
@@ -229,6 +232,8 @@ fn main() {
             commands::export_theme_template,
             commands::reload_themes,
             commands::list_external_status,
+            commands::list_external_pipes,
+            commands::run_external_pipe,
         ])
         .build(context);
     match built {

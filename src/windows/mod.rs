@@ -13,6 +13,8 @@
 //! | [`routing`] | restore, summon, open, and every tab/window transfer |
 //! | [`lifecycle`] | the close/flush coordinator and update installation |
 //! | [`session`] | the persisted window layout rows |
+//! | [`card`] | the in-memory excerpts of the torn-out reference cards |
+pub mod card;
 pub mod history;
 pub mod lifecycle;
 pub mod manager;
@@ -22,15 +24,16 @@ pub mod routing;
 pub mod session;
 pub mod spatial;
 
+pub use card::{ReferenceCard, MAX_CARDS};
 pub use history::{
     delete_layout_snapshot, guard_burst_on_last_window, list_layout_snapshots, reopen_last_closed,
     restore_layout_snapshot, save_layout_snapshot, validate_layout_snapshot,
 };
 pub use manager::{
-    active_context, bootstrap, is_editor_window, is_main_editor, is_reference_window,
-    is_tool_window, live_sessions, on_main, require_app_window, require_document_window,
-    require_editor, ActiveEditorContext, FirstFrameSignal, WindowBootstrap, WindowManager,
-    SETTINGS, TOOL_DIRECTORY, TOOL_OUTLINE,
+    active_context, bootstrap, is_editor_window, is_main_editor, is_reference_card,
+    is_reference_window, is_tool_window, live_sessions, on_main, require_app_window,
+    require_document_window, require_editor, ActiveEditorContext, FirstFrameSignal, WindowBootstrap,
+    WindowManager, SETTINGS, TOOL_DIRECTORY, TOOL_OUTLINE,
 };
 pub use native::{
     clear_preview, complete_first_frame, open_settings, probe_tab_drop, save_layouts,

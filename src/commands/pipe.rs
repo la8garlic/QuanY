@@ -1,0 +1,456 @@
+//! External pipes: the local command-line tools a selection can be sent through.
+//!
+//! A pipe is one row of `<data_dir>/pipes.json`, written by the user, never by the front end.
+//! That file is the whole trust boundary: the webview may name a `pipe_id` and hand over a
+//! selection, and nothing else. The command line, its arguments and its timeout are looked up
+//! here, so no IPC payload can ever reach a process spawn, and a spawn is always
+//! `Command::new(&command).args(&args)` — never a shell, never a concatenated string.
+//!
+//! A broken row never breaks the application: every entry is validated on its own and an
+//! invalid one is skipped with a note on stderr, so a typo costs one pipe and not the run.
+use super::Ipc;
+use crate::{events::valid_source, runtime::RuntimeProfile, windows, windows::card::clip};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tauri::{AppHandle, Manager, WebviewWindow};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+/// A menu of a dozen tools is already more than anyone reads.
+const MAX_PIPES: usize = 12;
+const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+const MIN_TIMEOUT_MS: u64 = 1_000;
+const MAX_TIMEOUT_MS: u64 = 60_000;
+/// A pipe name is a menu label, not a paragraph.
+const NAME_LIMIT: usize = 32;
+/// The largest selection a pipe may be handed, in bytes of UTF-8.
+const INPUT_LIMIT: usize = 1024 * 1024;
+/// Output caps: a tool that prints a novel must not pin memory for the whole run.
+const STDOUT_LIMIT: usize = 2 * 1024 * 1024;
+const STDERR_LIMIT: usize = 64 * 1024;
+/// The document formats a pipe may declare. Anything else is dropped.
+const FORMATS: [&str; 2] = ["txt", "md"];
+/// `CREATE_NO_WINDOW`: without it a console tool such as `python` flashes a black window.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// How much of a failing tool's first stderr line is worth showing.
+const FAILURE_LIMIT: usize = 200;
+
+/// One validated row of `pipes.json`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PipeConfig {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub timeout_ms: u64,
+    pub formats: Vec<String>,
+}
+
+/// What the front end is allowed to know about a pipe: enough to build a menu, and nothing
+/// about the local command line behind it.
+#[derive(Clone, Debug, Serialize)]
+pub struct PipeSummary {
+    pub id: String,
+    pub name: String,
+    pub formats: Vec<String>,
+}
+
+/// A row exactly as it is written in the file, before any validation.
+#[derive(Deserialize)]
+struct RawPipe {
+    id: String,
+    name: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    formats: Option<Vec<String>>,
+}
+
+fn pipes_path(app: &AppHandle) -> PathBuf {
+    app.state::<RuntimeProfile>().data_dir.join("pipes.json")
+}
+
+/// Read and validate `pipes.json`. A missing, empty or unreadable file simply means "no pipes";
+/// an invalid row is skipped with a note on stderr and never fails the whole load.
+pub fn load_pipes(path: &Path) -> Vec<PipeConfig> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let rows = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(serde_json::Value::Array(rows)) => rows,
+        Ok(_) => {
+            eprintln!("pipes.json is not a JSON array; no external pipe is available");
+            return Vec::new();
+        }
+        Err(error) => {
+            eprintln!("pipes.json could not be parsed ({error}); no external pipe is available");
+            return Vec::new();
+        }
+    };
+    let mut pipes: Vec<PipeConfig> = Vec::new();
+    for row in rows {
+        if pipes.len() == MAX_PIPES {
+            eprintln!("pipes.json holds more than {MAX_PIPES} pipes; the rest are ignored");
+            break;
+        }
+        let raw: RawPipe = match serde_json::from_value(row) {
+            Ok(raw) => raw,
+            Err(error) => {
+                eprintln!("Skipping an unreadable pipe entry: {error}");
+                continue;
+            }
+        };
+        if let Some(pipe) = validate_pipe(raw, &pipes) {
+            pipes.push(pipe);
+        }
+    }
+    pipes
+}
+
+/// Turn one raw row into a pipe, or reject it with a note on stderr.
+fn validate_pipe(raw: RawPipe, taken: &[PipeConfig]) -> Option<PipeConfig> {
+    let id = raw.id.trim();
+    if !valid_source(id) {
+        eprintln!("Skipping a pipe whose id is not a slug: {:?}", raw.id);
+        return None;
+    }
+    if taken.iter().any(|pipe| pipe.id == id) {
+        eprintln!("Skipping the duplicate pipe id {id}");
+        return None;
+    }
+    let name = raw.name.trim();
+    if name.is_empty() || name.chars().count() > NAME_LIMIT {
+        eprintln!("Skipping the pipe {id}: its name is empty or longer than {NAME_LIMIT} characters");
+        return None;
+    }
+    let command = raw.command.trim();
+    if command.is_empty() {
+        eprintln!("Skipping the pipe {id}: it names no command");
+        return None;
+    }
+    Some(PipeConfig {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        command: command.to_owned(),
+        args: raw.args,
+        timeout_ms: raw
+            .timeout_ms
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS),
+        formats: formats_of(raw.formats),
+    })
+}
+
+/// Keep only the formats this build knows. A row that lists nothing usable falls back to the
+/// default pair, so a typo hides a pipe from no menu at all.
+fn formats_of(raw: Option<Vec<String>>) -> Vec<String> {
+    let Some(raw) = raw else {
+        return FORMATS.iter().map(|format| (*format).to_owned()).collect();
+    };
+    let mut kept: Vec<String> = Vec::new();
+    for format in raw {
+        let format = format.trim().to_ascii_lowercase();
+        if FORMATS.contains(&format.as_str()) && !kept.contains(&format) {
+            kept.push(format);
+        }
+    }
+    if kept.is_empty() {
+        FORMATS.iter().map(|format| (*format).to_owned()).collect()
+    } else {
+        kept
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn list_external_pipes(app: AppHandle) -> Ipc<Vec<PipeSummary>> {
+    Ok(load_pipes(&pipes_path(&app))
+        .into_iter()
+        .map(|pipe| PipeSummary {
+            id: pipe.id,
+            name: pipe.name,
+            formats: pipe.formats,
+        })
+        .collect())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn run_external_pipe(
+    app: AppHandle,
+    window: WebviewWindow,
+    pipe_id: String,
+    input: String,
+) -> Ipc<String> {
+    windows::require_editor(&window)?;
+    if input.len() > INPUT_LIMIT {
+        return Err(format!(
+            "The selection is too large for a pipe ({} bytes, limit {INPUT_LIMIT})",
+            input.len()
+        ));
+    }
+    // The front end names a pipe and nothing else: the command line comes from the file only.
+    let config = load_pipes(&pipes_path(&app))
+        .into_iter()
+        .find(|pipe| pipe.id == pipe_id)
+        .ok_or_else(|| format!("No external pipe is named {pipe_id}"))?;
+    execute(&config, input).await
+}
+
+/// Feed a selection to a pipe on stdin and hand back what it wrote on stdout.
+async fn execute(config: &PipeConfig, input: String) -> Ipc<String> {
+    let mut command = tokio::process::Command::new(&config.command);
+    command
+        .args(&config.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // A console tool would otherwise flash a black window for the length of the run.
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("Could not start the pipe {}: {error}", config.name))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or("The pipe has no standard input")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or("The pipe has no standard output")?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or("The pipe has no standard error")?;
+
+    // Writing, reading stdout and reading stderr all have to make progress at once: a tool that
+    // fills a pipe buffer while the editor is still writing would otherwise deadlock.
+    let writer = tauri::async_runtime::spawn(async move {
+        // A tool that stops reading early reports itself through its exit code and stderr, so a
+        // failed write is not an error of its own. Leaving `stdin` to fall out of scope is what
+        // closes the stream and tells the tool the selection is complete.
+        let _ = stdin.write_all(input.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    });
+    let out = tauri::async_runtime::spawn(async move { read_limited(&mut stdout, STDOUT_LIMIT).await });
+    let err = tauri::async_runtime::spawn(async move { read_limited(&mut stderr, STDERR_LIMIT).await });
+
+    let collected = tokio::time::timeout(Duration::from_millis(config.timeout_ms), async {
+        let status = child.wait().await;
+        let out = out.await;
+        let err = err.await;
+        let _ = writer.await;
+        (status, out, err)
+    })
+    .await;
+    let (status, out, err) = match collected {
+        Ok(collected) => collected,
+        Err(_) => {
+            // The timeout dropped the wait, so the child is still ours to stop.
+            let _ = child.kill().await;
+            return Err(format!(
+                "The pipe {} timed out after {} ms",
+                config.name, config.timeout_ms
+            ));
+        }
+    };
+    let status = status.map_err(|error| format!("The pipe {} failed: {error}", config.name))?;
+    let out = join(out)?.map_err(|error| format!("Could not read the pipe output: {error}"))?;
+    let err = join(err)?.map_err(|error| format!("Could not read the pipe errors: {error}"))?;
+    if !status.success() {
+        return Err(failure(&config.name, status.code(), &err));
+    }
+    let text = String::from_utf8(out)
+        .map_err(|_| format!("The pipe {} did not write valid UTF-8", config.name))?;
+    Ok(text.replace("\r\n", "\n"))
+}
+
+fn join(
+    joined: std::result::Result<std::io::Result<Vec<u8>>, tauri::Error>,
+) -> Ipc<std::io::Result<Vec<u8>>> {
+    joined.map_err(|error| error.to_string())
+}
+
+/// Read at most `limit` bytes, so a runaway tool cannot pin memory for the whole run.
+async fn read_limited<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    reader.take(limit as u64).read_to_end(&mut buffer).await?;
+    Ok(buffer)
+}
+
+/// What the user sees when a pipe fails: its own first line of stderr, or the exit code.
+fn failure(name: &str, code: Option<i32>, stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    if first.is_empty() {
+        match code {
+            Some(code) => format!("The pipe {name} exited with code {code}"),
+            None => format!("The pipe {name} was terminated"),
+        }
+    } else {
+        format!("The pipe {name} failed: {}", clip(first, FAILURE_LIMIT))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn write(dir: &tempfile::TempDir, body: &str) -> PathBuf {
+        let path = dir.path().join("pipes.json");
+        fs::write(&path, body).expect("pipes.json is written");
+        path
+    }
+
+    /// No file, an empty file and a file that is not JSON all mean "this build has no pipes".
+    #[test]
+    fn a_missing_or_unreadable_file_yields_no_pipes() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        assert!(load_pipes(&dir.path().join("absent.json")).is_empty());
+        assert!(load_pipes(&write(&dir, "")).is_empty());
+        assert!(load_pipes(&write(&dir, "   \n")).is_empty());
+        assert!(load_pipes(&write(&dir, "{ \"id\": \"a\" }")).is_empty());
+        assert!(load_pipes(&write(&dir, "[ { \"id\": ")).is_empty());
+    }
+
+    /// A row that cannot be trusted is dropped on its own, and the good rows still load.
+    #[test]
+    fn invalid_rows_are_skipped_without_losing_the_valid_ones() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = write(
+            &dir,
+            r#"[
+              { "id": "polish-zh", "name": "中文润色", "command": "python",
+                "args": ["C:/scripts/polish.py"], "timeout_ms": 15000, "formats": ["txt", "md"] },
+              { "id": "Bad Id", "name": "bad slug", "command": "python" },
+              { "id": "polish-zh", "name": "duplicate", "command": "python" },
+              { "id": "no-name", "name": "   ", "command": "python" },
+              { "id": "long-name", "name": "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三",
+                "command": "python" },
+              { "id": "no-command", "name": "no command", "command": "  " },
+              { "id": "not-an-object" },
+              { "id": "upper", "name": "UPPER", "command": "python" }
+            ]"#,
+        );
+        let pipes = load_pipes(&path);
+        let ids: Vec<&str> = pipes.iter().map(|pipe| pipe.id.as_str()).collect();
+        assert_eq!(ids, ["polish-zh", "upper"]);
+        assert_eq!(pipes[0].name, "中文润色");
+        assert_eq!(pipes[0].command, "python");
+        assert_eq!(pipes[0].args, ["C:/scripts/polish.py"]);
+        assert_eq!(pipes[0].formats, ["txt", "md"]);
+        // A name of exactly the limit is fine; one character more is not.
+        assert!(pipes.iter().all(|pipe| pipe.name.chars().count() <= NAME_LIMIT));
+    }
+
+    /// Timeouts are clamped into a range that cannot hang the editor or kill a slow tool.
+    #[test]
+    fn timeouts_default_and_clamp() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = write(
+            &dir,
+            r#"[
+              { "id": "default", "name": "default", "command": "python" },
+              { "id": "short", "name": "short", "command": "python", "timeout_ms": 5 },
+              { "id": "long", "name": "long", "command": "python", "timeout_ms": 900000 },
+              { "id": "kept", "name": "kept", "command": "python", "timeout_ms": 20000 }
+            ]"#,
+        );
+        let timeouts: Vec<u64> = load_pipes(&path)
+            .iter()
+            .map(|pipe| pipe.timeout_ms)
+            .collect();
+        assert_eq!(timeouts, [15_000, 1_000, 60_000, 20_000]);
+    }
+
+    /// Only the two formats this build knows survive, and a row that lists none keeps the default.
+    #[test]
+    fn formats_are_limited_to_what_the_editor_can_send() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = write(
+            &dir,
+            r#"[
+              { "id": "mixed", "name": "mixed", "command": "python",
+                "formats": ["MD", "exe", "txt", "txt"] },
+              { "id": "none", "name": "none", "command": "python", "formats": ["exe"] },
+              { "id": "default", "name": "default", "command": "python", "formats": [] }
+            ]"#,
+        );
+        let formats: Vec<Vec<String>> = load_pipes(&path)
+            .into_iter()
+            .map(|pipe| pipe.formats)
+            .collect();
+        assert_eq!(formats[0], ["md", "txt"]);
+        assert_eq!(formats[1], ["txt", "md"]);
+        assert_eq!(formats[2], ["txt", "md"]);
+    }
+
+    /// The menu never grows past a dozen pipes, and the rows that fit are the first ones.
+    #[test]
+    fn at_most_a_dozen_pipes_are_kept() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let rows: Vec<String> = (0..20)
+            .map(|index| {
+                format!(
+                    r#"{{ "id": "pipe-{index}", "name": "pipe {index}", "command": "python" }}"#
+                )
+            })
+            .collect();
+        let path = write(&dir, &format!("[{}]", rows.join(",")));
+        let pipes = load_pipes(&path);
+        assert_eq!(pipes.len(), MAX_PIPES);
+        assert_eq!(pipes[0].id, "pipe-0");
+        assert_eq!(pipes[MAX_PIPES - 1].id, "pipe-11");
+    }
+
+    /// A summary carries the menu fields and nothing about the local command line.
+    #[test]
+    fn a_summary_never_leaks_the_command_line() {
+        let summary = PipeSummary {
+            id: "polish-zh".into(),
+            name: "中文润色".into(),
+            formats: vec!["txt".into(), "md".into()],
+        };
+        let json = serde_json::to_string(&summary).expect("a summary serialises");
+        assert!(json.contains("polish-zh"));
+        assert!(!json.contains("command"));
+        assert!(!json.contains("args"));
+    }
+
+    /// A failing tool is reported by its own first line of stderr, or by its exit code.
+    #[test]
+    fn a_failure_names_the_tool_and_its_first_line() {
+        assert_eq!(
+            failure("polish", Some(2), b"\n  boom: no model \nsecond line\n"),
+            "The pipe polish failed: boom: no model"
+        );
+        assert_eq!(
+            failure("polish", Some(3), b""),
+            "The pipe polish exited with code 3"
+        );
+        assert_eq!(
+            failure("polish", None, b"   \n"),
+            "The pipe polish was terminated"
+        );
+        // A very long first line is clipped rather than shown whole.
+        let long = failure("polish", Some(1), "x".repeat(4096).as_bytes());
+        assert!(long.len() < 4096);
+    }
+}

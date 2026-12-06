@@ -9,8 +9,12 @@
 //! * [`TabDragPreview`] — which window is currently highlighted as a cross-window drop target.
 //! * [`SearchRegistry`] — the generation counter that cancels a superseded folder search.
 //! * [`GeometryDebouncer`] — the ticket that lets only the newest settle of a drag persist.
+//! * [`CardStore`] — the excerpts of the torn-out reference cards, dropped with their windows.
 //! * `BurstGuard` — the close-burst baseline, in [`super::history`].
-use super::{session, DocumentJump};
+use super::{
+    card::{CardStore, ReferenceCard},
+    session, DocumentJump,
+};
 use crate::{
     error::Result,
     files::ExternalConflict,
@@ -45,12 +49,14 @@ pub const TOOL_WINDOWS: [&str; 2] = [TOOL_DIRECTORY, TOOL_OUTLINE];
 pub struct WindowManager {
     next_editor: AtomicU64,
     next_reference: AtomicU64,
+    next_card: AtomicU64,
     state: Mutex<WindowState>,
     frames: FirstFrameGate,
     searches: SearchRegistry,
     drag: TabDragPreview,
     geometry: GeometryDebouncer,
     burst: Mutex<BurstGuard>,
+    cards: CardStore,
 }
 
 /// The three per-window bits that always change together: who bootstrapped, who is on screen and
@@ -240,6 +246,37 @@ impl WindowManager {
         )
     }
 
+    /// The label for the next torn-out reference card. Cards are pure memory, so the counter is
+    /// never restored: a fresh run starts again at `ref-card-1`.
+    pub fn next_card_id(&self) -> String {
+        format!(
+            "ref-card-{}",
+            self.next_card.fetch_add(1, Ordering::Relaxed) + 1
+        )
+    }
+
+    pub fn store_card(&self, card: ReferenceCard) {
+        self.cards.insert(card);
+    }
+
+    pub fn card(&self, id: &str) -> Option<ReferenceCard> {
+        self.cards.get(id)
+    }
+
+    pub fn card_count(&self) -> usize {
+        self.cards.len()
+    }
+
+    /// Drop a card whose window is gone, so its excerpt can never outlive it.
+    pub fn forget_card(&self, id: &str) {
+        self.cards.remove(id);
+    }
+
+    /// Drop every excerpt at once, which is what an exit does once the card windows are gone.
+    pub fn forget_all_cards(&self) {
+        self.cards.clear();
+    }
+
     /// Keep the id counter ahead of the ids already stored in the library.
     pub(super) fn remember_editor_id(&self, highest: u64) {
         self.next_editor.store(highest, Ordering::Relaxed);
@@ -392,13 +429,20 @@ pub fn is_tool_window(label: &str) -> bool {
     TOOL_WINDOWS.contains(&label)
 }
 
+/// `ref-card-N`: a torn-out reference note. It renders an excerpt rather than a document, so it
+/// is neither an editor window nor a docked panel: no session row, no flush, no exit vote, and
+/// destroying it only releases the excerpt it holds.
+pub fn is_reference_card(label: &str) -> bool {
+    numbered(label, "ref-card-")
+}
+
 /// Every window that holds document viewports: main editors and reference windows.
 pub fn is_editor_window(label: &str) -> bool {
     is_main_editor(label) || is_reference_window(label)
 }
 
 pub fn is_app_window(label: &str) -> bool {
-    is_editor_window(label) || is_tool_window(label) || label == SETTINGS
+    is_editor_window(label) || is_tool_window(label) || is_reference_card(label) || label == SETTINGS
 }
 
 pub fn require_app_window(window: &WebviewWindow) -> std::result::Result<(), String> {
@@ -666,6 +710,46 @@ mod tests {
             assert!(!is_tool_window(label));
             assert!(!is_editor_window(label));
         }
+    }
+
+    /// A reference card is an application window the front end may talk to, but it is not a
+    /// document window and never counts as a docked panel.
+    #[test]
+    fn reference_card_labels_are_app_windows_without_a_viewport() {
+        for label in ["ref-card-1", "ref-card-42"] {
+            assert!(is_reference_card(label));
+            assert!(is_app_window(label));
+            assert!(!is_editor_window(label));
+            assert!(!is_main_editor(label));
+            assert!(!is_reference_window(label));
+            assert!(!is_tool_window(label));
+        }
+        for label in ["ref-card-", "ref-card-x", "ref-cardx-1", "ref-1"] {
+            assert!(!is_reference_card(label));
+        }
+        // The comparison-window prefix must not swallow card labels, and vice versa.
+        assert!(is_reference_window("ref-7") && !is_reference_card("ref-7"));
+    }
+
+    /// Every card id is fresh, and a destroyed card takes its excerpt with it.
+    #[test]
+    fn cards_get_fresh_ids_and_are_forgotten_when_closed() {
+        let manager = WindowManager::default();
+        let first = manager.next_card_id();
+        let second = manager.next_card_id();
+        assert_eq!((first.as_str(), second.as_str()), ("ref-card-1", "ref-card-2"));
+        manager.store_card(ReferenceCard::new(
+            first.clone(),
+            "标题".into(),
+            "摘录".into(),
+            "draft".into(),
+            3,
+        ));
+        assert_eq!(manager.card_count(), 1);
+        assert_eq!(manager.card(&first).map(|card| card.line), Some(3));
+        manager.forget_card(&first);
+        assert_eq!(manager.card_count(), 0);
+        assert!(manager.card(&first).is_none());
     }
 
     /// The gate keeps the newest focus flag and resolves exactly once.

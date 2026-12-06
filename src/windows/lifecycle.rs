@@ -1,6 +1,6 @@
 use super::{
-    is_editor_window, is_main_editor, is_reference_window, is_tool_window, on_main, session,
-    WindowManager, WindowSession, SETTINGS,
+    is_editor_window, is_main_editor, is_reference_card, is_reference_window, is_tool_window,
+    on_main, session, WindowManager, WindowSession, SETTINGS,
 };
 use crate::{
     error::Result,
@@ -335,13 +335,15 @@ pub async fn exit(app: AppHandle) -> std::result::Result<(), String> {
     on_main(&app, super::guard_burst_on_last_window).await?;
     let _guard = prepare(&app, FlushReason::Exit).await?;
     on_main(&app, |app| {
-        // Tool panels and comparison windows are transient, so a real exit tears them down
-        // explicitly instead of relying on the window manager.
+        // Tool panels, comparison windows and reference cards are transient, so a real exit
+        // tears them down explicitly instead of relying on the window manager.
         for (label, window) in app.webview_windows() {
-            if is_tool_window(&label) || is_reference_window(&label) {
+            if is_tool_window(&label) || is_reference_window(&label) || is_reference_card(&label) {
                 window.destroy()?;
             }
         }
+        // The windows are gone, so nothing can ask for an excerpt any more.
+        app.state::<WindowManager>().forget_all_cards();
         if let Some(window) = app.get_webview_window(SETTINGS) {
             window.destroy()?;
         }
@@ -371,6 +373,10 @@ pub async fn install_update(
 pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     let id = window.label().to_owned();
     let app = window.app_handle().clone();
+    if is_reference_card(&id) {
+        on_card_event(&app, &id, event);
+        return;
+    }
     if is_tool_window(&id) || is_reference_window(&id) {
         on_auxiliary_event(&app, &id, event);
         return;
@@ -434,6 +440,36 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             app.state::<super::spatial::SpatialCoordinator>()
                 .note_host_moved(&id);
             super::schedule_geometry(&app, &id);
+        }
+        _ => (),
+    }
+}
+
+/// A torn-out reference card is the most transient window there is: no session row, no flush,
+/// no exit vote and no host to restore. Closing it destroys it outright and releasing the
+/// excerpt it held is the whole of the cleanup.
+fn on_card_event(app: &AppHandle, id: &str, event: &tauri::WindowEvent) {
+    match event {
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            if app.state::<Coordinator>().exit_allowed() {
+                return;
+            }
+            api.prevent_close();
+            let app = app.clone();
+            let label = id.to_owned();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = on_main(&app, move |app| {
+                    super::spatial::close_auxiliary(app, &label)
+                })
+                .await
+                {
+                    eprintln!("Could not close a reference card: {error}");
+                }
+            });
+        }
+        // A destroy nobody asked this module for still has to drop the excerpt.
+        tauri::WindowEvent::Destroyed => {
+            app.state::<WindowManager>().forget_card(id);
         }
         _ => (),
     }

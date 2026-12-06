@@ -11,9 +11,13 @@
 //! (which panel belongs to which host, and what the host looked like before) and the native
 //! calls that apply a [`Placement`] to real windows.
 use super::{
+    card::ReferenceCard,
     lifecycle::Coordinator,
     live,
-    manager::{is_reference_window, is_tool_window, WindowManager, TOOL_DIRECTORY, TOOL_OUTLINE},
+    manager::{
+        is_reference_card, is_reference_window, is_tool_window, WindowManager, TOOL_DIRECTORY,
+        TOOL_OUTLINE,
+    },
     native,
     session::{self, Geometry, WindowSession},
 };
@@ -30,6 +34,10 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Webview
 
 /// Physical pixels between a host and its panels, before the display scale is applied.
 const GAP: f64 = 12.0;
+/// Physical pixels between a reference card and the window it was torn from.
+const CARD_GAP: i32 = 10;
+/// Physical pixels each further card steps down and right, so a stack of them stays readable.
+const CARD_CASCADE: i32 = 26;
 
 /// A physical rectangle. `width`/`height` are unsigned because no real window is negative.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +204,44 @@ pub fn dock(
             }
         }
         _ => placement,
+    }
+}
+
+/// Where a torn-out reference card goes: just right of its host, stepping down for each card
+/// already on screen, and clamped into the work area so it can never open off-display.
+///
+/// Unlike [`dock`] this never moves the host. A card is a sticky note, not a panel: the editor
+/// keeps the geometry the user gave it, and a card that does not fit beside it simply opens
+/// inside the host's top-right corner instead.
+pub fn card_spot(host: Option<Rect>, size: (u32, u32), area: Rect, cascade: i32) -> Rect {
+    let width = size.0.min(area.width);
+    let height = size.1.min(area.height);
+    let (x, y) = match host.map(|host| host.fit(area)) {
+        Some(host) => {
+            let beside = host.right().saturating_add(CARD_GAP);
+            let y = host.y.saturating_add(cascade);
+            if beside.saturating_add(width as i32) <= area.right() {
+                (beside, y)
+            } else {
+                // No room on the right: sit inside the host, under its own title bar.
+                (
+                    host.right().saturating_sub(width as i32).saturating_sub(CARD_GAP),
+                    y,
+                )
+            }
+        }
+        None => (
+            area.right()
+                .saturating_sub(width as i32)
+                .saturating_sub(CARD_GAP),
+            area.y.saturating_add(cascade),
+        ),
+    };
+    Rect {
+        x: x.clamp(area.x, area.right().saturating_sub(width as i32)),
+        y: y.clamp(area.y, area.bottom().saturating_sub(height as i32)),
+        width,
+        height,
     }
 }
 
@@ -478,11 +524,16 @@ pub fn on_auxiliary_closed(app: &AppHandle, aux_label: &str) -> Result<()> {
 /// Destroy one auxiliary window and forget it. This never touches the library, so it is safe
 /// while a library transaction is open (a host closing takes its panels with it).
 pub fn close_auxiliary(app: &AppHandle, label: &str) -> Result<()> {
-    if !(is_tool_window(label) || is_reference_window(label)) {
+    if !(is_tool_window(label) || is_reference_window(label) || is_reference_card(label)) {
         return Err("Only an auxiliary window can be closed this way".into());
     }
     if let Some(window) = app.get_webview_window(label) {
-        app.state::<WindowManager>().forget(label);
+        let manager = app.state::<WindowManager>();
+        manager.forget(label);
+        // A card lives entirely in memory, so destroying its window is what releases the excerpt.
+        if is_reference_card(label) {
+            manager.forget_card(label);
+        }
         window.destroy()?;
     }
     on_auxiliary_closed(app, label)
@@ -502,6 +553,12 @@ pub fn discard_auxiliary(app: &AppHandle, label: &str) -> Result<()> {
 
 /// Destroy every auxiliary window and restore each host to its solo geometry.
 pub fn reset(app: &AppHandle) -> Result<()> {
+    // Cards are transient too, but they are not docked, so the coordinator never listed them.
+    for (label, window) in app.webview_windows() {
+        if is_reference_card(&label) {
+            window.destroy()?;
+        }
+    }
     let labels = coordinator(app).labels();
     for label in labels {
         discard_auxiliary(app, &label)?;
@@ -599,6 +656,55 @@ pub fn open_reference(app: &AppHandle, host_id: &str, layout: &WindowSession) ->
     Ok(layout.id.clone())
 }
 
+/// Build a torn-out reference card and place it beside the window it came from.
+///
+/// A card is never docked, never recorded in the coordinator and never added to the auxiliary
+/// set: it is a note on top of the desktop, so it does not move its host and does not restore
+/// anything when it closes. Its placement is still clamped to the work area so it can never
+/// open off-screen.
+pub fn open_card(app: &AppHandle, host_id: Option<&str>, card: &ReferenceCard) -> Result<()> {
+    app.state::<Coordinator>().ensure_idle()?;
+    let window = native::construct_card(app, card)?;
+    let placed = (|| -> Result<()> {
+        let size = window.outer_size()?;
+        let host = host_id
+            .and_then(|id| app.get_webview_window(id))
+            .map(|host| rect_of(&host))
+            .transpose()?;
+        let monitor = match host_id.and_then(|id| app.get_webview_window(id)) {
+            Some(host) => host.current_monitor()?.or(app.primary_monitor()?),
+            None => app.primary_monitor()?,
+        }
+        .ok_or("No available display")?;
+        let work = monitor.work_area();
+        let area = Rect::new(
+            work.position.x,
+            work.position.y,
+            work.size.width,
+            work.size.height,
+        );
+        // Every card already on screen pushes the next one a little further down.
+        let index = app
+            .state::<WindowManager>()
+            .card_count()
+            .saturating_sub(1)
+            .min(8) as i32;
+        let spot = card_spot(
+            host,
+            (size.width, size.height),
+            area,
+            index.saturating_mul(CARD_CASCADE),
+        );
+        window.set_position(PhysicalPosition::new(spot.x, spot.y))?;
+        Ok(())
+    })();
+    if let Err(error) = placed {
+        let _ = window.destroy();
+        return Err(error);
+    }
+    native::show_when_ready(app, &window, true)
+}
+
 /// Destroy every panel of a host that is closing, before the host itself disappears.
 pub fn close_host_panels(app: &AppHandle, host_id: &str) -> Result<()> {
     for label in coordinator(app).labels_of_host(host_id) {
@@ -673,6 +779,31 @@ mod tests {
         assert!(!placement.aux.overlaps(outline));
         assert_eq!(placement.aux.x, outline.x);
         assert_eq!(placement.aux.y, outline.bottom() + 12);
+    }
+
+    /// A card opens just right of its host when there is room, and never leaves the work area.
+    #[test]
+    fn a_card_opens_beside_its_host_and_stays_on_screen() {
+        let spot = card_spot(Some(host()), (340, 240), area(), 0);
+        assert_eq!(spot, Rect::new(host().right() + 10, host().y, 340, 240));
+        // The second card steps down, and a third steps further down still.
+        let second = card_spot(Some(host()), (340, 240), area(), 26);
+        assert_eq!(second.y, host().y + 26);
+        // A host flush against the right edge pushes the card inside its own corner.
+        let flush = Rect::new(1000, 100, 900, 700);
+        let spot = card_spot(Some(flush), (340, 240), area(), 0);
+        assert_eq!(spot.x, 1900 - 340 - 10);
+        assert!(spot.right() <= area().right());
+        // A cascade that would fall off the bottom is clamped back inside the work area.
+        let spot = card_spot(Some(host()), (340, 240), area(), 2000);
+        assert_eq!(spot.bottom(), area().bottom());
+        // Without a host, cards stack down the right edge of the display.
+        let spot = card_spot(None, (340, 240), area(), 26);
+        assert_eq!(spot, Rect::new(1920 - 350, 26, 340, 240));
+        // A card larger than the display shrinks to fit instead of overflowing.
+        let spot = card_spot(None, (4000, 3000), area(), 0);
+        assert_eq!((spot.width, spot.height), (area().width, area().height));
+        assert!(spot.right() <= area().right() && spot.bottom() <= area().bottom());
     }
 
     #[test]

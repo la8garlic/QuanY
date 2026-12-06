@@ -5,6 +5,9 @@
 //! created or measured has exactly one home, and the routing module above it only decides *which*
 //! window to act on.
 use super::{
+    card::{
+        ReferenceCard, CARD_HEIGHT, CARD_MIN_HEIGHT, CARD_MIN_WIDTH, CARD_WIDTH,
+    },
     live,
     manager::{FirstFrameSignal, ShowStep, WindowManager},
     session::{Geometry, WindowSession},
@@ -185,6 +188,37 @@ pub(super) fn construct_tool(app: &AppHandle, label: &str) -> Result<WebviewWind
     {
         config.url = tauri::WebviewUrl::App(format!("index.html#{label}").into());
     }
+    let window = WebviewWindowBuilder::from_config(app, &config)?
+        .data_directory(profile.webview_dir.clone())
+        .build()?;
+    await_first_frame(app, &window, None);
+    Ok(window)
+}
+
+/// A torn-out reference card: a small, undecorated, always-on-top note that renders an excerpt
+/// instead of a document. It carries the card id as a hash query so the front end knows which
+/// excerpt to ask for on its first frame.
+pub(super) fn construct_card(app: &AppHandle, card: &ReferenceCard) -> Result<WebviewWindow> {
+    let profile = app.state::<RuntimeProfile>();
+    let mut config = app.config().app.windows[0].clone();
+    config.label.clone_from(&card.id);
+    config.title = tr("泉涌 · 参考卡", "QuanY · Note").into();
+    config.visible = false;
+    config.focus = false;
+    config.center = false;
+    config.decorations = false;
+    config.width = CARD_WIDTH;
+    config.height = CARD_HEIGHT;
+    config.min_width = Some(CARD_MIN_WIDTH);
+    config.min_height = Some(CARD_MIN_HEIGHT);
+    config.always_on_top = true;
+    config.skip_taskbar = true;
+    config.drag_drop_enabled = false;
+    #[cfg(feature = "custom-protocol")]
+    let entry = env!("QUANY_FRONTEND_ENTRY");
+    #[cfg(not(feature = "custom-protocol"))]
+    let entry = "index.html";
+    config.url = tauri::WebviewUrl::App(format!("{entry}#ref-card?id={}", card.id).into());
     let window = WebviewWindowBuilder::from_config(app, &config)?
         .data_directory(profile.webview_dir.clone())
         .build()?;
