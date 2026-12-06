@@ -7,7 +7,7 @@
 use super::{
     commit_window, destroy, emit_session,
     history::{self, Closed},
-    live,
+    is_reference_window, live,
     manager::{listed_window, WindowManager},
     native::{capture_geometry, focus, show_when_ready},
     new_editor, on_main, session,
@@ -28,6 +28,9 @@ use tauri::{AppHandle, Emitter, Manager};
 pub fn restore(app: &AppHandle, visible: bool) -> Result<()> {
     let manager = app.state::<WindowManager>();
     app.state::<Library>().access(|Session { db, tracked }| {
+        // Comparison windows are transient: a run never brings them back, and any row a crashed
+        // run left behind is dropped before the session is restored.
+        session::erase_references(db)?;
         let sessions = session::list(db)?;
         let restore: bool = storage::pref(db, "restore_session")?;
         let max = sessions
@@ -178,7 +181,7 @@ pub struct OpenedPath {
     pub doc_id: Option<i64>,
 }
 
-fn jump_to(app: &AppHandle, id: &str, jump: DocumentJump) -> Result<()> {
+pub(crate) fn jump_to(app: &AppHandle, id: &str, jump: DocumentJump) -> Result<()> {
     let manager = app.state::<WindowManager>();
     if manager.is_ready(id) {
         app.emit_to(tauri::EventTarget::webview_window(id), "doc-jump", jump)?;
@@ -188,6 +191,11 @@ fn jump_to(app: &AppHandle, id: &str, jump: DocumentJump) -> Result<()> {
     Ok(())
 }
 
+/// Jump a main editor to a line, remembering the request while the window is still booting.
+pub fn jump_to_line(app: &AppHandle, id: &str, doc_id: i64, line: Option<usize>) -> Result<()> {
+    jump_to(app, id, DocumentJump { doc_id, line })
+}
+
 pub fn agent_windows(
     app: &AppHandle,
     db: &rusqlite::Connection,
@@ -195,6 +203,7 @@ pub fn agent_windows(
     let manager = app.state::<WindowManager>();
     Ok(session::list(db)?
         .into_iter()
+        .filter(|layout| layout.kind == WindowKind::Editor)
         .map(|layout| {
             let shown = manager.is_visible(&layout.id);
             (layout, shown)
@@ -455,6 +464,17 @@ pub fn bind_folder(app: &AppHandle, id: &str, folder: Option<PathBuf>) -> Result
     })
 }
 
+/// Drop the comparison windows of a host that is being torn down, in the same transaction that
+/// drops the host's own rows.
+fn erase_panels(app: &AppHandle, tx: &rusqlite::Transaction<'_>, host_id: &str) -> Result<()> {
+    for label in super::spatial::labels_of_host(app, host_id) {
+        if is_reference_window(&label) {
+            session::erase(tx, &label)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn close_window(app: &AppHandle, id: &str) -> Result<()> {
     app.state::<Library>().access(|Session { db, tracked }| {
         let tx = db.transaction()?;
@@ -464,6 +484,7 @@ pub fn close_window(app: &AppHandle, id: &str) -> Result<()> {
         }
         capture_geometry(app, &mut layout)?;
         session::erase(&tx, id)?;
+        erase_panels(app, &tx, id)?;
         let mut remove = Vec::new();
         if storage::pref::<bool>(&tx, "silent_empty_draft")? {
             for tab in &layout.tabs {
@@ -580,6 +601,7 @@ pub fn merge_all_windows(app: &AppHandle, target_id: &str) -> Result<WindowSessi
         for source in &others {
             session::merge_tabs(&mut target, source);
             session::erase(&tx, &source.id)?;
+            erase_panels(app, &tx, &source.id)?;
         }
         session::save(&tx, &mut target)?;
         tx.commit()?;

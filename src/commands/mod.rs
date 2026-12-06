@@ -44,17 +44,21 @@ pub use documents::{
 };
 pub use prefs::{list_external_status, list_prefs, record_recent_document, set_pref};
 pub use windows::{
-    acknowledge_window_flush, activate_tab, cancel_tab_drop, clone_tab, close_editor_window,
-    close_tab, create_scratch, delete_layout_snapshot, detach_tab, focus_window_document,
-    list_layout_snapshots, list_windows, merge_all_windows, move_tab, new_standalone_window,
-    open_settings, probe_tab_drop, reopen_last_closed, request_app_exit, restore_layout_snapshot,
-    save_layout_snapshot, set_tab_read_only, set_window_pinned, summon_all_editors, summon_main,
-    transfer_tab, window_bootstrap, window_first_frame,
+    acknowledge_window_flush, activate_tab, cancel_tab_drop, clone_tab, close_aux_window,
+    close_editor_window, close_tab, create_scratch, delete_layout_snapshot, detach_tab,
+    focus_window_document, get_active_editor_context, get_cached_outline, jump_window_line,
+    list_aux_windows, list_layout_snapshots, list_windows, merge_all_windows, move_tab,
+    new_standalone_window, open_reference_window, open_settings, open_tool_window, probe_tab_drop,
+    publish_outline, reopen_last_closed, request_app_exit, reset_pure_layout,
+    restore_layout_snapshot, save_layout_snapshot, set_tab_read_only, set_window_pinned,
+    summon_all_editors, summon_main, transfer_tab, window_bootstrap, window_first_frame,
 };
 pub use workspace::{
-    cancel_folder_search, choose_document_path, choose_folder, create_file_in_folder, open_paths,
-    open_workspace_document, scan_folder, search_folder_contents, set_workspace_folder,
-    wait_folder_change,
+    cancel_folder_search, choose_document_path, choose_folder, create_directory_in_folder,
+    create_file_in_folder, delete_workspace_path, move_workspace_path, open_file_in_editor,
+    open_paths, open_workspace_document, rename_workspace_path, scan_folder,
+    scan_folder_for_window, search_folder_contents, set_workspace_folder, wait_folder_change,
+    wait_folder_change_for_window,
 };
 
 // `#[tauri::command]` also emits hidden symbols next to each function (the `__cmd__*` handler and

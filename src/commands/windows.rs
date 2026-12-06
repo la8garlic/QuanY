@@ -3,21 +3,22 @@
 use super::Ipc;
 use crate::{
     events::emit::{emit_reload, with_library},
-    files,
+    files, folders,
     storage::{self, Place, Session},
     windows::{
         self as win, lifecycle,
-        session::{self, WindowSession},
-        TabDropTarget, WindowBootstrap,
+        session::{self, WindowKind, WindowSession},
+        ActiveEditorContext, AuxWindowsState, CachedOutline, OutlineCache, OutlineEntry,
+        TabDropTarget, WindowBootstrap, WindowManager,
     },
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use tauri::{AppHandle, Manager, WebviewWindow};
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn window_bootstrap(app: AppHandle, window: WebviewWindow) -> Ipc<WindowBootstrap> {
-    win::require_editor(&window)?;
+    win::require_document_window(&window)?;
     let id = window.label().to_owned();
     with_library(app, move |app, library, Session { db, .. }| {
         win::bootstrap(app, library, db, &id)
@@ -386,4 +387,189 @@ pub fn acknowledge_window_flush(
 pub async fn request_app_exit(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
     win::require_editor(&window)?;
     lifecycle::exit(app).await
+}
+
+/// The two singleton tool panels the top bar can tear out.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolWindowKind {
+    Directory,
+    Outline,
+}
+
+impl From<ToolWindowKind> for win::ToolKind {
+    fn from(kind: ToolWindowKind) -> Self {
+        match kind {
+            ToolWindowKind::Directory => Self::Directory,
+            ToolWindowKind::Outline => Self::Outline,
+        }
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn open_tool_window(
+    app: AppHandle,
+    window: WebviewWindow,
+    kind: ToolWindowKind,
+) -> Ipc<()> {
+    win::require_editor(&window)?;
+    let host = window.label().to_owned();
+    let kind: win::ToolKind = kind.into();
+    win::on_main(&app, move |app| {
+        win::spatial::open_tool_window(app, &host, kind)
+    })
+    .await
+}
+
+/// The document a comparison window should show: an open document id, an absolute path, or a
+/// path relative to the host's bound folder.
+fn reference_document(
+    db: &mut rusqlite::Connection,
+    tracked: &mut crate::tracking::TrackedFiles,
+    host: &str,
+    doc_id: Option<i64>,
+    path: Option<String>,
+    relative: Option<String>,
+) -> crate::error::Result<i64> {
+    match (doc_id, path, relative) {
+        (Some(doc_id), _, _) => {
+            tracked.track(db, doc_id)?;
+            Ok(doc_id)
+        }
+        (None, Some(path), _) => {
+            let path = dunce::canonicalize(PathBuf::from(path))?;
+            Ok(files::open_disk_file(db, tracked, &path)?.id)
+        }
+        (None, None, Some(relative)) => {
+            let root = session::require(db, host)?
+                .folder
+                .ok_or("Bind a workspace folder first")?;
+            let path = folders::document_in_folder(&root, Path::new(&relative))?;
+            Ok(files::open_disk_file(db, tracked, &path)?.id)
+        }
+        (None, None, None) => Err("Choose a document for the comparison window".into()),
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn open_reference_window(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: Option<i64>,
+    path: Option<String>,
+    relative: Option<String>,
+    line: Option<usize>,
+) -> Ipc<String> {
+    win::require_editor(&window)?;
+    let host = window.label().to_owned();
+    let owner = host.clone();
+    let layout = with_library(app.clone(), move |app, _, Session { db, tracked }| {
+        app.state::<lifecycle::Coordinator>().ensure_idle()?;
+        let doc = reference_document(db, tracked, &owner, doc_id, path, relative)?;
+        let mut layout = WindowSession::new(
+            app.state::<WindowManager>().next_reference_id(),
+            WindowKind::Reference,
+        );
+        layout.insert_tab(session::WindowTab::new(doc, true), 0);
+        session::save(db, &mut layout)?;
+        Ok(layout)
+    })
+    .await?;
+    let doc = layout.active_doc;
+    let label = win::on_main(&app, move |app| {
+        win::spatial::open_reference(app, &host, &layout)
+    })
+    .await?;
+    if let Some(doc) = doc {
+        let target = label.clone();
+        win::on_main(&app, move |app| win::jump_to_line(app, &target, doc, line)).await?;
+    }
+    Ok(label)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn close_aux_window(app: AppHandle, window: WebviewWindow, label: String) -> Ipc<()> {
+    win::require_app_window(&window)?;
+    if !(win::is_reference_window(&label) || win::is_tool_window(&label)) {
+        return Err("Only a tool or comparison window can be closed this way".to_owned());
+    }
+    win::on_main(&app, move |app| {
+        win::spatial::discard_auxiliary(app, &label)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn reset_pure_layout(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+    win::require_app_window(&window)?;
+    win::on_main(&app, win::spatial::reset).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_aux_windows(app: AppHandle, window: WebviewWindow) -> Ipc<AuxWindowsState> {
+    win::require_app_window(&window)?;
+    Ok(win::spatial::state(&app))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_active_editor_context(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Ipc<ActiveEditorContext> {
+    win::require_app_window(&window)?;
+    with_library(app, |app, _, Session { db, .. }| {
+        win::active_context(app, db)?
+            .ok_or_else(|| crate::error::Error::from("No editor window is available"))
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn publish_outline(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    items: Vec<OutlineEntry>,
+    active_index: i32,
+) -> Ipc<()> {
+    win::require_editor(&window)?;
+    let outline = app
+        .state::<OutlineCache>()
+        .store(doc_id, items, active_index);
+    app.emit("outline-changed", outline)
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn get_cached_outline(app: AppHandle, window: WebviewWindow) -> Ipc<CachedOutline> {
+    win::require_app_window(&window)?;
+    Ok(app.state::<OutlineCache>().get())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn jump_window_line(
+    app: AppHandle,
+    window: WebviewWindow,
+    target_window: Option<String>,
+    doc_id: i64,
+    line: usize,
+) -> Ipc<()> {
+    win::require_app_window(&window)?;
+    win::on_main(&app, move |app| {
+        let target = match target_window {
+            Some(target) => target,
+            None => app
+                .state::<crate::storage::Library>()
+                .access(|Session { db, .. }| {
+                    Ok(win::active_context(app, db)?.map(|context| context.window_id))
+                })?
+                .ok_or("No editor window is available")?,
+        };
+        if !win::is_main_editor(&target) {
+            return Err("The target must be a main editor window".into());
+        }
+        win::jump_to_line(app, &target, doc_id, Some(line))
+    })
+    .await
 }

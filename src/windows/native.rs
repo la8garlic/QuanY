@@ -34,7 +34,7 @@ pub fn update_titles(app: &AppHandle) -> Result<()> {
     for (id, window) in app.webview_windows() {
         if id == SETTINGS {
             window.set_title(settings_title())?;
-        } else if super::is_editor_window(&id) {
+        } else if super::is_main_editor(&id) {
             window.set_title(&window_title(&profile))?;
         }
     }
@@ -109,6 +109,85 @@ pub(super) fn construct(app: &AppHandle, layout: &WindowSession) -> Result<Webvi
         window.destroy()?;
         return Err(error);
     }
+    await_first_frame(app, &window, None);
+    Ok(window)
+}
+
+/// A light read-only comparison window: one viewport, a minimal title bar, a small default
+/// size and no folder binding. Its position is decided by the spatial coordinator.
+pub(super) fn construct_reference(
+    app: &AppHandle,
+    layout: &WindowSession,
+) -> Result<WebviewWindow> {
+    let profile = app.state::<RuntimeProfile>();
+    let mut config = app.config().app.windows[0].clone();
+    config.label.clone_from(&layout.id);
+    config.title = tr("泉涌 · 对照", "QuanY · Reference").into();
+    config.visible = false;
+    config.focus = false;
+    config.center = false;
+    config.width = 420.0;
+    config.height = 520.0;
+    config.min_width = Some(320.0);
+    config.min_height = Some(260.0);
+    config.drag_drop_enabled = false;
+    #[cfg(feature = "custom-protocol")]
+    {
+        config.url = tauri::WebviewUrl::App(env!("QUANY_FRONTEND_ENTRY").into());
+    }
+    let window = WebviewWindowBuilder::from_config(app, &config)?
+        .data_directory(profile.webview_dir.clone())
+        .build()?;
+    await_first_frame(app, &window, None);
+    Ok(window)
+}
+
+/// A transient tool panel (`tool-dir` / `tool-outline`). It carries a hash route instead of a
+/// session row, so the front end renders the panel shell rather than a document.
+pub(super) fn construct_tool(app: &AppHandle, label: &str) -> Result<WebviewWindow> {
+    let (title, width, height, min_width, min_height) = match label {
+        super::TOOL_DIRECTORY => (
+            tr("泉涌 · 目录", "QuanY · Folders"),
+            240.0,
+            460.0,
+            200.0,
+            280.0,
+        ),
+        super::TOOL_OUTLINE => (
+            tr("泉涌 · 大纲", "QuanY · Outline"),
+            240.0,
+            380.0,
+            200.0,
+            240.0,
+        ),
+        other => return Err(format!("Unknown tool window: {other}").into()),
+    };
+    let profile = app.state::<RuntimeProfile>();
+    let mut config = app.config().app.windows[0].clone();
+    config.label = label.to_owned();
+    config.title = title.into();
+    config.visible = false;
+    config.focus = false;
+    config.center = false;
+    config.width = width;
+    config.height = height;
+    config.min_width = Some(min_width);
+    config.min_height = Some(min_height);
+    config.always_on_top = false;
+    config.skip_taskbar = true;
+    config.drag_drop_enabled = false;
+    #[cfg(feature = "custom-protocol")]
+    {
+        config.url =
+            tauri::WebviewUrl::App(format!("{}#{label}", env!("QUANY_FRONTEND_ENTRY")).into());
+    }
+    #[cfg(not(feature = "custom-protocol"))]
+    {
+        config.url = tauri::WebviewUrl::App(format!("index.html#{label}").into());
+    }
+    let window = WebviewWindowBuilder::from_config(app, &config)?
+        .data_directory(profile.webview_dir.clone())
+        .build()?;
     await_first_frame(app, &window, None);
     Ok(window)
 }
@@ -333,7 +412,7 @@ pub fn probe_tab_drop(app: &AppHandle, source_id: &str) -> Result<TabDropTarget>
         .access(|crate::storage::Session { db, .. }| crate::storage::pref(db, "ui_scale"))?;
     let mut hits = HashMap::new();
     for (id, window) in app.webview_windows() {
-        if !super::is_editor_window(&id)
+        if !super::is_main_editor(&id)
             || id == source_id
             || !window.is_visible()?
             || window.is_minimized()?

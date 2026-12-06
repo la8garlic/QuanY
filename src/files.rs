@@ -541,6 +541,264 @@ pub fn delete_document_permanently(
     Ok(())
 }
 
+/// The result of a workspace file operation: where the item now lives, relative to the bound
+/// folder, and which documents had their stored path rewritten.
+pub struct WorkspaceChange {
+    pub relative: PathBuf,
+    pub documents: Vec<i64>,
+}
+
+fn relative_to(root: &Path, path: &Path) -> Result<PathBuf> {
+    let root = dunce::canonicalize(root)?;
+    let path = dunce::canonicalize(path)?;
+    path.strip_prefix(&root)
+        .map(Path::to_path_buf)
+        .map_err(|_| {
+            tr(
+                "路径不在工作区内。",
+                "The path is outside the workspace folder.",
+            )
+            .into()
+        })
+}
+
+/// Every linked document stored below `dir`, with the path it currently holds.
+fn documents_within(db: &Connection, dir: &Path) -> Result<Vec<(i64, PathBuf)>> {
+    let mut found = Vec::new();
+    for document in documents::list_documents(db)? {
+        let Some(path) = document.path else {
+            continue;
+        };
+        let path = PathBuf::from(path);
+        if crate::folders::is_within(&path, dir) {
+            found.push((document.id, path));
+        }
+    }
+    Ok(found)
+}
+
+fn no_op(relative: &Path) -> WorkspaceChange {
+    WorkspaceChange {
+        relative: relative.to_owned(),
+        documents: Vec::new(),
+    }
+}
+
+/// Create a directory inside the bound workspace. The name is validated with the same Windows
+/// component rules a file name gets, so a reserved device name can never be created.
+pub fn create_directory_in_folder(
+    root: &Path,
+    parent: Option<&Path>,
+    name: &str,
+) -> Result<PathBuf> {
+    let root = dunce::canonicalize(root)?;
+    let base = match parent {
+        Some(parent) => dunce::canonicalize(parent)?,
+        None => root.clone(),
+    };
+    if base != root && !crate::folders::is_within(&base, &root) {
+        return Err(tr("目录不在工作区内。", "The folder is outside the workspace.").into());
+    }
+    let target = base.join(format::validate_directory_name(name)?);
+    if target.try_exists()? {
+        return Err(tr("同名目录已存在。", "That folder already exists.").into());
+    }
+    fs::create_dir(&target)?;
+    Ok(target)
+}
+
+/// Rename a file or a whole subtree, keeping the SQLite path of every document below it in sync
+/// inside the same transaction as the move.
+pub fn rename_workspace_path(
+    db: &mut Connection,
+    tracked: &mut TrackedFiles,
+    root: &Path,
+    relative: &Path,
+    new_name: &str,
+) -> Result<WorkspaceChange> {
+    let source = crate::folders::path_in_folder(root, relative)?;
+    if source == dunce::canonicalize(root)? {
+        return Err(tr(
+            "不能重命名工作区根目录。",
+            "The workspace root cannot be renamed.",
+        )
+        .into());
+    }
+    let target = if source.is_dir() {
+        parent(&source)?.join(format::validate_directory_name(new_name)?)
+    } else {
+        format::ensure_supported_extension(&source)?;
+        let extension = source
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or(format::default_extension());
+        parent(&source)?.join(format::validate_filename(new_name, extension)?)
+    };
+    if source == target {
+        return Ok(no_op(relative));
+    }
+    if !same_path(&source, &target) && target.try_exists()? {
+        return Err(tr("目标名称已存在。", "That name already exists.").into());
+    }
+    relocate(db, tracked, root, &source, &target)
+}
+
+/// Move a file or a subtree into another directory of the same workspace (`None` is the root).
+pub fn move_workspace_path(
+    db: &mut Connection,
+    tracked: &mut TrackedFiles,
+    root: &Path,
+    relative: &Path,
+    target_dir: Option<&Path>,
+) -> Result<WorkspaceChange> {
+    let source = crate::folders::path_in_folder(root, relative)?;
+    let root = dunce::canonicalize(root)?;
+    if source == root {
+        return Err(tr(
+            "不能移动工作区根目录。",
+            "The workspace root cannot be moved.",
+        )
+        .into());
+    }
+    let destination = match target_dir {
+        Some(directory) => crate::folders::directory_in_folder(&root, directory)?,
+        None => root.clone(),
+    };
+    if source.is_dir() && (destination == source || destination.starts_with(&source)) {
+        return Err(tr(
+            "不能把目录移动到它自己内部。",
+            "A folder cannot be moved inside itself.",
+        )
+        .into());
+    }
+    if destination == parent(&source)? {
+        return Ok(no_op(relative));
+    }
+    let name = source
+        .file_name()
+        .ok_or_else(|| tr("路径缺少名称。", "The path has no name.").to_owned())?;
+    let target = destination.join(name);
+    if target.try_exists()? {
+        return Err(tr(
+            "目标目录中已有同名项目。",
+            "The target folder already holds that name.",
+        )
+        .into());
+    }
+    relocate(db, tracked, root.as_path(), &source, &target)
+}
+
+/// Delete one file or one empty directory. An open document goes through the full permanent
+/// delete so its viewports, history and snapshots disappear with it.
+pub fn delete_workspace_path(
+    db: &mut Connection,
+    tracked: &mut TrackedFiles,
+    root: &Path,
+    relative: &Path,
+    expected: &Path,
+) -> Result<()> {
+    let path = crate::folders::path_in_folder(root, relative)?;
+    if path == dunce::canonicalize(root)? {
+        return Err(tr(
+            "不能删除工作区根目录。",
+            "The workspace root cannot be deleted.",
+        )
+        .into());
+    }
+    let expected = dunce::canonicalize(expected)?;
+    if !same_path(&path, &expected) {
+        return Err(tr(
+            "文件路径已变化，请重新核对后再删除。",
+            "The file path changed. Confirm its current location before deleting.",
+        )
+        .into());
+    }
+    if path.is_dir() {
+        if fs::read_dir(&path)?.next().is_some() {
+            return Err(tr(
+                "目录非空，已取消删除以防误删。",
+                "The folder is not empty; deleting it was cancelled.",
+            )
+            .into());
+        }
+        fs::remove_dir(&path)?;
+        return Ok(());
+    }
+    match documents::find_id_by_path(db, &path)? {
+        Some(id) => delete_document_permanently(db, tracked, id, &path),
+        None => {
+            fs::remove_file(&path)?;
+            Ok(())
+        }
+    }
+}
+
+/// Move `source` to `target` and rewrite every stored path below it in the same transaction.
+fn relocate(
+    db: &mut Connection,
+    tracked: &mut TrackedFiles,
+    root: &Path,
+    source: &Path,
+    target: &Path,
+) -> Result<WorkspaceChange> {
+    if source.is_dir() {
+        let mut plans = Vec::new();
+        for (id, path) in documents_within(db, source)? {
+            let suffix = path.strip_prefix(source).map_err(|_| {
+                tr(
+                    "路径不在工作区内。",
+                    "The path is outside the workspace folder.",
+                )
+                .to_owned()
+            })?;
+            let moved = target.join(suffix);
+            documents::owner_of_path(db, &moved, Some(id))?;
+            plans.push((id, moved));
+        }
+        let tx = db.transaction()?;
+        for (id, path) in &plans {
+            documents::relink_path(&tx, *id, path)?;
+        }
+        fs::rename(source, target)?;
+        if let Err(error) = tx.commit() {
+            rollback(error.into(), fs::rename(target, source))?;
+        }
+        let mut documents = Vec::with_capacity(plans.len());
+        for (id, _) in &plans {
+            tracked.untrack(*id);
+            tracked.track(db, *id)?;
+            documents.push(*id);
+        }
+        return Ok(WorkspaceChange {
+            relative: relative_to(root, target)?,
+            documents,
+        });
+    }
+    let id = documents::find_id_by_path(db, source)?;
+    documents::owner_of_path(db, target, id)?;
+    let tx = db.transaction()?;
+    if let Some(id) = id {
+        documents::relink_path(&tx, id, target)?;
+    }
+    winsafe::MoveFile(&source.to_string_lossy(), &target.to_string_lossy())?;
+    if let Err(error) = tx.commit() {
+        rollback(
+            error.into(),
+            winsafe::MoveFile(&target.to_string_lossy(), &source.to_string_lossy()),
+        )?;
+    }
+    let mut documents = Vec::new();
+    if let Some(id) = id {
+        tracked.untrack(id);
+        tracked.track(db, id)?;
+        documents.push(id);
+    }
+    Ok(WorkspaceChange {
+        relative: relative_to(root, target)?,
+        documents,
+    })
+}
+
 /// Markdown image assets are limited to a whitelist and a hard size ceiling. Anything that
 /// could execute is refused, and SVG is only ever handed out as an inert `image/svg+xml`
 /// data URL, which the WebView renders inside `<img>` where scripts cannot run.
@@ -882,6 +1140,143 @@ mod tests {
             assert!(convert_to_utf8(db, tracked, id).is_err());
             assert_eq!(fs::read(&path)?, b"external");
             assert_eq!(chunks::read_body(db, id)?, "local");
+            Ok(())
+        })
+    }
+
+    fn path_text(path: PathBuf) -> Result<String> {
+        Ok(dunce::canonicalize(path)?.to_string_lossy().into_owned())
+    }
+
+    /// Every workspace mutation must leave SQLite pointing at the file that actually exists,
+    /// including the files inside a renamed or moved folder.
+    #[test]
+    fn workspace_operations_keep_document_paths_in_sync() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        fs::create_dir(root.path().join("卷一"))?;
+        fs::write(root.path().join("卷一").join("章一.md"), "# 一")?;
+        fs::write(root.path().join("草稿.txt"), "草稿")?;
+        fs::write(root.path().join("未打开.txt"), "x")?;
+        library.access(|Session { db, tracked }| {
+            let chapter =
+                open_disk_file(db, tracked, &root.path().join("卷一").join("章一.md"))?.id;
+            let draft = open_disk_file(db, tracked, &root.path().join("草稿.txt"))?.id;
+
+            // A folder is created, and a duplicate or a reserved device name is refused.
+            let created = create_directory_in_folder(root.path(), None, "卷二")?;
+            assert!(created.is_dir());
+            assert!(create_directory_in_folder(root.path(), None, "卷二").is_err());
+            assert!(create_directory_in_folder(root.path(), None, "NUL").is_err());
+
+            // Renaming a file nobody has open touches no document.
+            let change =
+                rename_workspace_path(db, tracked, root.path(), Path::new("未打开.txt"), "已改名")?;
+            assert_eq!(change.relative, Path::new("已改名.txt"));
+            assert!(change.documents.is_empty());
+            assert!(root.path().join("已改名.txt").is_file());
+            assert!(!root.path().join("未打开.txt").exists());
+
+            // Renaming an open file keeps its extension and follows it in `documents`.
+            let change =
+                rename_workspace_path(db, tracked, root.path(), Path::new("草稿.txt"), "终稿")?;
+            assert_eq!(change.relative, Path::new("终稿.txt"));
+            assert_eq!(change.documents, [draft]);
+            let renamed = path_text(root.path().join("终稿.txt"))?;
+            assert_eq!(
+                storage::document_summary(db, draft)?.path.as_deref(),
+                Some(renamed.as_str())
+            );
+
+            // Renaming a folder rewrites every document stored below it.
+            let change =
+                rename_workspace_path(db, tracked, root.path(), Path::new("卷一"), "第一卷")?;
+            assert_eq!(change.relative, Path::new("第一卷"));
+            assert_eq!(change.documents, [chapter]);
+            let chapter_path = root.path().join("第一卷").join("章一.md");
+            let renamed = path_text(chapter_path.clone())?;
+            assert_eq!(
+                storage::document_summary(db, chapter)?.path.as_deref(),
+                Some(renamed.as_str())
+            );
+            assert_eq!(
+                tracked.save_path(db, chapter)?,
+                Some(dunce::canonicalize(&chapter_path)?)
+            );
+
+            // Moving an open file into a subfolder keeps the same document id.
+            let change = move_workspace_path(
+                db,
+                tracked,
+                root.path(),
+                Path::new("终稿.txt"),
+                Some(Path::new("卷二")),
+            )?;
+            assert_eq!(change.relative, Path::new("卷二").join("终稿.txt"));
+            assert_eq!(change.documents, [draft]);
+            assert!(root.path().join("卷二").join("终稿.txt").is_file());
+            assert!(!root.path().join("终稿.txt").exists());
+
+            // A file that is not open is simply deleted.
+            delete_workspace_path(
+                db,
+                tracked,
+                root.path(),
+                Path::new("已改名.txt"),
+                &root.path().join("已改名.txt"),
+            )?;
+            assert!(!root.path().join("已改名.txt").exists());
+
+            // An open file goes through the full permanent delete.
+            let moved = root.path().join("卷二").join("终稿.txt");
+            delete_workspace_path(db, tracked, root.path(), Path::new("卷二/终稿.txt"), &moved)?;
+            assert!(!moved.exists());
+            assert!(storage::document_summary(db, draft).is_err());
+
+            // An empty folder may go; a populated one never does.
+            fs::create_dir(root.path().join("空"))?;
+            delete_workspace_path(
+                db,
+                tracked,
+                root.path(),
+                Path::new("空"),
+                &root.path().join("空"),
+            )?;
+            assert!(!root.path().join("空").exists());
+            assert!(delete_workspace_path(
+                db,
+                tracked,
+                root.path(),
+                Path::new("第一卷"),
+                &root.path().join("第一卷"),
+            )
+            .is_err());
+            assert!(root.path().join("第一卷").join("章一.md").is_file());
+
+            // Traversal, a stale expected path and moving a folder into itself are all refused.
+            for relative in ["..\\outside.txt", "../outside.txt", "C:\\Windows\\win.txt"] {
+                assert!(
+                    rename_workspace_path(db, tracked, root.path(), Path::new(relative), "x")
+                        .is_err(),
+                    "{relative:?}"
+                );
+            }
+            assert!(delete_workspace_path(
+                db,
+                tracked,
+                root.path(),
+                Path::new("第一卷"),
+                &root.path().join("别的"),
+            )
+            .is_err());
+            assert!(move_workspace_path(
+                db,
+                tracked,
+                root.path(),
+                Path::new("第一卷"),
+                Some(Path::new("第一卷")),
+            )
+            .is_err());
             Ok(())
         })
     }

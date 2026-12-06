@@ -124,6 +124,18 @@ pub fn validate(key: &str, value: &Value) -> Result<()> {
                 ));
             }
         }
+        // The Markdown editor has exactly two layouts; an unknown value would leave the pane
+        // mounted but unconfigured.
+        "md_edit_mode" => {
+            let mode = value
+                .as_str()
+                .ok_or_else(|| Error::message("Markdown edit mode must be a string"))?;
+            if mode != "live" && mode != "split" {
+                return Err(Error::message(
+                    "Markdown edit mode must be \"live\" or \"split\"",
+                ));
+            }
+        }
         _ => (),
     }
     Ok(())
@@ -190,6 +202,17 @@ mod tests {
         assert!(validate("status_metric", &json!("Characters")).is_err());
         assert!(validate("status_metric", &json!("")).is_err());
         assert!(validate("status_metric", &json!(1)).is_err());
+    }
+
+    #[test]
+    fn the_markdown_edit_mode_is_limited_to_live_or_split() {
+        for mode in ["live", "split"] {
+            assert!(validate("md_edit_mode", &json!(mode)).is_ok());
+        }
+        for mode in ["Live", "preview", "", "live ", "split2"] {
+            assert!(validate("md_edit_mode", &json!(mode)).is_err(), "{mode:?}");
+        }
+        assert!(validate("md_edit_mode", &json!(1)).is_err());
     }
 
     #[test]

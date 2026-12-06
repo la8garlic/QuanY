@@ -106,6 +106,8 @@ fn main() {
             app.manage(folders::WorkspaceWatch::default());
             app.manage(updater::PendingUpdate::default());
             app.manage(windows::WindowManager::default());
+            app.manage(windows::SpatialCoordinator::default());
+            app.manage(windows::OutlineCache::default());
             app.manage(windows::lifecycle::Coordinator::default());
             document_watch::DocumentWatch::start(app.handle())
                 .unwrap_or_else(|error| startup_error(&error));
@@ -170,9 +172,16 @@ fn main() {
             commands::publish_named_draft,
             commands::set_workspace_folder,
             commands::create_file_in_folder,
+            commands::create_directory_in_folder,
+            commands::rename_workspace_path,
+            commands::move_workspace_path,
+            commands::delete_workspace_path,
             commands::open_workspace_document,
             commands::scan_folder,
+            commands::scan_folder_for_window,
             commands::wait_folder_change,
+            commands::wait_folder_change_for_window,
+            commands::open_file_in_editor,
             commands::search_folder_contents,
             commands::cancel_folder_search,
             commands::close_tab,
@@ -185,6 +194,15 @@ fn main() {
             commands::restore_layout_snapshot,
             commands::delete_layout_snapshot,
             commands::open_settings,
+            commands::open_tool_window,
+            commands::open_reference_window,
+            commands::close_aux_window,
+            commands::reset_pure_layout,
+            commands::list_aux_windows,
+            commands::get_active_editor_context,
+            commands::publish_outline,
+            commands::get_cached_outline,
+            commands::jump_window_line,
             commands::probe_tab_drop,
             commands::cancel_tab_drop,
             commands::detach_tab,

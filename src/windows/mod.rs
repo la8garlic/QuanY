@@ -17,27 +17,33 @@ pub mod history;
 pub mod lifecycle;
 pub mod manager;
 pub mod native;
+pub mod outline;
 pub mod routing;
 pub mod session;
+pub mod spatial;
 
 pub use history::{
     delete_layout_snapshot, guard_burst_on_last_window, list_layout_snapshots, reopen_last_closed,
     restore_layout_snapshot, save_layout_snapshot, validate_layout_snapshot,
 };
 pub use manager::{
-    bootstrap, is_editor_window, is_main_editor, live_sessions, on_main, require_app_window,
-    require_editor, FirstFrameSignal, WindowBootstrap, WindowManager, SETTINGS,
+    active_context, bootstrap, is_editor_window, is_main_editor, is_reference_window,
+    is_tool_window, live_sessions, on_main, require_app_window, require_document_window,
+    require_editor, ActiveEditorContext, FirstFrameSignal, WindowBootstrap, WindowManager,
+    SETTINGS, TOOL_DIRECTORY, TOOL_OUTLINE,
 };
 pub use native::{
     clear_preview, complete_first_frame, open_settings, probe_tab_drop, save_layouts,
     schedule_geometry, update_titles, TabDropTarget,
 };
+pub use outline::{CachedOutline, OutlineCache, OutlineEntry};
 pub use routing::{
     agent_draft, agent_windows, attach_document, bind_folder, clone_tab, close_tab, close_window,
-    detach_tab, focus_document, merge_all_windows, open_new_editor, open_paths, restore,
-    set_pinned, summon_all_editors, summon_main, transfer_tab, OpenOptions,
+    detach_tab, focus_document, jump_to_line, merge_all_windows, open_new_editor, open_paths,
+    restore, set_pinned, summon_all_editors, summon_main, transfer_tab, OpenOptions,
 };
 pub use session::{WindowKind, WindowSession, WindowTab};
+pub use spatial::{AuxWindowsState, SpatialCoordinator, ToolKind};
 
 use crate::{
     error::Result,
@@ -72,6 +78,9 @@ fn destroy(app: &AppHandle, layout: &WindowSession) -> Result<()> {
     clear_preview(app, &layout.id, None)?;
     window.destroy()?;
     unregister(app, layout);
+    // The tool panels and comparison windows of a host belong to it: they go with it, and never
+    // keep the application alive or trigger the restore path.
+    spatial::close_host_panels(app, &layout.id)?;
     app.emit("windows-changed", ())?;
     Ok(())
 }
@@ -161,6 +170,12 @@ pub fn emit_session(app: &AppHandle, layout: &WindowSession) -> Result<()> {
         }
     }
     app.emit("windows-changed", ())?;
+    // Panels follow the active editor, including when only its active tab or folder changed.
+    if is_main_editor(&layout.id)
+        && app.state::<WindowManager>().active_editor().as_deref() == Some(layout.id.as_str())
+    {
+        app.emit("active-editor-changed", ActiveEditorContext::of(layout))?;
+    }
     Ok(())
 }
 

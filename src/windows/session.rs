@@ -6,13 +6,19 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WindowKind {
+    /// A normal, editable main window (`editor-N`).
     Editor,
+    /// A light read-only comparison window (`ref-N`). It holds one read-only viewport so it
+    /// receives `doc-patched`/`doc-reloaded`, but it never merges, never guards the close burst
+    /// and never decides whether the application exits.
+    Reference,
 }
 
 impl WindowKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Editor => "editor",
+            Self::Reference => "reference",
         }
     }
 }
@@ -175,6 +181,7 @@ impl WindowSession {
 fn row_session(row: &Row<'_>) -> rusqlite::Result<WindowSession> {
     let kind = match row.get_ref(1)?.as_str()? {
         "editor" => WindowKind::Editor,
+        "reference" => WindowKind::Reference,
         other => {
             return Err(rusqlite::Error::FromSqlConversionFailure(
                 1,
@@ -270,6 +277,14 @@ pub fn recipients(db: &Connection, doc_id: i64) -> rusqlite::Result<Vec<String>>
 /// Forget every stored editor window, used when a run is restored from a snapshot instead.
 pub fn erase_editors(db: &Connection) -> rusqlite::Result<()> {
     db.execute("DELETE FROM windows WHERE kind='editor'", [])?;
+    Ok(())
+}
+
+/// Reference windows are transient: they are stored so `doc-patched` reaches them through
+/// `window_tabs`, but a new run never restores them. Any row left behind by a crashed run is
+/// dropped on startup, which also cascades away its viewport.
+pub fn erase_references(db: &Connection) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM windows WHERE kind='reference'", [])?;
     Ok(())
 }
 

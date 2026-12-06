@@ -1,5 +1,6 @@
 use super::{
-    is_editor_window, is_main_editor, on_main, session, WindowManager, WindowSession, SETTINGS,
+    is_editor_window, is_main_editor, is_reference_window, is_tool_window, on_main, session,
+    WindowManager, WindowSession, SETTINGS,
 };
 use crate::{
     error::Result,
@@ -226,7 +227,7 @@ pub async fn flush_document(
 fn flush_targets(ready: &HashSet<String>, only: Option<&str>) -> Vec<String> {
     ready
         .iter()
-        .filter(|id| is_editor_window(id) && only.is_none_or(|only| only == id.as_str()))
+        .filter(|id| is_main_editor(id) && only.is_none_or(|only| only == id.as_str()))
         .cloned()
         .collect()
 }
@@ -279,6 +280,9 @@ pub async fn close(app: AppHandle, id: String) -> std::result::Result<(), String
         CloseAction::Hide => {
             super::guard_burst_on_last_window(app)?;
             super::save_layouts(app)?;
+            // Panels cannot outlive the editor they follow, and hiding to the tray is not an
+            // exit, so they are closed here rather than left floating over the desktop.
+            super::spatial::close_host_panels(app, &id)?;
             super::native::hide(app, &super::live(app, &id)?)
         }
         CloseAction::Destroy => super::close_window(app, &id),
@@ -331,6 +335,13 @@ pub async fn exit(app: AppHandle) -> std::result::Result<(), String> {
     on_main(&app, super::guard_burst_on_last_window).await?;
     let _guard = prepare(&app, FlushReason::Exit).await?;
     on_main(&app, |app| {
+        // Tool panels and comparison windows are transient, so a real exit tears them down
+        // explicitly instead of relying on the window manager.
+        for (label, window) in app.webview_windows() {
+            if is_tool_window(&label) || is_reference_window(&label) {
+                window.destroy()?;
+            }
+        }
         if let Some(window) = app.get_webview_window(SETTINGS) {
             window.destroy()?;
         }
@@ -359,10 +370,15 @@ pub async fn install_update(
 
 pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     let id = window.label().to_owned();
+    let app = window.app_handle().clone();
+    if is_tool_window(&id) || is_reference_window(&id) {
+        on_auxiliary_event(&app, &id, event);
+        return;
+    }
+    // Every remaining document window is a main editor; settings and panels are ignored.
     if !is_editor_window(&id) {
         return;
     }
-    let app = window.app_handle().clone();
     match event {
         tauri::WindowEvent::CloseRequested { api, .. } => {
             if !app.state::<Coordinator>().exit_allowed() {
@@ -386,8 +402,16 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             // A show/focus call can trigger this while a session transaction is in progress.
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = on_main(&app, move |app| {
-                    app.state::<Library>()
-                        .access(|Session { db, .. }| Ok(session::raise(db, &id)?))
+                    app.state::<WindowManager>().set_active_editor(&id);
+                    let context = app.state::<Library>().access(|Session { db, .. }| {
+                        session::raise(db, &id)?;
+                        super::manager::active_context(app, db)
+                    })?;
+                    // Panels follow the editor the user is actually working in.
+                    if let Some(context) = context {
+                        app.emit("active-editor-changed", context)?;
+                    }
+                    Ok(())
                 })
                 .await
                 {
@@ -399,7 +423,57 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
         // window settles. `windows-changed` is deliberately not emitted: repainting the other
         // windows in the middle of a drag is exactly the jitter this avoids.
         tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+            // A nudge from the spatial coordinator is not a user gesture and must neither
+            // overwrite the solo anchor nor persist the docked geometry.
+            if app
+                .state::<super::spatial::SpatialCoordinator>()
+                .take_expected_move(&id)
+            {
+                return;
+            }
+            app.state::<super::spatial::SpatialCoordinator>()
+                .note_host_moved(&id);
             super::schedule_geometry(&app, &id);
+        }
+        _ => (),
+    }
+}
+
+/// Close and move events of the transient panels. A panel never votes on the application
+/// exiting, never flushes, and its own close only asks the coordinator to slide the host back.
+fn on_auxiliary_event(app: &AppHandle, id: &str, event: &tauri::WindowEvent) {
+    let spatial = app.state::<super::spatial::SpatialCoordinator>();
+    match event {
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            if app.state::<Coordinator>().exit_allowed() {
+                return;
+            }
+            api.prevent_close();
+            let app = app.clone();
+            let label = id.to_owned();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = on_main(&app, move |app| {
+                    super::spatial::discard_auxiliary(app, &label)
+                })
+                .await
+                {
+                    eprintln!("Could not close an auxiliary window: {error}");
+                }
+            });
+        }
+        // A destroy the coordinator did not initiate still has to republish the panel set.
+        tauri::WindowEvent::Destroyed => {
+            let app = app.clone();
+            let label = id.to_owned();
+            tauri::async_runtime::spawn(async move {
+                let _ = on_main(&app, move |app| {
+                    super::spatial::on_auxiliary_closed(app, &label)
+                })
+                .await;
+            });
+        }
+        tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+            spatial.take_expected_move(id);
         }
         _ => (),
     }
@@ -434,14 +508,26 @@ mod tests {
 
     #[test]
     fn settings_does_not_participate_in_editor_close_or_flush() {
-        let ready = HashSet::from(["editor-1".into(), "editor-2".into(), SETTINGS.into()]);
+        let ready = HashSet::from([
+            "editor-1".into(),
+            "editor-2".into(),
+            SETTINGS.into(),
+            "ref-1".into(),
+            "tool-dir".into(),
+            "tool-outline".into(),
+        ]);
         let mut targets = flush_targets(&ready, None);
         targets.sort_unstable();
         assert_eq!(targets, ["editor-1", "editor-2"]);
         assert!(flush_targets(&ready, Some(SETTINGS)).is_empty());
-        assert!(!is_editor_window(SETTINGS));
+        assert!(flush_targets(&ready, Some("ref-1")).is_empty());
+        assert!(!is_main_editor(SETTINGS));
         assert!(is_main_editor("editor-1"));
         assert!(!is_main_editor(SETTINGS));
+        // A reference window holds a viewport but never freezes for a flush.
+        assert!(is_reference_window("ref-1"));
+        assert!(!is_main_editor("ref-1"));
+        assert!(is_tool_window("tool-dir"));
     }
 
     #[test]
