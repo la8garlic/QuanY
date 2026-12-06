@@ -2,6 +2,8 @@
 import { Annotation, Compartment, EditorSelection, EditorState, StateEffect, StateField, type Extension, type Text, type TransactionSpec } from "@codemirror/state";
 import { history, historyKeymap, insertNewline, standardKeymap } from "@codemirror/commands";
 import { Decoration, drawSelection, EditorView, keymap, layer, placeholder, RectangleMarker, ViewPlugin, type DecorationSet, type ViewUpdate } from "@codemirror/view";
+import { headingFoldExtension } from "./editor/heading-fold";
+import type { DocumentExtension } from "./formats";
 import { t } from "./i18n";
 import type { CaretGuide } from "./preferences";
 import { documentCounts } from "./statistics";
@@ -9,7 +11,7 @@ import type { Place } from "./ipc";
 
 export const remoteSync = Annotation.define<boolean>();
 const wrapping = new Compartment(), access = new Compartment(), labels = new Compartment(), spacing = new Compartment();
-const typewriter = new Compartment(), caretGuide = new Compartment();
+const typewriter = new Compartment(), caretGuide = new Compartment(), folding = new Compartment();
 /** Holds the Markdown live preview for `.md` tabs and stays empty (`[]`) for `.txt`. */
 export const markdown = new Compartment();
 const readRules = (readOnly: boolean) => [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)];
@@ -329,7 +331,13 @@ export function flashLines(view: EditorView, positions: readonly number[]) {
   } catch { /* the view is gone */ }
 }
 
-export function writingState(doc: string | Text, place: Place, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, caretGuideMode: CaretGuide, updates: Extension, markdownExt: Extension) {
+/** One extension per format, built once so the compartment can compare them by identity. */
+const foldExtensions: Partial<Record<DocumentExtension, Extension>> = {};
+function foldExtensionFor(format: DocumentExtension): Extension {
+  return (foldExtensions[format] ??= headingFoldExtension(format));
+}
+
+export function writingState(doc: string | Text, place: Place, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, caretGuideMode: CaretGuide, updates: Extension, markdownExt: Extension, format: DocumentExtension = "txt") {
   return EditorState.create({
     doc,
     selection: EditorSelection.single(Math.min(doc.length, place.cursor_start), Math.min(doc.length, place.cursor_end)),
@@ -337,13 +345,14 @@ export function writingState(doc: string | Text, place: Place, readOnly: boolean
       documentCounts, keys, history(), drawSelection(), spacing.of(spaced ? paragraphSpacing : []), updates,
       typewriter.of(typewriterMode ? typewriterScroll : []),
       caretGuide.of(caretGuideExtension(caretGuideMode)),
+      folding.of(foldExtensionFor(format)),
       labels.of(labelRules()), access.of(readRules(readOnly)), wrapping.of(wrap ? EditorView.lineWrapping : []),
       markdown.of(markdownExt), remoteChangeFeedback, jumpFlashFeedback,
     ],
   });
 }
 
-export function writingConfiguration(state: EditorState, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, caretGuideMode: CaretGuide, relabel: boolean, markdownExt: Extension): TransactionSpec | undefined {
+export function writingConfiguration(state: EditorState, readOnly: boolean, wrap: boolean, spaced: boolean, typewriterMode: boolean, caretGuideMode: CaretGuide, relabel: boolean, markdownExt: Extension, format: DocumentExtension = "txt"): TransactionSpec | undefined {
   const effects = [];
   if (state.readOnly !== readOnly) effects.push(access.reconfigure(readRules(readOnly)));
   if ((wrapping.get(state) === EditorView.lineWrapping) !== wrap) {
@@ -360,6 +369,10 @@ export function writingConfiguration(state: EditorState, readOnly: boolean, wrap
   }
   if (markdown.get(state) !== markdownExt) {
     effects.push(markdown.reconfigure(markdownExt));
+  }
+  // A draft can be flipped between `.txt` and `.md`, and the two fold different headings.
+  if (folding.get(state) !== foldExtensionFor(format)) {
+    effects.push(folding.reconfigure(foldExtensionFor(format)));
   }
   if (relabel) effects.push(labels.reconfigure(labelRules()));
   return effects.length ? { effects } : undefined;

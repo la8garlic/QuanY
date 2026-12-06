@@ -12,15 +12,17 @@ function Highlight({ snippet, term }: { snippet: string; term: string }) {
   return parts.map((part, index) => index % 2 ? <mark key={index}>{part}</mark> : part);
 }
 
-export function FolderSearch({ folder, choose, browse, open, close }: {
+export function FolderSearch({ folder, choose, browse, open, close, initialQuery = "" }: {
   folder: string | null;
   choose(): Promise<void>;
   /** Hand the same slot back to the folder browser. */
   browse(): void;
   open(hit: SearchHit): Promise<void>;
   close(): void;
+  /** Seeded by "search the folder for this selection", so the search starts without typing. */
+  initialQuery?: string;
 }) {
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialQuery);
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [result, setResult] = useState<SearchResult | null>(null);
   const [error, setError] = useState("");

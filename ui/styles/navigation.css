@@ -214,3 +214,12 @@
   margin: 0; padding: .4375rem .625rem; border-top: .0625rem solid var(--line);
   color: var(--error); font-size: .6875rem; overflow-wrap: anywhere; user-select: text;
 }
+/* A reference card is a slip of paper, so its body reads like one: the writing font, the
+   reader's own type size and leading, and room to breathe around a torn-out passage. */
+.card-body { padding: .75rem .875rem .875rem; background: var(--canvas); }
+.card-excerpt {
+  margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text;
+  font: var(--text-size)/var(--leading) var(--writing-font); color: var(--ink);
+}
+.card-empty { margin: 0; color: var(--subtle); font-size: .75rem; }
+.card-body .aux-error { margin: .75rem -.875rem -.875rem; }

@@ -129,6 +129,10 @@ export interface ReferenceTarget {
   relative?: string | null;
   /** 1-based line to land on once the comparison window is up. */
   line?: number | null;
+  /** An exact reading position; it wins over `line`, so a caller that already knows the offset keeps it. */
+  place?: Place | null;
+  /** The main editor the window docks beside; `null` follows whichever editor last had focus. */
+  target_window?: string | null;
 }
 /** A file a tool panel can open in a main editor. */
 export interface FileTarget {
@@ -138,6 +142,24 @@ export interface FileTarget {
   doc_id?: DocId | null;
 }
 export interface SearchHit { relative: string; line: number; snippet: string; matches: number }
+/**
+ * One excerpt torn out of a selection into an always-on-top note. It lives in the host's memory
+ * only, so closing the card's window is what releases it.
+ */
+export interface ReferenceCard {
+  id: string;
+  title: string;
+  excerpt: string;
+  /** The document the excerpt came from, exactly as the editor labelled it. */
+  source_doc: string;
+  /** 1-based line the excerpt starts on. */
+  line: number;
+}
+/**
+ * What the front end may know about an external pipe: enough to build a menu row, and nothing
+ * about the local command line behind it.
+ */
+export interface PipeSummary { id: string; name: string; formats: string[] }
 export interface SearchResult { hits: SearchHit[]; truncated: boolean; skipped_large: number; errors: string[]; cancelled: boolean }
 export interface Revision { seq: number; written: number; created: number }
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -260,7 +282,7 @@ export const ipc = {
   moveTab: (tab_id: TabId, position: number) => invoke<WindowSession>("move_tab", { tab_id, position }),
   closeTab: (tab_id: TabId) => invoke<WindowSession>("close_tab", { tab_id }),
   /** Open a second viewport of the same document right next to this one. */
-  cloneTab: (tab_id: TabId) => invoke<WindowSession>("clone_tab", { tab_id }),
+  cloneTab: (tab_id: TabId, place: Place | null = null) => invoke<WindowSession>("clone_tab", { tab_id, place }),
   closeWindow: () => invoke<void>("close_editor_window"),
   setReadOnly: (tab_id: TabId, read_only: boolean) => invoke<WindowSession>("set_tab_read_only", { tab_id, read_only }),
   pin: (pinned: boolean) => invoke<WindowSession>("set_window_pinned", { pinned }),
@@ -295,13 +317,15 @@ export const ipc = {
   toUtf8: (doc_id: DocId) => invoke<DocumentSummary>("convert_document_utf8", { doc_id }),
   followPath: (doc_id: DocId) => invoke<string | null>("follow_document_path", { doc_id }),
   adjacentDocument: (doc_id: DocId, direction: number) => invoke<string | null>("adjacent_document", { doc_id, direction }),
-  reveal: (doc_id: DocId) => invoke<void>("open_document_location", { doc_id }),
+  reveal: (doc_id: DocId | null = null, relative: string | null = null, target_window: string | null = null) =>
+    invoke<void>("open_document_location", { doc_id, relative, target_window }),
   deleteDocument: (doc_id: DocId, expected_path: string) => invoke<void>("delete_document_permanently", { doc_id, expected_path }),
   bookmarkTab: (tab_id: TabId, place: Place) => invoke<void>("bookmark_tab", { tab_id, place }),
   chooseFolder: (directory: string | null = null) => invoke<string | null>("choose_folder", { directory }),
   choosePath: (save: boolean, name: string | null = null, preferred_format: import("./formats").DocumentExtension | null = null) =>
     invoke<string | null>("choose_document_path", { save, name, preferred_format }),
-  createFile: (name: string, relative_dir: string | null) => invoke<TabId>("create_file_in_folder", { name, relative_dir }),
+  createFile: (name: string, relative_dir: string | null, target_window: string | null = null) =>
+    invoke<TabId>("create_file_in_folder", { name, relative_dir, target_window }),
   openWorkspaceDocument: (relative: string, read_only = false) => invoke<TabId>("open_workspace_document", { relative, read_only }),
   scanFolder: () => invoke<FolderView>("scan_folder"),
   waitFolderChange: (after: number | null) => invoke<number | null>("wait_folder_change", { after }),
@@ -349,7 +373,14 @@ export const ipc = {
     path: target.path ?? null,
     relative: target.relative ?? null,
     line: target.line ?? null,
+    place: target.place ?? null,
+    target_window: target.target_window ?? null,
   }),
+  /** Tear a selection out into a small always-on-top note; resolves with its `ref-card-N` id. */
+  openReferenceCard: (title: string, excerpt: string, source_doc: string, line: number) =>
+    invoke<string>("open_reference_card", { title, excerpt, source_doc, line }),
+  /** The excerpt a card window renders on its first frame. */
+  getReferenceCard: (card_id: string) => invoke<ReferenceCard>("get_reference_card", { card_id }),
   closeAuxWindow: (label: string) => invoke<void>("close_aux_window", { label }),
   /** Destroy every auxiliary window and put each host back into its solo geometry. */
   resetPureLayout: () => invoke<void>("reset_pure_layout"),
@@ -384,4 +415,13 @@ export const ipc = {
   /** `expected_path` is the absolute path the confirmation showed, re-checked by the host. */
   deleteWorkspacePath: (relative: string, expected_path: string, target_window: string | null) =>
     invoke<void>("delete_workspace_path", { relative, expected_path, target_window }),
+
+  /* ------------------------------------------------ links, cards and external pipes */
+
+  /** Hand an `http(s)` link to the default browser; the host validates the URL before spawning. */
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+  /** The configured command-line tools a selection can be sent through. Read-only. */
+  listExternalPipes: () => invoke<PipeSummary[]>("list_external_pipes"),
+  /** Feed a selection to one pipe on stdin and take back what it wrote on stdout. */
+  runExternalPipe: (pipe_id: string, input: string) => invoke<string>("run_external_pipe", { pipe_id, input }),
 };

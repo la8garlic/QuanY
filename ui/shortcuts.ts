@@ -31,12 +31,13 @@ export function shortcutLabel(action: ShortcutAction) {
  * Chords the window consumes as fixed gestures, so a user binding can never break them.
  *
  * `Ctrl+1…6` and `Ctrl+0` now belong to a focused Markdown viewport (heading levels and back to
- * body); `Alt+1…9` switch tabs and `Ctrl+Shift+0` resets the text size. `Ctrl+7…9` no longer
- * switch tabs but stay reserved so old habits cannot collide with a fresh binding.
+ * body); `Alt+1…9` switch tabs and `Ctrl+Shift+0` resets the text size. `Ctrl+Shift+V` pastes
+ * without the source's formatting, which the editor claims in the capture phase. `Ctrl+7…9` no
+ * longer switch tabs but stay reserved so old habits cannot collide with a fresh binding.
  */
 const reserved = new Set([
   "F3", "F5", "F12", "Alt+F4", "Ctrl+R", "Ctrl+Shift+R", "Ctrl+A", "Ctrl+C", "Ctrl+V", "Ctrl+X",
-  "Ctrl+Z", "Ctrl+Shift+Z", "Ctrl+Y", "Ctrl+Backspace", "Ctrl+Delete",
+  "Ctrl+Z", "Ctrl+Shift+Z", "Ctrl+Y", "Ctrl+Backspace", "Ctrl+Delete", "Ctrl+Shift+V",
   ...Array.from({ length: 7 }, (_, n) => "Ctrl+" + n),
   "Ctrl+7", "Ctrl+8", "Ctrl+9", "Ctrl+Shift+0",
   ...Array.from({ length: 9 }, (_, n) => "Alt+" + (n + 1)),

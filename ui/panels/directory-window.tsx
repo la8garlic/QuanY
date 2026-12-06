@@ -51,6 +51,16 @@ export function DirectoryWindow() {
       .catch(report);
   }, [windowId, report]);
 
+  /** Tear out a comparison window beside the editor this panel follows. */
+  const openReference = useCallback((file: TreeFile) => {
+    void ipc.openReferenceWindow({ relative: file.relative, path: file.path, target_window: windowId })
+      .catch(report);
+  }, [windowId, report]);
+
+  const createFile = useCallback(async (name: string, relativeDir: string | null) => {
+    await ipc.createFile(name, relativeDir, windowId);
+  }, [windowId]);
+
   const title = context?.folder ? fileName(context.folder) : t("未绑定文件夹", "No folder bound");
 
   return (
@@ -60,8 +70,8 @@ export function DirectoryWindow() {
         <FolderTree tree={tree} rows={rows} documents={noDocuments} windows={noWindows}
           selfWindow={windowId ?? desktop.label} activeDoc={context?.active_doc ?? null}
           locale={prefs.language === "en" ? "en-US" : "zh-CN"}
-          targetWindow={windowId} canCreateFile={false} canReveal={false}
-          open={open} createFile={async () => {}}
+          targetWindow={windowId} canCreateFile canReveal
+          open={open} openReference={openReference} createFile={createFile}
           report={report} />
         {failure && <p className="aux-error" role="alert">{failure}</p>}
       </div>

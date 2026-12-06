@@ -1,0 +1,104 @@
+/**
+ * Sending a selection through a local command-line tool.
+ *
+ * The host owns the whole trust boundary: this module only ever names a `pipe_id` and hands over
+ * the selected text, and it never learns the command line behind it. What it does own is the
+ * reader's side of the bargain — a snapshot before the run so the rewrite can be compared and
+ * reverted, a single undoable write-back computed as a minimal diff, and the review marks that
+ * say a tool, not the author, changed those lines.
+ */
+import { ChangeSet, Text } from "@codemirror/state";
+import type { EditorView } from "@codemirror/view";
+import { snapshotDiff } from "../diff";
+import type { DocumentExtension } from "../formats";
+import { t } from "../i18n";
+import { ipc, type DocId, type PipeSummary, type TabId } from "../ipc";
+import type { TabPool } from "../tabs";
+
+/** Pipes the host last reported; refreshed in the background, never waited on by a menu. */
+let cache: PipeSummary[] = [];
+let refreshing: Promise<PipeSummary[]> | null = null;
+
+/** Re-read `pipes.json` through the host. A failure leaves the previous list in place. */
+export function refreshPipes(): Promise<readonly PipeSummary[]> {
+  refreshing ??= ipc.listExternalPipes()
+    .then(pipes => { cache = pipes; return cache; })
+    .catch(() => cache)
+    .finally(() => { refreshing = null; });
+  return refreshing;
+}
+
+/** The pipes that declared the format of the document in front of the reader. */
+export function pipesForFormat(format: DocumentExtension): readonly PipeSummary[] {
+  return cache.filter(pipe => pipe.formats.includes(format));
+}
+
+/**
+ * The smallest change set that turns the selected text into what the pipe returned.
+ *
+ * `snapshotDiff` works on whole documents, so the selection is lifted into a text of its own and
+ * the resulting offsets are shifted back onto the real document. That keeps a tool that only
+ * touched one clause from rewriting the whole paragraph — and keeps the caret where it was.
+ */
+function selectionChanges(state: EditorView["state"], from: number, to: number, next: string): ChangeSet {
+  const before = Text.of(state.doc.sliceString(from, to).split("\n"));
+  const after = Text.of(next.split("\n"));
+  const edits: { from: number; to: number; insert: string }[] = [];
+  snapshotDiff(before, after).iterChanges((start, end, _fromB, _toB, inserted) => {
+    edits.push({ from: from + start, to: from + end, insert: inserted.toString() });
+  });
+  return edits.length ? ChangeSet.of(edits, state.doc.length) : ChangeSet.empty(state.doc.length);
+}
+
+export interface PipeRunOptions {
+  editor: TabPool;
+  view: EditorView;
+  tabId: TabId;
+  docId: DocId;
+  pipe: PipeSummary;
+  notify(message: string): void;
+  report(error: unknown): void;
+}
+
+/**
+ * Run one pipe over the selection and write back what it produced.
+ *
+ * Nothing happens to the document until the tool has answered: a selection that comes back
+ * unchanged is reported as such and left alone, and a failure leaves the text exactly as it was.
+ */
+export async function runSelectionPipe(options: PipeRunOptions): Promise<void> {
+  const { editor, view, tabId, docId, pipe, notify, report } = options;
+  const { from, to } = view.state.selection.main;
+  if (from === to || view.state.readOnly) return;
+  const selected = view.state.doc.sliceString(from, to);
+  notify(t(`正在运行 ${pipe.name}…`, `Running ${pipe.name}…`));
+  let snapshotSeq: number | null = null;
+  try {
+    // The snapshot has to contain what the reader can see, so unsent keystrokes are staged first.
+    await editor.save(tabId, null, false);
+    await ipc.createRevision(docId);
+    snapshotSeq = (await ipc.revisions(docId))[0]?.seq ?? null;
+  } catch (error) {
+    // A document without snapshots still gets the tool run; it simply cannot be reverted in one click.
+    report(error);
+  }
+  let output: string;
+  try {
+    output = await ipc.runExternalPipe(pipe.id, selected);
+  } catch (error) {
+    report(error);
+    return;
+  }
+  if (output === selected) {
+    notify(t("无改动", "No changes"));
+    return;
+  }
+  const changes = selectionChanges(view.state, from, to, output);
+  if (changes.empty) {
+    notify(t("无改动", "No changes"));
+    return;
+  }
+  view.dispatch({ changes, userEvent: "input.format" });
+  editor.trackToolChange(tabId, changes, pipe.id, snapshotSeq);
+  notify(t(`${pipe.name} 已改写选区，Ctrl+Z 可撤回`, `${pipe.name} rewrote the selection. Ctrl+Z undoes it`));
+}

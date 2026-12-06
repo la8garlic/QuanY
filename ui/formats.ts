@@ -79,11 +79,8 @@ function markdownOutline(doc: Text): readonly OutlineItem[] {
     } else {
       fence = openFence(raw);
       if (!fence) {
-        const heading = /^ {0,3}(#{1,6})[ \t]+(.+)$/.exec(raw);
-        if (heading) {
-          const title = heading[2]!.replace(/[ \t]+#+[ \t]*$/, "").trim();
-          if (title) items.push({ level: heading[1]!.length as OutlineItem["level"], title, pos, line });
-        }
+        const heading = markdownHeading(raw);
+        if (heading) items.push({ level: heading.level as OutlineItem["level"], title: heading.title, pos, line });
       }
     }
     pos += raw.length + 1;
@@ -98,6 +95,35 @@ const plainText: DocumentFormat = { extension: "txt", parseOutline: plainOutline
 const markdown: DocumentFormat = { extension: "md", parseOutline: markdownOutline };
 const formats = [plainText, markdown];
 export const defaultExtension = plainText.extension;
+
+/**
+ * A Markdown ATX heading as the outline and the folding engine both read it.
+ *
+ * They share this rule, so a heading that appears in the margin ruler is exactly a heading that
+ * can be collapsed.
+ */
+export function markdownHeading(line: string): { level: number; title: string } | null {
+  const heading = /^ {0,3}(#{1,6})[ \t]+(.+)$/.exec(line);
+  if (!heading) return null;
+  const title = heading[2]!.replace(/[ \t]+#+[ \t]*$/, "").trim();
+  return title ? { level: heading[1]!.length, title } : null;
+}
+
+/** The depth of a Markdown ATX heading, or `null` when the line is not one. */
+export function markdownHeadingLevel(line: string): number | null {
+  return markdownHeading(line)?.level ?? null;
+}
+
+/**
+ * The depth of a plain-text chapter heading — `第 N 章/节/回/卷/幕` is level 1, `一、` is level 2 —
+ * or `null` when the line is ordinary prose.
+ */
+export function plainHeadingLevel(line: string): 1 | 2 | null {
+  const title = line.trim();
+  if (chapter.test(title)) return 1;
+  if (section.test(title)) return 2;
+  return null;
+}
 
 export function fileName(path: string) {
   return path.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1)!;

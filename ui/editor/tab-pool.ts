@@ -17,6 +17,7 @@ import {
 } from "../ipc";
 import type { Preferences } from "../preferences";
 import { manuscriptStats } from "../statistics";
+import { cleanPastedText } from "../text-tools";
 import { remoteSync, writingConfiguration, writingState } from "../writing";
 import { ConflictStore } from "./conflict-store";
 import { EditorPump } from "./editor-pump";
@@ -75,7 +76,7 @@ export class TabPool implements EditorPort {
       layout: () => this.windowLayout,
       visible: () => this.visible,
       dead: () => this.dead,
-      build: (tabId, data, readOnly) => createSession(this.prefs, this.updates, tabId, data, readOnly),
+      build: (tabId, data, readOnly) => createSession(this.prefs, this.updates, tabId, data, readOnly, this.formatOf(data.summary)),
       attach: (session, data, remote) => this.sync.attach(session, data, remote),
       loaded: async (session, data) => {
         this.updateMetadata(data.summary);
@@ -115,6 +116,9 @@ export class TabPool implements EditorPort {
     });
     this.view.scrollDOM.addEventListener("scroll", this.pump.onScroll, { passive: true });
     this.view.contentDOM.addEventListener("paste", this.onPaste, true);
+    // Capture phase, so the clean paste claims Ctrl+Shift+V before CodeMirror's own keymap and
+    // before the window-level shortcut dispatcher ever see the key.
+    this.view.contentDOM.addEventListener("keydown", this.onKeyDown, true);
   }
 
   /* -------------------------------------------------------------- editor port */
@@ -203,7 +207,12 @@ export class TabPool implements EditorPort {
 
   getFormat(id: DocId): DocumentExtension {
     const summary = this.summaries.get(id);
-    return summary?.is_draft ? this.draftFormats.get(id) ?? "txt" : documentExtension(summary?.path ?? null);
+    return summary ? this.formatOf(summary) : "txt";
+  }
+
+  /** The format a summary reads as, including the draft override that has no file to look at. */
+  private formatOf(summary: DocumentSummary): DocumentExtension {
+    return summary.is_draft ? this.draftFormats.get(summary.id) ?? "txt" : documentExtension(summary.path ?? null);
   }
 
   draftFormat(id: DocId) { return this.draftFormats.get(id); }
@@ -232,6 +241,19 @@ export class TabPool implements EditorPort {
   revertRemoteChanges(tabId: TabId): Promise<boolean> {
     return this.review.revert(tabId, (session, seq) =>
       this.sync.queue(session, () => ipc.readRevision(session.docId, seq)));
+  }
+
+  /**
+   * Announce a rewrite an external tool made to this viewport's own text.
+   *
+   * The edit itself is already in the document as an ordinary local change; this only puts it
+   * through the same review surface an agent patch gets, so the reader sees the warm amber marks
+   * and the pill that can compare, revert and step through them.
+   */
+  trackToolChange(tabId: TabId, changes: ChangeSet, source: string, snapshotSeq: number | null) {
+    const session = this.sessionOf(tabId);
+    if (!session || changes.empty) return;
+    this.review.trackRemote(session, changes, this.view.state.doc, { origin: "agent", source, snapshotSeq });
   }
 
   /* ------------------------------------------------------------ sync facade */
@@ -296,8 +318,29 @@ export class TabPool implements EditorPort {
     this.markdown.paste(event, session);
   };
 
+  /**
+   * Ctrl+Shift+V pastes without the source's formatting noise.
+   *
+   * The clipboard is read and cleaned asynchronously, so the key is claimed synchronously and
+   * the insert lands as one transaction — which is also what makes a single Ctrl+Z take it back.
+   */
+  private readonly onKeyDown = (event: KeyboardEvent) => {
+    if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return;
+    if (event.key.toLowerCase() !== "v") return;
+    const view = this.view;
+    if (view.state.readOnly) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void navigator.clipboard.readText().then(raw => {
+      const text = cleanPastedText(raw);
+      if (!text || view.state.readOnly) return;
+      const { from, to } = view.state.selection.main;
+      view.dispatch({ changes: { from, to, insert: text }, userEvent: "input.paste" });
+    }).catch(error => this.onError(error, this.visible?.docId ?? null));
+  };
+
   configure(session: TabSession, relabel = false) {
-    applyConfiguration(this.view, this.visible === session, this.prefs, session, this.locked(session), relabel);
+    applyConfiguration(this.view, this.visible === session, this.prefs, session, this.locked(session), relabel, this.getFormat(session.docId));
   }
 
   /** A viewport is locked while it is read-only, frozen, or hidden behind another active tab. */
@@ -336,7 +379,7 @@ export class TabPool implements EditorPort {
       const tab = layout.tabs.find(entry => entry.tab_id === layout.active_tab);
       if (tab && tab.doc_id === data.summary.id) {
         const place = { ...data, place: tab.place };
-        const session = createSession(this.prefs, this.updates, tab.tab_id, place, tab.read_only);
+        const session = createSession(this.prefs, this.updates, tab.tab_id, place, tab.read_only, this.formatOf(data.summary));
         this.cache.push(session);
         this.summaries.set(session.docId, session.summary);
         this.sync.attach(session, place, []);
@@ -499,6 +542,7 @@ export class TabPool implements EditorPort {
     }
     this.view.scrollDOM.removeEventListener("scroll", this.pump.onScroll);
     this.view.contentDOM.removeEventListener("paste", this.onPaste, true);
+    this.view.contentDOM.removeEventListener("keydown", this.onKeyDown, true);
     this.view.destroy();
   }
 }

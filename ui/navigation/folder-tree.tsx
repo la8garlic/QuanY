@@ -234,7 +234,11 @@ export const FolderTree = memo(function FolderTree(props: FolderTreeProps) {
       items.push({ label: t("重命名", "Rename"), run: () => setRenaming({ key: row.key, relative: row.relative!, directory: false, value: stripExtension(row.name) }) });
       items.push({ label: t("移动到子目录…", "Move to…"), run: () => moveMenu(row) });
     }
-    if (canReveal && row.document) items.push({ label: t("在资源管理器中显示", "Show in Explorer"), run: () => run(() => ipc.reveal(row.document!.id)) });
+    // A file that is not open anywhere is revealed through its folder-relative path, which is
+    // what lets a tool panel show a file the editor has never loaded.
+    if (canReveal && (row.relative !== null || row.document)) {
+      items.push({ label: t("在资源管理器中显示", "Show in Explorer"), run: () => run(() => ipc.reveal(row.document?.id ?? null, row.relative, targetWindow)) });
+    }
     if (row.relative !== null && row.path !== null) {
       items.push(null, { label: t("删除…", "Delete…"), run: () => setDeleting({ path: row.path!, relative: row.relative!, directory: false, id: row.document?.id ?? null }) });
     }

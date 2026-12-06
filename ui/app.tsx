@@ -13,7 +13,9 @@ import { useOverlayStack } from "./hooks/use-overlay-stack";
 import { usePrintExpand } from "./hooks/use-print-expand";
 import { useReadingView } from "./hooks/use-reading-view";
 import { useWindowSession } from "./hooks/use-window-session";
-import { documentExtension } from "./formats";
+import { editorContextMenu } from "./editor/editor-context-menu";
+import { refreshPipes, runSelectionPipe } from "./editor/pipe-runner";
+import { documentExtension, fileName } from "./formats";
 import { errorText, locale, t } from "./i18n";
 import { desktop, ipc, type DocId, type TabId } from "./ipc";
 import { buildTreeRows, type TreeRow } from "./navigation/folder-tree";
@@ -63,6 +65,8 @@ export function App() {
 
   const [notice, setNotice] = useState<Failure | null>(null);
   const [focusMode, setFocusMode] = useState(false);
+  /** The term the folder search starts from, seeded by "search the folder for this selection". */
+  const [searchSeed, setSearchSeed] = useState("");
   const { toast, notify } = useToast();
 
   const report = useCallback((error: unknown, docId: DocId | null = null) => {
@@ -113,6 +117,9 @@ export function App() {
   const splitMode = markdownActive && prefs.md_edit_mode === "split" && !overlays.reading;
   const activeTab = layout?.tabs.find(tab => tab.tab_id === activeTabId);
   const active = editor?.active ?? null;
+  /** How the editor names the visible document; a reference card quotes it as its source. */
+  const activeLabel = activeSummary?.name
+    ?? (activeSummary?.path ? fileName(activeSummary.path) : t("未命名草稿", "Untitled draft"));
   /** The headings of the visible document, shared by the margin ruler, the hub and the outline panel. */
   const outline = useOutline(editor ?? null, activeFormat);
   usePublishOutline(outline, activeId, aux.outline);
@@ -186,6 +193,59 @@ export function App() {
     if (overlays.control === "hub") { overlays.closeControl(); return; }
     if (aux.directory) { run(() => ipc.openToolWindow("directory")); return; }
     overlays.openControl("hub");
+  }
+
+  /**
+   * The pipe list is read once up front and again whenever this window regains focus, so the
+   * right-click menu can be built synchronously from a warm cache and a pipe the user has just
+   * configured in `pipes.json` shows up without restarting the application.
+   */
+  useEffect(() => {
+    void refreshPipes();
+    const warm = () => void refreshPipes();
+    window.addEventListener("focus", warm);
+    return () => window.removeEventListener("focus", warm);
+  }, []);
+
+  /** Open the folder search already filled with `query`, so it starts without typing. */
+  function openFolderSearch(query: string) {
+    setSearchSeed(query);
+    overlays.openControl("folder-search");
+  }
+
+  /**
+   * The editor's right-click menu.
+   *
+   * `posAtCoords` says where the pointer is without moving the caret, so right-clicking a link
+   * offers to open it without disturbing a selection made elsewhere. The pipe list is refreshed
+   * before the menu is built, so the pipe submenu is already there on the very first right-click.
+   */
+  function editorMenu(event: MouseEvent<HTMLDivElement>) {
+    event.preventDefault();
+    const view = pool.current?.view;
+    const tabId = activeTabId, docId = activeId;
+    if (!editor || !view || !layout || tabId === null || docId === null) return;
+    const pos = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.head;
+    const x = event.clientX, y = event.clientY;
+    void refreshPipes().then(() => overlays.openMenu(editorContextMenu({
+      editor, view, pos, tabId, docId, label: activeLabel, layout,
+      format: editor.getFormat(docId), readOnly: view.state.readOnly,
+      openFind: replace => overlays.openFind(replace),
+      openSnapshots: () => overlays.openControl("snapshots"),
+      openFolderSearch,
+      // The comparison window lands exactly on the right-clicked offset rather than on the caret.
+      openReferenceAt: at => run(() => ipc.openReferenceWindow({
+        doc_id: docId, target_window: desktop.label,
+        place: { cursor_start: at, cursor_end: at, scroll_top: 0, scroll_pos: at },
+      }), docId),
+      setReadOnly: (id, value) => readOnly(id, value),
+      openReferenceCard: (title, excerpt, sourceDoc, line) =>
+        run(() => ipc.openReferenceCard(title, excerpt, sourceDoc, line), docId),
+      runPipe: pipe => void runSelectionPipe({
+        editor, view, tabId, docId, pipe, notify, report: error => report(error, docId),
+      }),
+      run, notify,
+    }, x, y)));
   }
 
   const actions: Record<ShortcutAction, () => void> = {
@@ -347,7 +407,7 @@ export function App() {
         {...titlebarActions} />
         : <header className="titlebar starting" data-tauri-drag-region data-chrome>{t("泉涌", "QuanY")}</header>}
       <section className={"workspace" + (splitMode ? " md-split" : "")}>
-        <div className={"writing" + (!active ? " writing-empty" : "")} ref={host} />
+        <div className={"writing" + (!active ? " writing-empty" : "")} ref={host} onContextMenu={editorMenu} />
         {splitMode && active && editor && (
           <Suspense fallback={null}>
             <MarkdownSplit editor={editor} docId={active.summary.is_draft ? null : active.docId} />
@@ -417,7 +477,7 @@ export function App() {
               report,
             }} />
         )}
-        {layout && overlays.control === "folder-search" && <FolderSearch folder={layout.folder}
+        {layout && overlays.control === "folder-search" && <FolderSearch key={searchSeed} folder={layout.folder} initialQuery={searchSeed}
           choose={chooseFolder} browse={() => overlays.openControl("hub")} open={openHit} close={overlays.closeControl} />}
         {overlays.deleteTarget && <DeleteFile target={overlays.deleteTarget}
           close={overlays.closeDelete} confirm={() => {

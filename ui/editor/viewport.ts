@@ -8,6 +8,7 @@
  */
 import { Text, Transaction, type EditorState, type Extension, type StateEffect, type TransactionSpec } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
+import type { DocumentExtension } from "../formats";
 import type { DocumentData, DocId, Place, TabId, WindowSession } from "../ipc";
 import type { Preferences } from "../preferences";
 import { remoteSync, writingConfiguration, writingState } from "../writing";
@@ -61,7 +62,7 @@ export function emptyState(prefs: Preferences, updates: Extension): EditorState 
 
 /** Build a viewport's editor state and chrome metadata from the host's document snapshot. */
 export function createSession(prefs: Preferences, updates: Extension,
-  tabId: TabSession["tabId"], data: DocumentData, readOnly: boolean): TabSession {
+  tabId: TabSession["tabId"], data: DocumentData, readOnly: boolean, format: DocumentExtension): TabSession {
   const doc = Text.of(data.body.split("\n"));
   const scrollPos = data.place.scroll_pos == null
     ? null
@@ -71,7 +72,7 @@ export function createSession(prefs: Preferences, updates: Extension,
   return {
     tabId, docId: data.summary.id,
     editorState: writingState(doc, data.place, readOnly, prefs.wrap, prefs.paragraph_spacing !== "compact",
-      prefs.typewriter, prefs.caret_guide, updates, noMarkdown),
+      prefs.typewriter, prefs.caret_guide, updates, noMarkdown, format),
     summary: data.summary, readOnly, scrollTop: data.place.scroll_top, scrollPos, scrollSnapshot: null,
     viewLine: doc.lineAt(initialAnchor).number, lastUsedAt: performance.now(), markdownExt: noMarkdown,
   };
@@ -79,9 +80,9 @@ export function createSession(prefs: Preferences, updates: Extension,
 
 /** Re-derive the editor configuration of one viewport (read-only, wrap, caret guide, Markdown). */
 export function applyConfiguration(view: EditorView, visible: boolean, prefs: Preferences,
-  session: TabSession, locked: boolean, relabel: boolean) {
+  session: TabSession, locked: boolean, relabel: boolean, format: DocumentExtension) {
   const transaction = writingConfiguration(session.editorState, locked, prefs.wrap,
-    prefs.paragraph_spacing !== "compact", prefs.typewriter, prefs.caret_guide, relabel, session.markdownExt);
+    prefs.paragraph_spacing !== "compact", prefs.typewriter, prefs.caret_guide, relabel, session.markdownExt, format);
   if (!transaction) return;
   if (visible) view.dispatch(transaction);
   else session.editorState = session.editorState.update(transaction).state;

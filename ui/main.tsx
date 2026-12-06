@@ -5,8 +5,9 @@ import "./style.css";
  * Which window this WebView is.
  *
  * The host builds tool panels with a hash route (`#tool-dir`, `#tool-outline`) and the settings
- * window with `#settings`. A comparison window shares the editor's entry point, so it is told
- * apart by its `ref-N` label rather than by a route.
+ * window with `#settings`. A reference card is its own route too (`#ref-card?id=…`), because its
+ * excerpt only exists in the host's memory. A comparison window shares the editor's entry point,
+ * so it is told apart by its `ref-N` label rather than by a route.
  */
 const hash = window.location.hash;
 const label = window.__TAURI__.webviewWindow.getCurrentWebviewWindow().label;
@@ -19,9 +20,11 @@ const entry = hash === "#settings"
     ? import("./panels/directory-window").then(module => module.DirectoryWindow)
     : hash === "#tool-outline"
       ? import("./panels/outline-window").then(module => module.OutlineWindow)
-      : hash === "#ref" || isReference
-        ? import("./panels/reference-window").then(module => module.ReferenceWindow)
-        : import("./app").then(module => module.App);
+      : hash.startsWith("#ref-card")
+        ? import("./panels/reference-card-window").then(module => module.ReferenceCardWindow)
+        : hash === "#ref" || isReference
+          ? import("./panels/reference-window").then(module => module.ReferenceWindow)
+          : import("./app").then(module => module.App);
 
 // Resolve the entry before mounting so the initial commit has no Suspense fallback.
 void entry.then(Window => createRoot(document.getElementById("root")!).render(<Window />));
