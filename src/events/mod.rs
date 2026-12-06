@@ -1,10 +1,15 @@
 //! Out-of-process plugin plumbing: a fan-out event bus for external subscribers and the
 //! plain-text status bar slot registry.
 //!
+//! The event *plumbing* lives here; the document-specific broadcasts live in [`emit`], so this
+//! module stays free of the editor's domain types.
+//!
 //! Neither type ever carries document body text. `BridgeEvent::Activity` reports character
 //! *counts* only, so a local monitoring tool cannot read an unpublished manuscript from the
 //! stream. Publishing is fire-and-forget: `emit` never blocks, never reports an error and
 //! never applies backpressure, so a slow or dead subscriber can never stall an editor write.
+pub mod emit;
+
 use quany_protocol::{BridgeEvent, Failure, StatusSlot};
 use std::{
     collections::BTreeMap,

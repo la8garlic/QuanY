@@ -1,16 +1,25 @@
 use crate::{
-    archive, chunks, format,
+    archive, chunks,
+    db::documents,
+    error::{Error, Result},
+    format,
     language::tr,
     storage,
     text::{Encoding, Text},
     tracking::{self, TrackedFiles},
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::Connection;
+
+/// The external-change holds live in the document repository; re-exported here because the save
+/// path and the disk watcher describe them from this module.
+pub use crate::db::documents::has_external_hold;
+/// Taking a hold is only exercised from the tests in this module.
+#[cfg(test)]
+pub use crate::db::documents::hold_external;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
-    error::Error,
     fs::{self, File},
     io::{self, Read, Write},
     os::windows::fs::OpenOptionsExt,
@@ -18,8 +27,6 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
-
-pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 pub struct OpenedFile {
     pub id: i64,
@@ -37,27 +44,26 @@ pub fn open_disk_file(
     let mut file = File::open(&path)?;
     let mut raw = Vec::new();
     file.read_to_end(&mut raw)?;
-    let existing: Option<(i64, bool, Vec<u8>)> = db
-        .query_row(
-            "SELECT id,pending,baseline FROM documents WHERE path=?1",
-            [path.to_string_lossy()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
+    let existing = documents::find_linked(db, &path)?;
     let tx = db.transaction()?;
     let (id, reloaded_version) = match existing {
-        Some((id, false, baseline)) if baseline != raw => (id, Some(reload(&tx, id, &raw, false)?)),
-        Some((id, _, _)) => (id, None),
+        Some(documents::LinkedDocument {
+            id,
+            pending: false,
+            baseline,
+        }) if baseline != raw => (id, Some(reload(&tx, id, &raw, false)?)),
+        Some(linked) => (linked.id, None),
         None => {
             let text = Text::read(&raw)?;
-            tx.execute("INSERT INTO documents(path,baseline,encoding,body,modified) VALUES(?1,?2,?3,?4,unixepoch())",
-                params![path.to_string_lossy(), raw, text.encoding.as_str(), text.body])?;
-            (tx.last_insert_rowid(), None)
+            (
+                documents::insert_linked(&tx, &path, &raw, text.encoding, &text.body)?,
+                None,
+            )
         }
     };
     tx.commit()?;
     // Keep the existing identity for pending edits if another file occupies the old path.
-    if !existing_pending(db, id)? {
+    if !documents::is_pending(db, id)? {
         tracked.track_file(id, &path, file)?;
     } else {
         tracked.track(db, id)?;
@@ -66,30 +72,6 @@ pub fn open_disk_file(
         id,
         reloaded_version,
     })
-}
-
-fn existing_pending(db: &Connection, id: i64) -> rusqlite::Result<bool> {
-    db.query_row("SELECT pending FROM documents WHERE id=?1", [id], |r| {
-        r.get(0)
-    })
-}
-
-fn check_owner(db: &Connection, path: &Path, id: Option<i64>) -> Result<()> {
-    let owner: Option<i64> = db
-        .query_row(
-            "SELECT id FROM documents WHERE path=?1",
-            [path.to_string_lossy()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if owner.is_some() && owner != id {
-        return Err(tr(
-            "此路径已关联另一篇文档。",
-            "Another document already uses this path.",
-        )
-        .into());
-    }
-    Ok(())
 }
 
 fn parent(path: &Path) -> Result<&Path> {
@@ -114,11 +96,7 @@ fn bind(
 ) -> Result<()> {
     let tx = db.transaction()?;
     chunks::replace_body(&tx, id, body)?;
-    tx.execute(
-        "UPDATE documents SET path=?2,baseline=?3,encoding=?4,pending=0 WHERE id=?1",
-        params![id, path.to_string_lossy(), bytes, encoding.as_str()],
-    )?;
-    clear_publish_holds(&tx, id)?;
+    documents::rebind(&tx, id, path, bytes, encoding)?;
     tx.commit()?;
     Ok(())
 }
@@ -183,11 +161,8 @@ fn write_document(
     } else {
         chosen
     };
-    check_owner(db, target, Some(id))?;
-    let base: Option<Vec<u8>> =
-        db.query_row("SELECT baseline FROM documents WHERE id=?1", [id], |r| {
-            r.get(0)
-        })?;
+    documents::owner_of_path(db, target, Some(id))?;
+    let base = documents::baseline(db, id)?;
     let body = chunks::read_body(db, id)?;
     if body.contains('\0') {
         return Err(tr(
@@ -220,14 +195,14 @@ fn write_document(
 
     if same_link {
         if !overwrite && has_external_hold(db, id)? {
-            return Err(Box::new(ExternalChange));
+            return Err(Error::external_change(target, false));
         }
         let baseline = base.as_deref().expect("linked document has a baseline");
         let temp = stage(target, &bytes)?;
         // Allow replacement by this process while preventing in-place writes during validation.
         let mut original = match open_for_read(target) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(Box::new(ExternalChange));
+                return Err(Error::external_change(target, true));
             }
             result => result?,
         };
@@ -241,7 +216,7 @@ fn write_document(
             return Err(io::Error::from(io::ErrorKind::Interrupted).into());
         }
         if !overwrite && disk != baseline && disk != bytes.as_ref() {
-            return Err(Box::new(ExternalChange));
+            return Err(Error::external_change(target, false));
         }
         if overwrite {
             let tx = db.transaction()?;
@@ -279,7 +254,7 @@ fn write_document(
             }
             let commit = (|| -> Result<()> {
                 if fs::read(&backup)? != disk {
-                    return Err(Box::new(ExternalChange));
+                    return Err(Error::external_change(target, false));
                 }
                 bind(db, id, target, &bytes, &body, encoding)
             })();
@@ -302,20 +277,6 @@ fn write_document(
     Ok(storage::document_summary(db, id)?)
 }
 
-#[derive(Debug)]
-pub struct ExternalChange;
-
-impl std::fmt::Display for ExternalChange {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(tr(
-            "磁盘上的原文件已变化，恢复稿已保留。",
-            "The original file on disk changed. Your recovery copy is kept.",
-        ))
-    }
-}
-
-impl Error for ExternalChange {}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ExternalConflict {
     pub doc_id: i64,
@@ -336,31 +297,6 @@ impl ExternalConflict {
             fingerprint: None,
         }
     }
-}
-
-pub fn has_external_hold(db: &Connection, id: i64) -> rusqlite::Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM document_sync WHERE doc_id=?1 AND external_hold=1)",
-        [id],
-        |r| r.get(0),
-    )
-}
-
-pub fn hold_external(db: &Connection, id: i64) -> rusqlite::Result<()> {
-    db.execute(
-        "INSERT INTO document_sync(doc_id,external_hold) VALUES(?1,1)
-         ON CONFLICT(doc_id) DO UPDATE SET external_hold=1",
-        [id],
-    )?;
-    Ok(())
-}
-
-fn clear_publish_holds(db: &Connection, id: i64) -> rusqlite::Result<()> {
-    db.execute(
-        "UPDATE document_sync SET external_hold=0,agent_hold=0 WHERE doc_id=?1",
-        [id],
-    )?;
-    Ok(())
 }
 
 pub enum DiskCheck {
@@ -412,12 +348,7 @@ fn reload(db: &Connection, id: i64, bytes: &[u8], force_checkpoint: bool) -> Res
         archive::save_body(db, id, &previous)?;
     }
     chunks::replace_body(db, id, &text.body)?;
-    db.execute(
-        "UPDATE documents SET baseline=?2,encoding=?3,modified=unixepoch(),pending=0 WHERE id=?1",
-        params![id, bytes, text.encoding.as_str()],
-    )?;
-    db.execute("DELETE FROM stage_receipts WHERE doc_id=?1", [id])?;
-    clear_publish_holds(db, id)?;
+    documents::reset_after_reload(db, id, bytes, text.encoding)?;
     Ok(storage::advance_version(db, id, !force_checkpoint)?)
 }
 
@@ -442,10 +373,7 @@ pub fn check_disk(
         }
         result => result?,
     };
-    let baseline: Vec<u8> =
-        db.query_row("SELECT baseline FROM documents WHERE id=?1", [id], |r| {
-            r.get(0)
-        })?;
+    let baseline = documents::baseline(db, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     if !force && bytes == baseline {
         if needs_identity {
             tracked.track_file(id, &path, file)?;
@@ -483,11 +411,11 @@ pub fn overwrite_disk(
 }
 
 fn rollback_replacement(
-    error: Box<dyn Error + Send + Sync>,
+    error: Error,
     target: &Path,
     backup: &Path,
     backup_dir: tempfile::TempDir,
-) -> Box<dyn Error + Send + Sync> {
+) -> Error {
     if let Err(restore) = fs::rename(backup, target) {
         let backup_dir = backup_dir.keep();
         return format!(
@@ -500,7 +428,7 @@ fn rollback_replacement(
 }
 
 fn rollback<E: std::fmt::Display>(
-    error: Box<dyn Error + Send + Sync>,
+    error: Error,
     recovery: std::result::Result<(), E>,
 ) -> Result<()> {
     match recovery {
@@ -528,13 +456,9 @@ pub fn create_file_in_folder(
         name,
         format::default_extension(),
     )?);
-    check_owner(db, &target, None)?;
+    documents::owner_of_path(db, &target, None)?;
     let tx = db.transaction()?;
-    tx.execute(
-        "INSERT INTO documents(path,baseline,body,modified) VALUES(?1,x'','',unixepoch())",
-        [target.to_string_lossy()],
-    )?;
-    let id = tx.last_insert_rowid();
+    let id = documents::insert_empty_linked(&tx, &target)?;
     let file = stage(&target, &[])?
         .persist_noclobber(&target)
         .map_err(|error| error.error)?;
@@ -564,12 +488,9 @@ pub fn rename_linked(
     if source == target {
         return Ok(storage::document_summary(db, id)?);
     }
-    check_owner(db, &target, Some(id))?;
+    documents::owner_of_path(db, &target, Some(id))?;
     let tx = db.transaction()?;
-    tx.execute(
-        "UPDATE documents SET path=?2,modified=unixepoch() WHERE id=?1",
-        params![id, target.to_string_lossy()],
-    )?;
+    documents::relink_path(&tx, id, &target)?;
     // MoveFileW refuses to overwrite a different destination and handles in-place case changes.
     winsafe::MoveFile(&source.to_string_lossy(), &target.to_string_lossy())?;
     if let Err(error) = tx.commit() {
@@ -600,14 +521,8 @@ pub fn delete_document_permanently(
     }
     let tx = db.transaction()?;
     // The cascading delete drops every viewport of this document, so each window that was
-    // showing one has to fall back to a sibling tab before the rows disappear.
-    tx.execute(
-        "UPDATE windows SET active_tab=(SELECT tab_id FROM window_tabs
-        WHERE window_id=windows.id AND doc_id<>?1 ORDER BY position LIMIT 1)
-        WHERE active_tab IN (SELECT tab_id FROM window_tabs WHERE doc_id=?1)",
-        [id],
-    )?;
-    tx.execute("DELETE FROM documents WHERE id=?1", [id])?;
+    // showing one falls back to a sibling tab before the rows disappear.
+    documents::delete_with_viewports(&tx, id)?;
     {
         let temporary = tempfile::tempdir_in(parent(&path)?)?;
         let parked = temporary.path().join("deleting");
@@ -880,19 +795,25 @@ mod tests {
             let markdown = open_disk_file(db, tracked, &root.path().join("note.md"))?.id;
             let plain = open_disk_file(db, tracked, &root.path().join("plain.txt"))?.id;
             assert_eq!(
-                rename_linked(db, tracked, markdown, "renamed")?.name.as_deref(),
+                rename_linked(db, tracked, markdown, "renamed")?
+                    .name
+                    .as_deref(),
                 Some("renamed.md")
             );
             assert!(root.path().join("renamed.md").exists());
             assert!(!root.path().join("note.md").exists());
             assert_eq!(
-                rename_linked(db, tracked, markdown, "renamed.txt")?.name.as_deref(),
+                rename_linked(db, tracked, markdown, "renamed.txt")?
+                    .name
+                    .as_deref(),
                 Some("renamed.txt")
             );
             assert!(root.path().join("renamed.txt").exists());
             assert!(!root.path().join("renamed.md").exists());
             assert_eq!(
-                rename_linked(db, tracked, plain, "plain-renamed")?.name.as_deref(),
+                rename_linked(db, tracked, plain, "plain-renamed")?
+                    .name
+                    .as_deref(),
                 Some("plain-renamed.txt")
             );
             assert!(root.path().join("plain-renamed.txt").exists());
@@ -1164,7 +1085,7 @@ mod external_tests {
             assert_eq!(library.document(db, id)?.body, "local");
             assert!(publish(db, tracked, id, None)
                 .expect_err("publish conflict")
-                .is::<ExternalChange>());
+                .is_external_change());
 
             assert!(matches!(
                 check_disk(db, tracked, id, true)?,
@@ -1213,7 +1134,7 @@ mod external_tests {
             assert!(has_external_hold(db, id)?);
             assert!(publish(db, tracked, id, None)
                 .expect_err("publish held")
-                .is::<ExternalChange>());
+                .is_external_change());
             assert_eq!(fs::read(&path)?, b"disk");
             overwrite_disk(db, tracked, id)?;
             assert!(!has_external_hold(db, id)?);

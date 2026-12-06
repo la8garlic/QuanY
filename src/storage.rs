@@ -1,14 +1,6 @@
-use crate::{
-    archive,
-    chunks::{self, Edit},
-    files::Result,
-    text::Encoding,
-    tracking::TrackedFiles,
-};
-use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
-use serde::{Deserialize, Serialize};
+use crate::{error::Result, tracking::TrackedFiles};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
-    collections::BTreeMap,
     fs::{self, File},
     path::Path,
     sync::Mutex,
@@ -24,93 +16,29 @@ pub struct Session {
     pub tracked: TrackedFiles,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum UiScale {
-    Compact,
-    #[default]
-    Standard,
-    Comfortable,
-    Large,
-}
+pub use crate::db::documents::{
+    advance_version, agent_write_held, bookmark, bookmark_tab, delete_empty_scratch,
+    document_summary, document_version, hold_agent_write, insert_scratch, insert_scratch_with_body,
+    list_documents, replace_content,
+};
+pub use crate::db::history::{
+    drop_entry as drop_closed_history, list as closed_history, pop as pop_closed_history,
+    push as push_closed_history, rewrite as rewrite_closed_history,
+};
+pub use crate::db::prefs::{
+    initialize_hotkeys, pref, prefs, set as set_pref, validate as validate_pref,
+};
+pub use crate::db::{
+    Document, DocumentSummary, LayoutSnapshotSummary, Place, StageDocument, StageResult, UiScale,
+};
 
-impl UiScale {
-    pub fn factor(self) -> f64 {
-        match self {
-            Self::Compact => 0.9,
-            Self::Standard => 1.0,
-            Self::Comfortable => 1.15,
-            Self::Large => 1.3,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DocumentSummary {
-    pub id: i64,
-    pub name: Option<String>,
-    pub path: Option<String>,
-    pub is_draft: bool,
-    pub encoding: Encoding,
-    pub pending: bool,
-    pub modified: i64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct Place {
-    pub cursor_start: u32,
-    pub cursor_end: u32,
-    pub scroll_top: f64,
-    /// Character offset of the top visible line. Unlike raw pixel `scroll_top`, this stays
-    /// accurate across CodeMirror height re-estimation (`setState`) and across windows of
-    /// different widths.
-    #[serde(default)]
-    pub scroll_pos: Option<u32>,
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct Document {
-    pub summary: DocumentSummary,
-    pub body: String,
-    pub place: Place,
-    pub doc_version: u64,
-    pub external_version: Option<u64>,
-    pub encoding_label: Option<String>,
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct StageDocument {
-    pub doc_id: i64,
-    /// The viewport that produced the edit. `0` is only used by callers that have no tab,
-    /// such as an out-of-process agent write.
-    pub tab_id: i64,
-    pub base_version: u64,
-    pub token: String,
-    pub utf16_length: usize,
-    pub edits: Vec<Edit>,
-    pub place: Place,
-}
-
-/// Newest closed tabs and windows kept for `Ctrl+Shift+T`.
-pub const CLOSED_HISTORY_LIMIT: i64 = 40;
-/// Automatic pre-burst layout snapshots kept for recovery.
-pub const AUTO_SNAPSHOT_LIMIT: i64 = 5;
-/// Name shared by every automatic Close-Burst snapshot.
-pub const AUTO_SNAPSHOT_NAME: &str = "auto";
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct LayoutSnapshotSummary {
-    pub id: i64,
-    pub name: String,
-    pub kind: String,
-    pub created: i64,
-    pub windows: usize,
-}
-
-pub struct StageResult {
-    pub doc_version: u64,
-    pub changed: bool,
-}
+pub use crate::db::snapshots::{
+    delete as delete_layout_snapshot, insert as insert_layout_snapshot,
+    list as list_layout_snapshots, read as read_layout_snapshot, AUTO_SNAPSHOT_NAME,
+};
+/// The retention limits are only asserted on, so they are compiled into test builds alone.
+#[cfg(test)]
+pub use crate::db::{history::CLOSED_HISTORY_LIMIT, snapshots::AUTO_SNAPSHOT_LIMIT};
 
 impl Library {
     pub fn open(dir: &Path, default_folder: &Path, portable: bool) -> Result<Self> {
@@ -174,105 +102,19 @@ impl Library {
         })
     }
 
+    /// Apply one staged batch. The version check and the chunk bookkeeping live in
+    /// [`crate::db::documents::stage`], so the same rules hold for the IPC path and the bridge.
     pub fn stage(
         &self,
         db: &mut Connection,
         patch: &StageDocument,
         external_hold: bool,
     ) -> Result<StageResult> {
-        let id = patch.doc_id;
-        let version = document_version(db, id)?;
-        let receipt: Option<String> = db
-            .query_row(
-                "SELECT token FROM stage_receipts WHERE doc_id=?1",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if receipt.as_deref() == Some(patch.token.as_str())
-            && patch.base_version.checked_add(1) == Some(version)
-        {
-            return Ok(StageResult {
-                doc_version: version,
-                changed: false,
-            });
-        }
-        if patch.base_version != version {
-            return Err(format!(
-                "文档版本冲突 / Document version conflict: doc_id={id}, base={}, current={version}",
-                patch.base_version
-            )
-            .into());
-        }
-        let tx = db.transaction()?;
-        bookmark(&tx, id, &patch.place)?;
-        if patch.tab_id > 0 {
-            bookmark_tab(&tx, patch.tab_id, &patch.place)?;
-        }
-        if external_hold {
-            crate::files::hold_external(&tx, id)?;
-        }
-        if patch.edits.is_empty() {
-            tx.commit()?;
-            return Ok(StageResult {
-                doc_version: version,
-                changed: false,
-            });
-        }
-        archive::checkpoint(&tx, id, false)?;
-        chunks::apply(&tx, id, patch.utf16_length, &patch.edits)?;
-        tx.execute(
-            "UPDATE documents SET pending=1, modified=unixepoch() WHERE id=?1",
-            [id],
-        )?;
-        tx.execute(
-            "INSERT INTO stage_receipts VALUES(?1,?2)
-            ON CONFLICT(doc_id) DO UPDATE SET token=excluded.token",
-            params![id, patch.token],
-        )?;
-        tx.execute(
-            "UPDATE document_sync SET agent_hold=0 WHERE doc_id=?1",
-            [id],
-        )?;
-        let doc_version = advance_version(&tx, id, false)?;
-        tx.commit()?;
-        Ok(StageResult {
-            doc_version,
-            changed: true,
-        })
+        crate::db::documents::stage(db, patch, external_hold)
     }
 
     pub fn document(&self, db: &Connection, id: i64) -> Result<Document> {
-        let summary = document_summary(db, id)?;
-        let place = db.query_row(
-            "SELECT cursor_start,cursor_end,scroll_top,scroll_pos FROM documents WHERE id=?1",
-            [id],
-            |r| {
-                Ok(Place {
-                    cursor_start: r.get(0)?,
-                    cursor_end: r.get(1)?,
-                    scroll_top: r.get(2)?,
-                    scroll_pos: r.get(3)?,
-                })
-            },
-        )?;
-        let (doc_version, external_version) = db
-            .query_row(
-                "SELECT version,external_version FROM document_sync WHERE doc_id=?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
-            .unwrap_or_default();
-        Ok(Document {
-            encoding_label: (!summary.encoding.is_utf8())
-                .then(|| summary.encoding.label().to_owned()),
-            summary,
-            body: chunks::read_body(db, id)?,
-            place,
-            doc_version,
-            external_version,
-        })
+        crate::db::documents::document(db, id)
     }
 }
 
@@ -547,7 +389,8 @@ const LEGACY_QUICK_PREFS: [&str; 3] = ["quick_geometry", "hotkey_quick", "tray_c
 fn migrate_remove_quick(db: &mut Connection) -> Result<()> {
     let tx = db.transaction()?;
     let quick: Vec<String> = {
-        let mut statement = tx.prepare("SELECT id FROM windows WHERE kind='quick' OR id='quick'")?;
+        let mut statement =
+            tx.prepare("SELECT id FROM windows WHERE kind='quick' OR id='quick'")?;
         let rows = statement
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -587,7 +430,7 @@ fn migrate_remove_quick(db: &mut Connection) -> Result<()> {
         tx.execute("DELETE FROM window_tabs WHERE window_id=?1", [window_id])?;
         let mut kept = Vec::new();
         for tab in tabs {
-            if silent_empty_draft && delete_empty_scratch(&tx, tab.0)? {
+            if silent_empty_draft && crate::db::documents::delete_empty_scratch(&tx, tab.0)? {
                 continue;
             }
             kept.push(tab);
@@ -667,62 +510,6 @@ fn migrate_remove_quick(db: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-pub fn initialize_hotkeys(db: &mut Connection, dev: bool) -> Result<()> {
-    let tx = db.transaction()?;
-    // Reset the defaults written by earlier v2 Dev builds once, preserving custom bindings.
-    let reset_defaults = dev
-        && tx.execute(
-            "INSERT OR IGNORE INTO prefs VALUES('dev_hotkey_defaults_reset','true')",
-            [],
-        )? == 1;
-    let unassigned = serde_json::to_string("")?;
-    let default = serde_json::to_string("Ctrl+Alt+M")?;
-    if reset_defaults {
-        tx.execute(
-            "UPDATE prefs SET value=?1 WHERE key='hotkey_main' AND value=?2",
-            params![unassigned, default],
-        )?;
-    }
-    let value = if dev { &unassigned } else { &default };
-    tx.execute(
-        "INSERT OR IGNORE INTO prefs VALUES('hotkey_main',?1)",
-        params![value],
-    )?;
-    tx.commit()?;
-    Ok(())
-}
-
-pub fn pref<T: serde::de::DeserializeOwned>(db: &Connection, key: &str) -> Result<T> {
-    let stored: String = db.query_row("SELECT value FROM prefs WHERE key=?1", [key], |row| {
-        row.get(0)
-    })?;
-    Ok(serde_json::from_str(&stored)?)
-}
-
-pub fn prefs(db: &Connection) -> Result<BTreeMap<String, serde_json::Value>> {
-    let mut statement = db.prepare(
-        "SELECT key,value FROM prefs
-         WHERE key NOT IN ('portable_location','dev_hotkey_defaults_reset')",
-    )?;
-    let mut rows = statement.query([])?;
-    let mut result = BTreeMap::new();
-    while let Some(row) = rows.next()? {
-        result.insert(
-            row.get(0)?,
-            serde_json::from_str(row.get_ref(1)?.as_str()?)?,
-        );
-    }
-    Ok(result)
-}
-
-pub fn set_pref(db: &Connection, key: &str, value: &impl Serialize) -> Result<()> {
-    db.execute(
-        "INSERT INTO prefs VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        params![key, serde_json::to_string(value)?],
-    )?;
-    Ok(())
-}
-
 fn relocate_portable_paths(db: &mut Connection, dir: &Path) -> Result<()> {
     let tx = db.transaction()?;
     let previous: Option<String> = tx
@@ -791,146 +578,6 @@ fn portable_relative_path<'a>(path: &'a Path, previous: &Path) -> Option<&'a Pat
     Some(remaining.as_path())
 }
 
-fn summary(row: &Row<'_>) -> rusqlite::Result<DocumentSummary> {
-    let path: Option<String> = row.get(1)?;
-    Ok(DocumentSummary {
-        id: row.get(0)?,
-        name: path.as_ref().map(|path| {
-            Path::new(path)
-                .file_name()
-                .expect("linked document has a filename")
-                .to_string_lossy()
-                .into_owned()
-        }),
-        is_draft: path.is_none(),
-        path,
-        encoding: Encoding::from_str(row.get_ref(2)?.as_str()?),
-        pending: row.get(3)?,
-        modified: row.get(4)?,
-    })
-}
-
-pub fn document_summary(db: &Connection, id: i64) -> rusqlite::Result<DocumentSummary> {
-    db.query_row(
-        "SELECT id,path,encoding,pending,modified FROM documents WHERE id=?1",
-        [id],
-        summary,
-    )
-}
-
-pub fn list_documents(db: &Connection) -> rusqlite::Result<Vec<DocumentSummary>> {
-    let mut statement = db.prepare(
-        "SELECT id,path,encoding,pending,modified FROM documents ORDER BY modified DESC,id DESC",
-    )?;
-    let documents = statement.query_map([], summary)?.collect();
-    documents
-}
-
-pub fn document_version(db: &Connection, id: i64) -> rusqlite::Result<u64> {
-    db.query_row(
-        "SELECT coalesce((SELECT version FROM document_sync WHERE doc_id=?1),0)",
-        [id],
-        |row| row.get(0),
-    )
-}
-
-pub fn advance_version(db: &Connection, id: i64, external: bool) -> rusqlite::Result<u64> {
-    db.query_row(
-        "INSERT INTO document_sync(doc_id,version,external_version) VALUES(?1,1,CASE WHEN ?2 THEN 1 END)
-         ON CONFLICT(doc_id) DO UPDATE SET version=version+1,
-         external_version=CASE WHEN ?2 THEN version+1 ELSE external_version END RETURNING version",
-        params![id, external], |row| row.get(0),
-    )
-}
-
-pub fn hold_agent_write(db: &Connection, id: i64) -> rusqlite::Result<()> {
-    db.execute(
-        "UPDATE document_sync SET agent_hold=1 WHERE doc_id=?1",
-        [id],
-    )?;
-    Ok(())
-}
-
-pub fn agent_write_held(db: &Connection, id: i64) -> rusqlite::Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM document_sync WHERE doc_id=?1 AND agent_hold=1)",
-        [id],
-        |r| r.get(0),
-    )
-}
-
-pub fn replace_content(db: &Connection, id: i64, body: &str) -> Result<()> {
-    chunks::replace_body(db, id, body)?;
-    db.execute("DELETE FROM stage_receipts WHERE doc_id=?1", [id])?;
-    db.execute(
-        "UPDATE documents SET pending=1,modified=unixepoch() WHERE id=?1",
-        [id],
-    )?;
-    Ok(())
-}
-
-pub fn insert_scratch_with_body(db: &Connection, body: &str) -> Result<i64> {
-    let id = insert_scratch(db)?;
-    if !body.is_empty() {
-        replace_content(db, id, body)?;
-    }
-    Ok(id)
-}
-
-pub fn insert_scratch(db: &Connection) -> rusqlite::Result<i64> {
-    db.execute(
-        "INSERT INTO documents(body,modified) VALUES('',unixepoch())",
-        [],
-    )?;
-    Ok(db.last_insert_rowid())
-}
-
-pub fn delete_empty_scratch(db: &Connection, id: i64) -> Result<bool> {
-    let eligible: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM documents WHERE id=?1 AND path IS NULL
-        AND NOT EXISTS(SELECT 1 FROM window_tabs WHERE doc_id=?1))",
-        [id],
-        |row| row.get(0),
-    )?;
-    if eligible && chunks::read_body(db, id)?.is_empty() {
-        db.execute("DELETE FROM documents WHERE id=?1", [id])?;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-pub fn bookmark(db: &Connection, id: i64, place: &Place) -> rusqlite::Result<()> {
-    if db.execute(
-        "UPDATE documents SET cursor_start=?2,cursor_end=?3,scroll_top=?4,scroll_pos=?5 WHERE id=?1",
-        params![
-            id,
-            place.cursor_start,
-            place.cursor_end,
-            place.scroll_top,
-            place.scroll_pos
-        ],
-    )? == 0
-    {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
-    }
-    Ok(())
-}
-
-/// Move one viewport without touching any sibling view of the same document.
-pub fn bookmark_tab(db: &Connection, tab_id: i64, place: &Place) -> rusqlite::Result<()> {
-    db.execute(
-        "UPDATE window_tabs SET cursor_start=?2,cursor_end=?3,scroll_top=?4,scroll_pos=?5 WHERE tab_id=?1",
-        params![
-            tab_id,
-            place.cursor_start,
-            place.cursor_end,
-            place.scroll_top,
-            place.scroll_pos
-        ],
-    )?;
-    Ok(())
-}
-
 fn ensure_column(db: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
     let mut statement = db.prepare(&format!("PRAGMA table_info({table})"))?;
     let present = statement
@@ -947,119 +594,14 @@ fn ensure_column(db: &Connection, table: &str, column: &str, definition: &str) -
     Ok(())
 }
 
-pub fn push_closed_history(db: &Connection, kind: &str, payload: &str) -> rusqlite::Result<()> {
-    db.execute(
-        "INSERT INTO closed_history(kind,payload) VALUES(?1,?2)",
-        params![kind, payload],
-    )?;
-    db.execute(
-        "DELETE FROM closed_history WHERE seq NOT IN
-         (SELECT seq FROM closed_history ORDER BY seq DESC LIMIT ?1)",
-        [CLOSED_HISTORY_LIMIT],
-    )?;
-    Ok(())
-}
-
-pub fn pop_closed_history(db: &Connection) -> rusqlite::Result<Option<(i64, String, String)>> {
-    let newest = db
-        .query_row(
-            "SELECT seq,kind,payload FROM closed_history ORDER BY seq DESC LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    if let Some((seq, _, _)) = &newest {
-        db.execute("DELETE FROM closed_history WHERE seq=?1", [seq])?;
-    }
-    Ok(newest)
-}
-
-pub fn closed_history(db: &Connection) -> rusqlite::Result<Vec<(i64, String, String)>> {
-    let mut statement = db.prepare("SELECT seq,kind,payload FROM closed_history ORDER BY seq")?;
-    let rows = statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
-}
-
-pub fn rewrite_closed_history(db: &Connection, seq: i64, payload: &str) -> rusqlite::Result<()> {
-    db.execute(
-        "UPDATE closed_history SET payload=?2 WHERE seq=?1",
-        params![seq, payload],
-    )?;
-    Ok(())
-}
-
-pub fn drop_closed_history(db: &Connection, seq: i64) -> rusqlite::Result<()> {
-    db.execute("DELETE FROM closed_history WHERE seq=?1", [seq])?;
-    Ok(())
-}
-
-/// Store one snapshot and report the id and `created` stamp SQLite assigned to it.
-pub fn insert_layout_snapshot(
-    db: &Connection,
-    name: &str,
-    kind: &str,
-    payload: &str,
-) -> rusqlite::Result<(i64, i64)> {
-    db.execute(
-        "INSERT INTO layout_snapshots(name,kind,payload) VALUES(?1,?2,?3)",
-        params![name, kind, payload],
-    )?;
-    let id = db.last_insert_rowid();
-    let created = db.query_row(
-        "SELECT created FROM layout_snapshots WHERE id=?1",
-        [id],
-        |row| row.get(0),
-    )?;
-    db.execute(
-        "DELETE FROM layout_snapshots WHERE kind='auto' AND id NOT IN
-         (SELECT id FROM layout_snapshots WHERE kind='auto' ORDER BY created DESC,id DESC LIMIT ?1)",
-        [AUTO_SNAPSHOT_LIMIT],
-    )?;
-    Ok((id, created))
-}
-
-pub fn list_layout_snapshots(db: &Connection) -> rusqlite::Result<Vec<LayoutSnapshotSummary>> {
-    let mut statement = db.prepare(
-        "SELECT id,name,kind,created,payload FROM layout_snapshots ORDER BY created DESC,id DESC",
-    )?;
-    let rows = statement
-        .query_map([], |row| {
-            let payload: String = row.get(4)?;
-            let windows = serde_json::from_str::<Vec<serde_json::Value>>(&payload)
-                .map(|layouts| layouts.len())
-                .unwrap_or(0);
-            Ok(LayoutSnapshotSummary {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                kind: row.get(2)?,
-                created: row.get(3)?,
-                windows,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
-}
-
-pub fn read_layout_snapshot(db: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
-    db.query_row(
-        "SELECT payload FROM layout_snapshots WHERE id=?1",
-        [id],
-        |row| row.get(0),
-    )
-    .optional()
-}
-
-pub fn delete_layout_snapshot(db: &Connection, id: i64) -> rusqlite::Result<()> {
-    db.execute("DELETE FROM layout_snapshots WHERE id=?1", [id])?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::windows::session::{self, Geometry, WindowKind, WindowSession, WindowTab};
+    use crate::{
+        archive,
+        chunks::{self, Edit},
+        windows::session::{self, Geometry, WindowKind, WindowSession, WindowTab},
+    };
     use std::path::PathBuf;
 
     #[test]

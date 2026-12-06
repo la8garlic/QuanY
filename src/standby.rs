@@ -1,6 +1,6 @@
 use crate::{
-    commands,
-    files::Result,
+    error::Result,
+    events::emit::emit_pref,
     language::{self, tr},
     runtime::{RuntimeMode, RuntimeProfile},
     storage::{self, Library, Session},
@@ -136,8 +136,14 @@ pub fn standby_settings(
     })
 }
 
+/// The shortcut crate keeps its parse error private, so fold it into a plain message.
+fn parse_shortcut(key: &str) -> Result<Shortcut> {
+    key.parse::<Shortcut>()
+        .map_err(|error| crate::error::Error::message(error.to_string()))
+}
+
 pub fn bind_main(app: &AppHandle, key: String) -> Result<Binding> {
-    let next: Shortcut = key.parse()?;
+    let next = parse_shortcut(&key)?;
     if next.mods.is_empty() {
         return Err(tr(
             "全局快捷键需要修饰键。",
@@ -149,7 +155,7 @@ pub fn bind_main(app: &AppHandle, key: String) -> Result<Binding> {
     let mut bindings = state.0.lock().expect("hotkey lock poisoned");
     let old = &bindings.main;
     let previous = if !old.key.is_empty() && old.issue.is_none() {
-        Some(old.key.parse::<Shortcut>()?)
+        Some(parse_shortcut(&old.key)?)
     } else {
         None
     };
@@ -177,7 +183,11 @@ pub fn bind_main(app: &AppHandle, key: String) -> Result<Binding> {
     }
     let binding = Binding { key, issue: None };
     bindings.main = binding.clone();
-    commands::emit_pref(app, "hotkey_main".to_owned(), serde_json::to_value(&binding.key)?)?;
+    emit_pref(
+        app,
+        "hotkey_main".to_owned(),
+        serde_json::to_value(&binding.key)?,
+    )?;
     Ok(binding)
 }
 
@@ -208,7 +218,10 @@ fn tray_tooltip(profile: &RuntimeProfile) -> String {
             tr("泉涌", "QuanY")
         }
     });
-    format!("{name} · {}", tr("单击打开主窗口", "Click to open main window"))
+    format!(
+        "{name} · {}",
+        tr("单击打开主窗口", "Click to open main window")
+    )
 }
 
 const TRAY_OPEN: &str = "full";
@@ -235,7 +248,7 @@ pub fn set_language(app: &AppHandle, name: String) -> Result<()> {
     language::set(english);
     update_tray(app)?;
     windows::update_titles(app)?;
-    commands::emit_pref(app, "language".to_owned(), serde_json::to_value(name)?)?;
+    emit_pref(app, "language".to_owned(), serde_json::to_value(name)?)?;
     Ok(())
 }
 
@@ -254,10 +267,8 @@ pub fn install(app: &tauri::App) -> Result<()> {
         if key.is_empty() {
             return Binding { key, issue: None };
         }
-        let registration = key
-            .parse::<Shortcut>()
-            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })
-            .and_then(|shortcut| register(app.handle(), shortcut));
+        let registration =
+            parse_shortcut(&key).and_then(|shortcut| register(app.handle(), shortcut));
         Binding {
             key,
             issue: registration.err().map(|error| error.to_string()),

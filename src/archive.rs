@@ -1,4 +1,4 @@
-use crate::{chunks, files::Result};
+use crate::{chunks, error::Result};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 

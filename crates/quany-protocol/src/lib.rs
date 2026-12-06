@@ -253,7 +253,7 @@ mod tests {
             r#"{"token":"t","method":"read","params":{"target":{"kind":"active"}}}"#
         );
         assert_eq!(
-            request(            AgentCommand::Draft {
+            request(AgentCommand::Draft {
                 new_window: true,
                 body: "稿".into(),
             }),

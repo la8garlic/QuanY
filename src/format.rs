@@ -1,4 +1,4 @@
-use crate::{files::Result, language::tr};
+use crate::{error::Result, language::tr};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]

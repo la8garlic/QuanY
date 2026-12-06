@@ -1,0 +1,468 @@
+//! UTF-16 edit coordinates and incremental patch planning.
+//!
+//! The WebView speaks UTF-16 code units, Rust strings are UTF-8, and the recovery store keeps a
+//! base body plus byte-addressed slices — so every edit that crosses that boundary has to convert
+//! one offset space into another. This module is the single place that knows how.
+//!
+//! [`byte_offset`] used to exist twice, once in `chunks` (failing with a message) and once in the
+//! agent bridge (failing with `None`). [`Edit`] used to live in `chunks` while the planner that
+//! produced it lived in the bridge. Both now live here, so a change to the UTF-16 rules cannot
+//! drift between the two callers.
+use quany_protocol::{Failure, PatchEdit, BODY_LIMIT};
+use serde::{Deserialize, Serialize};
+
+/// One UTF-16 ranged replacement against a base body, as stored by the recovery chunks.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Edit {
+    pub from: usize,
+    pub to: usize,
+    pub insert: String,
+}
+
+/// One patch may carry at most this many discrete edits.
+pub const MAX_PATCH_EDITS: usize = 256;
+
+/// Byte offset of a UTF-16 position, or `None` when it would split a surrogate pair or fall
+/// outside the text. `units == text.encode_utf16().count()` maps to the end of the string.
+pub fn byte_offset(text: &str, units: usize) -> Option<usize> {
+    let mut at = 0;
+    for (byte, ch) in text.char_indices() {
+        if at == units {
+            return Some(byte);
+        }
+        at += ch.len_utf16();
+        if at > units {
+            return None;
+        }
+    }
+    (at == units).then_some(text.len())
+}
+
+fn invalid_request(message: impl Into<String>) -> Failure {
+    Failure::new("invalid_request", message)
+}
+
+/// UTF-16 offsets of every line start, so 1-based line numbers can be converted without touching
+/// the body more than once.
+struct LineIndex {
+    /// `starts[n - 1]` is where 1-based line `n` begins.
+    starts: Vec<usize>,
+    /// Length of the whole document in UTF-16 code units.
+    total: usize,
+}
+
+impl LineIndex {
+    fn new(text: &str) -> Self {
+        let mut starts = vec![0];
+        let mut units = 0;
+        for ch in text.chars() {
+            units += ch.len_utf16();
+            if ch == '\n' {
+                starts.push(units);
+            }
+        }
+        Self {
+            starts,
+            total: units,
+        }
+    }
+
+    /// Number of lines, counting the empty line after a trailing `\n`.
+    fn count(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// First offset of a line; `count() + 1` addresses EOF, where a new line may be appended.
+    fn start(&self, line: usize) -> usize {
+        if line > self.starts.len() {
+            self.total
+        } else {
+            self.starts[line - 1]
+        }
+    }
+
+    /// Offset just past the last character of a line, never including its `\n`.
+    fn end(&self, line: usize) -> usize {
+        if line < self.starts.len() {
+            self.starts[line] - 1
+        } else {
+            self.total
+        }
+    }
+}
+
+/// Reject NUL and fold every line ending into `\n`, exactly like a full-body write does.
+fn patch_text(text: &str) -> std::result::Result<String, Failure> {
+    if text.contains('\0') {
+        return Err(invalid_request(
+            "Patch text must not contain NUL characters",
+        ));
+    }
+    Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+fn normalize_edit(edit: PatchEdit) -> std::result::Result<PatchEdit, Failure> {
+    Ok(match edit {
+        PatchEdit::Lines {
+            start_line,
+            end_line,
+            insert,
+        } => PatchEdit::Lines {
+            start_line,
+            end_line,
+            insert: match insert {
+                Some(text) => Some(patch_text(&text)?),
+                None => None,
+            },
+        },
+        PatchEdit::Range { from, to, insert } => PatchEdit::Range {
+            from,
+            to,
+            insert: patch_text(&insert)?,
+        },
+    })
+}
+
+/// Fold every payload before planning, so offsets are computed against the text that is stored.
+pub fn normalize_edits(edits: &[PatchEdit]) -> std::result::Result<Vec<PatchEdit>, Failure> {
+    edits.iter().cloned().map(normalize_edit).collect()
+}
+
+fn plan_lines(
+    text: &str,
+    index: &LineIndex,
+    start_line: usize,
+    end_line: usize,
+    insert: Option<&str>,
+) -> std::result::Result<Edit, Failure> {
+    let count = index.count();
+    if start_line == 0 || start_line > count + 1 || end_line < start_line - 1 || end_line > count {
+        return Err(invalid_request(format!(
+            "Line range {start_line}..={end_line} is outside 1..={count}"
+        )));
+    }
+    if end_line == start_line - 1 {
+        let insert = insert
+            .ok_or_else(|| invalid_request("Inserting before a line requires an insert string"))?;
+        if text.is_empty() {
+            // Nothing to separate from: an insert into an empty document is simply its body.
+            return Ok(Edit {
+                from: 0,
+                to: 0,
+                insert: insert.to_owned(),
+            });
+        }
+        if start_line == count + 1 {
+            // Appending adds a new line after the current last one.
+            return Ok(Edit {
+                from: index.total,
+                to: index.total,
+                insert: format!("\n{insert}"),
+            });
+        }
+        // Inserting before an existing line keeps that line's text and shifts it down.
+        let at = index.start(start_line);
+        return Ok(Edit {
+            from: at,
+            to: at,
+            insert: format!("{insert}\n"),
+        });
+    }
+    match insert {
+        Some(insert) => Ok(Edit {
+            from: index.start(start_line),
+            to: index.end(end_line),
+            insert: insert.to_owned(),
+        }),
+        // Deleting every line takes the whole body, including any separator left at the end.
+        None if start_line == 1 && end_line == count => Ok(Edit {
+            from: 0,
+            to: index.total,
+            insert: String::new(),
+        }),
+        // Deleting the tail swallows the separator that used to open the first deleted line.
+        None if end_line == count => Ok(Edit {
+            from: index.start(start_line) - 1,
+            to: index.total,
+            insert: String::new(),
+        }),
+        // Deleting lines in the middle or at the head swallows the separator after them.
+        None => Ok(Edit {
+            from: index.start(start_line),
+            to: index.start(end_line + 1),
+            insert: String::new(),
+        }),
+    }
+}
+
+fn plan_range(
+    text: &str,
+    total: usize,
+    from: usize,
+    to: usize,
+    insert: &str,
+) -> std::result::Result<Edit, Failure> {
+    if from > to || to > total {
+        return Err(invalid_request(format!(
+            "Range {from}..{to} is outside 0..{total}"
+        )));
+    }
+    if byte_offset(text, from).is_none() || byte_offset(text, to).is_none() {
+        return Err(invalid_request(
+            "Range endpoints must not split a surrogate pair",
+        ));
+    }
+    Ok(Edit {
+        from,
+        to,
+        insert: insert.to_owned(),
+    })
+}
+
+/// Convert a batch of line/offset edits into sorted, disjoint UTF-16 edits against `text`.
+pub fn plan_patch(text: &str, edits: &[PatchEdit]) -> std::result::Result<Vec<Edit>, Failure> {
+    if edits.is_empty() || edits.len() > MAX_PATCH_EDITS {
+        return Err(invalid_request(format!(
+            "A patch carries between 1 and {MAX_PATCH_EDITS} edits"
+        )));
+    }
+    let index = LineIndex::new(text);
+    let mut planned = Vec::with_capacity(edits.len());
+    for edit in edits {
+        planned.push(match edit {
+            PatchEdit::Lines {
+                start_line,
+                end_line,
+                insert,
+            } => plan_lines(text, &index, *start_line, *end_line, insert.as_deref())?,
+            PatchEdit::Range { from, to, insert } => {
+                plan_range(text, index.total, *from, *to, insert)?
+            }
+        });
+    }
+    planned.sort_by(|a, b| a.from.cmp(&b.from).then(a.to.cmp(&b.to)));
+    for pair in planned.windows(2) {
+        let (previous, next) = (&pair[0], &pair[1]);
+        if previous.to > next.from || (previous.from == next.from && previous.to == next.to) {
+            return Err(invalid_request(
+                "Patch edits overlap or insert twice at the same offset",
+            ));
+        }
+    }
+    let mut bytes = text.len();
+    for edit in &planned {
+        let from = byte_offset(text, edit.from)
+            .ok_or_else(|| invalid_request("Range endpoints must not split a surrogate pair"))?;
+        let to = byte_offset(text, edit.to)
+            .ok_or_else(|| invalid_request("Range endpoints must not split a surrogate pair"))?;
+        bytes = bytes.saturating_sub(to - from) + edit.insert.len();
+    }
+    if bytes > BODY_LIMIT {
+        return Err(invalid_request(
+            "The patched document would exceed the 4 MiB agent body limit",
+        ));
+    }
+    Ok(planned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_utf16_offset_lands_between_characters_and_never_inside_a_surrogate_pair() {
+        let text = "甲😀乙";
+        // 甲 is one unit, 😀 is two units, 乙 is one.
+        assert_eq!(byte_offset(text, 0), Some(0));
+        assert_eq!(byte_offset(text, 1), Some(3));
+        assert_eq!(byte_offset(text, 3), Some(7));
+        assert_eq!(byte_offset(text, 4), Some(text.len()));
+        // Splitting the surrogate pair is refused, as is running past the end.
+        assert_eq!(byte_offset(text, 2), None);
+        assert_eq!(byte_offset(text, 5), None);
+        assert_eq!(byte_offset("", 0), Some(0));
+    }
+
+    #[test]
+    fn line_numbers_and_utf16_offsets_plan_the_same_text() {
+        // Line 1 holds a surrogate pair, so a raw offset edit has to agree with the line index.
+        let text = "😀甲\n乙\n丙";
+        let planned = plan_patch(
+            text,
+            &[
+                PatchEdit::Lines {
+                    start_line: 2,
+                    end_line: 2,
+                    insert: Some("二".into()),
+                },
+                PatchEdit::Range {
+                    from: 0,
+                    to: 2,
+                    insert: "壹".into(),
+                },
+            ],
+        )
+        .expect("a valid patch");
+        assert_eq!(planned.len(), 2);
+        assert_eq!(
+            (planned[0].from, planned[0].to, planned[0].insert.as_str()),
+            (0, 2, "壹")
+        );
+        assert_eq!(
+            (planned[1].from, planned[1].to, planned[1].insert.as_str()),
+            (4, 5, "二")
+        );
+    }
+
+    #[test]
+    fn line_inserts_appends_and_deletes_keep_their_original_semantics() {
+        let text = "一\n二\n三";
+        let before_first = plan_patch(
+            text,
+            &[PatchEdit::Lines {
+                start_line: 1,
+                end_line: 0,
+                insert: Some("序".into()),
+            }],
+        )
+        .expect("insert before line 1");
+        assert_eq!(before_first[0].insert, "序\n");
+
+        let append = plan_patch(
+            text,
+            &[PatchEdit::Lines {
+                start_line: 4,
+                end_line: 3,
+                insert: Some("末".into()),
+            }],
+        )
+        .expect("append after the last line");
+        assert_eq!(append[0].insert, "\n末");
+        assert_eq!(append[0].from, text.encode_utf16().count());
+
+        let drop_tail = plan_patch(
+            text,
+            &[PatchEdit::Lines {
+                start_line: 3,
+                end_line: 3,
+                insert: None,
+            }],
+        )
+        .expect("delete the tail line");
+        // The separator that opened the deleted line is swallowed with it.
+        assert_eq!((drop_tail[0].from, drop_tail[0].to), (3, 5));
+
+        let everything = plan_patch(
+            text,
+            &[PatchEdit::Lines {
+                start_line: 1,
+                end_line: 3,
+                insert: None,
+            }],
+        )
+        .expect("delete the whole body");
+        assert_eq!((everything[0].from, everything[0].to), (0, 5));
+    }
+
+    #[test]
+    fn an_empty_document_takes_an_insert_as_its_body() {
+        let planned = plan_patch(
+            "",
+            &[PatchEdit::Lines {
+                start_line: 1,
+                end_line: 0,
+                insert: Some("白纸".into()),
+            }],
+        )
+        .expect("insert into an empty document");
+        assert_eq!((planned[0].from, planned[0].to), (0, 0));
+        assert_eq!(planned[0].insert, "白纸");
+    }
+
+    #[test]
+    fn invalid_patches_are_refused_before_any_text_is_produced() {
+        let text = "😀甲\n乙\n丙";
+        let cases: [(&str, Vec<PatchEdit>); 6] = [
+            ("empty edits", Vec::new()),
+            (
+                "overlapping lines",
+                vec![
+                    PatchEdit::Lines {
+                        start_line: 2,
+                        end_line: 2,
+                        insert: Some("x".into()),
+                    },
+                    PatchEdit::Lines {
+                        start_line: 2,
+                        end_line: 3,
+                        insert: Some("y".into()),
+                    },
+                ],
+            ),
+            (
+                "two inserts at one offset",
+                vec![
+                    PatchEdit::Lines {
+                        start_line: 2,
+                        end_line: 1,
+                        insert: Some("a".into()),
+                    },
+                    PatchEdit::Lines {
+                        start_line: 2,
+                        end_line: 1,
+                        insert: Some("b".into()),
+                    },
+                ],
+            ),
+            (
+                "line zero",
+                vec![PatchEdit::Lines {
+                    start_line: 0,
+                    end_line: 0,
+                    insert: Some("x".into()),
+                }],
+            ),
+            (
+                "surrogate split",
+                vec![PatchEdit::Range {
+                    from: 1,
+                    to: 1,
+                    insert: "x".into(),
+                }],
+            ),
+            (
+                "range past the end",
+                vec![PatchEdit::Range {
+                    from: 0,
+                    to: 999,
+                    insert: "x".into(),
+                }],
+            ),
+        ];
+        for (name, edits) in cases {
+            let failure = plan_patch(text, &edits).expect_err(name);
+            assert_eq!(failure.error, "invalid_request", "{name}");
+        }
+    }
+
+    #[test]
+    fn carriage_returns_and_nul_characters_are_folded_like_a_body_write() {
+        let normalized = normalize_edits(&[PatchEdit::Range {
+            from: 0,
+            to: 0,
+            insert: "甲\r\n乙\r丙".into(),
+        }])
+        .expect("a normalisable payload");
+        assert!(matches!(
+            &normalized[0],
+            PatchEdit::Range { insert, .. } if insert == "甲\n乙\n丙"
+        ));
+        let failure = normalize_edits(&[PatchEdit::Range {
+            from: 0,
+            to: 0,
+            insert: "甲\0乙".into(),
+        }])
+        .expect_err("a NUL character is refused");
+        assert_eq!(failure.error, "invalid_request");
+    }
+}

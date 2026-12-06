@@ -1,14 +1,7 @@
 //! 恢复稿按 UTF-8 块保存，编辑坐标沿用 WebView 的 UTF-16 码元。
-use crate::files::Result;
+pub use crate::patch::Edit;
+use crate::{error::Result, patch};
 use rusqlite::{params, Connection};
-use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Edit {
-    pub from: usize,
-    pub to: usize,
-    pub insert: String,
-}
 
 /// 每个基稿只读取一次，避免许多离散修改让 SQLite 为每段重复截取大 BLOB。
 pub fn read_body(db: &Connection, id: i64) -> Result<String> {
@@ -36,23 +29,6 @@ pub fn read_body(db: &Connection, id: i64) -> Result<String> {
         piece = rows.next()?;
     }
     Ok(body)
-}
-
-fn byte_offset(text: &str, units: usize) -> Result<usize> {
-    let mut at = 0;
-    for (byte, ch) in text.char_indices() {
-        if at == units {
-            return Ok(byte);
-        }
-        at += ch.len_utf16();
-        if at > units {
-            break;
-        }
-    }
-    if at == units {
-        return Ok(text.len());
-    }
-    Err("Edit offset is outside the text or splits a surrogate pair".into())
 }
 
 /// 仅记录保留的原文区间和新增文本，合并之前保留 documents 中的基稿。
@@ -88,12 +64,15 @@ pub fn apply(db: &Connection, id: i64, expected: usize, edits: &[Edit]) -> Resul
         let from = if edit.from == expected {
             base.len()
         } else {
-            start + byte_offset(&base[start..], edit.from - units)?
+            start
+                + patch::byte_offset(&base[start..], edit.from - units)
+                    .ok_or("Edit offset is outside the text or splits a surrogate pair")?
         };
         let to = if edit.to == expected {
             base.len()
         } else {
-            from + byte_offset(&base[from..], edit.to - edit.from)?
+            from + patch::byte_offset(&base[from..], edit.to - edit.from)
+                .ok_or("Edit offset is outside the text or splits a surrogate pair")?
         };
         add.execute(params![id, i, start, from - start, edit.insert])?;
         units = edit.to;

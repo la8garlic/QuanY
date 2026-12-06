@@ -2,8 +2,8 @@ use super::{
     is_editor_window, is_main_editor, on_main, session, WindowManager, WindowSession, SETTINGS,
 };
 use crate::{
-    commands,
-    files::Result,
+    error::Result,
+    events::emit::{publish_with_events, with_library},
     storage::{Library, Session},
 };
 use serde::{Deserialize, Serialize};
@@ -107,11 +107,7 @@ impl Coordinator {
         {
             return Err("Window changes are paused while QuanY saves its session".into());
         }
-        manager
-            .ready
-            .lock()
-            .expect("ready window lock poisoned")
-            .insert(id.to_owned());
+        manager.mark_ready(id);
         Ok(())
     }
 
@@ -173,10 +169,7 @@ async fn flush(
         };
         let windows = {
             let mut round = coordinator.idle_round()?;
-            let mut windows = flush_targets(
-                &manager.ready.lock().expect("ready window lock poisoned"),
-                only.as_deref(),
-            );
+            let mut windows = flush_targets(&manager.ready_ids(), only.as_deref());
             let agent_targets = if let Some((doc_id, owners)) = agent_owners {
                 windows.retain(|id| owners.contains(id));
                 Some((doc_id, owners.into_iter().collect()))
@@ -243,20 +236,10 @@ async fn publish_pending(
     only: Option<String>,
     doc_id: Option<i64>,
 ) -> std::result::Result<(), String> {
-    commands::with_library(app.clone(), move |app, _, Session { db, tracked }| {
-        let ids = {
-            let mut query = db.prepare(
-                "SELECT DISTINCT d.id FROM documents d
-                JOIN window_tabs t ON d.id=t.doc_id WHERE d.pending=1 AND d.path IS NOT NULL
-                AND (?1 IS NULL OR t.window_id=?1) AND (?2 IS NULL OR d.id=?2) ORDER BY d.id",
-            )?;
-            let ids = query
-                .query_map(rusqlite::params![only, doc_id], |row| row.get::<_, i64>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            ids
-        };
+    with_library(app.clone(), move |app, _, Session { db, tracked }| {
+        let ids = crate::db::documents::pending_documents(db, only.as_deref(), doc_id)?;
         for id in ids {
-            commands::publish_with_events(app, db, tracked, id, None, true)?;
+            publish_with_events(app, db, tracked, id, None, true)?;
         }
         Ok(())
     })
@@ -296,7 +279,7 @@ pub async fn close(app: AppHandle, id: String) -> std::result::Result<(), String
         CloseAction::Hide => {
             super::guard_burst_on_last_window(app)?;
             super::save_layouts(app)?;
-            super::hide(app, &super::live(app, &id)?)
+            super::native::hide(app, &super::live(app, &id)?)
         }
         CloseAction::Destroy => super::close_window(app, &id),
         CloseAction::Exit => unreachable!("exit handled before closing"),
@@ -399,8 +382,7 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             }
         }
         tauri::WindowEvent::Focused(true) => {
-            app.state::<crate::document_watch::DocumentWatch>()
-                .focus(id.clone());
+            crate::events::emit::watch(&app).focus(id.clone());
             // A show/focus call can trigger this while a session transaction is in progress.
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = on_main(&app, move |app| {

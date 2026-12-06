@@ -1,4 +1,4 @@
-use crate::{files::Result, storage};
+use crate::{error::Result, storage};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -261,11 +261,16 @@ pub fn list(db: &Connection) -> rusqlite::Result<Vec<WindowSession>> {
     Ok(sessions)
 }
 
-/// Every window holding at least one viewport of the document.
+/// Every window holding at least one viewport of the document. Implemented in the document
+/// repository, because the event layer needs it without depending on this module.
 pub fn recipients(db: &Connection, doc_id: i64) -> rusqlite::Result<Vec<String>> {
-    let mut statement = db.prepare("SELECT DISTINCT window_id FROM window_tabs WHERE doc_id=?1")?;
-    let windows = statement.query_map([doc_id], |row| row.get(0))?.collect();
-    windows
+    crate::db::documents::recipients(db, doc_id)
+}
+
+/// Forget every stored editor window, used when a run is restored from a snapshot instead.
+pub fn erase_editors(db: &Connection) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM windows WHERE kind='editor'", [])?;
+    Ok(())
 }
 
 /// Persist a window **without** recycling its `tab_id`s. New tabs are inserted and handed

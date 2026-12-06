@@ -1,4 +1,4 @@
-use crate::{files::Result, format, text::Text};
+use crate::{error::Result, format, text::Text};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::{

@@ -5,7 +5,9 @@ mod association;
 mod bridge;
 mod chunks;
 mod commands;
+mod db;
 mod document_watch;
+mod error;
 mod events;
 mod files;
 mod folders;
@@ -13,6 +15,7 @@ mod fonts;
 mod format;
 mod language;
 mod launch;
+mod patch;
 mod runtime;
 mod standby;
 mod storage;
@@ -98,24 +101,24 @@ fn main() {
                 &profile.default_folder,
                 profile.mode == RuntimeMode::Portable,
             )
-            .unwrap_or_else(|error| startup_error(error.as_ref()));
+            .unwrap_or_else(|error| startup_error(&error));
             app.manage(library);
             app.manage(folders::WorkspaceWatch::default());
             app.manage(updater::PendingUpdate::default());
             app.manage(windows::WindowManager::default());
             app.manage(windows::lifecycle::Coordinator::default());
             document_watch::DocumentWatch::start(app.handle())
-                .unwrap_or_else(|error| startup_error(error.as_ref()));
-            let restore = || -> files::Result<()> {
+                .unwrap_or_else(|error| startup_error(&error));
+            let restore = || -> error::Result<()> {
                 standby::install(app)?;
                 windows::restore(app.handle(), visible)?;
                 Ok(())
             };
             if let Err(error) = restore() {
-                startup_error(error.as_ref());
+                startup_error(&error);
             }
             bridge::Bridge::start(app.handle(), &profile)
-                .unwrap_or_else(|error| startup_error(error.as_ref()));
+                .unwrap_or_else(|error| startup_error(&error));
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) =
