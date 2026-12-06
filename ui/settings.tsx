@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useState, type KeyboardEvent, type
 import { FontPicker, type FontGroup } from "./font-picker";
 import { errorText, interfaceSizeName, runtimeName, t, trayActionName } from "./i18n";
 import { desktop, ipc, listen, type ResolvedTheme, type RuntimeInfo, type StandbySettings, type SystemFont, type ThemeListing, type UpdateCheck } from "./ipc";
-import { defaultPrefs, loadPreferences, usePreferences, type Preferences, type UiScale } from "./preferences";
+import { defaultPrefs, loadPreferences, usePreferences, type CaretGuide, type Preferences, type UiScale } from "./preferences";
 import { defaultShortcuts, isAssignable, physicalChord, shortcutActions, shortcutLabel, type ShortcutAction } from "./shortcuts";
 import { loadThemes, reloadThemes, watchThemes } from "./themes";
 
@@ -264,6 +264,7 @@ export function Settings() {
   const fontHelp = t("未指定本机正文字体时使用；点击会切回该预设。", "Used when no installed writing font is chosen; clicking switches back to this preset.");
   const size = t("正文字号", "Text size"), wrap = t("自动换行", "Wrap lines"), width = t("正文宽度", "Text width");
   const typewriter = t("打字机居中滚动", "Typewriter scrolling");
+  const caretGuide = t("光标行提示", "Caret line guide");
   const interfaceSize = t("界面尺寸", "Interface size");
   const leading = t("行距", "Line spacing"), paragraphs = t("视觉段间距", "Paragraph spacing");
   const uiFontLabel = t("界面字体", "Interface font");
@@ -363,6 +364,10 @@ export function Settings() {
         <Row label={wrap}><Switch label={wrap} checked={prefs.wrap} select={value => changeTo("wrap", value)} /></Row>
         <Row label={typewriter} help={t("光标保持在正文区域中部附近，鼠标滚轮翻看不受影响。", "Keep the caret near the middle of the page. Mouse wheel scrolling stays untouched.")}>
           <Switch label={typewriter} checked={prefs.typewriter} select={value => changeTo("typewriter", value)} /></Row>
+        <Row label={caretGuide} help={t("仅标示光标所在的当前视觉折行，双窗对照时失焦窗口保留淡态。", "Marks only the visual wrapped line of the caret; stays faintly visible when unfocused for side-by-side reference.")}>
+          <Options<CaretGuide> label={caretGuide} value={prefs.caret_guide}
+            choices={[["off", t("关闭", "Off")], ["rule", t("虚线标尺", "Dashed rule")], ["margin", t("两侧刻度", "Margin ticks")], ["line", t("行微光", "Line wash")]]}
+            select={value => changeTo("caret_guide", value)} /></Row>
       </>;
       break;
     case "windows":

@@ -77,6 +77,11 @@ pub struct DocReloaded {
     doc_id: i64,
     doc_version: u64,
     summary: DocumentSummary,
+    /// Who caused the reload, so the reader can tell a disk change from an agent rewrite.
+    pub origin: ChangeOrigin,
+    pub source: Option<String>,
+    /// The snapshot holding the body as it was before the change, when one is known.
+    pub snapshot_seq: Option<i64>,
 }
 
 pub fn emit_reload(app: &AppHandle, db: &Connection, file: &OpenedFile) -> Result<()> {
@@ -86,18 +91,45 @@ pub fn emit_reload(app: &AppHandle, db: &Connection, file: &OpenedFile) -> Resul
     Ok(())
 }
 
+/// A reload caused by the linked file changing underneath the editor.
 pub fn emit_document_reload(
     app: &AppHandle,
     db: &Connection,
     id: i64,
     doc_version: u64,
 ) -> Result<()> {
+    emit_document_reloaded(app, db, id, doc_version, ChangeOrigin::Disk, None, None)
+}
+
+/// A reload whose cause the host already knows, such as an agent replacing the whole body.
+pub fn emit_document_reloaded(
+    app: &AppHandle,
+    db: &Connection,
+    id: i64,
+    doc_version: u64,
+    origin: ChangeOrigin,
+    source: Option<String>,
+    snapshot_seq: Option<i64>,
+) -> Result<()> {
     let payload = DocReloaded {
         doc_id: id,
         doc_version,
         summary: storage::document_summary(db, id)?,
+        origin,
+        source,
+        snapshot_seq,
     };
     emit_document(app, db, id, None, "doc-reloaded", payload)
+}
+
+/// Where an edit came from. The frontend uses it to choose between a quiet sync pulse (a human
+/// typing in another window, or a disk reload) and an explicit review prompt (an agent rewrite).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeOrigin {
+    Viewport,
+    Agent,
+    Disk,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -107,6 +139,80 @@ pub struct DocPatched {
     edits: Vec<Edit>,
     pending: bool,
     modified: i64,
+    /// The viewport that produced the edit. Every window holding the document receives the
+    /// broadcast and drops only the viewport that matches this id, so one event stream covers
+    /// sibling tabs in the same window and viewports in other windows alike.
+    pub source_tab_id: Option<i64>,
+    pub origin: ChangeOrigin,
+    /// The agent that authored the edit, when it declared one.
+    pub source: Option<String>,
+    /// Snapshot of the pre-edit body, so the reader can compare or revert in one click.
+    pub snapshot_seq: Option<i64>,
+}
+
+/// One `doc-patched` broadcast: the exact edits, plus everything the reader needs to review them.
+pub struct PatchEvent {
+    pub doc_id: i64,
+    pub doc_version: u64,
+    pub edits: Vec<Edit>,
+    pub source_tab_id: Option<i64>,
+    pub origin: ChangeOrigin,
+    pub source: Option<String>,
+    pub snapshot_seq: Option<i64>,
+    /// The window that produced a viewport edit; `None` falls back to the first window holding
+    /// the document, which is what an agent (that has no window of its own) should report.
+    pub window_id: Option<String>,
+}
+
+/// Broadcast `doc-patched` and the matching activity telemetry. Shared by viewport staging and by
+/// agent patches so both surfaces emit byte-identical events.
+pub fn emit_document_patched(app: &AppHandle, db: &Connection, patch: PatchEvent) -> Result<()> {
+    let inserted_chars: usize = patch
+        .edits
+        .iter()
+        .map(|edit| edit.insert.chars().count())
+        .sum();
+    let deleted_utf16: usize = patch
+        .edits
+        .iter()
+        .map(|edit| edit.to.saturating_sub(edit.from))
+        .sum();
+    let summary = storage::document_summary(db, patch.doc_id)?;
+    let window_id = match patch.window_id {
+        Some(window_id) => window_id,
+        None => session::recipients(db, patch.doc_id)?
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "agent".to_owned()),
+    };
+    emit_document(
+        app,
+        db,
+        patch.doc_id,
+        None,
+        "doc-patched",
+        DocPatched {
+            doc_id: patch.doc_id,
+            doc_version: patch.doc_version,
+            edits: patch.edits,
+            pending: summary.pending,
+            modified: summary.modified,
+            source_tab_id: patch.source_tab_id,
+            origin: patch.origin,
+            source: patch.source,
+            snapshot_seq: patch.snapshot_seq,
+        },
+    )?;
+    app.state::<crate::events::EventBus>()
+        .emit(quany_protocol::BridgeEvent::Activity {
+            ts_ms: crate::events::now_ms(),
+            window_id,
+            doc_id: patch.doc_id,
+            inserted_chars,
+            deleted_utf16,
+            doc_version: patch.doc_version,
+        });
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -185,7 +291,7 @@ pub async fn create_scratch(app: AppHandle, window: WebviewWindow) -> Ipc<i64> {
             layout.add_scratch(db)?;
             Ok(())
         })?;
-        Ok(layout.active_doc.expect("new scratch is active"))
+        Ok(layout.active_tab.expect("new scratch is active"))
     })
     .await
 }
@@ -194,34 +300,39 @@ pub async fn create_scratch(app: AppHandle, window: WebviewWindow) -> Ipc<i64> {
 pub async fn activate_tab(
     app: AppHandle,
     window: WebviewWindow,
-    doc_id: i64,
+    tab_id: i64,
 ) -> Ipc<WindowSession> {
     windows::require_editor(&window)?;
     let id = window.label().to_owned();
-    windows::on_main(&app, move |app| {
-        windows::update_layout(app, &id, |_, layout| {
-            layout.tab_position(doc_id)?;
-            layout.active_doc = Some(doc_id);
-            Ok(())
-        })
+    let window_id = id.clone();
+    let session = windows::on_main(&app, move |app| {
+        windows::update_layout(app, &id, |_, layout| layout.activate(tab_id))
     })
-    .await
+    .await?;
+    app.state::<crate::events::EventBus>()
+        .emit(quany_protocol::BridgeEvent::DocumentFocus {
+            ts_ms: crate::events::now_ms(),
+            window_id,
+            doc_id: session.active_doc,
+        });
+    Ok(session)
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn move_tab(
     app: AppHandle,
     window: WebviewWindow,
-    doc_id: i64,
+    tab_id: i64,
     position: usize,
 ) -> Ipc<WindowSession> {
     windows::require_editor(&window)?;
     let id = window.label().to_owned();
     windows::on_main(&app, move |app| {
         windows::update_layout(app, &id, |_, layout| {
-            let from = layout.tab_position(doc_id)?;
+            let from = layout.tab_index(tab_id)?;
             let tab = layout.tabs.remove(from);
             layout.tabs.insert(position.min(layout.tabs.len()), tab);
+            layout.sync_active();
             Ok(())
         })
     })
@@ -232,19 +343,26 @@ pub async fn move_tab(
 pub async fn set_tab_read_only(
     app: AppHandle,
     window: WebviewWindow,
-    doc_id: i64,
+    tab_id: i64,
     read_only: bool,
 ) -> Ipc<WindowSession> {
     windows::require_editor(&window)?;
     let id = window.label().to_owned();
     windows::on_main(&app, move |app| {
         windows::update_layout(app, &id, |_, layout| {
-            let position = layout.tab_position(doc_id)?;
+            let position = layout.tab_index(tab_id)?;
             layout.tabs[position].read_only = read_only;
             Ok(())
         })
     })
     .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn clone_tab(app: AppHandle, window: WebviewWindow, tab_id: i64) -> Ipc<WindowSession> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    windows::on_main(&app, move |app| windows::clone_tab(app, &id, tab_id)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -264,11 +382,23 @@ pub async fn stage_document(
                 "Subscribe to editor events and invoke window_bootstrap before editing".into(),
             );
         }
-        let read_only: bool = db.query_row(
-            "SELECT read_only FROM window_tabs WHERE window_id=?1 AND doc_id=?2",
-            rusqlite::params![id, patch.doc_id],
-            |row| row.get(0),
-        )?;
+        // A patch that carries no viewport identity (agent writes) is checked at document level,
+        // where the document stays writable as long as this window keeps one writable viewport.
+        // A patch that does carry one must name a viewport of *this* document in *this* window,
+        // so a stale `tab_id` from another window or another document can never stage through.
+        let read_only: bool = if patch.tab_id > 0 {
+            db.query_row(
+                "SELECT read_only FROM window_tabs WHERE tab_id=?1 AND window_id=?2 AND doc_id=?3",
+                rusqlite::params![patch.tab_id, id, patch.doc_id],
+                |row| row.get(0),
+            )?
+        } else {
+            db.query_row(
+                "SELECT COALESCE(MIN(read_only), 1) FROM window_tabs WHERE window_id=?1 AND doc_id=?2",
+                rusqlite::params![id, patch.doc_id],
+                |row| row.get(0),
+            )?
+        };
         if read_only && !patch.edits.is_empty() {
             return Err("Cannot edit a read-only tab".into());
         }
@@ -278,19 +408,19 @@ pub async fn stage_document(
                 .focus_recheck(db, patch.doc_id)?;
         }
         if result.changed {
-            let summary = storage::document_summary(db, patch.doc_id)?;
-            emit_document(
+            // Derived from the patch itself in O(edits), never by re-reading the body.
+            emit_document_patched(
                 app,
                 db,
-                patch.doc_id,
-                Some(&id),
-                "doc-patched",
-                DocPatched {
+                PatchEvent {
                     doc_id: patch.doc_id,
                     doc_version: result.doc_version,
                     edits: patch.edits,
-                    pending: summary.pending,
-                    modified: summary.modified,
+                    source_tab_id: Some(patch.tab_id),
+                    origin: ChangeOrigin::Viewport,
+                    source: None,
+                    snapshot_seq: None,
+                    window_id: Some(id),
                 },
             )?;
         }
@@ -302,15 +432,15 @@ pub async fn stage_document(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn bookmark_document(
+pub async fn bookmark_tab(
     app: AppHandle,
     window: WebviewWindow,
-    doc_id: i64,
+    tab_id: i64,
     place: Place,
 ) -> Ipc<()> {
     windows::require_editor(&window)?;
     with_library(app, move |_, _, Session { db, .. }| {
-        Ok(storage::bookmark(db, doc_id, &place)?)
+        Ok(session::update_tab_place(db, tab_id, &place)?)
     })
     .await
 }
@@ -346,6 +476,14 @@ pub fn publish_with_events(
         Ok(summary) => {
             watches.clear(app, db, id)?;
             emit_metadata(app, db, &summary)?;
+            app.state::<crate::events::EventBus>().emit(
+                quany_protocol::BridgeEvent::DocumentSaved {
+                    ts_ms: crate::events::now_ms(),
+                    doc_id: id,
+                    is_draft: summary.is_draft,
+                    pending: summary.pending,
+                },
+            );
             Ok(summary)
         }
         Err(error) if error.is::<files::ExternalChange>() => {
@@ -493,7 +631,7 @@ pub async fn delete_document_permanently(
         let affected = session::recipients(db, doc_id)?;
         files::delete_document_permanently(db, tracked, doc_id, &expected_path)?;
 
-        app.state::<WindowManager>().forget_document(doc_id);
+        app.state::<WindowManager>().forget_document(db, doc_id);
         app.emit("document-deleted", doc_id)?;
         for id in affected {
             windows::emit_session(app, &session::require(db, &id)?)?;
@@ -514,8 +652,9 @@ fn edit_window(
     session::require(&state.db, id)?;
     let file = files::open_disk_file(&mut state.db, &mut state.tracked, path)?;
     emit_reload(app, &state.db, &file)?;
-    windows::attach_document(app, &mut state.db, id, file.id, read_only)?;
-    Ok(file.id)
+    let layout = windows::attach_document(app, &mut state.db, id, file.id, read_only)?;
+    // The caller focuses a viewport, so the new tab id is what it needs back.
+    Ok(layout.active_tab.expect("an attached document is active"))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -554,8 +693,16 @@ pub async fn open_existing_document(
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum NewWindow {
     Empty,
-    Document { doc_id: i64, read_only: bool },
-    Path { path: PathBuf },
+    Document {
+        doc_id: i64,
+        read_only: bool,
+        /// Inherit the reading position of the viewport that asked for the new window.
+        #[serde(default)]
+        place: Option<Place>,
+    },
+    Path {
+        path: PathBuf,
+    },
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -569,9 +716,17 @@ pub async fn new_standalone_window(
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         match target {
             NewWindow::Empty => Ok((None, None)),
-            NewWindow::Document { doc_id, read_only } => {
+            NewWindow::Document {
+                doc_id,
+                read_only,
+                place,
+            } => {
                 tracked.track(db, doc_id)?;
-                Ok((None, Some(session::WindowTab { doc_id, read_only })))
+                let mut tab = session::WindowTab::new(doc_id, read_only);
+                if let Some(place) = place {
+                    tab.place = place;
+                }
+                Ok((None, Some(tab)))
             }
             NewWindow::Path { path } => {
                 let path = dunce::canonicalize(path)?;
@@ -580,13 +735,7 @@ pub async fn new_standalone_window(
                 } else {
                     let file = files::open_disk_file(db, tracked, &path)?;
                     emit_reload(app, db, &file)?;
-                    Ok((
-                        None,
-                        Some(session::WindowTab {
-                            doc_id: file.id,
-                            read_only: false,
-                        }),
-                    ))
+                    Ok((None, Some(session::WindowTab::new(file.id, false))))
                 }
             }
         }
@@ -725,8 +874,8 @@ pub async fn create_file_in_folder(
             None => root,
         };
         let doc_id = files::create_file_in_folder(db, tracked, &folder, &name)?;
-        windows::attach_document(app, db, &id, doc_id, false)?;
-        Ok(doc_id)
+        let layout = windows::attach_document(app, db, &id, doc_id, false)?;
+        Ok(layout.active_tab.expect("an attached document is active"))
     })
     .await
 }
@@ -807,10 +956,10 @@ pub fn cancel_folder_search(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn close_tab(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<WindowSession> {
+pub async fn close_tab(app: AppHandle, window: WebviewWindow, tab_id: i64) -> Ipc<WindowSession> {
     windows::require_editor(&window)?;
     let id = window.label().to_owned();
-    windows::on_main(&app, move |app| windows::close_tab(app, &id, doc_id)).await
+    windows::on_main(&app, move |app| windows::close_tab(app, &id, tab_id)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -843,11 +992,59 @@ pub async fn summon_main(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn promote_quick_tab(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<()> {
+pub async fn summon_all_editors(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    windows::on_main(&app, windows::summon_all_editors).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn promote_quick_tab(app: AppHandle, window: WebviewWindow, tab_id: i64) -> Ipc<()> {
     if window.label() != windows::QUICK {
         return Err("Only the quick capture window can promote its active tab".to_owned());
     }
-    lifecycle::promote_quick_tab(app, doc_id).await
+    lifecycle::promote_quick_tab(app, tab_id).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn save_layout_snapshot(
+    app: AppHandle,
+    window: WebviewWindow,
+    name: String,
+) -> Ipc<storage::LayoutSnapshotSummary> {
+    windows::require_editor(&window)?;
+    windows::on_main(&app, move |app| windows::save_layout_snapshot(app, &name)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_layout_snapshots(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Ipc<Vec<storage::LayoutSnapshotSummary>> {
+    windows::require_editor(&window)?;
+    windows::on_main(&app, windows::list_layout_snapshots).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn restore_layout_snapshot(
+    app: AppHandle,
+    window: WebviewWindow,
+    snapshot_id: i64,
+) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    lifecycle::restore_layout(app, snapshot_id).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn delete_layout_snapshot(
+    app: AppHandle,
+    window: WebviewWindow,
+    snapshot_id: i64,
+) -> Ipc<()> {
+    windows::require_editor(&window)?;
+    windows::on_main(&app, move |app| {
+        windows::delete_layout_snapshot(app, snapshot_id)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -890,7 +1087,7 @@ pub async fn detach_tab(
     app: AppHandle,
     window: WebviewWindow,
     source_window: String,
-    doc_id: i64,
+    tab_id: i64,
     screen_x: i32,
     screen_y: i32,
     inherit_folder: bool,
@@ -900,7 +1097,7 @@ pub async fn detach_tab(
         windows::detach_tab(
             app,
             &source_window,
-            doc_id,
+            tab_id,
             screen_x,
             screen_y,
             inherit_folder,
@@ -915,12 +1112,12 @@ pub async fn transfer_tab(
     window: WebviewWindow,
     source_window: String,
     target_window: String,
-    doc_id: i64,
+    tab_id: i64,
     position: usize,
 ) -> Ipc<WindowSession> {
     source(&window, &source_window)?;
     windows::on_main(&app, move |app| {
-        windows::transfer_tab(app, &source_window, &target_window, doc_id, position)
+        windows::transfer_tab(app, &source_window, &target_window, tab_id, position)
     })
     .await
 }
@@ -1232,7 +1429,7 @@ pub async fn save_document_image(
     with_library(app, move |_, _, Session { db, tracked }| {
         session::require(db, &id)?.tab_position(doc_id)?;
         let read_only: bool = db.query_row(
-            "SELECT read_only FROM window_tabs WHERE window_id=?1 AND doc_id=?2",
+            "SELECT NOT EXISTS(SELECT 1 FROM window_tabs WHERE window_id=?1 AND doc_id=?2 AND read_only=0)",
             rusqlite::params![id, doc_id],
             |row| row.get(0),
         )?;
@@ -1319,4 +1516,14 @@ pub async fn reload_themes(app: AppHandle, window: WebviewWindow) -> Ipc<themes:
     app.emit("themes-changed", listing.clone())
         .map_err(|error| error.to_string())?;
     Ok(listing)
+}
+
+/// Current plain-text status bar slots owned by external processes. Read-only.
+#[tauri::command(rename_all = "snake_case")]
+pub fn list_external_status(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Ipc<Vec<crate::events::StatusSlotItem>> {
+    windows::require_editor(&window)?;
+    Ok(app.state::<crate::events::StatusSlots>().list())
 }

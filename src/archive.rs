@@ -42,6 +42,19 @@ pub struct Revision {
     created: i64,
 }
 
+/// The newest snapshot of a document, or `None` while it has never been checkpointed.
+///
+/// Call it right after [`checkpoint`] with `force`: a changed body inserts a snapshot, and an
+/// unchanged body keeps (or inserts) a snapshot holding exactly the current text, so the answer is
+/// always the version of the body as it stood before the edit that follows.
+pub fn latest_seq(db: &Connection, id: i64) -> rusqlite::Result<Option<i64>> {
+    db.query_row(
+        "SELECT max(seq) FROM revisions WHERE doc_id=?1",
+        [id],
+        |row| row.get(0),
+    )
+}
+
 pub fn list(db: &Connection, id: i64) -> rusqlite::Result<Vec<Revision>> {
     let mut statement =
         db.prepare("SELECT seq,written,created FROM revisions WHERE doc_id=?1 ORDER BY seq DESC")?;
