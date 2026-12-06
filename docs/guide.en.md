@@ -16,6 +16,9 @@ In the installed edition, choose **Settings → Windows & files → Default TXT 
 - Press **Ctrl+Alt+J** or click the tray icon for the pinned quick-capture window. Press **Ctrl+Alt+M** to summon the most recently active editor.
 - Press **Ctrl+B** for Files and Outline. Folder mode groups files by their directories and lets you create a file with the plus button. Standalone mode lists open files and drafts. Click a file that is open elsewhere to focus that window, or choose **New window** to open a separate view.
 - Choose read-only reading from a tab’s context menu. Press Space to page down and Shift+Space to page up.
+- **Several views of one document**: choose **Clone current tab (same-document view)** from a tab’s context menu, the **⋯** menu or the palette to open a second synchronized view in the same window, or drag that view out into its own window for side-by-side reading. Each view keeps its own scroll position, read-only state and undo history. When one document is open in several views, its tab shows the line that view is on (such as `L2964`), follows the scroll position once the caret is elsewhere, and the status bar shows how many views are synced.
+- **Changes from other windows and agents**: when another window or an external agent or CLI tool (see the [CLI guide](cli.en.md)) edits the same document, the changed lines flash briefly and keep a thin marker in the left margin. When the changes are off screen or in more than one place, a review pill appears in the lower right; step through the changes with it and press **Esc** to dismiss it. Agent edits use a warm amber tone, and the pill’s **Compare** button opens version snapshots while **Revert** puts those lines back exactly.
+- **Window layout snapshots and raising the group**: open **Window layout snapshots…** from the palette or **⋯** to name and save the position, tabs and reading place of every editor window, then restore or delete a saved layout in one step. **Show all editor windows** brings every editor window to the front together.
 
 ## Find, navigate and recover
 
@@ -55,7 +58,7 @@ To back up v2, choose **Save and exit** from the tray, then copy the data folder
 
 ## Settings, tray and updates
 
-- **Appearance & layout** controls language, paper, typeface, size, line spacing, paragraph spacing, text width and line wrapping.
+- **Appearance & layout** controls language, paper, interface / writing / code typefaces, text size, line spacing, paragraph spacing, text width and line wrapping. Custom JSON themes are described in the [theme guide](themes.zh-CN.md) (Chinese). **Typewriter scrolling** keeps the caret line centred; **Caret line guide** offers off, dashed rule, margin ticks and line wash, marks only the visual wrapped line holding the caret, and stays faint in the unfocused window when two views sit side by side. Both can also be toggled from the palette.
 - **Windows & files** controls session restore, the last editor’s close behavior, empty drafts, folder inheritance and the default save folder.
 - **Shortcuts & tray** lets you record editor bindings and both global shortcuts. Esc cancels recording, and conflicts leave the earlier binding in place. The installed edition also supports Windows sign-in startup.
 - **About & updates** shows the version, edition and data folder, with buttons to open the folder and view third-party notices. The installed edition checks for updates on demand, verifies the downloaded package offline, and saves all windows before starting NSIS. Other editions open the release page.
