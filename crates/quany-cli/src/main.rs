@@ -22,31 +22,73 @@ Usage: quany [--json] [--workspace DIR] [--timeout MS] [--dev] COMMAND
 
   status
   list
-  read [--active | --doc ID | --path FILE]
+  read [--active | --doc ID | --path FILE] [--lines RANGE] [--number]
   open PATH... [--line N] [--new-window] [--read-only] [--create]
   draft [--new-window] [--text TEXT | --file FILE | --stdin]
   write (--doc ID | --active) --base-version V
         (--text TEXT | --file FILE | --stdin) [--publish] [--source ID]
-  patch [--doc ID | --active] --base-version V --stdin
-        [--publish] [--source ID]
+  patch [--doc ID | --active] --base-version V (--stdin | --file FILE)
+        [--dry-run | --publish] [--source ID]
   watch [--topics activity,document,status]
   status-slot --source ID (--text TEXT [--ttl SEC] | --clear)
+  outline [--active | --doc ID | --path FILE]
+  tree [--window ID]
+  search TERM [--active | --doc ID | --path FILE | --folder] [--window ID]
+         [--max-hits N]
+  revisions [--active | --doc ID | --path FILE] [--seq N]
+  focus [--active | --doc ID | --path FILE] [--line N]
+  publish (--active | --doc ID)
+  mcp [--source ID] [--read-only] [--allow-publish]
   --help
   --version
+
+  --lines 10:50 | 10: | :50 | 10   1-based inclusive read range; a bare N is one line
+  --number, -n    Prefix every read line with the document line it came from
+  --dry-run       Validate a patch without writing, snapshotting or publishing
+  --folder        Search the bound workspace folder instead of one document
+  --              Everything after this is literal (search TERM, open PATHs)
 
 QUANY_DATA_DIR selects a workspace. QUANY_ENV=dev enables repository discovery.
 Use -- before paths that begin with a dash.";
 
+/// How a successful response is rendered on stdout.
+#[derive(Clone, Copy)]
+enum Output {
+    /// One compact JSON frame, for machine consumers.
+    Json,
+    /// The document body exactly as stored (read without --number, revisions --seq).
+    Raw,
+    /// The body with a `12 | ` gutter so an agent can cite or patch a line it just read.
+    Numbered,
+    /// The human default: pretty-printed JSON.
+    Pretty,
+}
+
 enum Action {
     Command(AgentCommand),
-    /// The edit array arrives on stdin, which `run` reads once the arguments are known.
+    /// A read carries the gutter flag here because `--number` is presentation, not a wire field.
+    Read {
+        target: Target,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+        numbered: bool,
+    },
+    /// The edit array arrives from stdin or a file once the arguments are known.
     Patch {
         target: Target,
         base_version: u64,
+        input: Input,
         publish: bool,
         source: Option<String>,
+        dry_run: bool,
     },
     Watch(Vec<EventTopic>),
+    /// Hands stdout to the JSON-RPC server, which frames it itself.
+    Mcp {
+        source: Option<String>,
+        read_only: bool,
+        allow_publish: bool,
+    },
     Help,
     Version,
 }
@@ -65,11 +107,20 @@ struct Options {
     input: Option<Input>,
     paths: Vec<PathBuf>,
     line: Option<usize>,
+    lines: Option<(Option<usize>, Option<usize>)>,
+    numbered: bool,
     base: Option<u64>,
     new_window: bool,
     read_only: bool,
     create: bool,
     publish: bool,
+    dry_run: bool,
+    folder: bool,
+    allow_publish: bool,
+    window: Option<String>,
+    max_hits: Option<usize>,
+    seq: Option<i64>,
+    term: Option<String>,
     topics: Option<Vec<EventTopic>>,
     source: Option<String>,
     status_text: Option<String>,
@@ -103,6 +154,45 @@ fn number<T: std::str::FromStr>(name: &str, value: OsString) -> Result<T, Failur
         .map_err(|_| usage(format!("Invalid value for {name}")))
 }
 
+/// Parse `--lines`: `10`, `10:50`, `10:` or `:50`. Every bound is 1-based and inclusive, and a
+/// bare `N` means exactly line `N`.
+fn parse_line_range(raw: &str) -> Result<(Option<usize>, Option<usize>), Failure> {
+    const SHAPE: &str = "Expected --lines as START:END, START:, :END or N";
+    let bound = |value: &str| -> Result<Option<usize>, Failure> {
+        if value.is_empty() {
+            return Ok(None);
+        }
+        if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(usage(SHAPE));
+        }
+        let line: usize = value.parse().map_err(|_| usage(SHAPE))?;
+        if line == 0 {
+            return Err(usage(SHAPE));
+        }
+        Ok(Some(line))
+    };
+    if raw.is_empty() {
+        return Err(usage(SHAPE));
+    }
+    let Some((start, end)) = raw.split_once(':') else {
+        let line = bound(raw)?.ok_or_else(|| usage(SHAPE))?;
+        return Ok((Some(line), Some(line)));
+    };
+    if end.contains(':') {
+        return Err(usage(SHAPE));
+    }
+    let (start, end) = (bound(start)?, bound(end)?);
+    if start.is_none() && end.is_none() {
+        return Err(usage(SHAPE));
+    }
+    if let (Some(start), Some(end)) = (start, end) {
+        if start > end {
+            return Err(usage(SHAPE));
+        }
+    }
+    Ok((start, end))
+}
+
 fn body(input: Option<Input>) -> Result<String, Failure> {
     let read = |source: &mut dyn Read| {
         let mut bytes = Vec::new();
@@ -124,8 +214,8 @@ fn body(input: Option<Input>) -> Result<String, Failure> {
     Ok(body)
 }
 
-/// Read the `--stdin` edit array. Line-based and offset-based edits share one JSON array, so an
-/// agent can mix `{"start_line":5,"end_line":5,"insert":"…"}` with `{"from":10,"to":12,…}`.
+/// Read the `--stdin`/`--file` edit array. Line-based and offset-based edits share one JSON array,
+/// so an agent can mix `{"start_line":5,"end_line":5,"insert":"…"}` with `{"from":10,"to":12,…}`.
 fn patch_edits(source: &mut dyn Read) -> Result<Vec<PatchEdit>, Failure> {
     let mut bytes = Vec::new();
     source
@@ -219,6 +309,13 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                                 | "patch"
                                 | "watch"
                                 | "status-slot"
+                                | "outline"
+                                | "tree"
+                                | "search"
+                                | "revisions"
+                                | "focus"
+                                | "publish"
+                                | "mcp"
                         )
                     )
                 {
@@ -226,12 +323,24 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                     continue;
                 }
                 match (command.as_deref(), flag) {
-                    (Some("read" | "write" | "patch"), Some("--active")) => set(
+                    (
+                        Some(
+                            "read" | "write" | "patch" | "outline" | "search" | "revisions"
+                            | "focus" | "publish",
+                        ),
+                        Some("--active"),
+                    ) => set(
                         &mut options.target,
                         Target::Active,
                         "Specify one document selector",
                     )?,
-                    (Some("read" | "write" | "patch"), Some("--doc")) => {
+                    (
+                        Some(
+                            "read" | "write" | "patch" | "outline" | "search" | "revisions"
+                            | "focus" | "publish",
+                        ),
+                        Some("--doc"),
+                    ) => {
                         let id = number("--doc", value()?)?;
                         if id <= 0 {
                             return Err(usage("--doc must be positive"));
@@ -242,7 +351,10 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                             "Specify one document selector",
                         )?;
                     }
-                    (Some("read"), Some("--path")) => {
+                    (
+                        Some("read" | "outline" | "search" | "revisions" | "focus" | "publish"),
+                        Some("--path"),
+                    ) => {
                         let path = std::path::absolute(value()?).map_err(io_failure)?;
                         set(
                             &mut options.target,
@@ -250,7 +362,13 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                             "Specify one document selector",
                         )?;
                     }
-                    (Some("open"), Some("--line")) => {
+                    (Some("read"), Some("--lines")) => {
+                        let raw = utf8(value()?)?;
+                        let range = parse_line_range(&raw)?;
+                        set(&mut options.lines, range, "Specify --lines once")?;
+                    }
+                    (Some("read"), Some("--number" | "-n")) => options.numbered = true,
+                    (Some("open" | "focus"), Some("--line")) => {
                         let line = number("--line", value()?)?;
                         if line == 0 {
                             return Err(usage("--line must be positive"));
@@ -258,12 +376,17 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                         set(&mut options.line, line, "Specify --line once")?;
                     }
                     (Some("open" | "draft"), Some("--new-window")) => options.new_window = true,
-                    (Some("open"), Some("--read-only")) => options.read_only = true,
+                    (Some("open" | "mcp"), Some("--read-only")) => options.read_only = true,
                     (Some("open"), Some("--create")) => options.create = true,
                     (Some("draft" | "write"), Some("--text")) => set(
                         &mut options.input,
                         Input::Text(utf8(value()?)?),
                         "Specify one body source",
+                    )?,
+                    (Some("patch"), Some("--file")) => set(
+                        &mut options.input,
+                        Input::File(value()?.into()),
+                        "Specify one edit source",
                     )?,
                     (Some("draft" | "write"), Some("--file")) => set(
                         &mut options.input,
@@ -273,21 +396,45 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                     (Some("draft" | "write"), Some("--stdin")) => {
                         set(&mut options.input, Input::Stdin, "Specify one body source")?
                     }
+                    (Some("patch"), Some("--stdin")) => {
+                        set(&mut options.input, Input::Stdin, "Specify one edit source")?
+                    }
                     (Some("write" | "patch"), Some("--publish")) => options.publish = true,
+                    (Some("patch"), Some("--dry-run")) => options.dry_run = true,
                     (Some("write" | "patch"), Some("--base-version")) => set(
                         &mut options.base,
                         number("--base-version", value()?)?,
                         "Specify --base-version once",
                     )?,
-                    (Some("patch"), Some("--stdin")) => {
-                        set(&mut options.input, Input::Stdin, "Specify one edit source")?
-                    }
                     (Some("watch"), Some("--topics")) => set(
                         &mut options.topics,
                         topics(value()?)?,
                         "Specify --topics once",
                     )?,
-                    (Some("status-slot" | "write" | "patch"), Some("--source")) => {
+                    (Some("tree" | "search"), Some("--window")) => {
+                        let window = utf8(value()?)?;
+                        if window.is_empty() {
+                            return Err(usage("--window must not be empty"));
+                        }
+                        set(&mut options.window, window, "Specify --window once")?;
+                    }
+                    (Some("search"), Some("--max-hits")) => {
+                        let hits: usize = number("--max-hits", value()?)?;
+                        if hits == 0 {
+                            return Err(usage("--max-hits must be at least 1"));
+                        }
+                        set(&mut options.max_hits, hits, "Specify --max-hits once")?;
+                    }
+                    (Some("search"), Some("--folder")) => options.folder = true,
+                    (Some("revisions"), Some("--seq")) => {
+                        let seq: i64 = number("--seq", value()?)?;
+                        if seq <= 0 {
+                            return Err(usage("--seq must be positive"));
+                        }
+                        set(&mut options.seq, seq, "Specify --seq once")?;
+                    }
+                    (Some("mcp"), Some("--allow-publish")) => options.allow_publish = true,
+                    (Some("status-slot" | "write" | "patch" | "mcp"), Some("--source")) => {
                         let source = utf8(value()?)?;
                         if !valid_source(&source) {
                             return Err(usage("--source must match ^[a-z0-9][a-z0-9_-]{0,31}$"));
@@ -313,9 +460,27 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                         }
                         break;
                     }
+                    // `search -- -word` searches for a term that starts with a dash. Exactly one
+                    // word may follow so a forgotten quote fails loudly instead of silently
+                    // searching only the first half of a phrase.
+                    (Some("search"), Some("--")) => {
+                        let Some(term) = args.next() else {
+                            return Err(usage("search requires a term after --"));
+                        };
+                        if args.next().is_some() {
+                            return Err(usage(
+                                "search accepts exactly one term after --; quote phrases",
+                            ));
+                        }
+                        set(&mut options.term, utf8(term)?, "Specify one search term")?;
+                        break;
+                    }
                     (Some("open"), _) if !arg.to_string_lossy().starts_with('-') => options
                         .paths
                         .push(std::path::absolute(arg).map_err(io_failure)?),
+                    (Some("search"), _) if !arg.to_string_lossy().starts_with('-') => {
+                        set(&mut options.term, utf8(arg)?, "Specify one search term")?
+                    }
                     _ => {
                         return Err(usage(format!(
                             "Unexpected argument {}",
@@ -338,27 +503,33 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
         });
     }
     let timeout = timeout.unwrap_or(5000);
-    let action = Action::Command(match command.as_deref() {
-        Some("status") => AgentCommand::Status,
-        Some("list") => AgentCommand::List,
-        Some("read") => AgentCommand::Read {
-            target: options.target.unwrap_or(Target::Active),
-            start_line: None,
-            end_line: None,
-        },
-        Some("open") if (1..=64).contains(&options.paths.len()) => AgentCommand::Open {
-            paths: options.paths,
-            line: options.line,
-            new_window: options.new_window,
-            read_only: options.read_only,
-            create: options.create,
-        },
+    let action = match command.as_deref() {
+        Some("status") => Action::Command(AgentCommand::Status),
+        Some("list") => Action::Command(AgentCommand::List),
+        Some("read") => {
+            let (start_line, end_line) = options.lines.unwrap_or((None, None));
+            Action::Read {
+                target: options.target.unwrap_or(Target::Active),
+                start_line,
+                end_line,
+                numbered: options.numbered,
+            }
+        }
+        Some("open") if (1..=64).contains(&options.paths.len()) => {
+            Action::Command(AgentCommand::Open {
+                paths: options.paths,
+                line: options.line,
+                new_window: options.new_window,
+                read_only: options.read_only,
+                create: options.create,
+            })
+        }
         Some("open") => return Err(usage("Open requires 1–64 paths")),
-        Some("draft") => AgentCommand::Draft {
+        Some("draft") => Action::Command(AgentCommand::Draft {
             new_window: options.new_window,
             body: body(options.input)?,
-        },
-        Some("write") => AgentCommand::Write {
+        }),
+        Some("write") => Action::Command(AgentCommand::Write {
             target: options
                 .target
                 .ok_or_else(|| usage("Write requires a document selector"))?,
@@ -372,16 +543,21 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
             ))?,
             publish: options.publish,
             source: options.source,
-        },
+        }),
         Some("patch") => {
-            if !matches!(options.input, Some(Input::Stdin)) {
-                return Err(usage("patch requires --stdin"));
+            let input = match options.input {
+                Some(Input::Stdin) => Input::Stdin,
+                Some(Input::File(path)) => Input::File(path),
+                _ => return Err(usage("patch requires --stdin or --file")),
+            };
+            if options.dry_run && options.publish {
+                return Err(usage("--dry-run and --publish are mutually exclusive"));
             }
             let base_version = options
                 .base
                 .ok_or_else(|| usage("patch requires --base-version"))?;
-            // Both early returns below bypass the shared check at the end of `parse`, so they
-            // have to reject a zero timeout themselves rather than silently clamping it.
+            // The early returns below bypass the shared check at the end of `parse`, so they have
+            // to reject a zero timeout themselves rather than silently clamping it.
             if timeout == 0 {
                 return Err(usage("--timeout must be at least 1 ms"));
             }
@@ -389,8 +565,10 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                 action: Action::Patch {
                     target: options.target.unwrap_or(Target::Active),
                     base_version,
+                    input,
                     publish: options.publish,
                     source: options.source,
+                    dry_run: options.dry_run,
                 },
                 json,
                 workspace,
@@ -422,14 +600,81 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
             if options.clear && options.ttl.is_some() {
                 return Err(usage("--ttl only applies together with --text"));
             }
-            AgentCommand::SetStatus {
+            Action::Command(AgentCommand::SetStatus {
                 source,
                 text: options.status_text,
                 ttl_secs: options.ttl,
+            })
+        }
+        Some("outline") => Action::Command(AgentCommand::Outline {
+            target: options.target.unwrap_or(Target::Active),
+        }),
+        Some("tree") => Action::Command(AgentCommand::Tree {
+            window_id: options.window,
+        }),
+        Some("search") => {
+            let term = options
+                .term
+                .ok_or_else(|| usage("search requires a term"))?;
+            // A scope is either one document or the bound folder, never both, and a window only
+            // scopes the folder scan.
+            if options.folder && options.target.is_some() {
+                return Err(usage(
+                    "--folder cannot be combined with a document selector",
+                ));
             }
+            if options.window.is_some() && options.target.is_some() {
+                return Err(usage(
+                    "--window cannot be combined with a document selector",
+                ));
+            }
+            Action::Command(AgentCommand::Search {
+                term,
+                target: options.target,
+                window_id: options.window,
+                max_hits: options.max_hits,
+            })
+        }
+        Some("revisions") => Action::Command(AgentCommand::Revisions {
+            target: options.target.unwrap_or(Target::Active),
+            seq: options.seq,
+        }),
+        Some("focus") => Action::Command(AgentCommand::Focus {
+            target: options.target.unwrap_or(Target::Active),
+            line: options.line,
+        }),
+        Some("publish") => {
+            // Publishing writes to disk, so it never guesses: a bare `publish` could otherwise
+            // publish whichever tab happens to be focused.
+            let target = match options.target {
+                Some(target @ (Target::Active | Target::Doc(_))) => target,
+                _ => return Err(usage("publish requires --active or --doc")),
+            };
+            Action::Command(AgentCommand::Publish { target })
+        }
+        Some("mcp") => {
+            if options.read_only && options.allow_publish {
+                return Err(usage(
+                    "--read-only and --allow-publish are mutually exclusive",
+                ));
+            }
+            if timeout == 0 {
+                return Err(usage("--timeout must be at least 1 ms"));
+            }
+            return Ok(Arguments {
+                action: Action::Mcp {
+                    source: options.source,
+                    read_only: options.read_only,
+                    allow_publish: options.allow_publish,
+                },
+                json,
+                workspace,
+                timeout: Duration::from_millis(timeout),
+                dev,
+            });
         }
         _ => return Err(usage("Specify a command or run quany --help")),
-    });
+    };
     if timeout == 0 {
         return Err(usage("--timeout must be at least 1 ms"));
     }
@@ -443,7 +688,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
 }
 
 fn run(arguments: Arguments) -> Result<(), Failure> {
-    let mut stdout = io::stdout().lock();
     let Arguments {
         action,
         json,
@@ -451,11 +695,32 @@ fn run(arguments: Arguments) -> Result<(), Failure> {
         timeout,
         dev,
     } = arguments;
+    // The MCP server owns stdout for its JSON-RPC frames, so it must be reached before this
+    // process takes the writer lock the other commands print through.
+    let action = match action {
+        Action::Mcp {
+            source,
+            read_only,
+            allow_publish,
+        } => {
+            return mcp::serve(mcp::McpOptions {
+                workspace,
+                dev,
+                timeout,
+                source,
+                read_only,
+                allow_publish,
+            })
+        }
+        other => other,
+    };
+    let mut stdout = io::stdout().lock();
     match action {
         Action::Help => writeln!(stdout, "{HELP}").map_err(io_failure),
         Action::Version => {
             writeln!(stdout, "quany {}", env!("CARGO_PKG_VERSION")).map_err(io_failure)
         }
+        Action::Mcp { .. } => Ok(()),
         Action::Watch(topics) => {
             let mut subscription = connection::subscribe(workspace, dev, timeout, topics)?;
             // Print each newline-delimited frame as it lands so a pipe consumer sees it live.
@@ -467,36 +732,73 @@ fn run(arguments: Arguments) -> Result<(), Failure> {
             }
             Ok(())
         }
+        Action::Read {
+            target,
+            start_line,
+            end_line,
+            numbered,
+        } => {
+            let mode = if json {
+                Output::Json
+            } else if numbered {
+                Output::Numbered
+            } else {
+                Output::Raw
+            };
+            let command = AgentCommand::Read {
+                target,
+                start_line,
+                end_line,
+            };
+            execute(&mut stdout, command, mode, workspace, dev, timeout)
+        }
         Action::Patch {
             target,
             base_version,
+            input,
             publish,
             source,
+            dry_run,
         } => {
-            let edits = patch_edits(&mut io::stdin().lock())?;
+            let edits = match input {
+                Input::Stdin => patch_edits(&mut io::stdin().lock())?,
+                Input::File(path) => patch_edits(&mut File::open(path).map_err(io_failure)?)?,
+                Input::Text(_) => return Err(usage("patch requires --stdin or --file")),
+            };
             let command = AgentCommand::Patch {
                 target,
                 base_version,
                 edits,
                 publish,
                 source,
-                dry_run: false,
+                dry_run,
             };
-            execute(&mut stdout, command, json, workspace, dev, timeout)
+            let mode = if json { Output::Json } else { Output::Pretty };
+            execute(&mut stdout, command, mode, workspace, dev, timeout)
         }
-        Action::Command(command) => execute(&mut stdout, command, json, workspace, dev, timeout),
+        Action::Command(command) => {
+            // A single revision body is text an agent pastes onward, not a JSON envelope.
+            let raw = matches!(command, AgentCommand::Revisions { seq: Some(_), .. });
+            let mode = if json {
+                Output::Json
+            } else if raw {
+                Output::Raw
+            } else {
+                Output::Pretty
+            };
+            execute(&mut stdout, command, mode, workspace, dev, timeout)
+        }
     }
 }
 
 fn execute(
     stdout: &mut impl Write,
     command: AgentCommand,
-    json: bool,
+    mode: Output,
     workspace: Option<PathBuf>,
     dev: bool,
     timeout: Duration,
 ) -> Result<(), Failure> {
-    let plain_body = !json && matches!(command, AgentCommand::Read { .. });
     let (send, receive) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .spawn(move || {
@@ -513,22 +815,41 @@ fn execute(
                 Failure::new("io_error", "QuanY request worker stopped")
             }
         })??;
-    if plain_body {
-        let body = output["body"]
-            .as_str()
-            .ok_or_else(|| Failure::new("invalid_response", "Missing response body"))?;
-        stdout.write_all(body.as_bytes()).map_err(io_failure)
-    } else if json {
-        print_json(stdout, &output)
-    } else {
-        writeln!(
+    match mode {
+        Output::Raw => write_body(stdout, &output),
+        Output::Numbered => write_numbered(stdout, &output),
+        Output::Json => print_json(stdout, &output),
+        Output::Pretty => writeln!(
             stdout,
             "{}",
             serde_json::to_string_pretty(&output)
                 .map_err(|error| Failure::new("invalid_response", error.to_string()))?
         )
-        .map_err(io_failure)
+        .map_err(io_failure),
     }
+}
+
+fn response_body(output: &Value) -> Result<&str, Failure> {
+    output["body"]
+        .as_str()
+        .ok_or_else(|| Failure::new("invalid_response", "Missing response body"))
+}
+
+fn write_body(stdout: &mut impl Write, output: &Value) -> Result<(), Failure> {
+    let body = response_body(output)?;
+    stdout.write_all(body.as_bytes()).map_err(io_failure)
+}
+
+/// Prefix each line with the document line it came from. `start_line` defaults to 1 because a
+/// whole-document read reports no window, and empty lines keep their number so a gutter stays
+/// aligned with the file an agent will patch.
+fn write_numbered(stdout: &mut impl Write, output: &Value) -> Result<(), Failure> {
+    let body = response_body(output)?;
+    let start = output["start_line"].as_u64().unwrap_or(1).max(1) as usize;
+    for (offset, line) in body.split('\n').enumerate() {
+        writeln!(stdout, "{:>4} | {}", start + offset, line).map_err(io_failure)?;
+    }
+    Ok(())
 }
 
 fn print_json(output: &mut impl Write, value: &Value) -> Result<(), Failure> {
@@ -543,8 +864,9 @@ fn json_requested(args: &[OsString]) -> bool {
         match arg.to_str() {
             Some("--") => break,
             Some(
-                "--workspace" | "--timeout" | "--doc" | "--path" | "--line" | "--base-version"
-                | "--text" | "--file" | "--topics" | "--source" | "--ttl",
+                "--workspace" | "--timeout" | "--doc" | "--path" | "--line" | "--lines"
+                | "--base-version" | "--text" | "--file" | "--topics" | "--source" | "--ttl"
+                | "--window" | "--max-hits" | "--seq",
             ) => {
                 args.next();
             }
@@ -588,6 +910,10 @@ mod tests {
         parse(values.iter().map(OsString::from))
     }
 
+    fn argv(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(|value| OsString::from(*value)).collect()
+    }
+
     #[test]
     fn parses_machine_options_and_strict_write_arguments() -> Result<(), Failure> {
         let parsed = args(&[
@@ -628,8 +954,8 @@ mod tests {
 
     #[test]
     fn a_zero_timeout_is_refused_on_every_path_and_never_hides_help() -> Result<(), Failure> {
-        // Every command has to reject it, including the two that return before the shared check.
-        let commands: [Vec<&str>; 9] = [
+        // Every command has to reject it, including the ones that return before the shared check.
+        let commands: [Vec<&str>; 16] = [
             vec!["status"],
             vec!["list"],
             vec!["read"],
@@ -639,6 +965,13 @@ mod tests {
             vec!["patch", "--base-version", "1", "--stdin"],
             vec!["watch"],
             vec!["status-slot", "--source", "a", "--clear"],
+            vec!["outline"],
+            vec!["tree"],
+            vec!["search", "term"],
+            vec!["revisions"],
+            vec!["focus"],
+            vec!["publish", "--active"],
+            vec!["mcp"],
         ];
         for command in commands {
             let mut argv = vec!["--timeout", "0"];
@@ -786,6 +1119,7 @@ mod tests {
             parsed.action,
             Action::Patch {
                 target: Target::Doc(12), base_version: 7, publish: true, ref source,
+                input: Input::Stdin, dry_run: false,
             } if source.as_deref() == Some("claude-code")
         ));
         // The active document is the default target and every optional flag may be omitted.
@@ -795,7 +1129,9 @@ mod tests {
                 target: Target::Active,
                 base_version: 1,
                 publish: false,
-                source: None
+                source: None,
+                input: Input::Stdin,
+                dry_run: false,
             }
         ));
         assert!(matches!(
@@ -806,7 +1142,7 @@ mod tests {
                 ..
             }
         ));
-        // Exactly one target selector, and --stdin is mandatory.
+        // Exactly one target selector, and one edit source.
         assert!(args(&[
             "patch",
             "--doc",
@@ -840,6 +1176,65 @@ mod tests {
             "agent-2"
         ])
         .is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn patch_accepts_stdin_or_file_and_a_dry_run() -> Result<(), Failure> {
+        assert!(matches!(
+            args(&[
+                "patch",
+                "--base-version",
+                "3",
+                "--file",
+                "edits.json",
+                "--dry-run"
+            ])?
+            .action,
+            Action::Patch {
+                input: Input::File(_),
+                dry_run: true,
+                publish: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            args(&["patch", "--base-version", "3", "--stdin"])?.action,
+            Action::Patch {
+                input: Input::Stdin,
+                dry_run: false,
+                ..
+            }
+        ));
+        // Two edit sources, in either order, are a usage error rather than a silent preference.
+        assert!(args(&[
+            "patch",
+            "--base-version",
+            "3",
+            "--stdin",
+            "--file",
+            "e.json"
+        ])
+        .is_err());
+        assert!(args(&[
+            "patch",
+            "--base-version",
+            "3",
+            "--file",
+            "e.json",
+            "--stdin"
+        ])
+        .is_err());
+        assert!(args(&["patch", "--base-version", "3"]).is_err());
+        assert!(args(&[
+            "patch",
+            "--base-version",
+            "3",
+            "--stdin",
+            "--dry-run",
+            "--publish"
+        ])
+        .is_err());
         Ok(())
     }
 
@@ -896,5 +1291,307 @@ mod tests {
         assert!(patch_edits(&mut r#"{"start_line":1}"#.as_bytes()).is_err());
         assert!(patch_edits(&mut "not json".as_bytes()).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn parse_line_range_covers_every_documented_shape() -> Result<(), Failure> {
+        assert_eq!(parse_line_range("10:50")?, (Some(10), Some(50)));
+        assert_eq!(parse_line_range("10:")?, (Some(10), None));
+        assert_eq!(parse_line_range(":50")?, (None, Some(50)));
+        assert_eq!(parse_line_range("10")?, (Some(10), Some(10)));
+        assert_eq!(parse_line_range("1:1")?, (Some(1), Some(1)));
+        // Every malformed shape is a usage error, never a silently different range.
+        for bad in [
+            "", ":", "1:2:3", "abc", "-1", "0", "0:5", "5:0", "9:3", " ", "10:abc", "1 :2", "1:2 ",
+            "0:", ":0",
+        ] {
+            assert!(parse_line_range(bad).is_err(), "accepted {bad:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_supports_a_line_range_and_numbering() -> Result<(), Failure> {
+        assert!(matches!(
+            args(&["read", "--doc", "4", "--lines", "10:20", "--number"])?.action,
+            Action::Read {
+                target: Target::Doc(4),
+                start_line: Some(10),
+                end_line: Some(20),
+                numbered: true,
+            }
+        ));
+        assert!(matches!(
+            args(&["read", "--lines", "10:"])?.action,
+            Action::Read {
+                start_line: Some(10),
+                end_line: None,
+                numbered: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            args(&["read", "--lines", ":50"])?.action,
+            Action::Read {
+                start_line: None,
+                end_line: Some(50),
+                ..
+            }
+        ));
+        // A bare N reads exactly that line.
+        assert!(matches!(
+            args(&["read", "--lines", "7"])?.action,
+            Action::Read {
+                start_line: Some(7),
+                end_line: Some(7),
+                ..
+            }
+        ));
+        assert!(matches!(
+            args(&["read", "-n"])?.action,
+            Action::Read {
+                target: Target::Active,
+                numbered: true,
+                ..
+            }
+        ));
+        // The plain read is unchanged: whole active document, body only.
+        assert!(matches!(
+            args(&["read"])?.action,
+            Action::Read {
+                target: Target::Active,
+                start_line: None,
+                end_line: None,
+                numbered: false,
+            }
+        ));
+        assert!(matches!(
+            args(&["read", "--path", "a.txt", "--lines", ":2"])?.action,
+            Action::Read {
+                target: Target::Path(_),
+                ..
+            }
+        ));
+        assert!(args(&["read", "--lines", "1", "--lines", "2"]).is_err());
+        assert!(args(&["read", "--lines", "0"]).is_err());
+        assert!(args(&["read", "--lines"]).is_err());
+        // Numbering and ranges are read-only features.
+        assert!(args(&[
+            "write",
+            "--active",
+            "--base-version",
+            "1",
+            "--stdin",
+            "--number"
+        ])
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn extended_commands_parse_their_selectors() -> Result<(), Failure> {
+        assert!(matches!(
+            args(&["outline"])?.action,
+            Action::Command(AgentCommand::Outline {
+                target: Target::Active
+            })
+        ));
+        assert!(matches!(
+            args(&["outline", "--doc", "8"])?.action,
+            Action::Command(AgentCommand::Outline {
+                target: Target::Doc(8)
+            })
+        ));
+        assert!(matches!(
+            args(&["tree"])?.action,
+            Action::Command(AgentCommand::Tree { window_id: None })
+        ));
+        assert!(matches!(
+            args(&["tree", "--window", "editor-2"])?.action,
+            Action::Command(AgentCommand::Tree { window_id: Some(ref id) }) if id == "editor-2"
+        ));
+        // A window id is required to be something, and only one of it.
+        assert!(args(&["tree", "--window", ""]).is_err());
+        assert!(args(&["tree", "--window", "a", "--window", "b"]).is_err());
+
+        assert!(matches!(
+            args(&["revisions", "--doc", "4", "--seq", "12"])?.action,
+            Action::Command(AgentCommand::Revisions {
+                target: Target::Doc(4),
+                seq: Some(12),
+            })
+        ));
+        assert!(matches!(
+            args(&["revisions"])?.action,
+            Action::Command(AgentCommand::Revisions {
+                target: Target::Active,
+                seq: None,
+            })
+        ));
+        assert!(args(&["revisions", "--seq", "0"]).is_err());
+        assert!(args(&["revisions", "--seq", "-1"]).is_err());
+        assert!(args(&["revisions", "--seq", "1", "--seq", "2"]).is_err());
+
+        assert!(matches!(
+            args(&["focus", "--doc", "7", "--line", "128"])?.action,
+            Action::Command(AgentCommand::Focus {
+                target: Target::Doc(7),
+                line: Some(128),
+            })
+        ));
+        assert!(matches!(
+            args(&["focus"])?.action,
+            Action::Command(AgentCommand::Focus {
+                target: Target::Active,
+                line: None,
+            })
+        ));
+        assert!(args(&["focus", "--line", "0"]).is_err());
+        assert!(args(&["focus", "--line", "1", "--line", "2"]).is_err());
+
+        assert!(matches!(
+            args(&["publish", "--doc", "11"])?.action,
+            Action::Command(AgentCommand::Publish {
+                target: Target::Doc(11)
+            })
+        ));
+        assert!(matches!(
+            args(&["publish", "--active"])?.action,
+            Action::Command(AgentCommand::Publish {
+                target: Target::Active
+            })
+        ));
+        // Publishing must name its document: a path is not a document selector, and neither is
+        // silence.
+        assert!(args(&["publish"]).is_err());
+        assert!(args(&["publish", "--path", "a.txt"]).is_err());
+        assert!(args(&["publish", "--doc", "0"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn search_requires_exactly_one_term_and_one_scope() -> Result<(), Failure> {
+        let parsed = args(&["search", "夜渡", "--max-hits", "50"])?;
+        assert!(matches!(
+            parsed.action,
+            Action::Command(AgentCommand::Search {
+                ref term,
+                target: None,
+                window_id: None,
+                max_hits: Some(50),
+            }) if term == "夜渡"
+        ));
+        assert!(matches!(
+            args(&["search", "章节", "--doc", "9"])?.action,
+            Action::Command(AgentCommand::Search {
+                target: Some(Target::Doc(9)),
+                ..
+            })
+        ));
+        // `--folder` is the explicit spelling of the default scope.
+        assert!(matches!(
+            args(&["search", "x", "--folder"])?.action,
+            Action::Command(AgentCommand::Search {
+                target: None,
+                max_hits: None,
+                ..
+            })
+        ));
+        // `--` lets a term start with a dash.
+        assert!(matches!(
+            args(&["search", "--", "-dash"])?.action,
+            Action::Command(AgentCommand::Search { ref term, .. }) if term == "-dash"
+        ));
+        // A window only scopes a folder scan.
+        assert!(matches!(
+            args(&["search", "x", "--window", "editor-1", "--folder"])?.action,
+            Action::Command(AgentCommand::Search { ref window_id, target: None, .. })
+                if window_id.as_deref() == Some("editor-1")
+        ));
+        assert!(args(&["search"]).is_err());
+        assert!(args(&["search", "a", "b"]).is_err());
+        assert!(args(&["search", "--"]).is_err());
+        assert!(args(&["search", "--", "a", "b"]).is_err());
+        assert!(args(&["search", "x", "--folder", "--doc", "3"]).is_err());
+        assert!(args(&["search", "x", "--window", "w", "--active"]).is_err());
+        assert!(args(&["search", "x", "--max-hits", "0"]).is_err());
+        assert!(args(&["search", "x", "--max-hits", "1", "--max-hits", "2"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_carries_the_server_options_and_refuses_conflicts() -> Result<(), Failure> {
+        assert!(matches!(
+            args(&["mcp"])?.action,
+            Action::Mcp {
+                source: None,
+                read_only: false,
+                allow_publish: false,
+            }
+        ));
+        let parsed = args(&[
+            "mcp",
+            "--source",
+            "claude-code",
+            "--read-only",
+            "--workspace",
+            "ws",
+            "--timeout",
+            "9000",
+        ])?;
+        assert_eq!(parsed.timeout, Duration::from_millis(9000));
+        assert_eq!(
+            parsed.workspace.as_deref(),
+            Some(std::path::Path::new("ws"))
+        );
+        assert!(matches!(
+            parsed.action,
+            Action::Mcp { ref source, read_only: true, allow_publish: false }
+                if source.as_deref() == Some("claude-code")
+        ));
+        assert!(matches!(
+            args(&["mcp", "--allow-publish"])?.action,
+            Action::Mcp {
+                read_only: false,
+                allow_publish: true,
+                ..
+            }
+        ));
+        // A server that both forbids and allows publishing is a contradiction, not a preference.
+        assert!(args(&["mcp", "--read-only", "--allow-publish"]).is_err());
+        assert!(args(&["mcp", "--source", "Bad"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn json_requested_skips_the_value_behind_every_option() {
+        assert!(json_requested(&argv(&[
+            "read", "--lines", "10:20", "--json"
+        ])));
+        assert!(!json_requested(&argv(&["read", "--lines", "10:20"])));
+        assert!(json_requested(&argv(&[
+            "search",
+            "x",
+            "--max-hits",
+            "5",
+            "--json"
+        ])));
+        assert!(json_requested(&argv(&[
+            "revisions",
+            "--seq",
+            "3",
+            "--json"
+        ])));
+        assert!(json_requested(&argv(&[
+            "tree", "--window", "editor-1", "--json"
+        ])));
+        // The value slot swallows whatever follows, even another flag.
+        assert!(!json_requested(&argv(&["tree", "--window", "--json"])));
+        assert!(!json_requested(&argv(&["watch", "--topics", "--json"])));
+        // `--` ends option parsing, so a later `--json` is a literal argument.
+        assert!(!json_requested(&argv(&["search", "--", "--json"])));
+        assert!(!json_requested(&argv(&["search", "--", "-json"])));
+        assert!(json_requested(&argv(&["--json", "status"])));
+        assert!(json_requested(&argv(&["read", "-n", "--json"])));
     }
 }
