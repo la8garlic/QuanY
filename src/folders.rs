@@ -17,6 +17,12 @@ use tokio::sync::watch;
 
 const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_HITS: usize = 200;
+/// How deep a scan may descend below the workspace root. A pathologically nested tree must not
+/// be able to turn one folder scan into an unbounded walk.
+const MAX_WALK_DEPTH: usize = 24;
+/// Directories that belong to tooling rather than to the manuscript: they hold tens of thousands
+/// of files, are never opened here, and would drown a scan or a search.
+const IGNORED_DIRECTORIES: [&str; 3] = [".git", "node_modules", "target"];
 
 #[derive(Default)]
 pub struct WorkspaceWatch(Mutex<HashMap<String, Subscription>>);
@@ -85,7 +91,7 @@ impl WorkspaceWatch {
     }
 
     pub async fn wait_folder_change(&self, root: &Path, after: Option<u64>) -> Option<u64> {
-        let (mut changes, interval, reconnect) = {
+        let (mut changes, interval, reconnect, native) = {
             let mut subscriptions = self.0.lock().expect("folder watches lock poisoned");
             let subscription = subscriptions.get_mut(&root_key(root))?;
             if subscription.reconnect.swap(false, Ordering::AcqRel) {
@@ -99,11 +105,13 @@ impl WorkspaceWatch {
                     );
                 }
             }
-            let interval = Duration::from_secs(if subscription.native.is_some() { 60 } else { 3 });
+            let native = subscription.native.is_some();
+            let interval = Duration::from_secs(if native { 60 } else { 3 });
             (
                 subscription.changes.subscribe(),
                 interval,
                 subscription.reconnect.clone(),
+                native,
             )
         };
         let revision = *changes.borrow_and_update();
@@ -111,7 +119,14 @@ impl WorkspaceWatch {
             match tokio::time::timeout(interval, changes.changed()).await {
                 Ok(Ok(())) => tokio::time::sleep(Duration::from_millis(160)).await,
                 Ok(Err(_)) => return None,
-                Err(_) => reconnect.store(true, Ordering::Release),
+                // An idle long poll is a heartbeat, not a failure: tearing down a healthy native
+                // watcher here would bump the revision and force a full rescan every minute.
+                // Only the 3 s degraded poll needs another attempt at connecting.
+                Err(_) => {
+                    if !native {
+                        reconnect.store(true, Ordering::Release);
+                    }
+                }
             }
         }
         let revision = *changes.borrow();
@@ -185,6 +200,16 @@ impl Iterator for Walk<'_> {
                 }
                 let relative = path.strip_prefix(self.root).expect("workspace descendant");
                 if metadata.is_dir() {
+                    let name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    if IGNORED_DIRECTORIES.contains(&name.as_str()) {
+                        continue;
+                    }
+                    if relative.components().count() > MAX_WALK_DEPTH {
+                        continue;
+                    }
                     let relative = relative.to_owned();
                     self.directories.push(path);
                     return Some(Entry::Directory(relative));
@@ -417,6 +442,10 @@ fn natural_chunks(name: &str) -> Vec<Chunk> {
 
 /// Compares file names the way the frontend collator does: digits compare as
 /// numbers so `第2章` sorts before `第10章`, and case is ignored.
+///
+/// The sort below keys on [`natural_chunks`] directly — its derived `Ord` is exactly this
+/// ordering — so this reference implementation only exists for the tests that pin it down.
+#[cfg(test)]
 fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let (left, right) = (natural_chunks(left), natural_chunks(right));
@@ -453,16 +482,12 @@ pub fn adjacent_document(current: &Path, direction: i32) -> Result<Option<PathBu
         .map(|entry| entry.path())
         .filter(|path| path.is_file() && format::is_supported_path(path))
         .collect();
-    siblings.sort_by(|left, right| {
-        let left = left
-            .file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default();
-        let right = right
-            .file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default();
-        natural_cmp(&left, &right)
+    // Splitting a name into chunks is the expensive part, so build every key once instead of
+    // re-splitting both sides on each comparison.
+    siblings.sort_by_cached_key(|path| {
+        path.file_name()
+            .map(|name| natural_chunks(&name.to_string_lossy()))
+            .unwrap_or_default()
     });
     let Some(index) = siblings.iter().position(|path| {
         path.file_name()
@@ -587,6 +612,30 @@ mod tests {
             path_in_folder(root.path(), Path::new("章一.txt"))?,
             dunce::canonicalize(root.path().join("章一.txt"))?
         );
+        Ok(())
+    }
+
+    /// Version-control and dependency directories belong to tooling, never to the manuscript, so
+    /// a scan must not descend into them — whatever case they were created with.
+    #[test]
+    fn skips_vcs_and_dependency_directories() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("正文.txt"), "正文")?;
+        for ignored in [".git", "node_modules", "TARGET"] {
+            let directory = root.path().join(ignored);
+            fs::create_dir(&directory)?;
+            fs::write(directory.join("hidden.txt"), "hidden")?;
+        }
+        let folder = scan_folder(root.path());
+        assert!(
+            folder.directories.is_empty(),
+            "ignored directories leaked: {:?}",
+            folder.directories
+        );
+        assert_eq!(folder.files, [Path::new("正文.txt")]);
+        let generation = AtomicU64::new(1);
+        let result = search_folder_contents(root.path(), "hidden", 1, &generation, |_| Ok(()))?;
+        assert!(result.hits.is_empty());
         Ok(())
     }
 
