@@ -1,4 +1,4 @@
-import { StateField, type EditorState, type Text } from "@codemirror/state";
+import type { EditorState, Text } from "@codemirror/state";
 
 /**
  * Two counting conventions live here.
@@ -120,41 +120,6 @@ function rangeCounts(node: Text, from: number, to: number): Counts {
   }
   return { characters, words };
 }
-
-/**
- * Keeps the per-node summaries warm. Nobody reads the field's value: `manuscriptStats` reads the
- * cached `summary(doc)`, which stays cheap only because this field re-scans just the nodes a
- * transaction touched.
- */
-export const documentCounts = StateField.define<Counts>({
-  create(state) {
-    const whole = summary(state.doc);
-    return { characters: whole.characters, words: whole.words };
-  },
-  update(total, transaction) {
-    if (!transaction.docChanged) return total;
-    const before = transaction.startState.doc, after = transaction.newDoc;
-    let oldStart = 0, oldEnd = 0, newStart = 0, newEnd = 0;
-    function apply() {
-      const added = rangeCounts(after, newStart, newEnd), removed = rangeCounts(before, oldStart, oldEnd);
-      total = { characters: total.characters + added.characters - removed.characters,
-        words: total.words + added.words - removed.words };
-    }
-    // 各带一个相邻码元，覆盖插入/删除恰好拆开或接合代理对的情况。
-    transaction.changes.iterChangedRanges((a, b, x, y) => {
-      const left = Math.max(0, a - 1);
-      if (left > oldEnd) {
-        apply();
-        oldStart = left;
-        newStart = Math.max(0, x - 1);
-      }
-      oldEnd = Math.min(before.length, b + 1);
-      newEnd = Math.min(after.length, y + 1);
-    });
-    apply();
-    return total;
-  },
-});
 
 export function manuscriptStats(state: EditorState) {
   const { doc, selection } = state;
