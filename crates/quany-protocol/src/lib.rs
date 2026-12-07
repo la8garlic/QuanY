@@ -38,6 +38,10 @@ pub enum EventTopic {
     Status,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum AgentCommand {
@@ -45,6 +49,12 @@ pub enum AgentCommand {
     List,
     Read {
         target: Target,
+        /// Optional 1-based inclusive start line for sliced reads.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_line: Option<usize>,
+        /// Optional 1-based inclusive end line for sliced reads.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_line: Option<usize>,
     },
     Open {
         paths: Vec<PathBuf>,
@@ -78,6 +88,10 @@ pub enum AgentCommand {
         publish: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
+        /// When true, validate the base version, writability and edit coordinates without writing
+        /// to the library, creating a snapshot or notifying viewports.
+        #[serde(default, skip_serializing_if = "is_false")]
+        dry_run: bool,
     },
     /// Upgrade the connection to a long-lived newline-delimited JSON event stream.
     Subscribe {
@@ -90,6 +104,43 @@ pub enum AgentCommand {
         source: String,
         text: Option<String>,
         ttl_secs: Option<u64>,
+    },
+    /// Parse and return document headings/chapters with 1-based line numbers.
+    Outline {
+        target: Target,
+    },
+    /// Scan the bound workspace folder of the active or named editor window.
+    Tree {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<String>,
+    },
+    /// Search text inside one document (`target: Some(_)`) or across the bound workspace folder
+    /// (`target: None`).
+    Search {
+        term: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<Target>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_hits: Option<usize>,
+    },
+    /// List revision snapshots (`seq: None`) or read one snapshot body (`seq: Some(n)`).
+    Revisions {
+        target: Target,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<i64>,
+    },
+    /// Focus the window/tab holding `target` (including unsaved drafts) and optionally jump to a
+    /// 1-based line number.
+    Focus {
+        target: Target,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<usize>,
+    },
+    /// Publish an already-staged pending document to its linked disk file without resending body.
+    Publish {
+        target: Target,
     },
 }
 
@@ -181,7 +232,7 @@ impl BridgeEvent {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Target {
     Active,
@@ -248,7 +299,9 @@ mod tests {
         );
         assert_eq!(
             request(AgentCommand::Read {
-                target: Target::Active
+                target: Target::Active,
+                start_line: None,
+                end_line: None,
             }),
             r#"{"token":"t","method":"read","params":{"target":{"kind":"active"}}}"#
         );
@@ -448,6 +501,7 @@ mod tests {
             edits,
             publish,
             source,
+            dry_run,
         } = parsed.command
         else {
             panic!("expected a patch command");
@@ -455,6 +509,7 @@ mod tests {
         assert_eq!(base_version, 4);
         assert!(publish);
         assert_eq!(source.as_deref(), Some("assistant"));
+        assert!(!dry_run);
         assert!(matches!(target, Target::Doc(9)));
         assert_eq!(
             edits,
@@ -495,6 +550,7 @@ mod tests {
             }],
             publish: false,
             source: None,
+            dry_run: false,
         };
         let wire = request(command);
         assert_eq!(
@@ -504,7 +560,7 @@ mod tests {
         let round: Request = serde_json::from_str(&wire).expect("a patch round-trips");
         assert!(matches!(
             round.command,
-            AgentCommand::Patch { base_version: 0, source: None, ref edits, .. }
+            AgentCommand::Patch { base_version: 0, source: None, dry_run: false, ref edits, .. }
             if edits.len() == 1
         ));
         // An `edits` list is mandatory: a patch that touches nothing is a caller bug, not a no-op.
@@ -512,5 +568,201 @@ mod tests {
             r#"{"token":"t","method":"patch","params":{"target":{"kind":"active"},"base_version":0,"publish":false}}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn read_line_range_and_patch_dry_run_round_trip() {
+        let sliced = request(AgentCommand::Read {
+            target: Target::Doc(5),
+            start_line: Some(10),
+            end_line: Some(40),
+        });
+        assert_eq!(
+            sliced,
+            r#"{"token":"t","method":"read","params":{"target":{"kind":"doc","value":5},"start_line":10,"end_line":40}}"#
+        );
+        let parsed_sliced: Request = serde_json::from_str(&sliced).expect("sliced read parses");
+        assert!(matches!(
+            parsed_sliced.command,
+            AgentCommand::Read {
+                target: Target::Doc(5),
+                start_line: Some(10),
+                end_line: Some(40),
+            }
+        ));
+
+        let legacy_read: Request = serde_json::from_str(
+            r#"{"token":"t","method":"read","params":{"target":{"kind":"active"}}}"#,
+        )
+        .expect("legacy read parses");
+        assert!(matches!(
+            legacy_read.command,
+            AgentCommand::Read {
+                target: Target::Active,
+                start_line: None,
+                end_line: None,
+            }
+        ));
+
+        let dry = request(AgentCommand::Patch {
+            target: Target::Doc(3),
+            base_version: 8,
+            edits: vec![PatchEdit::Lines {
+                start_line: 1,
+                end_line: 1,
+                insert: Some("首行".into()),
+            }],
+            publish: false,
+            source: Some("claude-code".into()),
+            dry_run: true,
+        });
+        assert_eq!(
+            dry,
+            r#"{"token":"t","method":"patch","params":{"target":{"kind":"doc","value":3},"base_version":8,"edits":[{"start_line":1,"end_line":1,"insert":"首行"}],"publish":false,"source":"claude-code","dry_run":true}}"#
+        );
+        let parsed_dry: Request = serde_json::from_str(&dry).expect("dry-run patch parses");
+        assert!(matches!(
+            parsed_dry.command,
+            AgentCommand::Patch {
+                target: Target::Doc(3),
+                base_version: 8,
+                publish: false,
+                dry_run: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn extended_workspace_and_navigation_commands_round_trip() {
+        let outline = request(AgentCommand::Outline {
+            target: Target::Active,
+        });
+        assert_eq!(
+            outline,
+            r#"{"token":"t","method":"outline","params":{"target":{"kind":"active"}}}"#
+        );
+        let parsed_outline: Request = serde_json::from_str(&outline).expect("outline parses");
+        assert!(matches!(
+            parsed_outline.command,
+            AgentCommand::Outline {
+                target: Target::Active
+            }
+        ));
+
+        let tree_default = request(AgentCommand::Tree { window_id: None });
+        assert_eq!(tree_default, r#"{"token":"t","method":"tree","params":{}}"#);
+        let parsed_tree_empty: Request =
+            serde_json::from_str(&tree_default).expect("empty tree parses");
+        assert!(matches!(
+            parsed_tree_empty.command,
+            AgentCommand::Tree { window_id: None }
+        ));
+        let tree_window = request(AgentCommand::Tree {
+            window_id: Some("editor-2".into()),
+        });
+        assert_eq!(
+            tree_window,
+            r#"{"token":"t","method":"tree","params":{"window_id":"editor-2"}}"#
+        );
+
+        let search_folder = request(AgentCommand::Search {
+            term: "夜渡".into(),
+            target: None,
+            window_id: Some("editor-1".into()),
+            max_hits: Some(50),
+        });
+        assert_eq!(
+            search_folder,
+            r#"{"token":"t","method":"search","params":{"term":"夜渡","window_id":"editor-1","max_hits":50}}"#
+        );
+        let parsed_search_folder: Request =
+            serde_json::from_str(&search_folder).expect("folder search parses");
+        assert!(matches!(
+            parsed_search_folder.command,
+            AgentCommand::Search {
+                ref term,
+                target: None,
+                ref window_id,
+                max_hits: Some(50),
+            } if term == "夜渡" && window_id.as_deref() == Some("editor-1")
+        ));
+
+        let search_doc = request(AgentCommand::Search {
+            term: "章节".into(),
+            target: Some(Target::Doc(9)),
+            window_id: None,
+            max_hits: None,
+        });
+        assert_eq!(
+            search_doc,
+            r#"{"token":"t","method":"search","params":{"term":"章节","target":{"kind":"doc","value":9}}}"#
+        );
+
+        let revisions_list = request(AgentCommand::Revisions {
+            target: Target::Doc(4),
+            seq: None,
+        });
+        assert_eq!(
+            revisions_list,
+            r#"{"token":"t","method":"revisions","params":{"target":{"kind":"doc","value":4}}}"#
+        );
+        let revisions_one = request(AgentCommand::Revisions {
+            target: Target::Doc(4),
+            seq: Some(12),
+        });
+        assert_eq!(
+            revisions_one,
+            r#"{"token":"t","method":"revisions","params":{"target":{"kind":"doc","value":4},"seq":12}}"#
+        );
+        let parsed_rev: Request =
+            serde_json::from_str(&revisions_one).expect("revisions read parses");
+        assert!(matches!(
+            parsed_rev.command,
+            AgentCommand::Revisions {
+                target: Target::Doc(4),
+                seq: Some(12),
+            }
+        ));
+
+        let focus_no_line = request(AgentCommand::Focus {
+            target: Target::Doc(7),
+            line: None,
+        });
+        assert_eq!(
+            focus_no_line,
+            r#"{"token":"t","method":"focus","params":{"target":{"kind":"doc","value":7}}}"#
+        );
+        let focus_line = request(AgentCommand::Focus {
+            target: Target::Doc(7),
+            line: Some(128),
+        });
+        assert_eq!(
+            focus_line,
+            r#"{"token":"t","method":"focus","params":{"target":{"kind":"doc","value":7},"line":128}}"#
+        );
+        let parsed_focus: Request = serde_json::from_str(&focus_line).expect("focus parses");
+        assert!(matches!(
+            parsed_focus.command,
+            AgentCommand::Focus {
+                target: Target::Doc(7),
+                line: Some(128),
+            }
+        ));
+
+        let publish = request(AgentCommand::Publish {
+            target: Target::Doc(11),
+        });
+        assert_eq!(
+            publish,
+            r#"{"token":"t","method":"publish","params":{"target":{"kind":"doc","value":11}}}"#
+        );
+        let parsed_publish: Request = serde_json::from_str(&publish).expect("publish parses");
+        assert!(matches!(
+            parsed_publish.command,
+            AgentCommand::Publish {
+                target: Target::Doc(11),
+            }
+        ));
     }
 }

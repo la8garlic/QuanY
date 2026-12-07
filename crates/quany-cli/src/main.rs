@@ -1,4 +1,5 @@
 mod connection;
+mod mcp;
 
 use quany_protocol::{
     AgentCommand, EventTopic, Failure, PatchEdit, Target, BODY_LIMIT, FRAME_LIMIT,
@@ -342,6 +343,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
         Some("list") => AgentCommand::List,
         Some("read") => AgentCommand::Read {
             target: options.target.unwrap_or(Target::Active),
+            start_line: None,
+            end_line: None,
         },
         Some("open") if (1..=64).contains(&options.paths.len()) => AgentCommand::Open {
             paths: options.paths,
@@ -477,6 +480,7 @@ fn run(arguments: Arguments) -> Result<(), Failure> {
                 edits,
                 publish,
                 source,
+                dry_run: false,
             };
             execute(&mut stdout, command, json, workspace, dev, timeout)
         }

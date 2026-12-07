@@ -126,7 +126,7 @@ fn local_pipe_authentication_and_document_exchange() -> Result<()> {
                                 tx.commit()?;
                                 Ok(json!({"doc_id": id}))
                             }
-                            AgentCommand::Read { target } => {
+                            AgentCommand::Read { target, .. } => {
                                 read_body(&library, db, target_doc(db, target, &layouts)?)
                             }
                             AgentCommand::Write {
@@ -157,6 +157,14 @@ fn local_pipe_authentication_and_document_exchange() -> Result<()> {
                             }
                             AgentCommand::SetStatus { .. } => {
                                 Err("Status slots need a live AppHandle".into())
+                            }
+                            AgentCommand::Outline { .. }
+                            | AgentCommand::Tree { .. }
+                            | AgentCommand::Search { .. }
+                            | AgentCommand::Revisions { .. }
+                            | AgentCommand::Focus { .. }
+                            | AgentCommand::Publish { .. } => {
+                                Err("Extended bridge commands are not wired in this test".into())
                             }
                         }
                     });
@@ -192,7 +200,9 @@ fn local_pipe_authentication_and_document_exchange() -> Result<()> {
                     &manifest,
                     token,
                     AgentCommand::Read {
-                        target: Target::Active
+                        target: Target::Active,
+                        start_line: None,
+                        end_line: None,
                     }
                 )?)["body"],
                 "原稿"
@@ -224,7 +234,9 @@ fn local_pipe_authentication_and_document_exchange() -> Result<()> {
                     &manifest,
                     token,
                     AgentCommand::Read {
-                        target: Target::Doc(id)
+                        target: Target::Doc(id),
+                        start_line: None,
+                        end_line: None,
                     }
                 )?)["body"],
                 "updated"

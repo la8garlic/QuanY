@@ -259,7 +259,7 @@ pub(super) async fn dispatch(
             .await
             .map_err(app_error)
         }
-        AgentCommand::Read { target } => {
+        AgentCommand::Read { target, .. } => {
             let id = resolve_target(app, target).await?;
             let _guard = lifecycle::flush_document(app, id)
                 .await
@@ -365,6 +365,7 @@ pub(super) async fn dispatch(
             edits,
             publish,
             source,
+            ..
         } => {
             if matches!(target, Target::Path(_)) {
                 return Err(Failure::new(
@@ -428,5 +429,14 @@ pub(super) async fn dispatch(
             .await
             .map_err(app_error)?
         }
+        AgentCommand::Outline { .. }
+        | AgentCommand::Tree { .. }
+        | AgentCommand::Search { .. }
+        | AgentCommand::Revisions { .. }
+        | AgentCommand::Focus { .. }
+        | AgentCommand::Publish { .. } => Err(Failure::new(
+            "not_implemented",
+            "This bridge command is not implemented yet",
+        )),
     }
 }
