@@ -47,7 +47,12 @@ function lockedWebView2SdkVersion(lock) {
 
 function loaderFileVersion(directory) {
   // `VS_FIXEDFILEINFO` 以固定签名开头，其后是结构版本与文件版本号。
-  const bytes = readFileSync(join(directory, "x64", "WebView2Loader.dll"));
+  let bytes;
+  try {
+    bytes = readFileSync(join(directory, "x64", "WebView2Loader.dll"));
+  } catch {
+    return null;
+  }
   for (let at = 0; at + 16 <= bytes.length; at++) {
     if (bytes.readUInt32LE(at) !== 0xfeef04bd || bytes.readUInt32LE(at + 4) !== 0x00010000) continue;
     const high = bytes.readUInt32LE(at + 8), low = bytes.readUInt32LE(at + 12);

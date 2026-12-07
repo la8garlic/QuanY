@@ -152,8 +152,8 @@ fn comparable(path: &Path) -> PathBuf {
     let Some(rest) = text.strip_prefix(r"\\?\") else {
         return path.to_path_buf();
     };
-    if rest.len() > 3 && rest.is_char_boundary(3) && rest[..3].eq_ignore_ascii_case("UNC") {
-        return PathBuf::from(format!(r"\\{}", &rest[3..]));
+    if rest.len() > 4 && rest.is_char_boundary(4) && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        return PathBuf::from(format!(r"\\{}", &rest[4..]));
     }
     PathBuf::from(rest)
 }
@@ -435,6 +435,10 @@ mod tests {
         assert!(event_touches_document(
             &[PathBuf::from(r"\\?\C:\notes\a.txt")],
             &a
+        ));
+        assert!(event_touches_document(
+            &[PathBuf::from(r"\\?\UNC\server\share\a.txt")],
+            &PathBuf::from(r"\\server\share\a.txt")
         ));
     }
 
