@@ -70,7 +70,7 @@ fn agent_version_and_pending_body_survive_restart() -> Result<()> {
         let stale = write_body(db, id, 0, "stale")?.expect_err("stale version");
         assert_eq!(stale.current_version, Some(1));
         assert!(storage::agent_write_held(db, id)?);
-        assert_eq!(read_body(&library, db, id)?["body"], "agent");
+        assert_eq!(read_value(&library, db, id, None, None)?["body"], "agent");
         Ok(())
     })
 }
@@ -126,9 +126,17 @@ fn local_pipe_authentication_and_document_exchange() -> Result<()> {
                                 tx.commit()?;
                                 Ok(json!({"doc_id": id}))
                             }
-                            AgentCommand::Read { target } => {
-                                read_body(&library, db, target_doc(db, target, &layouts)?)
-                            }
+                            AgentCommand::Read {
+                                target,
+                                start_line,
+                                end_line,
+                            } => read_value(
+                                &library,
+                                db,
+                                target_doc(db, target, &layouts)?,
+                                start_line,
+                                end_line,
+                            ),
                             AgentCommand::Write {
                                 target,
                                 base_version,
@@ -157,6 +165,14 @@ fn local_pipe_authentication_and_document_exchange() -> Result<()> {
                             }
                             AgentCommand::SetStatus { .. } => {
                                 Err("Status slots need a live AppHandle".into())
+                            }
+                            AgentCommand::Outline { .. }
+                            | AgentCommand::Tree { .. }
+                            | AgentCommand::Search { .. }
+                            | AgentCommand::Revisions { .. }
+                            | AgentCommand::Focus { .. }
+                            | AgentCommand::Publish { .. } => {
+                                Err("Extended bridge commands are not wired in this test".into())
                             }
                         }
                     });
@@ -192,7 +208,9 @@ fn local_pipe_authentication_and_document_exchange() -> Result<()> {
                     &manifest,
                     token,
                     AgentCommand::Read {
-                        target: Target::Active
+                        target: Target::Active,
+                        start_line: None,
+                        end_line: None,
                     }
                 )?)["body"],
                 "原稿"
@@ -224,7 +242,9 @@ fn local_pipe_authentication_and_document_exchange() -> Result<()> {
                     &manifest,
                     token,
                     AgentCommand::Read {
-                        target: Target::Doc(id)
+                        target: Target::Doc(id),
+                        start_line: None,
+                        end_line: None,
                     }
                 )?)["body"],
                 "updated"
@@ -895,6 +915,264 @@ fn invalid_patches_are_refused_before_the_body_is_touched() -> Result<()> {
         assert_eq!(chunks::read_body(db, id)?, original);
         assert_eq!(storage::document_version(db, id)?, 1);
         assert_eq!(archive::list(db, id)?.len(), 1);
+        Ok(())
+    })
+}
+
+/// Unwrap a `read` reply: its business failures are [`Failure`]s, this test file speaks [`Result`].
+fn read_value(
+    library: &Library,
+    db: &rusqlite::Connection,
+    id: i64,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<Value> {
+    read_body(library, db, id, start_line, end_line)
+        .map_err(|failure| crate::error::Error::message(failure.message))
+}
+
+#[test]
+fn read_body_pages_lines_and_reports_utf16_cursor_lines() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let body = "甲😀乙\n第二行\n第三行\n尾行";
+    let (library, id) = seeded(root.path(), body)?;
+    library.access(|Session { db, .. }| {
+        // Offsets 5 and 13 in UTF-16 sit on the first character of line 2 and line 4.
+        db.execute(
+            "UPDATE documents SET cursor_start=5,cursor_end=13 WHERE id=?1",
+            [id],
+        )?;
+        let full = read_value(&library, db, id, None, None)?;
+        assert_eq!(full["body"], body);
+        assert_eq!(full["line_count"], 4);
+        assert_eq!(full["char_count"], 14);
+        assert_eq!(
+            (full["start_line"].as_u64(), full["end_line"].as_u64()),
+            (Some(1), Some(4))
+        );
+        assert_eq!(full["truncated"], false);
+        assert_eq!(full["cursor_line"], 2);
+        assert_eq!(full["selection_end_line"], 4);
+        // The full reply also carries the identity and state fields the protocol froze.
+        for field in [
+            "doc_id",
+            "doc_version",
+            "name",
+            "path",
+            "is_draft",
+            "pending",
+            "encoding",
+            "place",
+        ] {
+            assert!(full.get(field).is_some(), "missing {field}");
+        }
+
+        let middle = read_value(&library, db, id, Some(2), Some(3))?;
+        assert_eq!(middle["body"], "第二行\n第三行");
+        assert_eq!(
+            (middle["start_line"].as_u64(), middle["end_line"].as_u64()),
+            (Some(2), Some(3))
+        );
+        assert_eq!(middle["truncated"], true);
+        // A slice still reports the real size of the document it was cut from.
+        assert_eq!(middle["line_count"], 4);
+
+        let tail = read_value(&library, db, id, Some(3), None)?;
+        assert_eq!(tail["body"], "第三行\n尾行");
+        assert_eq!(tail["end_line"], 4);
+        assert_eq!(tail["truncated"], true);
+
+        assert_eq!(
+            read_body(&library, db, id, Some(0), None)
+                .expect_err("line zero")
+                .error,
+            "invalid_request"
+        );
+        assert_eq!(
+            read_body(&library, db, id, None, Some(0))
+                .expect_err("line zero")
+                .error,
+            "invalid_request"
+        );
+        assert_eq!(
+            read_body(&library, db, id, Some(3), Some(2))
+                .expect_err("backwards")
+                .error,
+            "invalid_request"
+        );
+        assert_eq!(
+            read_body(&library, db, id, Some(5), None)
+                .expect_err("past the end")
+                .error,
+            "invalid_request"
+        );
+        // An end past the last line is clamped instead of refused.
+        let clamped = read_value(&library, db, id, None, Some(99))?;
+        assert_eq!(clamped["body"], body);
+        assert_eq!(clamped["end_line"], 4);
+        Ok(())
+    })
+}
+
+#[test]
+fn utf16_offset_to_line_counts_surrogate_pairs_and_clamps() {
+    let text = "甲😀乙\n第二行\n😀尾";
+    assert_eq!(utf16_offset_to_line(text, 0), 1);
+    assert_eq!(utf16_offset_to_line(text, 1), 1);
+    // Offset 2 is the low half of the surrogate pair, still on line 1.
+    assert_eq!(utf16_offset_to_line(text, 2), 1);
+    assert_eq!(utf16_offset_to_line(text, 5), 2);
+    assert_eq!(utf16_offset_to_line(text, 9), 3);
+    assert_eq!(utf16_offset_to_line(text, 9_999), 3);
+    assert_eq!(utf16_offset_to_line("", 0), 1);
+}
+
+#[test]
+fn a_dry_run_patch_plans_without_touching_the_library() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (library, id) = seeded(root.path(), "一\n二\n三")?;
+    library.access(|Session { db, .. }| {
+        let edits = patch::normalize_edits(&[PatchEdit::Lines {
+            start_line: 2,
+            end_line: 2,
+            insert: Some("二改".into()),
+        }])
+        .map_err(|failure| crate::error::Error::message(failure.message))?;
+        let planned = plan_patch_dry_run(db, id, 1, &edits)?.expect("a valid plan");
+        assert_eq!(planned.len(), 1);
+        assert_eq!((planned[0].from, planned[0].to), (2, 3));
+        assert_eq!(planned[0].insert, "二改");
+
+        // Nothing was written: same version, same body, no extra snapshot.
+        assert_eq!(storage::document_version(db, id)?, 1);
+        assert_eq!(chunks::read_body(db, id)?, "一\n二\n三");
+        assert_eq!(archive::list(db, id)?.len(), 1);
+
+        let stale = plan_patch_dry_run(db, id, 0, &edits)?.expect_err("a stale base");
+        assert_eq!(stale.error, "version_conflict");
+        assert_eq!(stale.current_version, Some(1));
+        assert_eq!(stale.base_version, Some(0));
+
+        // An edit outside the body is refused by the planner, still without writing.
+        let bad = patch::normalize_edits(&[PatchEdit::Lines {
+            start_line: 9,
+            end_line: 9,
+            insert: Some("越界".into()),
+        }])
+        .map_err(|failure| crate::error::Error::message(failure.message))?;
+        assert_eq!(
+            plan_patch_dry_run(db, id, 1, &bad)?
+                .expect_err("out of range")
+                .error,
+            "invalid_request"
+        );
+        assert_eq!(storage::document_version(db, id)?, 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn search_document_body_is_case_insensitive_and_counts_matches() -> Result<()> {
+    let body = "前言\n静夜思 night NIGHT\n无关\nnight";
+    let (hits, truncated) = search_document_body(body, "night", 10)?;
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["line"], 2);
+    assert_eq!(hits[0]["matches"], 2);
+    assert_eq!(hits[1]["line"], 4);
+    assert_eq!(hits[1]["matches"], 1);
+    assert_eq!(hits[0]["snippet"], "静夜思 night NIGHT");
+    assert!(!truncated);
+
+    let (limited, truncated) = search_document_body(body, "night", 1)?;
+    assert_eq!(limited.len(), 1);
+    assert!(truncated);
+
+    // A long line is cut around the first hit, with an ellipsis on every side that was removed.
+    let long = format!("{}needle{}", "甲".repeat(300), "乙".repeat(300));
+    let (hits, _) = search_document_body(&long, "needle", 10)?;
+    let snippet = hits[0]["snippet"].as_str().expect("a snippet");
+    assert!(snippet.starts_with('…'), "{snippet}");
+    assert!(snippet.ends_with('…'), "{snippet}");
+    assert!(snippet.contains("needle"));
+    assert!(
+        snippet.chars().count() <= 122,
+        "{}",
+        snippet.chars().count()
+    );
+
+    // No hit means no reply line at all.
+    assert_eq!(search_document_body(body, "没有", 10)?.0.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn workspace_folder_resolution_prefers_an_explicit_or_visible_window() {
+    let mut first = WindowSession::new("editor-1".into());
+    first.folder = Some(PathBuf::from(r"C:\写作"));
+    let mut second = WindowSession::new("editor-2".into());
+    second.folder = Some(PathBuf::from(r"C:\笔记"));
+    let mut hidden = WindowSession::new("editor-3".into());
+    hidden.folder = Some(PathBuf::from(r"C:\隐藏"));
+    let layouts = vec![(first, true), (second, false), (hidden, false)];
+
+    let (id, root) = resolve_workspace_folder(&layouts, Some("editor-2")).expect("explicit id");
+    assert_eq!(id, "editor-2");
+    assert_eq!(root, PathBuf::from(r"C:\笔记"));
+
+    // Omitted: the newest *visible* window with a folder wins.
+    let (id, root) = resolve_workspace_folder(&layouts, None).expect("a visible window");
+    assert_eq!(id, "editor-1");
+    assert_eq!(root, PathBuf::from(r"C:\写作"));
+
+    // Nothing is on screen, so the newest bound window is still usable.
+    let mut background = WindowSession::new("editor-5".into());
+    background.folder = Some(PathBuf::from(r"C:\后台"));
+    let (id, _) = resolve_workspace_folder(&[(background, false)], None).expect("a fallback");
+    assert_eq!(id, "editor-5");
+
+    assert_eq!(
+        resolve_workspace_folder(&layouts, Some("editor-9"))
+            .expect_err("a gone window")
+            .error,
+        "window_not_found"
+    );
+    assert_eq!(
+        resolve_workspace_folder(
+            &[(WindowSession::new("editor-4".into()), true)],
+            Some("editor-4")
+        )
+        .expect_err("a folderless window")
+        .error,
+        "no_workspace_folder"
+    );
+    assert_eq!(
+        resolve_workspace_folder(&[], None)
+            .expect_err("no window at all")
+            .error,
+        "no_workspace_folder"
+    );
+}
+
+#[test]
+fn revision_snapshots_are_listed_newest_first_and_readable_by_seq() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (library, id) = seeded(root.path(), "第一稿")?;
+    library.access(|Session { db, .. }| {
+        archive::save_body(db, id, "第二稿")?;
+        let revisions = archive::list(db, id)?;
+        assert_eq!(revisions.len(), 2);
+        let listed = serde_json::to_value(&revisions)?;
+        let newest = listed[0]["seq"].as_i64().expect("a seq");
+        let oldest = listed[1]["seq"].as_i64().expect("a seq");
+        assert!(newest > oldest);
+        assert!(listed[0]["written"].as_i64().is_some());
+        assert!(listed[0]["created"].as_i64().is_some());
+        assert_eq!(archive::read(db, id, newest)?, "第二稿");
+        assert_eq!(archive::read(db, id, oldest)?, "");
+        assert!(matches!(
+            archive::read(db, id, newest + 100),
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        ));
         Ok(())
     })
 }

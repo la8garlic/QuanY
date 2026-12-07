@@ -12,6 +12,9 @@ use crate::{
         ChangeOrigin, PatchEvent,
     },
     events::StatusSlots,
+    folders,
+    format::DocumentFormat,
+    outline_parse,
     patch::{self, MAX_PATCH_EDITS},
     storage::{self, Library, Session},
     windows::{self, lifecycle, session::WindowSession},
@@ -19,7 +22,10 @@ use crate::{
 use quany_protocol::{AgentCommand, Failure, Manifest, PatchEdit, Target, BODY_LIMIT};
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use std::io;
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 use tauri::{AppHandle, Manager};
 
 pub(super) fn app_error(error: impl ToString) -> Failure {
@@ -89,17 +95,202 @@ pub(super) fn target_doc(
     id.ok_or_else(|| "No document matches the selector".into())
 }
 
-pub(super) fn read_body(library: &Library, db: &Connection, id: i64) -> Result<Value> {
-    let doc = library.document(db, id)?;
-    if doc.body.len() > BODY_LIMIT {
-        return Err("Document exceeds the 4 MiB agent body limit".into());
+/// The 1-based line an offset in UTF-16 code units falls on.
+///
+/// The WebView counts in UTF-16 code units, so a cursor sitting after a surrogate pair is two
+/// units in, not one. Offsets past the end of the body clamp to the last line instead of
+/// reporting a line nobody can jump to.
+pub(super) fn utf16_offset_to_line(text: &str, offset: usize) -> usize {
+    let mut line = 1;
+    let mut consumed = 0;
+    for ch in text.chars() {
+        if consumed >= offset {
+            break;
+        }
+        consumed += ch.len_utf16();
+        if ch == '\n' {
+            line += 1;
+        }
     }
+    line.min(text.bytes().filter(|&byte| byte == b'\n').count() + 1)
+}
+
+/// The `read` reply: the whole body, or one 1-based inclusive line range of it.
+///
+/// A sliced read never materialises the rest of the document, so a 40 MiB manuscript can be
+/// paged through even though the whole-body reply is capped at [`BODY_LIMIT`]. Business failures
+/// travel as [`Failure`] so the error codes in the protocol table survive the library boundary.
+pub(super) fn read_body(
+    library: &Library,
+    db: &Connection,
+    id: i64,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> std::result::Result<Value, Failure> {
+    if start_line == Some(0) || end_line == Some(0) {
+        return Err(invalid_request("Line numbers are 1-based"));
+    }
+    if matches!((start_line, end_line), (Some(start), Some(end)) if start > end) {
+        return Err(invalid_request(
+            "start_line must not be greater than end_line",
+        ));
+    }
+    let doc = library.document(db, id).map_err(app_error)?;
+    let line_count = doc.body.bytes().filter(|&byte| byte == b'\n').count() + 1;
+    let char_count = doc.body.chars().count();
+    let cursor_line = utf16_offset_to_line(&doc.body, doc.place.cursor_start as usize);
+    let selection_end_line = utf16_offset_to_line(&doc.body, doc.place.cursor_end as usize);
+    let sliced = start_line.is_some() || end_line.is_some();
+    if !sliced && doc.body.len() > BODY_LIMIT {
+        return Err(Failure::new(
+            "body_too_large",
+            "Document exceeds the 4 MiB agent body limit",
+        ));
+    }
+    let (body, first_line, last_line, truncated) = if sliced {
+        let first_line = start_line.unwrap_or(1);
+        if first_line > line_count {
+            return Err(invalid_request(format!(
+                "start_line {first_line} is past the end of a {line_count}-line document"
+            )));
+        }
+        let last_line = end_line.unwrap_or(line_count).min(line_count);
+        let body = doc
+            .body
+            .split('\n')
+            .skip(first_line - 1)
+            .take(last_line - first_line + 1)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if body.len() > BODY_LIMIT {
+            return Err(Failure::new(
+                "body_too_large",
+                "The requested line range exceeds the 4 MiB agent body limit",
+            ));
+        }
+        (
+            body,
+            first_line,
+            last_line,
+            first_line > 1 || last_line < line_count,
+        )
+    } else {
+        (doc.body, 1, line_count, false)
+    };
     Ok(json!({
-        "doc_id": id, "doc_version": doc.doc_version, "name": doc.summary.name, "path": doc.summary.path,
-        "is_draft": doc.summary.is_draft, "pending": doc.summary.pending, "encoding": doc.summary.encoding,
-        "place": doc.place, "line_count": doc.body.bytes().filter(|&byte| byte == b'\n').count() + 1,
-        "char_count": doc.body.chars().count(), "body": doc.body,
+        "doc_id": id, "doc_version": doc.doc_version, "name": doc.summary.name,
+        "path": doc.summary.path, "is_draft": doc.summary.is_draft,
+        "pending": doc.summary.pending, "encoding": doc.summary.encoding,
+        "place": doc.place, "line_count": line_count, "char_count": char_count,
+        "start_line": first_line, "end_line": last_line, "truncated": truncated,
+        "cursor_line": cursor_line, "selection_end_line": selection_end_line, "body": body,
     }))
+}
+
+/// Pick the window whose workspace folder a tree scan or a folder search should read.
+///
+/// An explicit `window_id` must exist and be bound to a folder; otherwise the newest *visible*
+/// window with a folder wins, falling back to the newest bound window when nothing is on screen.
+/// Both failures are named codes rather than a generic message, so an agent can tell "that window
+/// is gone" from "open a folder first".
+pub(super) fn resolve_workspace_folder(
+    layouts: &[(WindowSession, bool)],
+    window_id: Option<&str>,
+) -> std::result::Result<(String, PathBuf), Failure> {
+    if let Some(window_id) = window_id {
+        let (layout, _) = layouts
+            .iter()
+            .find(|(layout, _)| layout.id == window_id)
+            .ok_or_else(|| {
+                Failure::new("window_not_found", format!("No window named {window_id}"))
+            })?;
+        let root = layout.folder.clone().ok_or_else(|| {
+            Failure::new(
+                "no_workspace_folder",
+                format!("Window {window_id} has no workspace folder"),
+            )
+        })?;
+        return Ok((layout.id.clone(), root));
+    }
+    let chosen = layouts
+        .iter()
+        .rev()
+        .find(|(layout, shown)| *shown && layout.folder.is_some())
+        .or_else(|| {
+            layouts
+                .iter()
+                .rev()
+                .find(|(layout, _)| layout.folder.is_some())
+        })
+        .ok_or_else(|| {
+            Failure::new(
+                "no_workspace_folder",
+                "No editor window has a workspace folder",
+            )
+        })?;
+    let root = chosen.0.folder.clone().ok_or_else(|| {
+        Failure::new(
+            "no_workspace_folder",
+            "No editor window has a workspace folder",
+        )
+    })?;
+    Ok((chosen.0.id.clone(), root))
+}
+
+/// Agent-facing paths always use forward slashes, whatever separator the platform stores.
+pub(super) fn slash_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// One excerpt centred on the first match of a line, with an ellipsis on every side that was cut.
+const SNIPPET_CHARS: usize = 120;
+
+fn snippet(line: &str, start: usize, end: usize) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let first = line[..start].chars().count();
+    let hit = line[start..end].chars().count();
+    let lead = SNIPPET_CHARS.saturating_sub(hit) / 2;
+    let from = first.saturating_sub(lead);
+    let to = (from + SNIPPET_CHARS).min(chars.len());
+    let mut text = String::new();
+    if from > 0 {
+        text.push('…');
+    }
+    text.extend(&chars[from..to]);
+    if to < chars.len() {
+        text.push('…');
+    }
+    text
+}
+
+/// Case-insensitive search inside one body, returning JSON hit objects and whether the limit cut
+/// the list short. Line numbers are 1-based, and `matches` counts every occurrence on the line.
+pub(super) fn search_document_body(
+    body: &str,
+    term: &str,
+    limit: usize,
+) -> Result<(Vec<Value>, bool)> {
+    let regex = regex::RegexBuilder::new(&regex::escape(term))
+        .case_insensitive(true)
+        .build()?;
+    let mut hits = Vec::new();
+    let mut truncated = false;
+    for (index, line) in body.split('\n').enumerate() {
+        let mut found = regex.find_iter(line);
+        let Some(first) = found.next() else {
+            continue;
+        };
+        if hits.len() == limit {
+            truncated = true;
+            break;
+        }
+        hits.push(json!({
+            "line": index + 1,
+            "snippet": snippet(line, first.start(), first.end()),
+            "matches": 1 + found.count(),
+        }));
+    }
+    Ok((hits, truncated))
 }
 
 pub(super) fn normalize_body(body: String) -> std::result::Result<String, Failure> {
@@ -209,6 +400,28 @@ pub(super) fn patch_body(
     }))
 }
 
+/// Validate a patch against the flushed body and report the edits it *would* apply.
+///
+/// The base version and every edit coordinate are checked exactly like a real patch, but nothing
+/// is written: no transaction, no snapshot, no viewport event. An agent can therefore preview a
+/// whole batch — or dry-run against a stale version just to learn the current one — for free.
+pub(super) fn plan_patch_dry_run(
+    db: &Connection,
+    id: i64,
+    base: u64,
+    edits: &[PatchEdit],
+) -> Result<std::result::Result<Vec<patch::Edit>, Failure>> {
+    let current = storage::document_version(db, id)?;
+    if current != base {
+        return Ok(Err(Failure::version_conflict(current, base)));
+    }
+    let text = chunks::read_body(db, id)?;
+    match patch::plan_patch(&text, edits) {
+        Ok(planned) => Ok(Ok(planned.edits)),
+        Err(failure) => Ok(Err(failure)),
+    }
+}
+
 pub(super) async fn resolve_target(
     app: &AppHandle,
     target: Target,
@@ -259,16 +472,28 @@ pub(super) async fn dispatch(
             .await
             .map_err(app_error)
         }
-        AgentCommand::Read { target } => {
+        AgentCommand::Read {
+            target,
+            start_line,
+            end_line,
+        } => {
+            if start_line == Some(0) || end_line == Some(0) {
+                return Err(invalid_request("Line numbers are 1-based"));
+            }
+            if matches!((start_line, end_line), (Some(start), Some(end)) if start > end) {
+                return Err(invalid_request(
+                    "start_line must not be greater than end_line",
+                ));
+            }
             let id = resolve_target(app, target).await?;
             let _guard = lifecycle::flush_document(app, id)
                 .await
                 .map_err(app_error)?;
             with_library(app.clone(), move |_, library, Session { db, .. }| {
-                read_body(library, db, id)
+                Ok(read_body(library, db, id, start_line, end_line))
             })
             .await
-            .map_err(app_error)
+            .map_err(app_error)?
         }
         AgentCommand::Open {
             paths,
@@ -365,12 +590,16 @@ pub(super) async fn dispatch(
             edits,
             publish,
             source,
+            dry_run,
         } => {
             if matches!(target, Target::Path(_)) {
                 return Err(Failure::new(
                     "invalid_request",
                     "Patch requires an active or document ID target",
                 ));
+            }
+            if dry_run && publish {
+                return Err(invalid_request("A dry run cannot publish"));
             }
             if edits.is_empty() || edits.len() > MAX_PATCH_EDITS {
                 return Err(invalid_request(format!(
@@ -384,7 +613,8 @@ pub(super) async fn dispatch(
             let edits = patch::normalize_edits(&edits)?;
             let id = resolve_target(app, target).await?;
             // Freeze the viewports first: the patch is expressed against the body every window
-            // already agrees on, exactly like a full-body write.
+            // already agrees on, exactly like a full-body write. A dry run needs this too, since
+            // the base it validates against is the flushed body.
             let _guard = lifecycle::flush_document(app, id)
                 .await
                 .map_err(app_error)?;
@@ -394,6 +624,16 @@ pub(super) async fn dispatch(
                         "read_only",
                         "The document is open read-only",
                     )));
+                }
+                if dry_run {
+                    let planned = match plan_patch_dry_run(db, id, base_version, &edits)? {
+                        Ok(planned) => planned,
+                        Err(failure) => return Ok(Err(failure)),
+                    };
+                    let applied_edits = planned.len();
+                    return Ok(Ok(json!({"doc_id": id, "base_version": base_version,
+                        "dry_run": true, "valid": true, "applied_edits": applied_edits,
+                        "edits": planned})));
                 }
                 let outcome = match patch_body(db, id, base_version, &edits)? {
                     Ok(outcome) => outcome,
@@ -424,6 +664,272 @@ pub(super) async fn dispatch(
                 Ok(Ok(json!({"doc_id": id, "doc_version": outcome.doc_version,
                     "applied_edits": applied_edits, "snapshot_seq": snapshot_seq,
                     "pending": summary.pending, "published": published})))
+            })
+            .await
+            .map_err(app_error)?
+        }
+        AgentCommand::Outline { target } => {
+            let id = resolve_target(app, target).await?;
+            let _guard = lifecycle::flush_document(app, id)
+                .await
+                .map_err(app_error)?;
+            with_library(app.clone(), move |_, library, Session { db, .. }| {
+                let doc = library.document(db, id)?;
+                let format = doc
+                    .summary
+                    .path
+                    .as_deref()
+                    .and_then(|path| crate::format::from_path(Path::new(path)))
+                    .unwrap_or(DocumentFormat::PlainText);
+                let line_count = doc.body.bytes().filter(|&byte| byte == b'\n').count() + 1;
+                let items = outline_parse::parse_outline(&doc.body, format);
+                let label = match format {
+                    DocumentFormat::Markdown => "md",
+                    DocumentFormat::PlainText => "txt",
+                };
+                Ok(json!({
+                    "doc_id": id, "doc_version": doc.doc_version, "format": label,
+                    "line_count": line_count, "items": items,
+                }))
+            })
+            .await
+            .map_err(app_error)
+        }
+        AgentCommand::Tree { window_id } => {
+            let (window_id, root) = with_library(app.clone(), move |app, _, Session { db, .. }| {
+                let layouts = windows::agent_windows(app, db)?;
+                Ok(resolve_workspace_folder(&layouts, window_id.as_deref()))
+            })
+            .await
+            .map_err(app_error)??;
+            // The scan walks the disk, so it must run after the library lock is released.
+            let scan_root = root.clone();
+            let folder =
+                tauri::async_runtime::spawn_blocking(move || folders::scan_folder(&scan_root))
+                    .await
+                    .map_err(app_error)?;
+            let directories: Vec<String> = folder
+                .directories
+                .iter()
+                .map(|path| slash_path(path.as_path()))
+                .collect();
+            let files: Vec<String> = folder
+                .files
+                .iter()
+                .map(|path| slash_path(path.as_path()))
+                .collect();
+            let file_meta = folder
+                .file_meta
+                .iter()
+                .map(|(path, meta)| {
+                    (
+                        slash_path(path.as_path()),
+                        json!({"modified": meta.modified, "size_bytes": meta.size_bytes}),
+                    )
+                })
+                .collect::<serde_json::Map<String, Value>>();
+            Ok(json!({
+                "window_id": window_id, "root": root.to_string_lossy().into_owned(),
+                "directories": directories, "files": files, "file_meta": file_meta,
+                "errors": folder.errors,
+            }))
+        }
+        AgentCommand::Search {
+            term,
+            target,
+            window_id,
+            max_hits,
+        } => {
+            if term.trim().is_empty() || term.len() > 256 {
+                return Err(invalid_request(
+                    "A search term carries between 1 and 256 bytes of non-blank text",
+                ));
+            }
+            if max_hits == Some(0) {
+                return Err(invalid_request("max_hits must be a positive number"));
+            }
+            let limit = max_hits.unwrap_or(100).min(200);
+            match target {
+                Some(target) => {
+                    if window_id.is_some() {
+                        return Err(invalid_request(
+                            "A document search takes a target, not a window_id",
+                        ));
+                    }
+                    let id = resolve_target(app, target).await?;
+                    let _guard = lifecycle::flush_document(app, id)
+                        .await
+                        .map_err(app_error)?;
+                    let term = term.clone();
+                    with_library(app.clone(), move |_, library, Session { db, .. }| {
+                        let doc = library.document(db, id)?;
+                        let (hits, truncated) = search_document_body(&doc.body, &term, limit)?;
+                        Ok(json!({"scope": "document", "doc_id": id,
+                            "doc_version": doc.doc_version, "hits": hits,
+                            "truncated": truncated}))
+                    })
+                    .await
+                    .map_err(app_error)
+                }
+                None => {
+                    let (window_id, root) =
+                        with_library(app.clone(), move |app, _, Session { db, .. }| {
+                            let layouts = windows::agent_windows(app, db)?;
+                            Ok(resolve_workspace_folder(&layouts, window_id.as_deref()))
+                        })
+                        .await
+                        .map_err(app_error)??;
+                    // Walking and reading the folder happens outside the library lock.
+                    let scan_root = root.clone();
+                    let scan_term = term.clone();
+                    let result = tauri::async_runtime::spawn_blocking(move || {
+                        let generation = std::sync::atomic::AtomicU64::new(1);
+                        folders::search_folder_contents(
+                            &scan_root,
+                            &scan_term,
+                            1,
+                            &generation,
+                            |_| Ok(()),
+                        )
+                    })
+                    .await
+                    .map_err(app_error)?
+                    .map_err(app_error)?;
+                    let truncated = result.truncated || result.hits.len() > limit;
+                    let hits: Vec<Value> = result
+                        .hits
+                        .into_iter()
+                        .take(limit)
+                        .map(|hit| {
+                            json!({"relative": slash_path(&hit.relative), "line": hit.line,
+                                "snippet": hit.snippet, "matches": hit.matches})
+                        })
+                        .collect();
+                    Ok(json!({"scope": "folder", "window_id": window_id,
+                        "root": root.to_string_lossy().into_owned(), "hits": hits,
+                        "truncated": truncated, "skipped_large": result.skipped_large,
+                        "errors": result.errors}))
+                }
+            }
+        }
+        AgentCommand::Revisions { target, seq } => {
+            if matches!(seq, Some(seq) if seq <= 0) {
+                return Err(invalid_request("A revision seq must be positive"));
+            }
+            let id = resolve_target(app, target).await?;
+            with_library(app.clone(), move |_, _, Session { db, .. }| {
+                let Some(seq) = seq else {
+                    let revisions = archive::list(db, id)?;
+                    return Ok(Ok(json!({"doc_id": id, "revisions": revisions})));
+                };
+                if seq <= 0 {
+                    return Ok(Err(invalid_request("A revision seq must be positive")));
+                }
+                let body = match archive::read(db, id, seq) {
+                    Ok(body) => body,
+                    Err(rusqlite::Error::QueryReturnedNoRows) => {
+                        return Ok(Err(Failure::new(
+                            "revision_not_found",
+                            format!("No revision {seq} belongs to document {id}"),
+                        )))
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                if body.len() > BODY_LIMIT {
+                    return Ok(Err(Failure::new(
+                        "body_too_large",
+                        "The revision exceeds the 4 MiB agent body limit",
+                    )));
+                }
+                let line_count = body.bytes().filter(|&byte| byte == b'\n').count() + 1;
+                let char_count = body.chars().count();
+                Ok(Ok(
+                    json!({"doc_id": id, "seq": seq, "line_count": line_count,
+                    "char_count": char_count, "body": body}),
+                ))
+            })
+            .await
+            .map_err(app_error)?
+        }
+        AgentCommand::Focus { target, line } => {
+            if line == Some(0) {
+                return Err(invalid_request("Line numbers are 1-based"));
+            }
+            let (window_id, doc_id) =
+                with_library(app.clone(), move |app, _, Session { db, tracked }| {
+                    if matches!(target, Target::Path(_)) {
+                        tracked.resolve_all(db)?;
+                    }
+                    let layouts = windows::agent_windows(app, db)?;
+                    let doc_id = match target_doc(db, target, &layouts) {
+                        Ok(id) => id,
+                        Err(error) => {
+                            return Ok(Err(Failure::new("document_not_found", error.to_string())))
+                        }
+                    };
+                    let holder = layouts
+                        .iter()
+                        .rev()
+                        .find(|(layout, shown)| {
+                            *shown && layout.tabs.iter().any(|tab| tab.doc_id == doc_id)
+                        })
+                        .or_else(|| {
+                            layouts.iter().rev().find(|(layout, _)| {
+                                layout.tabs.iter().any(|tab| tab.doc_id == doc_id)
+                            })
+                        })
+                        .map(|(layout, _)| layout.id.clone());
+                    match holder {
+                        Some(window_id) => Ok(Ok((window_id, doc_id))),
+                        None => Ok(Err(Failure::new(
+                            "not_open",
+                            "The document is not open in any editor window",
+                        ))),
+                    }
+                })
+                .await
+                .map_err(app_error)??;
+            // Native window calls run after the lock is released, never inside it.
+            let focus_id = window_id.clone();
+            windows::on_main(app, move |app| {
+                windows::focus_document(app, &focus_id, doc_id)?;
+                if let Some(line) = line {
+                    windows::jump_to_line(app, &focus_id, doc_id, Some(line))?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(app_error)?;
+            Ok(json!({"window_id": window_id, "doc_id": doc_id, "line": line}))
+        }
+        AgentCommand::Publish { target } => {
+            if matches!(target, Target::Path(_)) {
+                return Err(invalid_request(
+                    "Publish requires an active or document ID target",
+                ));
+            }
+            let id = resolve_target(app, target).await?;
+            let _guard = lifecycle::flush_document(app, id)
+                .await
+                .map_err(app_error)?;
+            with_library(app.clone(), move |app, _, Session { db, tracked }| {
+                if !documents::is_document_open_writable(db, id)? {
+                    return Ok(Err(Failure::new(
+                        "read_only",
+                        "The document is open read-only",
+                    )));
+                }
+                if storage::document_summary(db, id)?.path.is_none() {
+                    return Ok(Err(Failure::new(
+                        "unlinked_draft",
+                        "A draft with no linked file cannot be published",
+                    )));
+                }
+                let updated = publish_with_events(app, db, tracked, id, None, false)?;
+                let doc_version = storage::document_version(db, id)?;
+                Ok(Ok(json!({"doc_id": id, "doc_version": doc_version,
+                    "path": updated.path, "pending": updated.pending,
+                    "published": !updated.pending})))
             })
             .await
             .map_err(app_error)?

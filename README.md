@@ -42,7 +42,7 @@ npm run distribute
 - [私密报告漏洞](SECURITY.md) · [仓库管理与发版](docs/maintaining.zh-CN.md)
 - [发行记录](https://github.com/la8garlic/QuanY/releases)
 
-[Agent CLI 使用说明](docs/cli.zh-CN.md)
+[Agent CLI 使用说明](docs/cli.zh-CN.md) · [MCP 接入说明](docs/mcp.zh-CN.md)
 
 ## 许可证
 
