@@ -269,10 +269,53 @@ pub(super) fn raise_without_focus(window: &WebviewWindow) -> Result<()> {
     raised
 }
 
-pub(super) fn capture_geometry(app: &AppHandle, layout: &mut WindowSession) -> Result<()> {
-    let window = live(app, &layout.id)?;
+/// Geometry read straight from a live native window, without touching [`crate::storage::Library`].
+#[derive(Clone, Debug)]
+pub(super) struct CapturedGeometry {
+    pub(super) geometry: Geometry,
+    pub(super) pinned: bool,
+    /// True when the size came from `WINDOWPLACEMENT.rcNormalPosition` (an outer rectangle rather
+    /// than `inner_size`), so a stored normal inner size should win when only the frame differs.
+    from_placement: bool,
+}
+
+/// Non-client frame padding (invisible DWM resize borders) around a borderless Windows frame.
+const MAX_FRAME_DELTA: u32 = 32;
+
+/// Keep the exact normal `inner_size` when a maximized/minimized window only differs from the
+/// previously persisted geometry by Windows' non-client frame thickness, preventing gradual size
+/// inflation across maximized restarts.
+fn reconcile_geometry(captured: CapturedGeometry, previous: Option<&Geometry>) -> Geometry {
+    let mut geometry = captured.geometry;
+    if captured.from_placement {
+        if let Some(prev) = previous {
+            let dw = geometry.width.saturating_sub(prev.width);
+            let dh = geometry.height.saturating_sub(prev.height);
+            if prev.width > 0
+                && prev.height > 0
+                && prev.width <= geometry.width
+                && prev.height <= geometry.height
+                && dw <= MAX_FRAME_DELTA
+                && dh <= MAX_FRAME_DELTA
+            {
+                geometry.width = prev.width;
+                geometry.height = prev.height;
+            }
+        }
+    }
+    geometry
+}
+
+pub(super) fn apply_captured_geometry(layout: &mut WindowSession, captured: CapturedGeometry) {
+    let pinned = captured.pinned;
+    layout.geometry = Some(reconcile_geometry(captured, layout.geometry.as_ref()));
+    layout.pinned = pinned;
+}
+
+pub(super) fn capture_window_geometry(window: &WebviewWindow) -> Result<CapturedGeometry> {
     let maximized = window.is_maximized()?;
-    let (position, size) = if maximized || window.is_minimized()? {
+    let from_placement = maximized || window.is_minimized()?;
+    let (position, size) = if from_placement {
         // WINDOWPLACEMENT reports the normal rectangle in work-area coordinates.
         let raw = window.hwnd()?.0 as usize;
         let mut placement = None;
@@ -284,6 +327,7 @@ pub(super) fn capture_geometry(app: &AppHandle, layout: &mut WindowSession) -> R
                         .GetWindowPlacement(&mut normal)
                         .map(|()| normal.rcNormalPosition),
                 );
+                return false;
             }
             true
         })?;
@@ -298,31 +342,54 @@ pub(super) fn capture_geometry(app: &AppHandle, layout: &mut WindowSession) -> R
         (
             PhysicalPosition::new(x, y),
             PhysicalSize::new(
-                (normal.right - normal.left) as u32,
-                (normal.bottom - normal.top) as u32,
+                normal.right.saturating_sub(normal.left).max(1) as u32,
+                normal.bottom.saturating_sub(normal.top).max(1) as u32,
             ),
         )
     } else {
         (window.outer_position()?, window.inner_size()?)
     };
-    layout.geometry = Some(Geometry {
-        x: position.x,
-        y: position.y,
-        width: size.width,
-        height: size.height,
-        maximized,
-    });
-    layout.pinned = window.is_always_on_top()?;
-    Ok(())
+    Ok(CapturedGeometry {
+        geometry: Geometry {
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: size.height,
+            maximized,
+        },
+        pinned: window.is_always_on_top()?,
+        from_placement,
+    })
+}
+
+pub(super) fn capture_geometry_by_id(app: &AppHandle, id: &str) -> Result<CapturedGeometry> {
+    let window = live(app, id)?;
+    capture_window_geometry(&window)
+}
+
+/// Snapshot the live geometry of every open main editor without holding [`crate::storage::Library`].
+pub(super) fn capture_all_live_geometries(app: &AppHandle) -> HashMap<String, CapturedGeometry> {
+    let mut captured = HashMap::new();
+    for (id, window) in app.webview_windows() {
+        if super::is_main_editor(&id) {
+            if let Ok(geometry) = capture_window_geometry(&window) {
+                captured.insert(id, geometry);
+            }
+        }
+    }
+    captured
 }
 
 pub fn save_layouts(app: &AppHandle) -> Result<()> {
+    // Capture every live Win32 rect *before* taking the library mutex so no native call runs
+    // under `Library::access`.
+    let captured = capture_all_live_geometries(app);
     app.state::<crate::storage::Library>()
         .access(|crate::storage::Session { db, .. }| {
             let tx = db.transaction()?;
             for mut layout in super::session::list(&tx)? {
-                if super::manager::listed_window(app, &layout.id) {
-                    capture_geometry(app, &mut layout)?;
+                if let Some(geometry) = captured.get(&layout.id).cloned() {
+                    apply_captured_geometry(&mut layout, geometry);
                     super::session::save(&tx, &mut layout)?;
                 }
             }
@@ -335,14 +402,18 @@ pub fn save_layouts(app: &AppHandle) -> Result<()> {
 /// drag or resize never causes the other windows to repaint mid-gesture.
 pub(super) fn persist_geometry(app: &AppHandle, id: &str, ticket: u64) -> Result<()> {
     let manager = app.state::<WindowManager>();
-    if !manager.geometry().claim(id, ticket) || app.get_webview_window(id).is_none() {
+    if !manager.geometry().claim(id, ticket) {
         return Ok(());
     }
+    let Some(window) = app.get_webview_window(id) else {
+        return Ok(());
+    };
+    let captured = capture_window_geometry(&window)?;
     app.state::<crate::storage::Library>()
         .access(|crate::storage::Session { db, .. }| {
             let tx = db.transaction()?;
             let mut layout = super::session::require(&tx, id)?;
-            capture_geometry(app, &mut layout)?;
+            apply_captured_geometry(&mut layout, captured);
             super::session::save(&tx, &mut layout)?;
             tx.commit()?;
             Ok(())
@@ -391,9 +462,17 @@ fn tab_drop_height(ui_scale: UiScale, dpi_scale: f64, viewport: LogicalSize<f64>
 pub fn probe_tab_drop(app: &AppHandle, source_id: &str) -> Result<TabDropTarget> {
     live(app, source_id)?;
     let point = winsafe::GetCursorPos()?;
-    let ui_scale = app
-        .state::<crate::storage::Library>()
-        .access(|crate::storage::Session { db, .. }| crate::storage::pref(db, "ui_scale"))?;
+    let manager = app.state::<WindowManager>();
+    let ui_scale = match manager.ui_scale() {
+        Some(scale) => scale,
+        None => {
+            let scale: UiScale = app.state::<crate::storage::Library>().access(
+                |crate::storage::Session { db, .. }| crate::storage::pref(db, "ui_scale"),
+            )?;
+            manager.set_ui_scale(scale);
+            scale
+        }
+    };
     let mut hits = HashMap::new();
     for (id, window) in app.webview_windows() {
         if !super::is_main_editor(&id)
@@ -418,8 +497,9 @@ pub fn probe_tab_drop(app: &AppHandle, source_id: &str) -> Result<TabDropTarget>
     let mut target = None;
     if !hits.is_empty() {
         winsafe::EnumWindows(|candidate| {
-            if target.is_none() {
-                target = hits.remove(&(candidate.ptr() as usize));
+            if let Some(found) = hits.remove(&(candidate.ptr() as usize)) {
+                target = Some(found);
+                return false;
             }
             true
         })?;
@@ -484,5 +564,61 @@ mod tests {
             tab_drop_height(UiScale::Compact, 1.0, LogicalSize::new(416.0, 280.0)),
             56
         );
+    }
+
+    #[test]
+    fn placement_capture_preserves_normal_inner_size_without_frame_inflation() {
+        let previous = Geometry {
+            x: 100,
+            y: 80,
+            width: 1040,
+            height: 740,
+            maximized: false,
+        };
+        // Maximized WINDOWPLACEMENT returns the outer rect (16px wider, 8px taller from DWM frame).
+        let placement = CapturedGeometry {
+            geometry: Geometry {
+                x: 100,
+                y: 80,
+                width: 1056,
+                height: 748,
+                maximized: true,
+            },
+            pinned: false,
+            from_placement: true,
+        };
+        let reconciled = reconcile_geometry(placement, Some(&previous));
+        assert_eq!((reconciled.width, reconciled.height), (1040, 740));
+        assert!(reconciled.maximized);
+
+        // A genuinely different normal size (e.g. resized by 200px) adopts the new dimensions.
+        let resized = CapturedGeometry {
+            geometry: Geometry {
+                x: 50,
+                y: 50,
+                width: 1280,
+                height: 900,
+                maximized: true,
+            },
+            pinned: true,
+            from_placement: true,
+        };
+        let reconciled = reconcile_geometry(resized, Some(&previous));
+        assert_eq!((reconciled.width, reconciled.height), (1280, 900));
+
+        // Direct normal-state capture always replaces previous dimensions verbatim.
+        let normal = CapturedGeometry {
+            geometry: Geometry {
+                x: 100,
+                y: 80,
+                width: 1050,
+                height: 745,
+                maximized: false,
+            },
+            pinned: false,
+            from_placement: false,
+        };
+        let reconciled = reconcile_geometry(normal, Some(&previous));
+        assert_eq!((reconciled.width, reconciled.height), (1050, 745));
     }
 }

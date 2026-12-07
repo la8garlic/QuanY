@@ -5,14 +5,17 @@
 //! released. Keeping the native calls at the end is what stops `Library::access` from being held
 //! across a `WebView2` call that might re-enter the main thread.
 use super::{
-    commit_window, destroy, emit_session,
+    create_editor_layout, destroy, emit_session,
     history::{self, Closed},
     live,
     manager::{listed_window, WindowManager},
-    native::{capture_geometry, focus, show_when_ready},
+    native::{
+        apply_captured_geometry, capture_all_live_geometries, capture_geometry_by_id, focus,
+        show_when_ready,
+    },
     new_editor, on_main, session,
     session::{Geometry, WindowSession, WindowTab},
-    spawn_window, update_layout, DocumentJump,
+    spawn_committed_window, spawn_window, update_layout, DocumentJump,
 };
 use crate::{
     error::Result,
@@ -27,9 +30,12 @@ use tauri::{AppHandle, Emitter, Manager};
 /// Build the native windows of the last session, or a single fresh one.
 pub fn restore(app: &AppHandle, visible: bool) -> Result<()> {
     let manager = app.state::<WindowManager>();
-    app.state::<Library>().access(|Session { db, tracked }| {
+    let (layouts, fresh) = app.state::<Library>().access(|Session { db, tracked }| {
         let sessions = session::list(db)?;
         let restore: bool = storage::pref(db, "restore_session")?;
+        if let Ok(scale) = storage::pref::<storage::UiScale>(db, "ui_scale") {
+            manager.set_ui_scale(scale);
+        }
         let max = sessions
             .iter()
             .filter_map(|layout| layout.id.strip_prefix("editor-")?.parse().ok())
@@ -47,24 +53,33 @@ pub fn restore(app: &AppHandle, visible: bool) -> Result<()> {
                 }
             }
             tx.commit()?;
-            new_editor(app, db, None, None, visible)?;
-            return Ok(());
+            let fresh = create_editor_layout(app, db, None, None, visible)?;
+            return Ok((vec![fresh], true));
         }
-        let mut editors = sessions.iter().peekable();
-        if editors.peek().is_none() {
-            new_editor(app, db, None, None, visible)?;
+        if sessions.is_empty() {
+            let fresh = create_editor_layout(app, db, None, None, visible)?;
+            return Ok((vec![fresh], true));
         }
-        while let Some(layout) = editors.next() {
+        for layout in &sessions {
             for tab in &layout.tabs {
                 tracked.track(db, tab.doc_id)?;
             }
-            let window = spawn_window(app, layout)?;
-            if visible {
-                show_when_ready(app, &window, editors.peek().is_none())?;
-            }
         }
-        Ok(())
-    })
+        Ok((sessions, false))
+    })?;
+    // Native WebView2 construction runs strictly after the library lock is released.
+    let mut editors = layouts.iter().peekable();
+    while let Some(layout) = editors.next() {
+        let window = if fresh {
+            spawn_committed_window(app, layout, true)?
+        } else {
+            spawn_window(app, layout)?
+        };
+        if visible {
+            show_when_ready(app, &window, editors.peek().is_none())?;
+        }
+    }
+    Ok(())
 }
 
 pub fn open_new_editor(
@@ -74,8 +89,7 @@ pub fn open_new_editor(
 ) -> Result<WindowSession> {
     app.state::<crate::windows::lifecycle::Coordinator>()
         .ensure_idle()?;
-    app.state::<Library>()
-        .access(|Session { db, .. }| new_editor(app, db, folder, tab, true))
+    new_editor(app, folder, tab, true)
 }
 
 pub fn focus_document(app: &AppHandle, id: &str, doc_id: i64) -> Result<()> {
@@ -142,15 +156,13 @@ pub fn summon_main(app: &AppHandle) -> Result<()> {
 fn summon(app: &AppHandle) -> Result<()> {
     app.state::<crate::windows::lifecycle::Coordinator>()
         .ensure_idle()?;
-    let ids = app.state::<Library>().access(|Session { db, .. }| {
-        let ids = live_editor_ids(app, db)?;
-        if ids.is_empty() {
-            new_editor(app, db, None, None, true)?;
-        }
-        Ok(ids)
-    })?;
-    // Only once the library lock is released may the windows be touched.
-    if !ids.is_empty() {
+    let ids = app
+        .state::<Library>()
+        .access(|Session { db, .. }| live_editor_ids(app, db))?;
+    // Only once the library lock is released may windows be created or raised.
+    if ids.is_empty() {
+        new_editor(app, None, None, true)?;
+    } else {
         raise_editor_windows(app, &ids)?;
     }
     Ok(())
@@ -203,32 +215,38 @@ pub fn agent_windows(
 pub fn agent_draft(app: &AppHandle, new_window: bool, body: &str) -> Result<(i64, String)> {
     app.state::<crate::windows::lifecycle::Coordinator>()
         .ensure_idle()?;
-    app.state::<Library>().access(|Session { db, .. }| {
-        let target = if new_window {
-            None
-        } else {
-            recent_main(db, |id| app.get_webview_window(id).is_some())?.map(|layout| layout.id)
-        };
-        let tx = db.transaction()?;
-        let doc_id = storage::insert_scratch_with_body(&tx, body)?;
-        let tab = WindowTab::new(doc_id, false);
-        if let Some(target) = target {
-            let mut layout = session::require(&tx, &target)?;
-            layout.insert_tab(tab, layout.tabs.len());
-            session::save(&tx, &mut layout)?;
-            session::raise(&tx, &target)?;
-            tx.commit()?;
-            emit_session(app, &layout)?;
-            focus(app, &live(app, &target)?)?;
-            jump_to(app, &target, DocumentJump { doc_id, line: None })?;
-            Ok((doc_id, target))
-        } else {
-            tx.commit()?;
-            let layout = new_editor(app, db, None, Some(tab), true)?;
-            jump_to(app, &layout.id, DocumentJump { doc_id, line: None })?;
-            Ok((doc_id, layout.id))
-        }
-    })
+    let (doc_id, layout, created_new) =
+        app.state::<Library>().access(|Session { db, .. }| {
+            let target = if new_window {
+                None
+            } else {
+                recent_main(db, |id| app.get_webview_window(id).is_some())?.map(|layout| layout.id)
+            };
+            let tx = db.transaction()?;
+            let doc_id = storage::insert_scratch_with_body(&tx, body)?;
+            let tab = WindowTab::new(doc_id, false);
+            if let Some(target) = target {
+                let mut layout = session::require(&tx, &target)?;
+                layout.insert_tab(tab, layout.tabs.len());
+                session::save(&tx, &mut layout)?;
+                session::raise(&tx, &target)?;
+                tx.commit()?;
+                Ok((doc_id, layout, false))
+            } else {
+                tx.commit()?;
+                let layout = create_editor_layout(app, db, None, Some(tab), true)?;
+                Ok((doc_id, layout, true))
+            }
+        })?;
+    if created_new {
+        let window = spawn_committed_window(app, &layout, true)?;
+        focus(app, &window)?;
+    } else {
+        emit_session(app, &layout)?;
+        focus(app, &live(app, &layout.id)?)?;
+    }
+    jump_to(app, &layout.id, DocumentJump { doc_id, line: None })?;
+    Ok((doc_id, layout.id))
 }
 
 /// Open files or folders, honouring `--new-window`, `--read-only`, `--create` and `--line`.
@@ -260,53 +278,72 @@ pub async fn open_paths(
         let id = on_main(app, move |app| {
             app.state::<crate::windows::lifecycle::Coordinator>()
                 .ensure_idle()?;
-            app.state::<Library>().access(|Session { db, .. }| {
-                let layouts = session::list(db)?;
-                let target = if options.new_window {
-                    folder.is_none().then_some(target.as_deref()).flatten()
-                } else {
-                    session::route(&layouts, folder.as_deref())
-                };
-                let target = target.filter(|id| {
-                    !options.read_only
-                        || !layouts.iter().any(|layout| {
-                            layout.id == *id
-                                && layout
-                                    .tabs
-                                    .iter()
-                                    .any(|tab| Some(tab.doc_id) == doc_id && !tab.read_only)
-                        })
-                });
-                let id = if let Some(id) = target {
-                    let window = live(app, id)?;
-                    if let Some(doc_id) = doc_id {
-                        attach_document(app, db, id, doc_id, options.read_only)?;
+            let (layout, created_new, updated) =
+                app.state::<Library>().access(|Session { db, .. }| {
+                    let layouts: Vec<_> = session::list(db)?
+                        .into_iter()
+                        .filter(|layout| app.get_webview_window(&layout.id).is_some())
+                        .collect();
+                    let target = if options.new_window {
+                        folder.is_none().then_some(target.as_deref()).flatten()
+                    } else {
+                        session::route(&layouts, folder.as_deref())
+                    };
+                    let target = target.filter(|id| {
+                        app.get_webview_window(id).is_some()
+                            && (!options.read_only
+                                || !layouts.iter().any(|layout| {
+                                    layout.id == *id
+                                        && layout
+                                            .tabs
+                                            .iter()
+                                            .any(|tab| Some(tab.doc_id) == doc_id && !tab.read_only)
+                                }))
+                    });
+                    if let Some(id) = target {
+                        let tx = db.transaction()?;
+                        let mut layout = session::require(&tx, id)?;
+                        let updated = if let Some(doc_id) = doc_id {
+                            attach_tab(&mut layout, doc_id, options.read_only)?;
+                            session::save(&tx, &mut layout)?;
+                            true
+                        } else {
+                            false
+                        };
+                        session::raise(&tx, id)?;
+                        tx.commit()?;
+                        Ok((layout, false, updated))
+                    } else {
+                        let layout = create_editor_layout(
+                            app,
+                            db,
+                            folder,
+                            doc_id.map(|doc_id| WindowTab::new(doc_id, options.read_only)),
+                            true,
+                        )?;
+                        Ok((layout, true, false))
                     }
-                    focus(app, &window)?;
-                    session::raise(db, id)?;
-                    id.to_owned()
-                } else {
-                    new_editor(
-                        app,
-                        db,
-                        folder,
-                        doc_id.map(|doc_id| WindowTab::new(doc_id, options.read_only)),
-                        true,
-                    )?
-                    .id
-                };
-                if let Some(doc_id) = doc_id {
-                    jump_to(
-                        app,
-                        &id,
-                        DocumentJump {
-                            doc_id,
-                            line: options.line,
-                        },
-                    )?;
+                })?;
+            if created_new {
+                let window = spawn_committed_window(app, &layout, true)?;
+                focus(app, &window)?;
+            } else {
+                if updated {
+                    emit_session(app, &layout)?;
                 }
-                Ok(id)
-            })
+                focus(app, &live(app, &layout.id)?)?;
+            }
+            if let Some(doc_id) = doc_id {
+                jump_to(
+                    app,
+                    &layout.id,
+                    DocumentJump {
+                        doc_id,
+                        line: options.line,
+                    },
+                )?;
+            }
+            Ok(layout.id)
         })
         .await?;
         if options.new_window {
@@ -357,7 +394,7 @@ pub fn attach_document(
 pub fn close_tab(app: &AppHandle, id: &str, tab_id: i64) -> Result<WindowSession> {
     app.state::<crate::windows::lifecycle::Coordinator>()
         .ensure_idle()?;
-    app.state::<Library>().access(|Session { db, tracked }| {
+    let layout = app.state::<Library>().access(|Session { db, tracked }| {
         let tx = db.transaction()?;
         let mut layout = session::require(&tx, id)?;
         let (position, tab) = layout.remove_tab(tab_id)?;
@@ -382,18 +419,24 @@ pub fn close_tab(app: &AppHandle, id: &str, tab_id: i64) -> Result<WindowSession
                 },
             );
         }
-        emit_session(app, &layout)?;
         Ok(layout)
-    })
+    })?;
+    emit_session(app, &layout)?;
+    Ok(layout)
 }
 
 pub fn set_pinned(app: &AppHandle, id: &str, pinned: bool) -> Result<WindowSession> {
     let window = live(app, id)?;
-    update_layout(app, id, |_, layout| {
-        window.set_always_on_top(pinned)?;
+    let previous = window.is_always_on_top()?;
+    window.set_always_on_top(pinned)?;
+    let updated = update_layout(app, id, |_, layout| {
         layout.pinned = pinned;
         Ok(())
-    })
+    });
+    if updated.is_err() {
+        let _ = window.set_always_on_top(previous);
+    }
+    updated
 }
 
 pub fn bind_folder(app: &AppHandle, id: &str, folder: Option<PathBuf>) -> Result<WindowSession> {
@@ -403,31 +446,37 @@ pub fn bind_folder(app: &AppHandle, id: &str, folder: Option<PathBuf>) -> Result
     }
     app.state::<crate::windows::lifecycle::Coordinator>()
         .ensure_idle()?;
-    app.state::<Library>().access(|Session { db, .. }| {
+    let (layout, previous) = app.state::<Library>().access(|Session { db, .. }| {
         let tx = db.transaction()?;
         let mut layout = session::require(&tx, id)?;
         let previous = std::mem::replace(&mut layout.folder, folder);
         session::save(&tx, &mut layout)?;
         tx.commit()?;
-        if previous != layout.folder {
-            app.state::<WindowManager>().cancel_search(id);
-            let watches = app.state::<crate::folders::WorkspaceWatch>();
-            super::acquire_watch(app, &layout);
-            if let Some(previous) = previous {
-                watches.release(&previous);
-            }
+        Ok((layout, previous))
+    })?;
+    if previous != layout.folder {
+        app.state::<WindowManager>().cancel_search(id);
+        let watches = app.state::<crate::folders::WorkspaceWatch>();
+        super::acquire_watch(app, &layout);
+        if let Some(previous) = previous {
+            watches.release(&previous);
         }
-        emit_session(app, &layout)?;
-        Ok(layout)
-    })
+    }
+    emit_session(app, &layout)?;
+    Ok(layout)
 }
 
 pub fn close_window(app: &AppHandle, id: &str) -> Result<()> {
-    app.state::<Library>().access(|Session { db, tracked }| {
+    // Capture live Win32 rects before taking the library lock so neither `guard_burst` nor
+    // `capture_geometry` invokes Win32 APIs while holding `Library::access`.
+    let closing_geometry = capture_geometry_by_id(app, id)?;
+    let live_geometries = capture_all_live_geometries(app);
+    let closed_layout = app.state::<Library>().access(|Session { db, tracked }| {
         let tx = db.transaction()?;
         let mut layout = session::require(&tx, id)?;
-        history::guard_burst(app, &tx, true)?;
-        capture_geometry(app, &mut layout)?;
+        history::guard_burst_with_geometries(app, &tx, true, &live_geometries)?;
+        apply_captured_geometry(&mut layout, closing_geometry);
+        let destroy_layout = layout.clone();
         session::erase(&tx, id)?;
         let mut remove = Vec::new();
         if storage::pref::<bool>(&tx, "silent_empty_draft")? {
@@ -438,7 +487,6 @@ pub fn close_window(app: &AppHandle, id: &str) -> Result<()> {
             }
         }
         tx.commit()?;
-        destroy(app, &layout)?;
         for doc_id in remove {
             history::forget_document(db, doc_id);
             layout.remove_document(doc_id);
@@ -453,8 +501,9 @@ pub fn close_window(app: &AppHandle, id: &str) -> Result<()> {
             // reopened window resolves the same active viewport.
             history::record(db, Closed::Window(layout));
         }
-        Ok(())
-    })
+        Ok(destroy_layout)
+    })?;
+    destroy(app, &closed_layout)
 }
 
 pub fn detach_tab(
@@ -467,25 +516,49 @@ pub fn detach_tab(
 ) -> Result<WindowSession> {
     app.state::<crate::windows::lifecycle::Coordinator>()
         .ensure_idle()?;
-    app.state::<Library>().access(|Session { db, .. }| {
-        let tx = db.transaction()?;
-        let mut source = session::require(&tx, source_id)?;
-        capture_geometry(app, &mut source)?;
-        let mut target = WindowSession::new(app.state::<WindowManager>().next_id());
-        if inherit_folder {
-            target.folder.clone_from(&source.folder);
+    let source_geometry = capture_geometry_by_id(app, source_id)?;
+    let (original_source, source, target, close_source) =
+        app.state::<Library>().access(|Session { db, .. }| {
+            let tx = db.transaction()?;
+            let mut source = session::require(&tx, source_id)?;
+            apply_captured_geometry(&mut source, source_geometry);
+            let original_source = source.clone();
+            let mut target = WindowSession::new(app.state::<WindowManager>().next_id());
+            if inherit_folder {
+                target.folder.clone_from(&source.folder);
+            }
+            target.geometry = source.geometry.as_ref().map(|g| Geometry {
+                x,
+                y,
+                maximized: false,
+                ..g.clone()
+            });
+            let close_source = session::move_tab(&tx, &mut source, &mut target, tab_id, 0)?;
+            tx.commit()?;
+            Ok((original_source, source, target, close_source))
+        })?;
+    let window = match super::native::construct(app, &target) {
+        Ok(window) => {
+            super::acquire_watch(app, &target);
+            app.emit("windows-changed", ())?;
+            window
         }
-        target.geometry = source.geometry.as_ref().map(|g| Geometry {
-            x,
-            y,
-            maximized: false,
-            ..g.clone()
-        });
-        let close_source = session::move_tab(&tx, &mut source, &mut target, tab_id, 0)?;
-        let window = commit_window(app, tx, &target)?;
-        finish_transfer(app, &source, &target, &window, close_source)?;
-        Ok(target)
-    })
+        Err(error) => {
+            // Roll back the detached tab onto its original window so a failed WebView2 build
+            // never loses the user's tab or leaves an orphaned target row behind.
+            let mut restored = original_source;
+            let _ = app.state::<Library>().access(|Session { db, .. }| {
+                let tx = db.transaction()?;
+                session::erase(&tx, &target.id)?;
+                session::save(&tx, &mut restored)?;
+                tx.commit()?;
+                Ok(())
+            });
+            return Err(error);
+        }
+    };
+    finish_transfer(app, &source, &target, &window, close_source)?;
+    Ok(target)
 }
 
 fn finish_transfer(
@@ -521,39 +594,75 @@ pub fn transfer_tab(
         return Err(format!("Window {target_id} is unavailable for tab drops").into());
     }
     let window = live(app, target_id)?;
-    app.state::<Library>().access(|Session { db, .. }| {
-        let tx = db.transaction()?;
-        let mut source = session::require(&tx, source_id)?;
-        let mut target = session::require(&tx, target_id)?;
-        let close_source = session::move_tab(&tx, &mut source, &mut target, tab_id, position)?;
-        tx.commit()?;
-        finish_transfer(app, &source, &target, &window, close_source)?;
-        Ok(target)
-    })
+    let (source, target, close_source) =
+        app.state::<Library>().access(|Session { db, .. }| {
+            let tx = db.transaction()?;
+            let mut source = session::require(&tx, source_id)?;
+            let mut target = session::require(&tx, target_id)?;
+            let close_source = session::move_tab(&tx, &mut source, &mut target, tab_id, position)?;
+            tx.commit()?;
+            Ok((source, target, close_source))
+        })?;
+    finish_transfer(app, &source, &target, &window, close_source)?;
+    Ok(target)
+}
+
+/// Split non-target session rows into windows that actually have a live WebView2 (which should be
+/// merged and destroyed) and stale orphaned rows (which should only be erased from SQLite).
+fn partition_merge_sources(
+    sessions: Vec<WindowSession>,
+    target_id: &str,
+    is_live: impl Fn(&str) -> bool,
+) -> (Vec<WindowSession>, Vec<String>) {
+    let mut live_others = Vec::new();
+    let mut stale_ids = Vec::new();
+    for layout in sessions {
+        if layout.id == target_id {
+            continue;
+        }
+        if is_live(&layout.id) {
+            live_others.push(layout);
+        } else {
+            stale_ids.push(layout.id);
+        }
+    }
+    (live_others, stale_ids)
 }
 
 pub fn merge_all_windows(app: &AppHandle, target_id: &str) -> Result<WindowSession> {
     let window = live(app, target_id)?;
-    app.state::<Library>().access(|Session { db, .. }| {
+    let (target, live_others) = app.state::<Library>().access(|Session { db, .. }| {
         let tx = db.transaction()?;
         let mut target = session::require(&tx, target_id)?;
-        let others: Vec<_> = session::list(&tx)?
-            .into_iter()
-            .filter(|layout| layout.id != target_id)
-            .collect();
-        for source in &others {
+        let (live_others, stale_ids) =
+            partition_merge_sources(session::list(&tx)?, target_id, |id| {
+                app.get_webview_window(id).is_some()
+            });
+        for source in &live_others {
             session::merge_tabs(&mut target, source);
             session::erase(&tx, &source.id)?;
         }
+        for stale_id in &stale_ids {
+            session::erase(&tx, stale_id)?;
+        }
         session::save(&tx, &mut target)?;
         tx.commit()?;
-        for source in &others {
-            destroy(app, source)?;
+        Ok((target, live_others))
+    })?;
+    let mut first_error = None;
+    for source in &live_others {
+        if let Err(error) = destroy(app, source) {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
         }
-        emit_session(app, &target)?;
-        focus(app, &window)?;
-        Ok(target)
-    })
+    }
+    emit_session(app, &target)?;
+    focus(app, &window)?;
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    Ok(target)
 }
 
 #[cfg(test)]
@@ -625,5 +734,22 @@ mod tests {
             assert_eq!(layout.active_tab, Some(layout.tabs[1].tab_id));
             Ok(())
         })
+    }
+
+    /// Stale non-live rows left in `windows` must be erased during merge without ever being
+    /// passed to native teardown (which would abort mid-loop with "Window has closed").
+    #[test]
+    fn merge_partition_separates_live_sources_from_stale_rows() {
+        let sessions = vec![
+            WindowSession::new("editor-1".into()),
+            WindowSession::new("editor-2".into()),
+            WindowSession::new("editor-3".into()),
+            WindowSession::new("editor-4".into()),
+        ];
+        let (live_others, stale_ids) =
+            partition_merge_sources(sessions, "editor-1", |id| id != "editor-3");
+        let live_ids: Vec<&str> = live_others.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(live_ids, ["editor-2", "editor-4"]);
+        assert_eq!(stale_ids, ["editor-3"]);
     }
 }

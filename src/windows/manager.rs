@@ -46,6 +46,7 @@ pub struct WindowManager {
     drag: TabDragPreview,
     geometry: GeometryDebouncer,
     burst: Mutex<BurstGuard>,
+    ui_scale: Mutex<Option<storage::UiScale>>,
 }
 
 /// The three per-window bits that always change together: who bootstrapped, who is on screen and
@@ -305,6 +306,20 @@ impl WindowManager {
 
     pub fn cancel_search(&self, window_id: &str) {
         self.searches.cancel(window_id);
+    }
+
+    pub fn set_ui_scale(&self, scale: storage::UiScale) {
+        *self
+            .ui_scale
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(scale);
+    }
+
+    pub fn ui_scale(&self) -> Option<storage::UiScale> {
+        *self
+            .ui_scale
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Drop every trace of a window that was destroyed.

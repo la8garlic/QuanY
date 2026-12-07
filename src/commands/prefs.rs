@@ -60,8 +60,16 @@ pub async fn set_pref(app: AppHandle, window: WebviewWindow, key: String, value:
         }
         _ => (),
     }
+    let updated_scale = if key == "ui_scale" {
+        serde_json::from_value::<storage::UiScale>(value.clone()).ok()
+    } else {
+        None
+    };
     with_library(app, move |app, _, Session { db, .. }| {
         storage::set_pref(db, &key, &value)?;
+        if let Some(scale) = updated_scale {
+            app.state::<windows::WindowManager>().set_ui_scale(scale);
+        }
         emit_pref(app, key, value)
     })
     .await
