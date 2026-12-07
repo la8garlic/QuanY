@@ -116,8 +116,14 @@ export function App() {
   const splitMode = markdownActive && prefs.md_edit_mode === "split" && !overlays.reading;
   const activeTab = layout?.tabs.find(tab => tab.tab_id === activeTabId);
   const active = editor?.active ?? null;
+  /**
+   * Whether any surface is actually showing the outline: the paper-edge ruler, the standalone
+   * outline window, or the CommandHub. With none of them open the hook must not subscribe to the
+   * body or the caret, otherwise plain typing re-renders this whole shell.
+   */
+  const outlineNeeded = prefs.margin_outline || outlineOpen || overlays.control === "hub";
   /** The headings of the visible document, shared by the margin ruler, the hub and the outline window. */
-  const outline = useOutline(editor ?? null, activeFormat);
+  const outline = useOutline(editor ?? null, activeFormat, outlineNeeded);
   /** What the standalone outline window shows as "the document it follows". */
   const activeDocTitle = activeSummary
     ? (activeSummary.path
@@ -452,7 +458,8 @@ export function App() {
               view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: body }, annotations: isolateHistory.of("full"), userEvent: "input.restore" });
             }} close={overlays.closeControl} />}
           {overlays.control === "layouts" && <Layouts close={overlays.closeControl} />}
-          {overlays.find && active && !overlays.reading && <FindBar view={editor!.view} request={overlays.find} close={overlays.closeFind} />}
+          {overlays.find && active && !overlays.reading && <FindBar view={editor!.view} request={overlays.find} close={overlays.closeFind}
+            subscribeBody={editor!.subscribeBody} />}
         </Suspense>
         {overlays.convert !== null && <ConvertCard docId={overlays.convert} editor={editor!} run={run} save={save} close={overlays.closeConvert} />}
         {diskConflict && <DiskConflictBanner conflict={diskConflict} editor={editor!} run={run} save={save}

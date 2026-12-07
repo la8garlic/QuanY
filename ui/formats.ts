@@ -11,6 +11,15 @@ interface DocumentFormat {
 }
 
 const outlineBlocks = new WeakMap<Text, readonly OutlineItem[]>();
+/**
+ * Headings of one node, relative to that node's own start.
+ *
+ * The document tree is persistent: an edit rebuilds only the nodes on the path to the change and
+ * reuses every other leaf by identity. Caching per node therefore turns a keystroke into a rescan
+ * of the touched line plus a merge of the untouched siblings, instead of a full walk with a regex
+ * over every line of the document.
+ */
+const plainNodes = new WeakMap<Text, readonly RawOutlineItem[]>();
 const markdownOutlines = new WeakMap<Text, readonly OutlineItem[]>();
 const chineseNumber = "[\\d０-９〇零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+";
 const chapter = new RegExp("^第\\s*" + chineseNumber + "\\s*[章节回卷幕]");
@@ -26,31 +35,35 @@ function withRatio(items: readonly RawOutlineItem[], doc: Text): readonly Outlin
   return items.map(item => ({ ...item, ratio: item.pos / span }));
 }
 
-function plainItems(doc: Text): RawOutlineItem[] {
+function plainItems(doc: Text): readonly RawOutlineItem[] {
+  const known = plainNodes.get(doc);
+  if (known) return known;
   const items: RawOutlineItem[] = [];
   if (doc.children) {
     let pos = 0, lines = 0;
     for (const child of doc.children) {
+      // An untouched child answers from the cache; only its offset has to be added.
       for (const item of plainItems(child)) {
         items.push({ ...item, pos: item.pos + pos, line: item.line + lines });
       }
       pos += child.length + 1;
       lines += child.lines;
     }
-    return items;
-  }
-  let pos = 0, line = 1;
-  for (const raw of doc.iterLines()) {
-    const title = raw.trim();
-    const markdown = /^(#{1,2})\s+(.+)$/.exec(title);
-    if (markdown) {
-      items.push({ level: markdown[1] === "#" ? 1 : 2, title: markdown[2]!, pos, line });
-    } else if (chapter.test(title) || section.test(title)) {
-      items.push({ level: chapter.test(title) ? 1 : 2, title, pos, line });
+  } else {
+    let pos = 0, line = 1;
+    for (const raw of doc.iterLines()) {
+      const title = raw.trim();
+      const markdown = /^(#{1,2})\s+(.+)$/.exec(title);
+      if (markdown) {
+        items.push({ level: markdown[1] === "#" ? 1 : 2, title: markdown[2]!, pos, line });
+      } else if (chapter.test(title) || section.test(title)) {
+        items.push({ level: chapter.test(title) ? 1 : 2, title, pos, line });
+      }
+      pos += raw.length + 1;
+      line++;
     }
-    pos += raw.length + 1;
-    line++;
   }
+  plainNodes.set(doc, items);
   return items;
 }
 

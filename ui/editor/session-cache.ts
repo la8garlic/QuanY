@@ -99,11 +99,19 @@ export class SessionCache {
       const overCount = this.views.size >= capacity;
       const overBudget = victims.length > 1 && this.backgroundChars() > maxCachedChars;
       if (!overCount && !overBudget) return;
-      const victim = victims[0]!;
-      await this.port.evict(victim);
-      if (victim === this.port.visible() || this.port.pending(victim.tabId)) return;
-      this.views.delete(victim.tabId);
-      this.port.forget(victim.tabId);
+      // A candidate that became visible or still holds unsent edits cannot be dropped, but that
+      // must not end the whole pass: the next oldest viewport may well be flushable.
+      let evicted = false;
+      for (const victim of victims) {
+        await this.port.evict(victim);
+        if (victim === this.port.visible() || this.port.pending(victim.tabId)) continue;
+        this.views.delete(victim.tabId);
+        this.port.forget(victim.tabId);
+        evicted = true;
+        break;
+      }
+      // Every candidate was kept, so trying again would only repeat the same flushes.
+      if (!evicted) return;
     }
   }
 }

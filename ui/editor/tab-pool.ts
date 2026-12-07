@@ -77,7 +77,9 @@ export class TabPool implements EditorPort {
       visible: () => this.visible,
       dead: () => this.dead,
       build: (tabId, data, readOnly) => createSession(this.prefs, this.updates, tabId, data, readOnly, this.formatOf(data.summary)),
-      attach: (session, data, remote) => this.sync.attach(session, data, remote),
+      // Review state first: `sync.attach` may apply a queued remote patch straight away, and the
+      // tracker silently drops a change recorded for a viewport it has no state for yet.
+      attach: (session, data, remote) => { this.review.attach(session.tabId); this.sync.attach(session, data, remote); },
       loaded: async (session, data) => {
         this.updateMetadata(data.summary);
         this.refreshMarkdown(session);
@@ -382,6 +384,7 @@ export class TabPool implements EditorPort {
         const session = createSession(this.prefs, this.updates, tab.tab_id, place, tab.read_only, this.formatOf(data.summary));
         this.cache.push(session);
         this.summaries.set(session.docId, session.summary);
+        this.review.attach(session.tabId);
         this.sync.attach(session, place, []);
         this.refreshMarkdown(session);
         if (!this.passive && session.summary.pending && session.summary.path) this.sync.schedule(session);

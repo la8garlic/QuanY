@@ -77,6 +77,10 @@ function smartEnter(view: EditorView): boolean {
 
   const insert = "\n" + item.continuation;
   const at = main.head;
+  // The caret sits before or inside the marker itself: Enter must simply break the line here.
+  // Continuing would stamp a second marker onto the tail of the line (`\n- - 正文`), so hand the
+  // key back to CodeMirror's ordinary newline instead.
+  if (at < line.from + item.prefixLength) return false;
   view.dispatch({ changes: { from: at, to: at, insert }, selection: EditorSelection.cursor(at + insert.length) });
   return true;
 }

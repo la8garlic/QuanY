@@ -6,7 +6,6 @@ import { headingFoldExtension } from "./editor/heading-fold";
 import type { DocumentExtension } from "./formats";
 import { t } from "./i18n";
 import type { CaretGuide } from "./preferences";
-import { documentCounts } from "./statistics";
 import type { Place } from "./ipc";
 
 export const remoteSync = Annotation.define<boolean>();
@@ -56,6 +55,9 @@ export function page(view: EditorView, backwards: boolean) {
 const typewriterScroll = EditorView.updateListener.of(update => {
   if (!update.selectionSet && !update.docChanged) return;
   if (!update.view.hasFocus) return;
+  // While an IME is composing, scrolling the page would drag the candidate window away from
+  // the caret; the caret is not really moving yet, so nothing is scrolled.
+  if (update.view.composing) return;
   if (update.transactions.length && update.transactions.every(transaction => transaction.annotation(remoteSync))) return;
   update.view.requestMeasure({
     read: view => view.coordsAtPos(view.state.selection.main.head),
@@ -326,7 +328,13 @@ export function flashLines(view: EditorView, positions: readonly number[]) {
   try {
     view.dispatch({ effects: setJumpFlash.of({ positions, token }) });
     window.setTimeout(() => {
-      try { view.dispatch({ effects: clearJumpFlash.of(token) }); } catch { /* the view is gone */ }
+      try {
+        // The single editor view may already show another tab. Clearing a token this document
+        // never carried would dispatch a pointless transaction into the wrong viewport, so the
+        // clear is only sent while this flash is still the one on screen.
+        if (view.state.field(jumpFlashField, false)?.token !== token) return;
+        view.dispatch({ effects: clearJumpFlash.of(token) });
+      } catch { /* the view is gone */ }
     }, 850);
   } catch { /* the view is gone */ }
 }
@@ -367,7 +375,7 @@ export function writingState(doc: string | Text, place: Place, readOnly: boolean
     doc,
     selection: EditorSelection.single(Math.min(doc.length, place.cursor_start), Math.min(doc.length, place.cursor_end)),
     extensions: [
-      documentCounts, keys, history(), unfocusedSelection, spacing.of(spaced ? paragraphSpacing : []), updates,
+      keys, history(), unfocusedSelection, spacing.of(spaced ? paragraphSpacing : []), updates,
       typewriter.of(typewriterMode ? typewriterScroll : []),
       caretGuide.of(caretGuideExtension(caretGuideMode)),
       folding.of(foldExtensionFor(format)),

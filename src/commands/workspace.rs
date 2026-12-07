@@ -20,7 +20,7 @@ use std::{
     process::Command,
     sync::atomic::Ordering,
 };
-use tauri::{ipc::Channel, AppHandle, Manager, WebviewWindow};
+use tauri::{ipc::Channel, AppHandle, Emitter, Manager, WebviewWindow};
 
 /// The longest link this build will ever hand to the shell.
 const URL_LIMIT: usize = 2048;
@@ -48,6 +48,15 @@ pub fn validate_external_url(url: &str) -> Result<&str> {
             "A link cannot contain whitespace or control characters",
         ));
     }
+    // The prefix checks above only look at text; parsing proves it really is a URL with a host,
+    // so `http:\\evil` or `https:///path` can never reach the shell as a bare path.
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|_| Error::validation("A link must be a valid http:// or https:// URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(Error::validation(
+            "Only an http:// or https:// link with a host can be opened",
+        ));
+    }
     Ok(trimmed)
 }
 
@@ -57,7 +66,10 @@ pub fn validate_external_url(url: &str) -> Result<&str> {
 pub async fn open_external_url(window: WebviewWindow, url: String) -> Ipc<()> {
     windows::require_app_window(&window)?;
     let url = validate_external_url(&url).map_err(|error| error.to_string())?;
-    Command::new("explorer.exe")
+    // Resolve Explorer from %SystemRoot% instead of trusting the PATH: a hijacked search order
+    // would otherwise let any directory drop its own `explorer.exe` in front of the real one.
+    let root = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
+    Command::new(PathBuf::from(root).join("explorer.exe"))
         .arg(url)
         .spawn()
         .map(|_| ())
@@ -220,7 +232,9 @@ pub async fn choose_document_path(
         storage::pref(db, "default_folder")
     })
     .await?;
-    let mut dialog = rfd::AsyncFileDialog::new().set_directory(dir);
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .set_directory(dir);
     let preferred = preferred_format.unwrap_or_default();
     let open_filters = format::open_dialog_filters();
     let save_filters = format::save_dialog_filters(preferred);
@@ -340,13 +354,27 @@ pub async fn delete_workspace_path(
     with_library(app, move |app, _, Session { db, tracked }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         let root = workspace(db, &target)?;
-        files::delete_workspace_path(
+        // The viewport rows are dropped by the cascading delete, so the windows that have to be
+        // told to fall back to a sibling tab must be collected *before* anything is removed.
+        let path = folders::path_in_folder(&root, Path::new(&relative))?;
+        let affected = match crate::db::documents::find_id_by_path(db, &path)? {
+            Some(id) => session::recipients(db, id)?,
+            None => Vec::new(),
+        };
+        if let Some(deleted_id) = files::delete_workspace_path(
             db,
             tracked,
             &root,
             Path::new(&relative),
             Path::new(&expected_path),
-        )
+        )? {
+            windows::history::forget_document(db, deleted_id);
+            app.emit("document-deleted", deleted_id)?;
+            for id in affected {
+                windows::emit_session(app, &session::require(db, &id)?)?;
+            }
+        }
+        Ok(())
     })
     .await
 }
