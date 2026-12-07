@@ -10,11 +10,15 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::Connection;
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Listener, Manager};
+
+/// A flush round or the exit sequence owns the windows for a while, so re-check on a longer
+/// backoff instead of re-reading every open document on each 185 ms batch.
+const IDLE_BACKOFF: Duration = Duration::from_millis(500);
 
 enum Request {
     Sync,
@@ -141,6 +145,81 @@ impl WatchAccess for DocumentWatch {
     }
 }
 
+/// Drop the verbatim `\\?\` prefix so a notification and a stored document path that name the
+/// same file compare equal.
+fn comparable(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    let Some(rest) = text.strip_prefix(r"\\?\") else {
+        return path.to_path_buf();
+    };
+    if rest.len() > 3 && rest.is_char_boundary(3) && rest[..3].eq_ignore_ascii_case("UNC") {
+        return PathBuf::from(format!(r"\\{}", &rest[3..]));
+    }
+    PathBuf::from(rest)
+}
+
+fn same_component(left: &Component<'_>, right: &Component<'_>) -> bool {
+    left.as_os_str().to_string_lossy().to_lowercase()
+        == right.as_os_str().to_string_lossy().to_lowercase()
+}
+
+/// Whether both paths name the same file, ignoring case and the verbatim prefix.
+fn same_path_ci(left: &Path, right: &Path) -> bool {
+    let (left, right) = (comparable(left), comparable(right));
+    let mut left = left.components();
+    let mut right = right.components();
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if same_component(&a, &b) => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Whether `path` lives strictly inside `directory`, ignoring case.
+fn is_inside_ci(path: &Path, directory: &Path) -> bool {
+    let (path, directory) = (comparable(path), comparable(directory));
+    let mut rest = path.components();
+    for expected in directory.components() {
+        let Some(actual) = rest.next() else {
+            return false;
+        };
+        if !same_component(&actual, &expected) {
+            return false;
+        }
+    }
+    rest.next().is_some()
+}
+
+/// Whether a notification belongs to QuanY's own staging: `tempfile` writes `.tmpXXXXXX`
+/// entries next to the document it replaces, and a parked backup lives in a sibling
+/// directory of the same shape. Open documents are always `.txt` or `.md`, so ignoring these
+/// can never drop a real change.
+fn is_internal_temp(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase());
+    let temp_extension = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("tmp"));
+    temp_extension
+        || name.is_some_and(|name| name.starts_with(".tmp") && path.extension().is_none())
+}
+
+/// Whether one notification batch touches an open document.
+///
+/// A concrete file path only wakes the document it names; the parent-directory fallback
+/// applies solely when the event path is itself a directory holding the document, which is
+/// how directory renames and vague directory notifications arrive. Matching on a shared
+/// parent would make every sibling change — including QuanY's own autosave staging — re-read
+/// and byte-compare every open document in the folder.
+fn event_touches_document(events: &[PathBuf], path: &Path) -> bool {
+    events.iter().any(|event| {
+        !is_internal_temp(event) && (same_path_ci(event, path) || is_inside_ci(path, event))
+    })
+}
+
 fn should_skip_focus_check(
     changed_by_notify: bool,
     retrying: bool,
@@ -206,20 +285,36 @@ fn run(
                 .expect("document conflicts lock poisoned")
                 .retain(|id, _| current.contains_key(id));
             let mut focused = HashSet::new();
+            if app.state::<Coordinator>().ensure_idle().is_err() {
+                // Keep the established `previous` mapping: dropping it would force a full
+                // disk comparison of every open document once the round ends. Replay the
+                // whole batch after a longer backoff so nothing is lost either.
+                let send = watch.send.clone();
+                let pending = std::mem::take(&mut paths);
+                let pending_focus = std::mem::take(&mut focus);
+                let pending_retries = std::mem::take(&mut retries);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(IDLE_BACKOFF).await;
+                    let _ = send.send(Request::Sync);
+                    if !pending.is_empty() {
+                        let _ = send.send(Request::Paths(pending));
+                    }
+                    for window in pending_focus {
+                        let _ = send.send(Request::Focus(window));
+                    }
+                    for (id, attempt) in pending_retries {
+                        let _ = send.send(Request::Retry(id, attempt));
+                    }
+                });
+                return Ok(());
+            }
             for window in focus {
                 if let Some(layout) = crate::windows::session::find(db, &window)? {
                     focused.extend(layout.tabs.into_iter().map(|tab| tab.doc_id));
                 }
             }
-            if app.state::<Coordinator>().ensure_idle().is_err() {
-                previous.clear();
-                watch.sync();
-                return Ok(());
-            }
             for (&id, path) in &current {
-                let changed = paths.iter().any(|event| {
-                    path == event || path.starts_with(event) || path.parent() == event.parent()
-                });
+                let changed = event_touches_document(&paths, path);
                 let retrying = retries.contains_key(&id);
                 let path_changed = sync && previous.get(&id) != Some(path);
                 if focused.contains(&id) && !changed && !retrying && !path_changed {
@@ -324,6 +419,52 @@ mod tests {
             len,
             modified: Some(UNIX_EPOCH + Duration::from_secs(seconds)),
         }
+    }
+
+    #[test]
+    fn a_sibling_change_does_not_wake_a_document() {
+        let a = PathBuf::from(r"C:\notes\a.txt");
+        let b = PathBuf::from(r"C:\notes\b.txt");
+        assert!(!event_touches_document(&[b], &a));
+        assert!(event_touches_document(&[a.clone()], &a));
+        // The notification may spell the same file differently.
+        assert!(event_touches_document(
+            &[PathBuf::from(r"c:\NOTES\A.TXT")],
+            &a
+        ));
+        assert!(event_touches_document(
+            &[PathBuf::from(r"\\?\C:\notes\a.txt")],
+            &a
+        ));
+    }
+
+    #[test]
+    fn a_directory_notification_wakes_every_document_inside() {
+        let a = PathBuf::from(r"C:\notes\a.txt");
+        assert!(event_touches_document(&[PathBuf::from(r"C:\notes")], &a));
+        assert!(event_touches_document(&[PathBuf::from(r"C:\")], &a));
+        assert!(!event_touches_document(&[PathBuf::from(r"C:\other")], &a));
+        assert!(!event_touches_document(
+            &[PathBuf::from(r"C:\notes\a.txt.bak")],
+            &a
+        ));
+    }
+
+    #[test]
+    fn staging_files_next_to_a_document_are_ignored() {
+        let a = PathBuf::from(r"C:\notes\a.txt");
+        for staged in [
+            r"C:\notes\.tmpAbC123",
+            r"C:\notes\.tmpAbC123\a.txt",
+            r"C:\notes\a.txt.tmp",
+        ] {
+            assert!(!event_touches_document(&[PathBuf::from(staged)], &a));
+        }
+        // A real document whose name merely starts like the staging prefix stays watched.
+        assert!(event_touches_document(
+            &[PathBuf::from(r"C:\notes\.tmp.txt")],
+            &PathBuf::from(r"C:\notes\.tmp.txt")
+        ));
     }
 
     #[test]
