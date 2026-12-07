@@ -7,7 +7,8 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
+    fs::{self, File},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -18,6 +19,14 @@ pub const BUILTIN_IDS: [&str; 4] = ["night", "paper", "mist", "sage"];
 pub const DEFAULT_LIGHT: &str = "paper";
 pub const DEFAULT_DARK: &str = "night";
 pub const CHART_SLOTS: usize = 8;
+/// The longest id [`is_safe_id`] accepts.
+const MAX_ID_LEN: usize = 48;
+/// The prefix every exported template id carries.
+const STEM_PREFIX: &str = "custom-";
+/// The widest suffix [`export_template`] appends (`-2` … `-99`).
+const MAX_SUFFIX_LEN: usize = 3;
+/// The last suffix [`export_template`] is willing to try before giving up.
+const MAX_SUFFIX: u32 = 99;
 
 const BUILTIN_SOURCES: [(&str, &str); 4] = [
     ("night", include_str!("../themes/night.json")),
@@ -350,14 +359,20 @@ fn read_user_theme(
     builtins: &BTreeMap<String, ResolvedTheme>,
     seen: &mut BTreeSet<String>,
 ) -> Result<ResolvedTheme, String> {
-    let metadata = fs::metadata(path).map_err(|error| format!("cannot read file: {error}"))?;
-    if metadata.len() > MAX_THEME_BYTES {
+    // The size is checked on the bytes actually read, not on a `metadata` call that a
+    // racing writer could outgrow: one byte past the cap is enough to stop the read.
+    let file = File::open(path).map_err(|error| format!("cannot read file: {error}"))?;
+    let mut source = String::new();
+    let read = file
+        .take(MAX_THEME_BYTES + 1)
+        .read_to_string(&mut source)
+        .map_err(|error| format!("cannot read file: {error}"))?;
+    if read as u64 > MAX_THEME_BYTES {
         return Err(format!(
             "file is larger than {} KiB",
             MAX_THEME_BYTES / 1024
         ));
     }
-    let source = fs::read_to_string(path).map_err(|error| format!("cannot read file: {error}"))?;
     let parsed = parse(&source)?;
     if BUILTIN_IDS.contains(&parsed.id.as_str()) {
         return Err(format!(
@@ -444,20 +459,48 @@ fn json_string(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned())
 }
 
-fn template_json(base: &ResolvedTheme) -> String {
+/// `extends` may only name a built-in theme, so a custom base falls back to the built-in
+/// that matches its mode. Without this an exported template would be rejected on reload.
+fn template_extends(base: &ResolvedTheme) -> &'static str {
+    match BUILTIN_IDS
+        .iter()
+        .find(|id| **id == base.id.as_str())
+        .copied()
+    {
+        Some(id) => id,
+        None if base.mode == "dark" => DEFAULT_DARK,
+        None => DEFAULT_LIGHT,
+    }
+}
+
+/// `custom-<base>`, shortened so that even the widest suffix keeps the id legal.
+/// Only the characters [`is_safe_id`] accepts are kept, so the stem is always safe.
+fn template_stem(base_id: &str) -> String {
+    let room = (MAX_ID_LEN - MAX_SUFFIX_LEN).saturating_sub(STEM_PREFIX.len());
+    let mut stem = String::from(STEM_PREFIX);
+    stem.extend(
+        base_id
+            .chars()
+            .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_' || *c == '-')
+            .take(room),
+    );
+    while stem.ends_with('-') {
+        stem.pop();
+    }
+    stem
+}
+
+fn template_json(base: &ResolvedTheme, id: &str, extends_id: &str) -> String {
     let mut out = String::from("{\n");
     out.push_str(&format!("  \"schema_version\": {SCHEMA_VERSION},\n"));
-    out.push_str(&format!(
-        "  \"id\": {},\n",
-        json_string(&format!("custom-{}", base.id))
-    ));
+    out.push_str(&format!("  \"id\": {},\n", json_string(id)));
     out.push_str(&format!(
         "  \"name\": {{ \"zh\": {}, \"en\": {} }},\n",
         json_string(&format!("自定义 · {}", base.name.zh)),
         json_string(&format!("Custom · {}", base.name.en))
     ));
     out.push_str(&format!("  \"mode\": {},\n", json_string(&base.mode)));
-    out.push_str(&format!("  \"extends\": {},\n", json_string(&base.id)));
+    out.push_str(&format!("  \"extends\": {},\n", json_string(extends_id)));
     out.push_str("  \"_readme\": [\n");
     let readme = [
         "只需保留想覆盖的字段，其余自动继承 extends 指向的基座主题。",
@@ -518,18 +561,44 @@ fn template_json(base: &ResolvedTheme) -> String {
 }
 
 /// Write a ready-to-edit template modelled on `base`. An existing file is never touched:
-/// the name gains a `-2`, `-3`, … suffix instead.
+/// the name gains a `-2`, `-3`, … suffix instead, and the id inside the file follows the
+/// name so two exports never collide on reload.
+///
+/// The file is created with `create_new`, so the "does this name exist?" check and the
+/// write are one atomic operation rather than a `path.exists()` race.
 pub fn export_template(dir: &Path, base: &ResolvedTheme) -> io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
-    let stem = format!("custom-{}", base.id);
-    let mut path = dir.join(format!("{stem}.json"));
-    let mut suffix = 2;
-    while path.exists() {
-        path = dir.join(format!("{stem}-{suffix}.json"));
-        suffix += 1;
+    let extends_id = template_extends(base);
+    let stem = template_stem(&base.id);
+    let mut attempt: u32 = 1;
+    loop {
+        let id = if attempt == 1 {
+            stem.clone()
+        } else {
+            format!("{stem}-{attempt}")
+        };
+        let path = dir.join(format!("{id}.json"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(template_json(base, &id, extends_id).as_bytes())?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if attempt >= MAX_SUFFIX {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("{stem}-{MAX_SUFFIX}.json already exists"),
+                    ));
+                }
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
     }
-    fs::write(&path, template_json(base))?;
-    Ok(path)
 }
 
 #[cfg(test)]
@@ -879,5 +948,103 @@ mod tests {
             assert_eq!(theme.syntax, base.syntax);
             assert_eq!(theme.chart, base.chart);
         }
+    }
+
+    /// The old exporter wrote `"id": "custom-paper"` into `custom-paper-2.json`, so the second
+    /// export made the whole folder unloadable. Both files must now load, with distinct ids.
+    #[test]
+    fn exporting_twice_yields_two_loadable_themes_with_unique_ids() {
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+        let base = builtin("paper");
+        let first = export_template(dir.path(), &base).unwrap_or_else(|error| panic!("{error}"));
+        let second = export_template(dir.path(), &base).unwrap_or_else(|error| panic!("{error}"));
+        assert_ne!(first, second);
+
+        let listing = load(dir.path());
+        assert!(listing.issues.is_empty(), "{:?}", listing.issues);
+        let custom: Vec<&ResolvedTheme> = listing
+            .themes
+            .iter()
+            .filter(|theme| !theme.builtin)
+            .collect();
+        assert_eq!(custom.len(), 2, "both exports must load");
+        let ids: BTreeSet<&str> = custom.iter().map(|theme| theme.id.as_str()).collect();
+        assert_eq!(ids.len(), 2, "the two ids must differ");
+        assert_eq!(
+            ids,
+            BTreeSet::from(["custom-paper", "custom-paper-2"]),
+            "the id must follow the file name"
+        );
+    }
+
+    /// `extends` may only name a built-in theme, so exporting from a custom base used to
+    /// produce a file that `parse` rejected on the spot.
+    #[test]
+    fn a_template_exported_from_a_custom_theme_still_loads() {
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+        write(
+            dir.path(),
+            "ink.json",
+            r##"{ "schema_version": 1, "id": "ink-blue", "name": "墨蓝", "mode": "dark",
+                 "colors": { "accent": "#123456" } }"##,
+        );
+        let base = load(dir.path())
+            .themes
+            .into_iter()
+            .find(|theme| theme.id == "ink-blue")
+            .unwrap_or_else(|| panic!("the custom base theme is missing"));
+        assert!(!base.builtin);
+
+        let path = export_template(dir.path(), &base).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("custom-ink-blue.json")
+        );
+
+        let listing = load(dir.path());
+        assert!(listing.issues.is_empty(), "{:?}", listing.issues);
+        let exported = listing
+            .themes
+            .iter()
+            .find(|theme| theme.id == "custom-ink-blue")
+            .unwrap_or_else(|| panic!("the exported template did not load"));
+        // A dark custom base must fall back to the built-in dark base, never to itself.
+        assert_eq!(exported.mode, "dark");
+        assert_eq!(exported.colors, base.colors);
+    }
+
+    /// A base id long enough that `custom-<id>-99` would overflow the 48-character cap must
+    /// still yield a legal id, otherwise the exported file cannot be loaded back.
+    #[test]
+    fn a_long_base_id_is_truncated_into_a_legal_template_id() {
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+        let mut base = builtin("paper");
+        base.id = "a".repeat(MAX_ID_LEN);
+        base.builtin = false;
+
+        let first = export_template(dir.path(), &base).unwrap_or_else(|error| panic!("{error}"));
+        let second = export_template(dir.path(), &base).unwrap_or_else(|error| panic!("{error}"));
+        let third = export_template(dir.path(), &base).unwrap_or_else(|error| panic!("{error}"));
+        let names: Vec<String> = [&first, &second, &third]
+            .iter()
+            .map(|path| {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        for name in &names {
+            assert!(is_safe_id(name), "{name} is not a legal id");
+        }
+
+        let listing = load(dir.path());
+        assert!(listing.issues.is_empty(), "{:?}", listing.issues);
+        let ids: BTreeSet<&str> = listing
+            .themes
+            .iter()
+            .filter(|theme| !theme.builtin)
+            .map(|theme| theme.id.as_str())
+            .collect();
+        assert_eq!(ids.len(), 3, "three exports must yield three unique ids");
     }
 }
