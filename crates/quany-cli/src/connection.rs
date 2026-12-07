@@ -11,6 +11,7 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -72,6 +73,9 @@ struct Profile {
 struct Discovery {
     profiles: Vec<Profile>,
     launch: Option<usize>,
+    /// The user named a workspace, through `--workspace` or `QUANY_DATA_DIR`. A broken manifest is
+    /// then a real error; during automatic probing it only disqualifies one candidate.
+    explicit: bool,
 }
 
 fn not_running() -> Failure {
@@ -141,6 +145,7 @@ fn profiles(
                 gui,
             }],
             launch: Some(0),
+            explicit: true,
         };
     }
 
@@ -190,6 +195,7 @@ fn profiles(
     Discovery {
         profiles,
         launch: dev_launch.or(portable_launch).or(installed_launch),
+        explicit: false,
     }
 }
 
@@ -197,10 +203,23 @@ fn valid_hex(value: &str, size: usize) -> bool {
     value.len() == size && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// A manifest that cannot be trusted. While probing automatically this only rules out one
+/// candidate — a portable install left behind after its data directory was deleted must not stop
+/// the CLI from finding the profile that *is* running. Naming a workspace explicitly is different:
+/// the user asked for that one profile, so the failure is theirs to see.
+fn stale_manifest(explicit: bool, failure: Failure) -> Result<Option<(File, Manifest)>, Failure> {
+    if explicit {
+        Err(failure)
+    } else {
+        Ok(None)
+    }
+}
+
 fn connect(
     profile: &Profile,
     started: Instant,
     limit: Duration,
+    explicit: bool,
 ) -> Result<Option<(File, Manifest)>, Failure> {
     let path = profile.data.join(MANIFEST);
     let mut bytes = Vec::new();
@@ -210,17 +229,31 @@ fn connect(
         Err(error) => return Err(io_error(error)),
     };
     if bytes.len() > 65536 {
-        return Err(Failure::new(
-            "invalid_manifest",
-            "The QuanY bridge manifest is too large",
-        ));
+        return stale_manifest(
+            explicit,
+            Failure::new("invalid_manifest", "The QuanY bridge manifest is too large"),
+        );
     }
-    let info: Manifest = serde_json::from_slice(&bytes)
-        .map_err(|error| Failure::new("invalid_manifest", error.to_string()))?;
-    if info.mode != profile.mode.name()
-        || fs::canonicalize(&info.data_dir).map_err(io_error)?
-            != fs::canonicalize(&profile.data).map_err(io_error)?
-    {
+    let info: Manifest = match serde_json::from_slice(&bytes) {
+        Ok(info) => info,
+        Err(error) => {
+            return stale_manifest(
+                explicit,
+                Failure::new("invalid_manifest", error.to_string()),
+            )
+        }
+    };
+    let same_dir = match (
+        fs::canonicalize(&info.data_dir),
+        fs::canonicalize(&profile.data),
+    ) {
+        (Ok(manifest), Ok(candidate)) => manifest == candidate,
+        // A manifest whose workspace no longer exists is simply not the running editor: the
+        // directory was removed, or the profile has never been created.
+        (Err(error), _) | (_, Err(error)) if error.kind() == io::ErrorKind::NotFound => false,
+        (Err(error), _) | (_, Err(error)) => return Err(io_error(error)),
+    };
+    if info.mode != profile.mode.name() || !same_dir {
         return Ok(None);
     }
     if !info
@@ -229,10 +262,13 @@ fn connect(
         .is_some_and(|suffix| valid_hex(suffix, 16))
         || !valid_hex(&info.token, 64)
     {
-        return Err(Failure::new(
-            "invalid_manifest",
-            "Invalid QuanY bridge pipe name or token",
-        ));
+        return stale_manifest(
+            explicit,
+            Failure::new(
+                "invalid_manifest",
+                "Invalid QuanY bridge pipe name or token",
+            ),
+        );
     }
     loop {
         match OpenOptions::new().read(true).write(true).open(&info.pipe) {
@@ -321,7 +357,7 @@ fn open(
     limit: Duration,
 ) -> Result<Option<(File, Manifest)>, Failure> {
     for profile in &discovery.profiles {
-        if let Some(found) = connect(profile, started, limit)? {
+        if let Some(found) = connect(profile, started, limit, discovery.explicit)? {
             return Ok(Some(found));
         }
     }
@@ -394,7 +430,7 @@ pub fn subscribe(
     topics: Vec<EventTopic>,
 ) -> Result<Subscription, Failure> {
     let (started, discovery) = discover(workspace, dev)?;
-    let (mut pipe, info) = open(&discovery, started, limit)?.ok_or_else(not_running)?;
+    let (pipe, info) = open(&discovery, started, limit)?.ok_or_else(not_running)?;
     let bytes = serde_json::to_vec(&Request {
         token: info.token,
         command: AgentCommand::Subscribe { topics },
@@ -406,14 +442,33 @@ pub fn subscribe(
             "Request exceeds the bridge frame limit",
         ));
     }
-    pipe.write_all(&bytes).map_err(io_error)?;
-    pipe.write_all(b"\n").map_err(io_error)?;
-    pipe.flush().map_err(io_error)?;
+    // A named pipe blocks once its buffer fills, and a peer that never drains it would hang this
+    // call forever. Handshake writes therefore go through a worker so the deadline can be enforced.
+    let (send, receive) = mpsc::sync_channel(1);
+    let mut writer = pipe.try_clone().map_err(io_error)?;
+    thread::Builder::new()
+        .name("quany-subscribe".into())
+        .spawn(move || {
+            let written = writer
+                .write_all(&bytes)
+                .and_then(|()| writer.write_all(b"\n"))
+                .and_then(|()| writer.flush());
+            let _ = send.send(written);
+        })
+        .map_err(io_error)?;
+    receive
+        .recv_timeout(limit)
+        .map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => timeout(),
+            mpsc::RecvTimeoutError::Disconnected => {
+                Failure::new("io_error", "The subscribe worker stopped")
+            }
+        })?
+        .map_err(io_error)?;
     Ok(Subscription {
         reader: BufReader::new(pipe),
     })
 }
-
 impl Subscription {
     /// Block until the next event arrives. `Ok(None)` means the editor closed the stream.
     pub fn next_event(&mut self) -> Result<Option<BridgeEvent>, Failure> {
@@ -464,9 +519,8 @@ fn launch_gui(profile: &Profile, exe: &Path) -> Result<(), Failure> {
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
     match profile.mode {
-        Mode::Workspace => {
-            launcher.env("QUANY_CLI_LAUNCH_WORKSPACE", &profile.data);
-        }
+        // The workspace already travels in `--workspace`; a separate variable was never read.
+        Mode::Workspace => (),
         Mode::Dev => {
             launcher.env("QUANY_ENV", "dev");
         }

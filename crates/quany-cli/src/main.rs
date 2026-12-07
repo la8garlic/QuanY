@@ -185,7 +185,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
     let mut workspace = None;
     let mut json = false;
     let mut dev = false;
-    let mut timeout = 5000;
+    let mut timeout = None;
     let mut options = Options::default();
     while let Some(arg) = args.next() {
         let flag = arg.to_str();
@@ -199,7 +199,11 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
             Some("--json") => json = true,
             Some("--dev") => dev = true,
             Some("--workspace") => set(&mut workspace, value()?.into(), "Specify one workspace")?,
-            Some("--timeout") => timeout = number("--timeout", value()?)?,
+            Some("--timeout") => set(
+                &mut timeout,
+                number("--timeout", value()?)?,
+                "Specify --timeout once",
+            )?,
             _ => {
                 if command.is_none()
                     && matches!(
@@ -250,7 +254,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                         if line == 0 {
                             return Err(usage("--line must be positive"));
                         }
-                        options.line = Some(line);
+                        set(&mut options.line, line, "Specify --line once")?;
                     }
                     (Some("open" | "draft"), Some("--new-window")) => options.new_window = true,
                     (Some("open"), Some("--read-only")) => options.read_only = true,
@@ -269,9 +273,11 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                         set(&mut options.input, Input::Stdin, "Specify one body source")?
                     }
                     (Some("write" | "patch"), Some("--publish")) => options.publish = true,
-                    (Some("write" | "patch"), Some("--base-version")) => {
-                        options.base = Some(number("--base-version", value()?)?)
-                    }
+                    (Some("write" | "patch"), Some("--base-version")) => set(
+                        &mut options.base,
+                        number("--base-version", value()?)?,
+                        "Specify --base-version once",
+                    )?,
                     (Some("patch"), Some("--stdin")) => {
                         set(&mut options.input, Input::Stdin, "Specify one edit source")?
                     }
@@ -292,9 +298,11 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                         utf8(value()?)?,
                         "Specify --text or --clear, not both",
                     )?,
-                    (Some("status-slot"), Some("--ttl")) => {
-                        options.ttl = Some(number("--ttl", value()?)?)
-                    }
+                    (Some("status-slot"), Some("--ttl")) => set(
+                        &mut options.ttl,
+                        number("--ttl", value()?)?,
+                        "Specify --ttl once",
+                    )?,
                     (Some("status-slot"), Some("--clear")) => options.clear = true,
                     (Some("open"), Some("--")) => {
                         for path in args {
@@ -317,93 +325,110 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
             }
         }
     }
-    let action = match action {
-        Some(action) => action,
-        None => Action::Command(match command.as_deref() {
-            Some("status") => AgentCommand::Status,
-            Some("list") => AgentCommand::List,
-            Some("read") => AgentCommand::Read {
-                target: options.target.unwrap_or(Target::Active),
-            },
-            Some("open") if (1..=64).contains(&options.paths.len()) => AgentCommand::Open {
-                paths: options.paths,
-                line: options.line,
-                new_window: options.new_window,
-                read_only: options.read_only,
-                create: options.create,
-            },
-            Some("open") => return Err(usage("Open requires 1–64 paths")),
-            Some("draft") => AgentCommand::Draft {
-                new_window: options.new_window,
-                body: body(options.input)?,
-            },
-            Some("write") => AgentCommand::Write {
-                target: options
-                    .target
-                    .ok_or_else(|| usage("Write requires a document selector"))?,
-                base_version: options
-                    .base
-                    .ok_or_else(|| usage("Write requires --base-version"))?,
-                body: body(Some(
-                    options
-                        .input
-                        .ok_or_else(|| usage("Write requires a body source"))?,
-                ))?,
-                publish: options.publish,
-                source: options.source,
-            },
-            Some("patch") => {
-                if !matches!(options.input, Some(Input::Stdin)) {
-                    return Err(usage("patch requires --stdin"));
-                }
-                let base_version = options
-                    .base
-                    .ok_or_else(|| usage("patch requires --base-version"))?;
-                return Ok(Arguments {
-                    action: Action::Patch {
-                        target: options.target.unwrap_or(Target::Active),
-                        base_version,
-                        publish: options.publish,
-                        source: options.source,
-                    },
-                    json,
-                    workspace,
-                    timeout: Duration::from_millis(timeout.max(1)),
-                    dev,
-                });
+    // `--help` and `--version` answer without touching the bridge, so they must never be hidden
+    // behind a validation error from an option that happens to sit next to them.
+    if let Some(action) = action {
+        return Ok(Arguments {
+            action,
+            json,
+            workspace,
+            timeout: Duration::from_millis(timeout.unwrap_or(5000).max(1)),
+            dev,
+        });
+    }
+    let timeout = timeout.unwrap_or(5000);
+    let action = Action::Command(match command.as_deref() {
+        Some("status") => AgentCommand::Status,
+        Some("list") => AgentCommand::List,
+        Some("read") => AgentCommand::Read {
+            target: options.target.unwrap_or(Target::Active),
+        },
+        Some("open") if (1..=64).contains(&options.paths.len()) => AgentCommand::Open {
+            paths: options.paths,
+            line: options.line,
+            new_window: options.new_window,
+            read_only: options.read_only,
+            create: options.create,
+        },
+        Some("open") => return Err(usage("Open requires 1–64 paths")),
+        Some("draft") => AgentCommand::Draft {
+            new_window: options.new_window,
+            body: body(options.input)?,
+        },
+        Some("write") => AgentCommand::Write {
+            target: options
+                .target
+                .ok_or_else(|| usage("Write requires a document selector"))?,
+            base_version: options
+                .base
+                .ok_or_else(|| usage("Write requires --base-version"))?,
+            body: body(Some(
+                options
+                    .input
+                    .ok_or_else(|| usage("Write requires a body source"))?,
+            ))?,
+            publish: options.publish,
+            source: options.source,
+        },
+        Some("patch") => {
+            if !matches!(options.input, Some(Input::Stdin)) {
+                return Err(usage("patch requires --stdin"));
             }
-            Some("watch") => {
-                return Ok(Arguments {
-                    action: Action::Watch(options.topics.unwrap_or_default()),
-                    json,
-                    workspace,
-                    timeout: Duration::from_millis(timeout.max(1)),
-                    dev,
-                })
+            let base_version = options
+                .base
+                .ok_or_else(|| usage("patch requires --base-version"))?;
+            // Both early returns below bypass the shared check at the end of `parse`, so they
+            // have to reject a zero timeout themselves rather than silently clamping it.
+            if timeout == 0 {
+                return Err(usage("--timeout must be at least 1 ms"));
             }
-            Some("status-slot") => {
-                let source = options
-                    .source
-                    .ok_or_else(|| usage("status-slot requires --source"))?;
-                if options.clear == options.status_text.is_some() {
-                    return Err(usage(
-                        "status-slot requires exactly one of --text or --clear",
-                    ));
-                }
-                if options.clear && options.ttl.is_some() {
-                    return Err(usage("--ttl only applies together with --text"));
-                }
-                AgentCommand::SetStatus {
-                    source,
-                    text: options.status_text,
-                    ttl_secs: options.ttl,
-                }
+            return Ok(Arguments {
+                action: Action::Patch {
+                    target: options.target.unwrap_or(Target::Active),
+                    base_version,
+                    publish: options.publish,
+                    source: options.source,
+                },
+                json,
+                workspace,
+                timeout: Duration::from_millis(timeout),
+                dev,
+            });
+        }
+        Some("watch") => {
+            if timeout == 0 {
+                return Err(usage("--timeout must be at least 1 ms"));
             }
-            _ => return Err(usage("Specify a command or run quany --help")),
-        }),
-    };
+            return Ok(Arguments {
+                action: Action::Watch(options.topics.unwrap_or_default()),
+                json,
+                workspace,
+                timeout: Duration::from_millis(timeout),
+                dev,
+            });
+        }
+        Some("status-slot") => {
+            let source = options
+                .source
+                .ok_or_else(|| usage("status-slot requires --source"))?;
+            if options.clear == options.status_text.is_some() {
+                return Err(usage(
+                    "status-slot requires exactly one of --text or --clear",
+                ));
+            }
+            if options.clear && options.ttl.is_some() {
+                return Err(usage("--ttl only applies together with --text"));
+            }
+            AgentCommand::SetStatus {
+                source,
+                text: options.status_text,
+                ttl_secs: options.ttl,
+            }
+        }
+        _ => return Err(usage("Specify a command or run quany --help")),
+    });
     if timeout == 0 {
-        return Err(usage("--timeout must be positive"));
+        return Err(usage("--timeout must be at least 1 ms"));
     }
     Ok(Arguments {
         action,
@@ -595,6 +620,84 @@ mod tests {
         assert!(matches!(args(&["--help"])?.action, Action::Help));
         assert!(matches!(args(&["--version"])?.action, Action::Version));
         Ok(())
+    }
+
+    #[test]
+    fn a_zero_timeout_is_refused_on_every_path_and_never_hides_help() -> Result<(), Failure> {
+        // Every command has to reject it, including the two that return before the shared check.
+        let commands: [Vec<&str>; 9] = [
+            vec!["status"],
+            vec!["list"],
+            vec!["read"],
+            vec!["open", "notes.txt"],
+            vec!["draft", "--text", "x"],
+            vec!["write", "--active", "--base-version", "0", "--text", "x"],
+            vec!["patch", "--base-version", "1", "--stdin"],
+            vec!["watch"],
+            vec!["status-slot", "--source", "a", "--clear"],
+        ];
+        for command in commands {
+            let mut argv = vec!["--timeout", "0"];
+            argv.extend(command.iter().copied());
+            let Err(failure) = args(&argv) else {
+                panic!("a zero timeout must be refused for {command:?}");
+            };
+            assert_eq!(failure.error, "usage", "{command:?}");
+            assert_eq!(
+                failure.message, "--timeout must be at least 1 ms",
+                "{command:?}"
+            );
+        }
+        // Asking for help is never answered with a validation error about an unrelated option.
+        assert!(matches!(
+            args(&["--timeout", "0", "--help"])?.action,
+            Action::Help
+        ));
+        assert!(matches!(
+            args(&["--help", "--timeout", "0"])?.action,
+            Action::Help
+        ));
+        assert!(matches!(
+            args(&["--timeout", "0", "-h"])?.action,
+            Action::Help
+        ));
+        assert!(matches!(
+            args(&["--timeout", "0", "--version"])?.action,
+            Action::Version
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_numeric_option_given_twice_is_refused_instead_of_silently_overwritten() {
+        assert!(args(&["--timeout", "10", "--timeout", "20", "status"]).is_err());
+        assert!(args(&["open", "a.txt", "--line", "1", "--line", "2"]).is_err());
+        assert!(args(&[
+            "write",
+            "--active",
+            "--base-version",
+            "1",
+            "--base-version",
+            "2",
+            "--text",
+            "x"
+        ])
+        .is_err());
+        assert!(args(&[
+            "status-slot",
+            "--source",
+            "a",
+            "--text",
+            "x",
+            "--ttl",
+            "1",
+            "--ttl",
+            "2"
+        ])
+        .is_err());
+        // A single occurrence of each is still fine.
+        assert!(args(&["--timeout", "10", "status"]).is_ok());
+        assert!(args(&["open", "a.txt", "--line", "1"]).is_ok());
     }
 
     #[test]

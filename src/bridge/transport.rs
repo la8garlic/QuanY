@@ -26,6 +26,17 @@ pub(super) const EVENT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Idle period after which a quiet subscriber is probed for a closed pipe.
 pub(super) const SUBSCRIBER_IDLE_PROBE: Duration = Duration::from_secs(30);
 
+/// Just enough of a frame to answer "is this caller allowed in?".
+///
+/// `Request` flattens `AgentCommand`, so decoding one walks the whole command schema and reports
+/// which field was wrong. Doing that before the token check hands an unauthenticated caller a free
+/// schema oracle and makes it pay for a full deserialisation of a frame it may not use at all.
+/// This borrowed peek costs a couple of bytes of work and says nothing about the command.
+#[derive(serde::Deserialize)]
+struct TokenPeek<'a> {
+    token: &'a str,
+}
+
 pub(super) fn listener(pipe: &str, first: bool) -> io::Result<NamedPipeServer> {
     ServerOptions::new()
         .reject_remote_clients(true)
@@ -93,10 +104,19 @@ where
             "Expected a bounded newline-terminated JSON request",
         ))
     } else {
-        match serde_json::from_slice::<Request>(&bytes) {
-            Ok(request) if token_matches(token, &request.token) => Ok(request.command),
-            Ok(_) => Err(Failure::new("unauthorized", "Invalid bridge token")),
-            Err(error) => Err(Failure::new("invalid_request", error.to_string())),
+        match serde_json::from_slice::<TokenPeek>(&bytes) {
+            // Authenticate on the borrowed peek alone; the command is never decoded for a caller
+            // that cannot prove it holds the bridge token.
+            Ok(peek) if !token_matches(token, peek.token) => {
+                Err(Failure::new("unauthorized", "Invalid bridge token"))
+            }
+            Ok(_) => match serde_json::from_slice::<Request>(&bytes) {
+                Ok(request) => Ok(request.command),
+                Err(error) => Err(Failure::new("invalid_request", error.to_string())),
+            },
+            // No readable `token` means the frame cannot be authorised, so it is refused before
+            // the full schema is touched rather than described field by field.
+            Err(_) => Err(Failure::new("unauthorized", "Invalid bridge token")),
         }
     };
     let command = match command {

@@ -3,8 +3,8 @@
 //!
 //! Three concerns, three modules:
 //!
-//! * this one — the lifecycle: derive the pipe name from the data directory, mint a token, write
-//!   the manifest, spawn the server thread, remove the manifest on shutdown;
+//! * this one — the lifecycle: derive an unpredictable pipe name for the data directory, mint a
+//!   token, write the manifest, spawn the server thread, remove the manifest on shutdown;
 //! * [`transport`] — frames: accept a connection, authenticate its first frame, then either answer
 //!   one request or stream events until the client goes away;
 //! * [`handlers`] — commands: resolve a target, flush the viewports that hold it, and commit the
@@ -32,7 +32,7 @@ pub struct Bridge(PathBuf);
 impl Bridge {
     pub fn start(app: &AppHandle, profile: &RuntimeProfile) -> Result<()> {
         let data_dir = dunce::canonicalize(&profile.data_dir)?;
-        let pipe = pipe_name(&data_dir);
+        let pipe = pipe_name(&data_dir)?;
         let token = new_token()?;
         let manifest = Manifest {
             protocol_version: VERSION,
@@ -76,14 +76,25 @@ impl Bridge {
     }
 }
 
-fn pipe_name(path: &Path) -> String {
+/// A pipe name nobody can predict ahead of the app: the data directory only decides *which*
+/// workspace the pipe belongs to, while a fresh nonce decides *when*.
+///
+/// A name derived from the data directory alone is a standing target — any local process can
+/// create that pipe first and make every later `QuanY` start fail on `first_pipe_instance`.
+/// Mixing in 16 random bytes removes the pre-emption, and the CLI still finds the pipe because
+/// the real name is published in the manifest. The shape stays `{PIPE_PREFIX}{16 lowercase hex}`
+/// so `connection.rs` keeps validating it without any change.
+fn pipe_name(path: &Path) -> Result<String> {
     use std::os::windows::ffi::OsStrExt;
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
     let mut hash = Sha256::new();
+    hash.update(nonce);
     for unit in path.as_os_str().encode_wide() {
         hash.update(unit.to_le_bytes());
     }
     let prefix = u64::from_be_bytes(hash.finalize()[..8].try_into().expect("eight digest bytes"));
-    format!("{PIPE_PREFIX}{prefix:016x}")
+    Ok(format!("{PIPE_PREFIX}{prefix:016x}"))
 }
 
 fn new_token() -> Result<String> {

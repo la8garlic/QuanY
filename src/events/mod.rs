@@ -17,7 +17,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::broadcast::{Receiver, Sender};
+use tokio::{
+    sync::broadcast::{Receiver, Sender},
+    task::AbortHandle,
+};
 
 /// Tauri event carrying the current slot list to every open window.
 const CHANGED: &str = "external-status-changed";
@@ -78,9 +81,19 @@ struct Entry {
     expires_at: Instant,
 }
 
+/// The slot table plus the expiry task each source currently owns.
+#[derive(Default)]
+struct Registry {
+    slots: BTreeMap<String, Entry>,
+    /// At most one pending reaper per source. `set` and `clear` abort the previous one before
+    /// storing a new handle, so a source that updates every second keeps a single timer instead
+    /// of a task per update, each of which would have slept for up to an hour.
+    timers: BTreeMap<String, tokio::task::AbortHandle>,
+}
+
 /// Registry of plain-text status bar slots owned by external processes.
 #[derive(Default)]
-pub struct StatusSlots(Mutex<BTreeMap<String, Entry>>);
+pub struct StatusSlots(Mutex<Registry>);
 
 impl StatusSlots {
     pub fn new() -> Self {
@@ -89,9 +102,11 @@ impl StatusSlots {
 
     /// Current slots in source order, after dropping anything that has expired.
     pub fn list(&self) -> Vec<StatusSlotItem> {
-        let mut slots = self.lock();
-        prune(&mut slots);
-        snapshot(&slots)
+        let mut registry = self.lock();
+        let Registry { slots, timers } = &mut *registry;
+        prune(slots);
+        forget_timers(slots, timers);
+        snapshot(slots)
     }
 
     /// Validate and store one slot without touching the Tauri side. Only the tests need this
@@ -103,10 +118,11 @@ impl StatusSlots {
         text: Option<&str>,
         ttl_secs: Option<u64>,
     ) -> Result<Vec<StatusSlotItem>, Failure> {
-        let mut slots = self.lock();
-        prune(&mut slots);
-        write(&mut slots, source, text, ttl_secs)?;
-        Ok(snapshot(&slots))
+        let mut registry = self.lock();
+        let Registry { slots, .. } = &mut *registry;
+        prune(slots);
+        write(slots, source, text, ttl_secs)?;
+        Ok(snapshot(slots))
     }
 
     /// Store one slot, tell the frontend, and schedule the reaper for its expiry.
@@ -117,23 +133,33 @@ impl StatusSlots {
         text: Option<&str>,
         ttl_secs: Option<u64>,
     ) -> Result<Vec<StatusSlotItem>, Failure> {
-        let mut slots = self.lock();
-        prune(&mut slots);
-        let stored = write(&mut slots, source, text, ttl_secs)?;
-        let items = snapshot(&slots);
-        drop(slots);
-        emit(app, &items);
+        let mut registry = self.lock();
+        let Registry { slots, timers } = &mut *registry;
+        prune(slots);
+        let stored = write(slots, source, text, ttl_secs)?;
+        let items = snapshot(slots);
+        // Whatever this source had pending is now wrong: its expiry has just moved, or its slot
+        // is gone altogether. `abort` is a synchronous, non-blocking call, so it is safe under
+        // the lock and can never deadlock against the task it cancels.
+        if let Some(previous) = timers.remove(source) {
+            previous.abort();
+        }
         if let Some(expires_at) = stored {
             let handle = app.clone();
-            tauri::async_runtime::spawn(async move {
+            let reaper = tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(expires_at.saturating_duration_since(Instant::now())).await;
                 prune_and_emit(&handle);
             });
+            // Tauri's `JoinHandle` is a wrapper; the inner tokio handle is what exposes a
+            // detachable `AbortHandle`, and dropping the join handle leaves the task running.
+            timers.insert(source.to_owned(), reaper.inner().abort_handle());
         }
+        drop(registry);
+        emit(app, &items);
         Ok(items)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Entry>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -144,13 +170,22 @@ impl StatusSlots {
 /// reaper never wakes the frontend for nothing.
 fn prune_and_emit(app: &AppHandle) {
     let slots = app.state::<StatusSlots>();
-    let mut entries = slots.lock();
-    let changed = prune(&mut entries);
-    let items = snapshot(&entries);
-    drop(entries);
+    let mut registry = slots.lock();
+    let Registry { slots, timers } = &mut *registry;
+    let changed = prune(slots);
+    forget_timers(slots, timers);
+    let items = snapshot(slots);
+    drop(registry);
     if changed {
         emit(app, &items);
     }
+}
+
+/// Release the handles of sources that no longer hold a slot. Dropping an `AbortHandle` does not
+/// cancel anything — the task has already done its job — it only stops the table growing with
+/// one dead entry per source name the editor has ever seen.
+fn forget_timers(slots: &BTreeMap<String, Entry>, timers: &mut BTreeMap<String, AbortHandle>) {
+    timers.retain(|source, _| slots.contains_key(source));
 }
 
 /// Tell the front end and every bridge subscriber about a real change.
@@ -438,7 +473,7 @@ mod tests {
             slots.apply(source, Some("ok"), Some(30)).expect("set");
         }
         // Age one entry past its deadline; a real clock is not needed to prove the sweep.
-        slots.lock().get_mut("a").expect("slot a").expires_at =
+        slots.lock().slots.get_mut("a").expect("slot a").expires_at =
             Instant::now() - Duration::from_secs(1);
         assert_eq!(
             slots

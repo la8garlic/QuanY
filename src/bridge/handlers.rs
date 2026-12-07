@@ -169,6 +169,9 @@ pub(super) fn write_body(
 }
 
 /// Apply one incremental patch, snapshotted exactly like a full-body write.
+///
+/// `edits` must already be folded by [`patch::normalize_edits`]; the request path normalises once
+/// at the entry point so a payload is never walked twice for the same result.
 pub(super) fn patch_body(
     db: &mut Connection,
     id: i64,
@@ -180,15 +183,13 @@ pub(super) fn patch_body(
         return Ok(Err(Failure::version_conflict(current, base)));
     }
     let text = chunks::read_body(db, id)?;
-    let normalized = match patch::normalize_edits(edits) {
-        Ok(normalized) => normalized,
-        Err(failure) => return Ok(Err(failure)),
-    };
-    let planned = match patch::plan_patch(&text, &normalized) {
+    let planned = match patch::plan_patch(&text, edits) {
         Ok(planned) => planned,
         Err(failure) => return Ok(Err(failure)),
     };
-    let length = text.encode_utf16().count();
+    // The planner already counted the base in UTF-16 units while indexing its lines.
+    let length = planned.length;
+    let planned = planned.edits;
     let tx = db.transaction()?;
     archive::checkpoint(&tx, id, true)?;
     let snapshot_seq = archive::latest_seq(&tx, id)?;
@@ -378,7 +379,8 @@ pub(super) async fn dispatch(
             }
             let source = checked_source(source)?;
             // Reject a bad payload before the viewports are flushed, so an invalid request never
-            // costs the user a staging round trip.
+            // costs the user a staging round trip. This is the only place a patch payload is
+            // folded: `patch_body` plans the edits exactly as it receives them.
             let edits = patch::normalize_edits(&edits)?;
             let id = resolve_target(app, target).await?;
             // Freeze the viewports first: the patch is expressed against the body every window
