@@ -10,6 +10,7 @@ use super::*;
 use crate::{
     archive, chunks,
     events::StatusSlots,
+    patch,
     storage::{self, Library, Session},
     windows::session::{self, WindowSession},
 };
@@ -85,7 +86,7 @@ fn local_pipe_authentication_and_document_exchange() -> Result<()> {
         pid: std::process::id(),
         mode: "workspace".into(),
         data_dir: directory.clone(),
-        pipe: pipe_name(&directory),
+        pipe: pipe_name(&directory)?,
         token: new_token()?,
     };
     let runtime = Builder::new_current_thread().enable_all().build()?;
@@ -268,7 +269,7 @@ fn status_bridge(directory: &Path) -> Result<(Manifest, Arc<StatusSlots>)> {
         pid: std::process::id(),
         mode: "workspace".into(),
         data_dir: directory.to_path_buf(),
-        pipe: pipe_name(directory),
+        pipe: pipe_name(directory)?,
         token: new_token()?,
     };
     Ok((manifest, Arc::new(StatusSlots::new())))
@@ -498,7 +499,7 @@ fn status_slots_round_trip_through_the_rpc_path() -> Result<()> {
 fn an_idle_subscriber_is_probed_without_blocking_and_still_gets_status_changes() -> Result<()> {
     let root = tempfile::tempdir()?;
     let directory = dunce::canonicalize(root.path())?;
-    let pipe = pipe_name(&directory);
+    let pipe = pipe_name(&directory)?;
     let events = EventBus::new();
     let runtime = Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
@@ -577,6 +578,9 @@ fn seeded(root: &Path, body: &str) -> Result<(Library, i64)> {
 }
 
 /// Apply one patch and return its outcome plus the exact body it produced.
+///
+/// `patch_body` expects payloads that are already folded, exactly like the request path hands
+/// them over, so the tests normalise here too.
 fn apply(
     library: &Library,
     id: i64,
@@ -584,7 +588,9 @@ fn apply(
     edits: &[PatchEdit],
 ) -> Result<(PatchedOutcome, String)> {
     library.access(|Session { db, .. }| {
-        let outcome = patch_body(db, id, base, edits)?.expect("patch applies");
+        let normalized = patch::normalize_edits(edits)
+            .map_err(|failure| crate::error::Error::message(failure.message))?;
+        let outcome = patch_body(db, id, base, &normalized)?.expect("patch applies");
         let body = chunks::read_body(db, id)?;
         Ok((outcome, body))
     })
@@ -874,8 +880,14 @@ fn invalid_patches_are_refused_before_the_body_is_touched() -> Result<()> {
         ),
     ];
     for (name, base, edits, code) in cases {
-        let failure = library
-            .access(|Session { db, .. }| Ok(patch_body(db, id, base, &edits)?.expect_err(name)))?;
+        let failure = library.access(|Session { db, .. }| {
+            // Folding happens at the entry point, so a payload that cannot be folded — a NUL in
+            // an insert — is refused here rather than inside `patch_body`.
+            Ok(match patch::normalize_edits(&edits) {
+                Err(failure) => failure,
+                Ok(normalized) => patch_body(db, id, base, &normalized)?.expect_err(name),
+            })
+        })?;
         assert_eq!(failure.error, code, "{name}");
     }
     // Nothing was applied and no extra snapshot was taken for a refused patch.

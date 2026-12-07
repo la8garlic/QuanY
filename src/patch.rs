@@ -196,7 +196,6 @@ fn plan_lines(
 }
 
 fn plan_range(
-    text: &str,
     total: usize,
     from: usize,
     to: usize,
@@ -207,11 +206,9 @@ fn plan_range(
             "Range {from}..{to} is outside 0..{total}"
         )));
     }
-    if byte_offset(text, from).is_none() || byte_offset(text, to).is_none() {
-        return Err(invalid_request(
-            "Range endpoints must not split a surrogate pair",
-        ));
-    }
+    // Whether an endpoint lands inside a surrogate pair is decided once, by the forward walk in
+    // `plan_patch` that measures the whole sorted batch. Re-checking it here would mean scanning
+    // the body from the start for every endpoint of every edit.
     Ok(Edit {
         from,
         to,
@@ -219,8 +216,71 @@ fn plan_range(
     })
 }
 
+/// A planned patch: the sorted, disjoint edits plus the UTF-16 length of the base they were
+/// planned against, so a caller never walks the body a second time just to learn that length.
+pub struct Planned {
+    pub edits: Vec<Edit>,
+    /// `text.encode_utf16().count()`, already computed while indexing the lines.
+    pub length: usize,
+}
+
+impl std::fmt::Debug for Planned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Planned")
+            .field("edits", &self.edits)
+            .field("length", &self.length)
+            .finish()
+    }
+}
+
+/// Move one forward-only cursor to `target` and return the byte offset it lands on.
+///
+/// The cursor is never rewound, so a sorted batch of disjoint edits costs a single pass over the
+/// body no matter how many edits it carries — 256 edits on a 4 MiB document measure 4 MiB, not
+/// 256 separate scans from the start.
+fn advance_to(
+    text: &str,
+    total: usize,
+    cursor_u16: &mut usize,
+    cursor_byte: &mut usize,
+    target: usize,
+) -> std::result::Result<usize, Failure> {
+    if target < *cursor_u16 {
+        return Err(invalid_request(format!(
+            "Range endpoint {target} is outside 0..{total}"
+        )));
+    }
+    let mut remaining = target - *cursor_u16;
+    let mut byte = *cursor_byte;
+    for ch in text[*cursor_byte..].chars() {
+        if remaining == 0 {
+            break;
+        }
+        let units = ch.len_utf16();
+        if units > remaining {
+            // Landing after the high half of a surrogate pair but before its low half.
+            return Err(invalid_request(
+                "Range endpoints must not split a surrogate pair",
+            ));
+        }
+        remaining -= units;
+        byte += ch.len_utf8();
+    }
+    if remaining != 0 {
+        return Err(invalid_request(format!(
+            "Range endpoint {target} is outside 0..{total}"
+        )));
+    }
+    *cursor_u16 = target;
+    *cursor_byte = byte;
+    Ok(byte)
+}
+
 /// Convert a batch of line/offset edits into sorted, disjoint UTF-16 edits against `text`.
-pub fn plan_patch(text: &str, edits: &[PatchEdit]) -> std::result::Result<Vec<Edit>, Failure> {
+///
+/// The body is walked twice at most — once to index its lines, once to measure every endpoint —
+/// so planning stays linear in the document size rather than quadratic in the edit count.
+pub fn plan_patch(text: &str, edits: &[PatchEdit]) -> std::result::Result<Planned, Failure> {
     if edits.is_empty() || edits.len() > MAX_PATCH_EDITS {
         return Err(invalid_request(format!(
             "A patch carries between 1 and {MAX_PATCH_EDITS} edits"
@@ -235,9 +295,7 @@ pub fn plan_patch(text: &str, edits: &[PatchEdit]) -> std::result::Result<Vec<Ed
                 end_line,
                 insert,
             } => plan_lines(text, &index, *start_line, *end_line, insert.as_deref())?,
-            PatchEdit::Range { from, to, insert } => {
-                plan_range(text, index.total, *from, *to, insert)?
-            }
+            PatchEdit::Range { from, to, insert } => plan_range(index.total, *from, *to, insert)?,
         });
     }
     planned.sort_by(|a, b| a.from.cmp(&b.from).then(a.to.cmp(&b.to)));
@@ -249,12 +307,26 @@ pub fn plan_patch(text: &str, edits: &[PatchEdit]) -> std::result::Result<Vec<Ed
             ));
         }
     }
+    // Sorting and the overlap check above guarantee `previous.to <= next.from`, so every
+    // endpoint arrives in non-decreasing order and one cursor can measure them all.
+    let mut cursor_u16 = 0;
+    let mut cursor_byte = 0;
     let mut bytes = text.len();
     for edit in &planned {
-        let from = byte_offset(text, edit.from)
-            .ok_or_else(|| invalid_request("Range endpoints must not split a surrogate pair"))?;
-        let to = byte_offset(text, edit.to)
-            .ok_or_else(|| invalid_request("Range endpoints must not split a surrogate pair"))?;
+        let from = advance_to(
+            text,
+            index.total,
+            &mut cursor_u16,
+            &mut cursor_byte,
+            edit.from,
+        )?;
+        let to = advance_to(
+            text,
+            index.total,
+            &mut cursor_u16,
+            &mut cursor_byte,
+            edit.to,
+        )?;
         bytes = bytes.saturating_sub(to - from) + edit.insert.len();
     }
     if bytes > BODY_LIMIT {
@@ -262,7 +334,10 @@ pub fn plan_patch(text: &str, edits: &[PatchEdit]) -> std::result::Result<Vec<Ed
             "The patched document would exceed the 4 MiB agent body limit",
         ));
     }
-    Ok(planned)
+    Ok(Planned {
+        edits: planned,
+        length: index.total,
+    })
 }
 
 #[cfg(test)]
@@ -303,15 +378,25 @@ mod tests {
             ],
         )
         .expect("a valid patch");
-        assert_eq!(planned.len(), 2);
+        assert_eq!(planned.edits.len(), 2);
         assert_eq!(
-            (planned[0].from, planned[0].to, planned[0].insert.as_str()),
+            (
+                planned.edits[0].from,
+                planned.edits[0].to,
+                planned.edits[0].insert.as_str()
+            ),
             (0, 2, "壹")
         );
         assert_eq!(
-            (planned[1].from, planned[1].to, planned[1].insert.as_str()),
+            (
+                planned.edits[1].from,
+                planned.edits[1].to,
+                planned.edits[1].insert.as_str()
+            ),
             (4, 5, "二")
         );
+        // The UTF-16 length comes back with the plan, so the caller never re-counts the body.
+        assert_eq!(planned.length, text.encode_utf16().count());
     }
 
     #[test]
@@ -326,7 +411,7 @@ mod tests {
             }],
         )
         .expect("insert before line 1");
-        assert_eq!(before_first[0].insert, "序\n");
+        assert_eq!(before_first.edits[0].insert, "序\n");
 
         let append = plan_patch(
             text,
@@ -337,8 +422,8 @@ mod tests {
             }],
         )
         .expect("append after the last line");
-        assert_eq!(append[0].insert, "\n末");
-        assert_eq!(append[0].from, text.encode_utf16().count());
+        assert_eq!(append.edits[0].insert, "\n末");
+        assert_eq!(append.edits[0].from, text.encode_utf16().count());
 
         let drop_tail = plan_patch(
             text,
@@ -350,7 +435,7 @@ mod tests {
         )
         .expect("delete the tail line");
         // The separator that opened the deleted line is swallowed with it.
-        assert_eq!((drop_tail[0].from, drop_tail[0].to), (3, 5));
+        assert_eq!((drop_tail.edits[0].from, drop_tail.edits[0].to), (3, 5));
 
         let everything = plan_patch(
             text,
@@ -361,7 +446,7 @@ mod tests {
             }],
         )
         .expect("delete the whole body");
-        assert_eq!((everything[0].from, everything[0].to), (0, 5));
+        assert_eq!((everything.edits[0].from, everything.edits[0].to), (0, 5));
     }
 
     #[test]
@@ -375,8 +460,8 @@ mod tests {
             }],
         )
         .expect("insert into an empty document");
-        assert_eq!((planned[0].from, planned[0].to), (0, 0));
-        assert_eq!(planned[0].insert, "白纸");
+        assert_eq!((planned.edits[0].from, planned.edits[0].to), (0, 0));
+        assert_eq!(planned.edits[0].insert, "白纸");
     }
 
     #[test]
@@ -464,5 +549,91 @@ mod tests {
         }])
         .expect_err("a NUL character is refused");
         assert_eq!(failure.error, "invalid_request");
+    }
+
+    /// Apply planned edits the slow, obviously-correct way: one full `byte_offset` scan per
+    /// endpoint. The linear planner must agree with it byte for byte.
+    fn replay(text: &str, edits: &[Edit]) -> String {
+        let mut out = String::new();
+        let mut consumed = 0;
+        for edit in edits {
+            let from = byte_offset(text, edit.from).expect("a valid start offset");
+            let to = byte_offset(text, edit.to).expect("a valid end offset");
+            out.push_str(&text[consumed..from]);
+            out.push_str(&edit.insert);
+            consumed = to;
+        }
+        out.push_str(&text[consumed..]);
+        out
+    }
+
+    #[test]
+    fn a_batch_of_two_hundred_edits_is_measured_in_one_pass_and_stays_correct() {
+        // Every line mixes CJK with surrogate pairs, so each endpoint has to survive both a
+        // two-unit character and a multi-byte one — and 220 edits is nearly the whole ceiling.
+        const REPLACED: usize = 220;
+        let lines: Vec<String> = (0..240)
+            .map(|n| match n % 3 {
+                0 => format!("第{n}行 😀 汉字"),
+                1 => format!("第{n}行 汉字"),
+                _ => format!("第{n}行 🎉🚀 结尾"),
+            })
+            .collect();
+        let text = lines.join("\n");
+        let edits: Vec<PatchEdit> = (0..REPLACED)
+            .map(|n| PatchEdit::Lines {
+                start_line: n + 1,
+                end_line: n + 1,
+                insert: Some(format!("改写{n} ✨")),
+            })
+            .collect();
+        assert!(edits.len() >= 200);
+
+        let planned = plan_patch(&text, &edits).expect("a large valid batch");
+        assert_eq!(planned.edits.len(), REPLACED);
+        assert_eq!(planned.length, text.encode_utf16().count());
+        // Sorted, disjoint, and inside the document.
+        for pair in planned.edits.windows(2) {
+            assert!(pair[0].to <= pair[1].from, "edits must stay disjoint");
+        }
+        assert!(planned
+            .edits
+            .last()
+            .is_some_and(|edit| edit.to <= planned.length));
+
+        let expected: Vec<String> = (0..240)
+            .map(|n| {
+                if n < REPLACED {
+                    format!("改写{n} ✨")
+                } else {
+                    lines[n].clone()
+                }
+            })
+            .collect();
+        let expected = expected.join("\n");
+        // The fast planner agrees with the naive per-endpoint replay, and with the answer.
+        assert_eq!(replay(&text, &planned.edits), expected);
+    }
+
+    #[test]
+    fn a_surrogate_split_anywhere_in_a_large_batch_is_still_refused() {
+        let text = "😀甲\n".repeat(120);
+        // Offset 1 falls inside the very first surrogate pair, far from the batch that follows.
+        let mut edits = vec![PatchEdit::Range {
+            from: 1,
+            to: 1,
+            insert: "x".into(),
+        }];
+        edits.extend((2..=60).map(|n| PatchEdit::Lines {
+            start_line: n,
+            end_line: n,
+            insert: Some("改".into()),
+        }));
+        let failure = plan_patch(&text, &edits).expect_err("a split surrogate pair");
+        assert_eq!(failure.error, "invalid_request");
+        assert_eq!(
+            failure.message,
+            "Range endpoints must not split a surrogate pair"
+        );
     }
 }
