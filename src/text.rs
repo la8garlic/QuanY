@@ -1,6 +1,7 @@
 //! WebView 编辑统一使用 LF；写回文件时沿用原编码和换行约定。
 use crate::error::Result;
 use crate::language::tr;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -165,8 +166,16 @@ impl Text {
             }
             line += 1;
         }
+        // `mixed.is_empty()` with an `Lf` first ending means no `\r` survived the scan above,
+        // so the decoded buffer is already the LF body: reuse it instead of scanning and
+        // allocating twice more.
+        let body = if mixed.is_empty() && newline == Ending::Lf {
+            text
+        } else {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        };
         Ok(Self {
-            body: text.replace("\r\n", "\n").replace('\r', "\n"),
+            body,
             encoding,
             newline,
             mixed,
@@ -174,9 +183,14 @@ impl Text {
     }
 
     // 用未改动的行对齐新旧稿；替换沿用旧行的分隔符，插入沿用相邻行。
-    fn restore_endings(&self, body: &str) -> String {
+    fn restore_endings<'a>(&self, body: &'a str) -> Cow<'a, str> {
         if self.mixed.is_empty() {
-            return body.replace('\n', self.newline.as_str());
+            // A pure-LF document needs no separator rewriting at all.
+            return if self.newline == Ending::Lf {
+                Cow::Borrowed(body)
+            } else {
+                Cow::Owned(body.replace('\n', self.newline.as_str()))
+            };
         }
         let old: Vec<_> = self.body.split('\n').collect();
         let new: Vec<_> = body.split('\n').collect();
@@ -227,13 +241,13 @@ impl Text {
                 result.push_str(nearby.as_str());
             }
         }
-        result
+        Cow::Owned(result)
     }
 
     pub fn encode(&self, body: &str) -> Result<Vec<u8>> {
         let text = self.restore_endings(body);
         Ok(match self.encoding {
-            Encoding::Utf8 => text.into_bytes(),
+            Encoding::Utf8 => text.into_owned().into_bytes(),
             Encoding::Utf8Bom => [b"\xef\xbb\xbf".as_slice(), text.as_bytes()].concat(),
             Encoding::Utf16Le => [
                 vec![0xff, 0xfe],
@@ -251,7 +265,7 @@ impl Text {
                     || encoding_rs::GB18030
                         .decode_without_bom_handling_and_without_replacement(&bytes)
                         .as_deref()
-                        != Some(text.as_str())
+                        != Some(&*text)
                 {
                     return Err(tr(
                         "GB18030 无法无损保存这些字符，请转为 UTF-8。",
@@ -265,7 +279,7 @@ impl Text {
     }
 
     pub fn encode_utf8(&self, body: &str) -> Vec<u8> {
-        self.restore_endings(body).into_bytes()
+        self.restore_endings(body).into_owned().into_bytes()
     }
 }
 
@@ -305,6 +319,42 @@ mod tests {
         // WHATWG maps these bytes to U+3000, so the legacy PUA mapping would lose a character.
         let chinese = Text::read(b"\xd6\xd0")?;
         assert!(chinese.encode("\u{e5e5}").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pure_lf_round_trips_without_rewriting_separators() -> Result<()> {
+        let raw = b"one\ntwo\nthree\n";
+        let text = Text::read(raw)?;
+        assert_eq!(text.body, "one\ntwo\nthree\n");
+        assert!(!text.body.contains('\r'));
+        assert_eq!(text.encode(&text.body)?, raw);
+        assert_eq!(text.encode_utf8(&text.body), raw);
+        assert_eq!(
+            text.encode("one\nchanged\nthree\n")?,
+            b"one\nchanged\nthree\n"
+        );
+        // A single line has no ending to detect; it must still round-trip untouched.
+        let single = Text::read(b"one")?;
+        assert_eq!(single.body, "one");
+        assert_eq!(single.encode("one")?, b"one");
+        Ok(())
+    }
+
+    #[test]
+    fn crlf_and_mixed_endings_round_trip() -> Result<()> {
+        let crlf = Text::read(b"one\r\ntwo\r\n")?;
+        assert_eq!(crlf.body, "one\ntwo\n");
+        assert_eq!(crlf.encode(&crlf.body)?, b"one\r\ntwo\r\n");
+        assert_eq!(crlf.encode("one\nnew\n")?, b"one\r\nnew\r\n");
+
+        let mixed = Text::read(b"one\ntwo\r\nthree\rfour")?;
+        assert_eq!(mixed.body, "one\ntwo\nthree\nfour");
+        assert_eq!(mixed.encode(&mixed.body)?, b"one\ntwo\r\nthree\rfour");
+        assert_eq!(
+            mixed.encode_utf8("one\ntwo\nthree\nfour"),
+            b"one\ntwo\r\nthree\rfour"
+        );
         Ok(())
     }
 }
