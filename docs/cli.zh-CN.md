@@ -129,7 +129,7 @@ quany --json search "夜渡" --folder --window editor-1 --max-hits 50
 quany search -- -dash
 ~~~
 
-单篇检索的响应为 scope（`"document"`）、doc_id、doc_version、hits（`[{line,snippet,matches}]`）和 truncated。文件夹检索的响应为 scope（`"folder"`）、window_id、root、hits（`[{relative,line,snippet,matches}]`）、truncated、skipped_large 和 errors；过大而被跳过的文件列在 skipped_large，读不动的文件列在 errors，都不会中断整次检索。--max-hits 必须不小于 1，服务端上限 200，默认 100；--folder 与文档选择器互斥，--window 与文档选择器互斥。
+单篇检索的响应为 scope（`"document"`）、doc_id、doc_version、hits（`[{line,snippet,matches}]`）和 truncated。文件夹检索的响应为 scope（`"folder"`）、window_id、root、hits（`[{relative,line,snippet,matches}]`）、truncated、skipped_large 和 errors；跳过过大文件的数量记在 skipped_large，读不动的文件列在 errors，都不会中断整次检索。--max-hits 必须不小于 1，服务端上限 200，默认 100；--folder 与文档选择器互斥，--window 与文档选择器互斥。
 
 ## 修订快照、聚焦与发布
 

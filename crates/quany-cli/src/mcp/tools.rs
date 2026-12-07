@@ -512,6 +512,18 @@ fn field(value: &Value, key: &str) -> String {
     }
 }
 
+/// Resolve a user-supplied path argument relative to this process's working directory so the GUI
+/// bridge receives the same absolute path the caller meant.
+fn resolve_path(path: &str, key: &str) -> Result<PathBuf, RpcError> {
+    if path.trim().is_empty() {
+        return Err(RpcError::invalid_params(format!(
+            "'{key}' must not be empty"
+        )));
+    }
+    std::path::absolute(path)
+        .map_err(|error| RpcError::invalid_params(format!("Cannot resolve '{path}': {error}")))
+}
+
 /// A document selector shared by the read-only tools. Absent means the active document.
 fn document_target(args: &Value, allow_active: bool) -> Result<Target, RpcError> {
     let doc_id = integer_argument(args, "doc_id")?;
@@ -524,8 +536,7 @@ fn document_target(args: &Value, allow_active: bool) -> Result<Target, RpcError>
         (Some(_), None) => Err(RpcError::invalid_params(
             "'doc_id' must be a positive integer",
         )),
-        (None, Some(path)) if !path.is_empty() => Ok(Target::Path(PathBuf::from(path))),
-        (None, Some(_)) => Err(RpcError::invalid_params("'path' must not be empty")),
+        (None, Some(path)) => Ok(Target::Path(resolve_path(&path, "path")?)),
         (None, None) if allow_active => Ok(Target::Active),
         (None, None) => Err(RpcError::invalid_params("A document selector is required")),
     }
@@ -549,27 +560,46 @@ fn read<C: BridgeClient>(args: &Value, client: &C) -> Result<(String, Value), To
     let target = document_target(args, true)?;
     let start = positive_argument(args, "start_line")?;
     let end = positive_argument(args, "end_line")?;
+    if matches!((start, end), (Some(first), Some(last)) if first > last) {
+        return Err(
+            RpcError::invalid_params("'start_line' must not be greater than 'end_line'").into(),
+        );
+    }
     let numbered = boolean_argument(args, "numbered")?.unwrap_or(true);
-    let response = client.call(AgentCommand::Read {
-        target: target.clone(),
-        start_line: start,
-        end_line: end,
+    let unbounded = start.is_none() && end.is_none();
+    // Request at most the auto-page threshold on an unbounded read so a multi-megabyte manuscript
+    // never transfers its whole body (or trips the 4 MiB whole-body cap) just to show one page.
+    let (request_start, request_end) = if unbounded {
+        (Some(1), Some(AUTO_PAGE_THRESHOLD as usize))
+    } else {
+        (start, end)
+    };
+    let mut response = client.call(AgentCommand::Read {
+        target,
+        start_line: request_start,
+        end_line: request_end,
     })?;
     let line_count = response
         .get("line_count")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let unbounded = start.is_none() && end.is_none();
     let auto_truncated = unbounded && line_count > AUTO_PAGE_THRESHOLD;
-    let response = if auto_truncated {
-        client.call(AgentCommand::Read {
-            target,
-            start_line: Some(1),
-            end_line: Some(AUTO_PAGE),
-        })?
-    } else {
-        response
-    };
+    if auto_truncated {
+        let paged_body = response
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .split('\n')
+            .take(AUTO_PAGE)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(object) = response.as_object_mut() {
+            object.insert("body".to_string(), Value::String(paged_body));
+            object.insert("start_line".to_string(), json!(1));
+            object.insert("end_line".to_string(), json!(AUTO_PAGE));
+            object.insert("truncated".to_string(), json!(true));
+        }
+    }
 
     let doc_id = field(&response, "doc_id");
     let version = field(&response, "doc_version");
@@ -681,8 +711,10 @@ fn tree<C: BridgeClient>(args: &Value, client: &C) -> Result<(String, Value), To
 
 fn search<C: BridgeClient>(args: &Value, client: &C) -> Result<(String, Value), ToolError> {
     let term = required_string(args, "term")?;
-    if term.is_empty() {
-        return Err(RpcError::invalid_params("'term' must not be empty").into());
+    if term.trim().is_empty() || term.len() > 256 {
+        return Err(
+            RpcError::invalid_params("'term' must be 1 to 256 bytes of non-blank text").into(),
+        );
     }
     let doc_id = integer_argument(args, "doc_id")?;
     let path = string_argument(args, "path")?;
@@ -702,7 +734,7 @@ fn search<C: BridgeClient>(args: &Value, client: &C) -> Result<(String, Value), 
         }
         Some(Target::Doc(id))
     } else if let Some(path) = path {
-        Some(Target::Path(PathBuf::from(path)))
+        Some(Target::Path(resolve_path(&path, "path")?))
     } else if active {
         Some(Target::Active)
     } else {
@@ -749,15 +781,12 @@ fn search<C: BridgeClient>(args: &Value, client: &C) -> Result<(String, Value), 
     {
         text.push_str("\n[截断] 命中数超过上限，请缩小 term 或用 max_hits 精确控制。");
     }
-    let skipped = response
+    if let Some(skipped_count) = response
         .get("skipped_large")
-        .and_then(Value::as_array)
-        .filter(|entries| !entries.is_empty());
-    if let Some(skipped) = skipped {
-        let skipped_count = skipped.len().to_string();
-        text.push_str("\n跳过了 ");
-        text.push_str(&skipped_count);
-        text.push_str(" 个过大文件。");
+        .and_then(Value::as_u64)
+        .filter(|&count| count > 0)
+    {
+        text.push_str(&format!("\n跳过了 {skipped_count} 个过大文件。"));
     }
     let errors = response
         .get("errors")
@@ -949,10 +978,7 @@ fn open_or_focus<C: BridgeClient>(args: &Value, client: &C) -> Result<(String, V
         }
         let mut absolute = Vec::with_capacity(paths.len());
         for path in &paths {
-            let resolved = std::path::absolute(path).map_err(|error| {
-                RpcError::invalid_params(format!("Cannot resolve '{path}': {error}"))
-            })?;
-            absolute.push(resolved);
+            absolute.push(resolve_path(path, "paths")?);
         }
         let count = absolute.len().to_string();
         let response = client.call(AgentCommand::Open {

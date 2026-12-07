@@ -109,7 +109,7 @@ const INSTRUCTIONS: &str = "这是本机写作软件 QuanY（泉涌）的编辑�
 长文档会被自动截断，请用 start_line / end_line 逐段读完。\
 改稿优先用 patch_document 做局部替换，不要整篇 write_document。\
 每次写入都需要 base_version（即读到的 doc_version）；若返回版本冲突，请重新 read_document 拿到最新版本再重试。\
-所有修改先进入应用的待发布状态，不会直接写盘；只有 publish_document 才会落到磁盘文件。";
+所有修改先进入应用的待发布状态并保留改前快照；除非服务以 --allow-publish 启动并显式调用 publish_document，否则不会直接写盘。";
 
 /// Coerce an arbitrary client name into the `^[a-z0-9][a-z0-9_-]{0,31}$` slug the bridge accepts.
 pub(crate) fn sanitize_source(name: &str) -> String {

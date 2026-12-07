@@ -98,7 +98,7 @@ claude mcp add quany -- "C:\Program Files\QuanY\bin\quany.exe" mcp --workspace "
 {
   "mcpServers": {
     "quany-portable": {
-      "command": "D:\\Tools\\QuanY\\QuanY.exe",
+      "command": "D:\\Tools\\QuanY\\quany.exe",
       "args": ["mcp", "--workspace", "D:\\泉涌稿本", "--read-only", "--source", "portable-readonly"]
     }
   }

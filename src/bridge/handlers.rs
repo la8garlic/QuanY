@@ -477,6 +477,14 @@ pub(super) async fn dispatch(
             start_line,
             end_line,
         } => {
+            if start_line == Some(0) || end_line == Some(0) {
+                return Err(invalid_request("Line numbers are 1-based"));
+            }
+            if matches!((start_line, end_line), (Some(start), Some(end)) if start > end) {
+                return Err(invalid_request(
+                    "start_line must not be greater than end_line",
+                ));
+            }
             let id = resolve_target(app, target).await?;
             let _guard = lifecycle::flush_document(app, id)
                 .await
@@ -805,6 +813,9 @@ pub(super) async fn dispatch(
             }
         }
         AgentCommand::Revisions { target, seq } => {
+            if matches!(seq, Some(seq) if seq <= 0) {
+                return Err(invalid_request("A revision seq must be positive"));
+            }
             let id = resolve_target(app, target).await?;
             with_library(app.clone(), move |_, _, Session { db, .. }| {
                 let Some(seq) = seq else {
@@ -881,18 +892,14 @@ pub(super) async fn dispatch(
             // Native window calls run after the lock is released, never inside it.
             let focus_id = window_id.clone();
             windows::on_main(app, move |app| {
-                windows::focus_document(app, &focus_id, doc_id)
+                windows::focus_document(app, &focus_id, doc_id)?;
+                if let Some(line) = line {
+                    windows::jump_to_line(app, &focus_id, doc_id, Some(line))?;
+                }
+                Ok(())
             })
             .await
             .map_err(app_error)?;
-            if let Some(line) = line {
-                let jump_id = window_id.clone();
-                windows::on_main(app, move |app| {
-                    windows::jump_to_line(app, &jump_id, doc_id, Some(line))
-                })
-                .await
-                .map_err(app_error)?;
-            }
             Ok(json!({"window_id": window_id, "doc_id": doc_id, "line": line}))
         }
         AgentCommand::Publish { target } => {

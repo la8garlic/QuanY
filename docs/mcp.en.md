@@ -98,7 +98,7 @@ The portable build writes no registry entries and its paths move with the folder
 {
   "mcpServers": {
     "quany-portable": {
-      "command": "D:\\Tools\\QuanY\\QuanY.exe",
+      "command": "D:\\Tools\\QuanY\\quany.exe",
       "args": ["mcp", "--workspace", "D:\\QuanY-library", "--read-only", "--source", "portable-readonly"]
     }
   }

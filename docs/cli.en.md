@@ -129,7 +129,7 @@ quany --json search "night ferry" --folder --window editor-1 --max-hits 50
 quany search -- -dash
 ~~~
 
-A document search returns scope (`"document"`), doc_id, doc_version, hits (`[{line,snippet,matches}]`), and truncated. A folder search returns scope (`"folder"`), window_id, root, hits (`[{relative,line,snippet,matches}]`), truncated, skipped_large, and errors. Files skipped as too large land in skipped_large and unreadable files in errors; neither aborts the scan. --max-hits must be at least 1, the server caps it at 200, and it defaults to 100. --folder is mutually exclusive with a document selector, and --window is mutually exclusive with a document selector.
+A document search returns scope (`"document"`), doc_id, doc_version, hits (`[{line,snippet,matches}]`), and truncated. A folder search returns scope (`"folder"`), window_id, root, hits (`[{relative,line,snippet,matches}]`), truncated, skipped_large, and errors. The number of oversized files skipped is reported in skipped_large and unreadable files land in errors; neither aborts the scan. --max-hits must be at least 1, the server caps it at 200, and it defaults to 100. --folder is mutually exclusive with a document selector, and --window is mutually exclusive with a document selector.
 
 ## Revisions, focus and publish
 

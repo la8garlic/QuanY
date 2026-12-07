@@ -352,7 +352,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                         )?;
                     }
                     (
-                        Some("read" | "outline" | "search" | "revisions" | "focus" | "publish"),
+                        Some("read" | "outline" | "search" | "revisions" | "focus"),
                         Some("--path"),
                     ) => {
                         let path = std::path::absolute(value()?).map_err(io_failure)?;
@@ -616,6 +616,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
             let term = options
                 .term
                 .ok_or_else(|| usage("search requires a term"))?;
+            if term.trim().is_empty() {
+                return Err(usage("search term must not be empty"));
+            }
             // A scope is either one document or the bound folder, never both, and a window only
             // scopes the folder scan.
             if options.folder && options.target.is_some() {
@@ -1509,6 +1512,9 @@ mod tests {
                 if window_id.as_deref() == Some("editor-1")
         ));
         assert!(args(&["search"]).is_err());
+        assert!(args(&["search", ""]).is_err());
+        assert!(args(&["search", "   "]).is_err());
+        assert!(args(&["search", "--", ""]).is_err());
         assert!(args(&["search", "a", "b"]).is_err());
         assert!(args(&["search", "--"]).is_err());
         assert!(args(&["search", "--", "a", "b"]).is_err());

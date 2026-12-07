@@ -447,11 +447,15 @@ fn read_document_adds_a_gutter_and_pages_long_documents() {
         bridge.calls.borrow()[0],
         AgentCommand::Read {
             target: Target::Active,
-            start_line: None,
-            end_line: None,
+            start_line: Some(1),
+            end_line: Some(500),
         }
     ));
 
+    let body_500 = (1..=500)
+        .map(|line| format!("第{line}行"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let long = json!({
         "doc_id": 7,
         "doc_version": 3,
@@ -464,31 +468,13 @@ fn read_document_adds_a_gutter_and_pages_long_documents() {
         "line_count": 900,
         "char_count": 40000,
         "start_line": 1,
-        "end_line": 900,
-        "truncated": false,
-        "cursor_line": 1,
-        "selection_end_line": 1,
-        "body": "旧正文",
-    });
-    let page = json!({
-        "doc_id": 7,
-        "doc_version": 3,
-        "name": "长文",
-        "path": null,
-        "is_draft": false,
-        "pending": false,
-        "encoding": "utf8",
-        "place": null,
-        "line_count": 900,
-        "char_count": 40000,
-        "start_line": 1,
-        "end_line": 200,
+        "end_line": 500,
         "truncated": true,
         "cursor_line": 1,
         "selection_end_line": 1,
-        "body": "第一段",
+        "body": body_500,
     });
-    let bridge = MockBridge::new().with(long).with(page);
+    let bridge = MockBridge::new().with(long);
     let out = frames(
         &single(request(
             1,
@@ -499,25 +485,22 @@ fn read_document_adds_a_gutter_and_pages_long_documents() {
         &bridge,
     );
     let calls = bridge.calls.borrow();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 1);
     assert!(matches!(
         calls[0],
         AgentCommand::Read {
             target: Target::Doc(7),
-            start_line: None,
-            end_line: None,
-        }
-    ));
-    assert!(matches!(
-        calls[1],
-        AgentCommand::Read {
-            target: Target::Doc(7),
             start_line: Some(1),
-            end_line: Some(200),
+            end_line: Some(500),
         }
     ));
     let text = text_of(&out[0]);
     assert!(text.contains("get_outline"), "{text}");
+    assert!(text.contains("showing_lines: 1-200"), "{text}");
+    assert!(text.contains(" 200 | 第200行"), "{text}");
+    assert!(!text.contains(" 201 | 第201行"), "{text}");
+    assert_eq!(out[0]["result"]["structuredContent"]["end_line"], 200);
+    assert_eq!(out[0]["result"]["structuredContent"]["truncated"], true);
     assert!(text.contains("200"), "{text}");
     assert!(text.contains("showing_lines: 1-200"), "{text}");
 }
@@ -724,4 +707,50 @@ fn ping_is_answered_with_an_empty_result() {
         "ping returns an empty result object"
     );
     assert_eq!(out[0]["id"].as_i64(), Some(1));
+}
+
+#[test]
+fn search_reports_numeric_skipped_large_and_rejects_bad_arguments() {
+    let bridge = MockBridge::new().with(json!({
+        "scope": "folder",
+        "window_id": "editor-1",
+        "root": "D:\\notes",
+        "hits": [{"relative": "a.txt", "line": 4, "snippet": "夜渡", "matches": 1}],
+        "truncated": false,
+        "skipped_large": 3,
+        "errors": [],
+    }));
+    let out = frames(
+        &input(&[
+            request(
+                1,
+                "tools/call",
+                json!({"name": "search_documents", "arguments": {"term": "夜渡"}}),
+            ),
+            request(
+                2,
+                "tools/call",
+                json!({"name": "search_documents", "arguments": {"term": "   "}}),
+            ),
+            request(
+                3,
+                "tools/call",
+                json!({"name": "read_document", "arguments": {"start_line": 20, "end_line": 10}}),
+            ),
+            request(
+                4,
+                "tools/call",
+                json!({"name": "open_or_focus", "arguments": {"paths": ["   "]}}),
+            ),
+        ]),
+        options(),
+        &bridge,
+    );
+    assert_eq!(out.len(), 4);
+    let text = text_of(&out[0]);
+    assert!(text.contains("跳过了 3 个过大文件"), "{text}");
+    assert_eq!(out[1]["error"]["code"].as_i64(), Some(-32602));
+    assert_eq!(out[2]["error"]["code"].as_i64(), Some(-32602));
+    assert_eq!(out[3]["error"]["code"].as_i64(), Some(-32602));
+    assert_eq!(bridge.calls.borrow().len(), 1);
 }
