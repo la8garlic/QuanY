@@ -9,6 +9,7 @@
     "dev:ui": "vite",
     "build": "npm run build:ui",
     "build:ui": "tsc --noEmit && vite build",
+    "test:ui": "node --test --experimental-transform-types ui/markdown/muscle-rules.check.ts ui/diff.check.ts ui/literal-index.check.ts",
     "build:app": "npm run build:ui && cargo build --release --locked --features custom-protocol",
     "build:portable": "npm run build:app && node scripts/package.mjs",
     "build:installer": "npm run build:app && powershell -NoProfile -ExecutionPolicy Bypass -File scripts/distribution.ps1 -InstallerOnly",

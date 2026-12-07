@@ -34,6 +34,7 @@ jobs:
       - run: npm ci
       - run: cargo fmt --check
       - run: npm run build:ui
+      - run: npm run test:ui
       - run: cargo clippy --workspace --release --locked --features custom-protocol -- -D warnings
       - run: cargo test --workspace --locked --features custom-protocol
       - run: cargo build --release --locked --features custom-protocol
