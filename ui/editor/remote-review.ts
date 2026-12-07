@@ -153,8 +153,12 @@ export class RemoteReviewTracker {
    * cue that their draft moved without them.
    */
   trackRemote(session: TabSession, changes: ChangeSet, doc: Text, meta: RemoteMeta = localMeta) {
-    const state = this.states.get(session.tabId);
-    if (!state) return;
+    // Defensive: a viewport that was never attached must still be reviewed, never silently dropped.
+    let state = this.states.get(session.tabId);
+    if (!state) {
+      state = emptyState();
+      this.states.set(session.tabId, state);
+    }
     const hunks = collectChangedHunks(changes, doc);
     if (!hunks.length) return;
     // The cause is sticky: once a batch is known to come from an agent, a later sync pulse must
