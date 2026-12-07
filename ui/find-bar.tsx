@@ -7,7 +7,13 @@ import { locale, t } from "./i18n";
 
 export interface FindRequest { replace: boolean; sequence: number }
 
-export function FindBar({ view, request, close }: { view: EditorView; request: FindRequest; close: () => void }) {
+export function FindBar({ view, request, close, subscribeBody }: {
+  view: EditorView;
+  request: FindRequest;
+  close: () => void;
+  /** Body listener of the editor, so the match count follows the document without re-rendering `App`. */
+  subscribeBody: (listener: () => void) => () => void;
+}) {
   const find = useMemo(() => new FindSession(view), [view]);
   const [query, setQuery] = useState("");
   const [value, setValue] = useState("");
@@ -17,7 +23,15 @@ export function FindBar({ view, request, close }: { view: EditorView; request: F
   const [invalid, setInvalid] = useState(false);
   const field = useRef<HTMLInputElement>(null);
   const replacement = useRef<HTMLInputElement>(null);
-  const document = view.state.doc;
+  /**
+   * The shell does not re-render while typing or while a replacement lands, so the document is
+   * not a fresh object here. Counting is driven by this tick instead: the body listener bumps it
+   * for edits made anywhere, and a replace bumps it right away so the number never lags behind
+   * the text the user just changed.
+   */
+  const [docTick, setDocTick] = useState(0);
+  const bumpDoc = () => setDocTick(tick => tick + 1);
+  useEffect(() => subscribeBody(bumpDoc), [subscribeBody]);
 
   useLayoutEffect(() => {
     setExpanded(request.replace);
@@ -35,7 +49,7 @@ export function FindBar({ view, request, close }: { view: EditorView; request: F
       setInvalid(regex && find.regexInvalid);
     }, 150);
     return () => clearTimeout(timer);
-  }, [query, regex, find, document]);
+  }, [query, regex, find, docTick]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -78,9 +92,10 @@ export function FindBar({ view, request, close }: { view: EditorView; request: F
             if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
             event.preventDefault();
             find.replace(query, value, false, regex);
+            bumpDoc();
           }} />
-        <button type="button" disabled={view.state.readOnly || !query} onClick={() => find.replace(query, value, false, regex)}>{t("替换", "Replace")}</button>
-        <button type="button" disabled={view.state.readOnly || !query} onClick={() => find.replace(query, value, true, regex)}>{t("全部替换", "Replace all")}</button>
+        <button type="button" disabled={view.state.readOnly || !query} onClick={() => { find.replace(query, value, false, regex); bumpDoc(); }}>{t("替换", "Replace")}</button>
+        <button type="button" disabled={view.state.readOnly || !query} onClick={() => { find.replace(query, value, true, regex); bumpDoc(); }}>{t("全部替换", "Replace all")}</button>
       </div>}
     </section>
   );

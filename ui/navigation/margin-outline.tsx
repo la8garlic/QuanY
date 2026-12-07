@@ -67,11 +67,18 @@ export function MarginOutline({ outline, suppressed, avoidTop, avoidBottom, jump
   // The standalone panel took over, or the document lost its headings: fold immediately.
   useEffect(() => { if (suppressed || !items.length) setOpen(false); }, [suppressed, items.length]);
 
-  const rowHeight = useMemo(() => Math.round(parseFloat(getComputedStyle(document.documentElement).fontSize) * 2), []);
+  // The root font size carries `--ui-scale`, so a row measured once at mount is wrong after the
+  // user changes the interface size. Re-measure every time the card unfolds.
+  const rowHeight = useMemo(
+    () => Math.round(parseFloat(getComputedStyle(document.documentElement).fontSize) * 2),
+    [open],
+  );
 
   // Land on the chapter being read the first time the card unfolds, never on a stale offset.
   useEffect(() => {
-    if (!open || positioned.current || !items.length) return;
+    // Folding the card arms the next unfold, so every hover lands on the chapter being read.
+    if (!open) { positioned.current = false; return; }
+    if (positioned.current || !items.length) return;
     const element = list.current;
     if (!element) return;
     positioned.current = true;
