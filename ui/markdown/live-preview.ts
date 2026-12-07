@@ -35,12 +35,24 @@ const quoteClass = lineClass("md-quote");
 const listClass = lineClass("md-list");
 const hrClass = lineClass("md-hr");
 
-/** Move the caret to a rendered block's source so it can be edited immediately. */
-function enterSource(view: EditorView, from: number) {
+/**
+ * Move the caret to a rendered block's source so it can be edited immediately.
+ *
+ * The offset is resolved at mousedown time through `view.posAtDOM(host)` instead of being
+ * captured when the widget was constructed: a widget is reused across edits, so any offset
+ * stored in the constructor goes stale the moment text above it changes.
+ */
+function enterSource(view: EditorView, host: HTMLElement) {
   return (event: Event) => {
     event.preventDefault();
     event.stopPropagation();
-    view.dispatch({ selection: { anchor: from }, scrollIntoView: true });
+    let pos = -1;
+    try {
+      pos = view.posAtDOM(host);
+    } catch {
+      pos = -1;
+    }
+    if (pos >= 0) view.dispatch({ selection: { anchor: pos }, scrollIntoView: true });
     view.focus();
   };
 }
@@ -48,12 +60,12 @@ function enterSource(view: EditorView, from: number) {
 /* ------------------------------------------------------------------ widgets */
 
 class MathWidget extends WidgetType {
-  constructor(readonly tex: string, readonly display: boolean, readonly from: number) { super(); }
-  eq(other: MathWidget) { return other.tex === this.tex && other.display === this.display && other.from === this.from; }
+  constructor(readonly tex: string, readonly display: boolean) { super(); }
+  eq(other: MathWidget) { return other.tex === this.tex && other.display === this.display; }
   toDOM(view: EditorView) {
     const host = document.createElement("span");
     host.className = this.display ? "md-widget md-math-block" : "md-widget-inline md-math-inline";
-    host.addEventListener("mousedown", enterSource(view, this.from));
+    host.addEventListener("mousedown", enterSource(view, host));
     void renderMath(this.tex, this.display).then(html => {
       if (!host.isConnected) return;
       host.innerHTML = html;
@@ -65,12 +77,12 @@ class MathWidget extends WidgetType {
 }
 
 class ImageWidget extends WidgetType {
-  constructor(readonly src: string, readonly alt: string, readonly docId: DocId | null, readonly from: number) { super(); }
-  eq(other: ImageWidget) { return other.src === this.src && other.alt === this.alt && other.docId === this.docId && other.from === this.from; }
+  constructor(readonly src: string, readonly alt: string, readonly docId: DocId | null) { super(); }
+  eq(other: ImageWidget) { return other.src === this.src && other.alt === this.alt && other.docId === this.docId; }
   toDOM(view: EditorView) {
     const host = document.createElement("span");
     host.className = "md-widget";
-    host.addEventListener("mousedown", enterSource(view, this.from));
+    host.addEventListener("mousedown", enterSource(view, host));
     const image = document.createElement("img");
     image.className = "md-image";
     image.alt = this.alt;
@@ -120,12 +132,12 @@ class TaskWidget extends WidgetType {
 
 /** A fenced code block rendered as a ChatGPT style card. Click to edit the source. */
 class CodeBlockWidget extends WidgetType {
-  constructor(readonly code: string, readonly lang: string, readonly from: number) { super(); }
-  eq(other: CodeBlockWidget) { return other.code === this.code && other.lang === this.lang && other.from === this.from; }
+  constructor(readonly code: string, readonly lang: string) { super(); }
+  eq(other: CodeBlockWidget) { return other.code === this.code && other.lang === this.lang; }
   toDOM(view: EditorView) {
     const card = document.createElement("span");
     card.className = "md-widget md-codeblock";
-    card.addEventListener("mousedown", enterSource(view, this.from));
+    card.addEventListener("mousedown", enterSource(view, card));
     const bar = document.createElement("span");
     bar.className = "md-codeblock-bar";
     const label = document.createElement("span");
@@ -168,13 +180,13 @@ class TableWidget extends WidgetType {
    *  for several live elements at once, so a single shared flag would let one
    *  element's destroy() cancel another's hydration. */
   private readonly live = new WeakSet<HTMLElement>();
-  constructor(readonly source: string, readonly from: number, readonly docId: DocId | null) { super(); }
-  eq(other: TableWidget) { return other.source === this.source && other.from === this.from && other.docId === this.docId; }
+  constructor(readonly source: string, readonly docId: DocId | null) { super(); }
+  eq(other: TableWidget) { return other.source === this.source && other.docId === this.docId; }
   toDOM(view: EditorView) {
     const table = document.createElement("div");
     table.className = "md-widget md-table-scroll";
     table.append(renderMarkdown(this.source));
-    table.addEventListener("mousedown", enterSource(view, this.from));
+    table.addEventListener("mousedown", enterSource(view, table));
     this.live.add(table);
     hydrateInline(table, this.docId, () => !this.live.has(table), () => view.requestMeasure());
     return table;
@@ -184,13 +196,16 @@ class TableWidget extends WidgetType {
 }
 
 class ChartWidget extends WidgetType {
-  private release?: () => void;
-  constructor(readonly code: string, readonly lang: ChartLang | "mermaid", readonly from: number) { super(); }
-  eq(other: ChartWidget) { return other.code === this.code && other.lang === this.lang && other.from === this.from; }
+  /** Per-DOM disposal tracking: CodeMirror may call toDOM/destroy out of order and for several
+   *  live elements at once, so a single shared field would let one element's destroy() cancel
+   *  another's chart, or leak the theme listener, ResizeObserver and ECharts instance entirely. */
+  private readonly cleanups = new WeakMap<HTMLElement, () => void>();
+  constructor(readonly code: string, readonly lang: ChartLang | "mermaid") { super(); }
+  eq(other: ChartWidget) { return other.code === this.code && other.lang === this.lang; }
   toDOM(view: EditorView) {
     const card = document.createElement("div");
     card.className = "md-widget md-chart-card";
-    card.addEventListener("mousedown", enterSource(view, this.from));
+    card.addEventListener("mousedown", enterSource(view, card));
     const bar = document.createElement("span");
     bar.className = "md-codeblock-bar";
     bar.textContent = this.lang;
@@ -209,15 +224,15 @@ class ChartWidget extends WidgetType {
       };
       redraw(currentTheme());
       const stop = watchTheme(redraw);
-      this.release = () => { ticket++; stop(); };
+      this.cleanups.set(card, () => { ticket++; stop(); });
     } else {
       const handle = mountChart(body, this.lang, this.code, currentTheme(), () => view.requestMeasure());
       const stop = watchTheme(theme => handle.update(this.code, theme));
-      this.release = () => { stop(); handle.dispose(); };
+      this.cleanups.set(card, () => { stop(); handle.dispose(); });
     }
     return card;
   }
-  destroy() { this.release?.(); this.release = undefined; }
+  destroy(dom: HTMLElement) { this.cleanups.get(dom)?.(); this.cleanups.delete(dom); }
   ignoreEvent() { return false; }
 }
 
@@ -253,7 +268,7 @@ function scanContent(state: EditorState, fragments: readonly TreeFragment[] = []
       const last = doc.lineAt(finish);
       const block = first.number !== last.number || (display && start === first.from && finish === last.to);
       const ranges = block ? blocks : inlineMath;
-      ranges.push(Decoration.replace({ widget: new MathWidget(tex, display, start), block }).range(start, finish));
+      ranges.push(Decoration.replace({ widget: new MathWidget(tex, display), block }).range(start, finish));
     }
   };
 
@@ -271,8 +286,8 @@ function scanContent(state: EditorState, fragments: readonly TreeFragment[] = []
           const end = marks.length > 1 ? last.from - 1 : node.to;
           const code = end > first.to ? doc.sliceString(first.to + 1, end) : "";
           const widget = lang === "mermaid" || lang === "echarts" || lang === "chart"
-            ? new ChartWidget(code, lang, node.from)
-            : new CodeBlockWidget(code, lang, node.from);
+            ? new ChartWidget(code, lang)
+            : new CodeBlockWidget(code, lang);
           blocks.push(Decoration.replace({ widget, block: true }).range(first.from, last.to));
           return false;
         }
@@ -287,7 +302,7 @@ function scanContent(state: EditorState, fragments: readonly TreeFragment[] = []
               rows.push(doc.sliceString(row.from, row.to));
             }
           }
-          const widget = new TableWidget(rows.join("\n"), node.from, state.facet(assetDocument));
+          const widget = new TableWidget(rows.join("\n"), state.facet(assetDocument));
           blocks.push(Decoration.replace({ widget, block: true }).range(first.from, last.to));
           return false;
         }
@@ -317,6 +332,13 @@ const content = StateField.define({
   },
 });
 
+/** The lines every selection range spans, as a comparable `first:last` fingerprint. */
+function selectionFootprint(state: EditorState) {
+  return state.selection.ranges
+    .map(range => state.doc.lineAt(range.from).number + ":" + state.doc.lineAt(range.to).number)
+    .join("|");
+}
+
 function buildBlockDecorations(state: EditorState): DecorationSet {
   const active = activeLineCheck(state);
   return Decoration.set(state.field(content).blocks.filter(({ from, to }) =>
@@ -326,9 +348,18 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
 const blockDecorations = StateField.define<DecorationSet>({
   create: buildBlockDecorations,
   update(value, transaction) {
-    return transaction.docChanged || transaction.selection
-      || transaction.startState.facet(assetDocument) !== transaction.state.facet(assetDocument)
-      ? buildBlockDecorations(transaction.state) : value;
+    // The document or the asset id moved: the blocks themselves may differ, so rebuild.
+    if (transaction.docChanged
+      || transaction.startState.facet(assetDocument) !== transaction.state.facet(assetDocument)) {
+      return buildBlockDecorations(transaction.state);
+    }
+    // Only the caret moved. The filtered set only depends on which lines the selection touches,
+    // so a caret that stays inside the same lines cannot change the result — reuse the old set
+    // instead of re-filtering and re-sorting every block on every arrow key.
+    if (!transaction.selection) return value;
+    return selectionFootprint(transaction.startState) === selectionFootprint(transaction.state)
+      ? value
+      : buildBlockDecorations(transaction.state);
   },
   provide: field => EditorView.decorations.from(field),
 });
@@ -437,7 +468,7 @@ function buildInlineDecorations(view: EditorView, docId: DocId | null): Decorati
               .exec(doc.sliceString(node.from, node.to));
             if (!match) return true;
             ranges.push(Decoration.replace({
-              widget: new ImageWidget(match[2]!, match[1]!, docId, node.from),
+              widget: new ImageWidget(match[2]!, match[1]!, docId),
             }).range(node.from, node.to));
             return false;
           }
