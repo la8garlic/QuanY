@@ -2,8 +2,9 @@ use crate::{error::Result, tracking::TrackedFiles};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
     fs::{self, File},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub struct Library {
@@ -59,12 +60,16 @@ impl Library {
             }
             Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
-        let mut db = Connection::open(dir.join("quany.sqlite3"))?;
+        let db_path = dir.join("quany.sqlite3");
+        let mut db = Connection::open(&db_path)?;
+        // Refuse a library written by a newer build before any pragma or schema statement can
+        // touch it, so "nothing was written" is literally true.
+        refuse_newer_library(read_schema_version(&db)?)?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
         set_journal_mode(&db, "wal")?;
         db.execute_batch("PRAGMA synchronous=NORMAL;")?;
         db.set_transaction_behavior(TransactionBehavior::Immediate);
-        initialize(&mut db, default_folder)?;
+        initialize(&mut db, &db_path, default_folder)?;
         if portable {
             relocate_portable_paths(&mut db, dir)?;
         }
@@ -129,8 +134,8 @@ fn set_journal_mode(db: &Connection, mode: &str) -> Result<()> {
     Ok(())
 }
 
-/// Document tables. Every schema version this build ships is identical here, so nothing in
-/// this file is ever migrated.
+/// Document tables. Every schema version this build ships is identical here, so an older file
+/// cannot be upgraded in place — [`migrate`] copies it aside before it is rebuilt.
 const DOCUMENT_SCHEMA: &str = "
     CREATE TABLE documents (
         id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE COLLATE NOCASE,
@@ -195,39 +200,135 @@ const WINDOW_SCHEMA: &str = "
      CREATE INDEX layout_snapshots_kind_created ON layout_snapshots(kind, created DESC);
 ";
 
-/// The only schema version this build knows. Anything else — a brand new database or one left
-/// behind by an older build — is rebuilt from scratch.
+/// The only schema version this build knows. A brand new database is built at this version, an
+/// older one is backed up and then rebuilt, and a newer one is refused outright.
 const SCHEMA_VERSION: u32 = 3;
 
-fn initialize(db: &mut Connection, default_folder: &Path) -> Result<()> {
-    let version: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version != SCHEMA_VERSION {
-        // `PRAGMA foreign_keys` is a no-op inside a transaction, so the constraint checks have
-        // to be switched off before it starts and back on once it has committed.
-        db.execute_batch("PRAGMA foreign_keys=OFF;")?;
-        let rebuilt = (|| -> Result<()> {
-            let tx = db.transaction()?;
-            tx.execute_batch(
-                "DROP TABLE IF EXISTS window_tabs;
-                 DROP TABLE IF EXISTS windows;
-                 DROP TABLE IF EXISTS closed_history;
-                 DROP TABLE IF EXISTS layout_snapshots;
-                 DROP TABLE IF EXISTS document_sync;
-                 DROP TABLE IF EXISTS revisions;
-                 DROP TABLE IF EXISTS stage_receipts;
-                 DROP TABLE IF EXISTS draft_pieces;
-                 DROP TABLE IF EXISTS documents;
-                 DROP TABLE IF EXISTS prefs;",
-            )?;
-            tx.execute_batch(DOCUMENT_SCHEMA)?;
-            tx.execute_batch(WINDOW_SCHEMA)?;
-            tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
-            tx.commit()?;
-            Ok(())
-        })();
-        let restored = db.execute_batch("PRAGMA foreign_keys=ON;");
-        rebuilt?;
-        restored?;
+fn read_schema_version(db: &Connection) -> Result<u32> {
+    Ok(db.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+/// A library written by a newer build must never be "migrated": this build cannot know what the
+/// newer tables mean, so rebuilding them would silently vaporise the writer's work. The library
+/// is left exactly as it is and the caller is told to upgrade QuanY instead.
+fn refuse_newer_library(version: u32) -> Result<()> {
+    if version > SCHEMA_VERSION {
+        return Err(format!(
+            "数据库版本 (v{version}) 高于当前泉涌支持的版本 (v{SCHEMA_VERSION})，\
+             请升级泉涌后再打开此稿本，已取消写入以保护数据。 / The library version (v{version}) \
+             is newer than this QuanY build supports (v{SCHEMA_VERSION}). Upgrade QuanY to open \
+             this library; nothing was written, so your data is untouched."
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// True when the file already holds application tables. A `user_version` of 0 normally means a
+/// brand new file, but a build that predates versioning also leaves 0 behind — and its rows must
+/// not be dropped just because the version number looks empty.
+fn has_application_tables(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// Copy the library that is about to be rebuilt to `quany.sqlite3.v{version}.bak` next to it.
+///
+/// `VACUUM INTO` writes a consistent standalone snapshot of the open connection, so anything
+/// still sitting in the WAL is included and the copy needs no sidecar files of its own. An
+/// existing backup is never overwritten: a timestamp (then a counter) is appended instead.
+fn backup_library(db: &Connection, db_path: &Path, version: u32) -> Result<PathBuf> {
+    let name = db_path
+        .file_name()
+        .ok_or("The library path has no file name")?
+        .to_string_lossy()
+        .into_owned();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let mut backup = db_path.with_file_name(format!("{name}.v{version}.bak"));
+    let mut attempt = 0u32;
+    while backup.exists() {
+        attempt = attempt.saturating_add(1);
+        backup = db_path.with_file_name(format!("{name}.v{version}.{stamp}-{attempt}.bak"));
+    }
+    let target = backup.to_string_lossy().into_owned();
+    db.execute("VACUUM INTO ?1", params![target])?;
+    Ok(backup)
+}
+
+/// Build the current schema in an empty file. Nothing exists yet, so nothing can be lost.
+fn create_schema(db: &mut Connection) -> Result<()> {
+    let tx = db.transaction()?;
+    tx.execute_batch(DOCUMENT_SCHEMA)?;
+    tx.execute_batch(WINDOW_SCHEMA)?;
+    tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Drop and rebuild every table. Callers must have written a backup first — see
+/// [`backup_library`] — because this is the one place where rows are destroyed on purpose.
+fn rebuild_schema(db: &mut Connection) -> Result<()> {
+    // `PRAGMA foreign_keys` is a no-op inside a transaction, so the constraint checks have
+    // to be switched off before it starts and back on once it has committed.
+    db.execute_batch("PRAGMA foreign_keys=OFF;")?;
+    let rebuilt = (|| -> Result<()> {
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS window_tabs;
+             DROP TABLE IF EXISTS windows;
+             DROP TABLE IF EXISTS closed_history;
+             DROP TABLE IF EXISTS layout_snapshots;
+             DROP TABLE IF EXISTS document_sync;
+             DROP TABLE IF EXISTS revisions;
+             DROP TABLE IF EXISTS stage_receipts;
+             DROP TABLE IF EXISTS draft_pieces;
+             DROP TABLE IF EXISTS documents;
+             DROP TABLE IF EXISTS prefs;",
+        )?;
+        tx.execute_batch(DOCUMENT_SCHEMA)?;
+        tx.execute_batch(WINDOW_SCHEMA)?;
+        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        tx.commit()?;
+        Ok(())
+    })();
+    let restored = db.execute_batch("PRAGMA foreign_keys=ON;");
+    rebuilt?;
+    restored?;
+    Ok(())
+}
+
+/// Bring an existing file up to [`SCHEMA_VERSION`].
+///
+/// The migration step is deliberately pluggable: when an older layout can be upgraded in place,
+/// branch on `version` here and return before the rebuild. Until then every older library is
+/// copied to `quany.sqlite3.v{version}.bak` — and the backup is verified to be on disk — before
+/// a single table is dropped, so old data can never evaporate without a trace.
+fn migrate(db: &mut Connection, db_path: &Path, version: u32) -> Result<()> {
+    let backup = backup_library(db, db_path, version)?;
+    eprintln!(
+        "[quany] 已将 v{version} 稿本备份到 {}，随后按 v{SCHEMA_VERSION} 重建。 / Backed the v{version} \
+         library up to {} before rebuilding it as v{SCHEMA_VERSION}.",
+        backup.display(),
+        backup.display()
+    );
+    rebuild_schema(db)
+}
+
+fn initialize(db: &mut Connection, db_path: &Path, default_folder: &Path) -> Result<()> {
+    let version = read_schema_version(db)?;
+    refuse_newer_library(version)?;
+    if version == SCHEMA_VERSION {
+        // Already current: nothing to build, nothing to migrate.
+    } else if version == 0 && !has_application_tables(db)? {
+        create_schema(db)?;
+    } else {
+        migrate(db, db_path, version)?;
     }
     let tx = db.transaction()?;
     for (key, value) in [
@@ -374,12 +475,13 @@ mod tests {
         }
         let dir = tempfile::tempdir()?;
         let mut db = Connection::open_in_memory()?;
-        initialize(&mut db, dir.path())?;
+        let db_path = dir.path().join("quany.sqlite3");
+        initialize(&mut db, &db_path, dir.path())?;
         db.execute("DELETE FROM prefs WHERE key='ui_scale'", [])?;
-        initialize(&mut db, dir.path())?;
+        initialize(&mut db, &db_path, dir.path())?;
         assert_eq!(pref::<UiScale>(&db, "ui_scale")?, UiScale::Standard);
         set_pref(&db, "ui_scale", &UiScale::Large)?;
-        initialize(&mut db, dir.path())?;
+        initialize(&mut db, &db_path, dir.path())?;
         assert_eq!(pref::<UiScale>(&db, "ui_scale")?, UiScale::Large);
         Ok(())
     }
@@ -405,7 +507,7 @@ mod tests {
     }
 
     /// A library left behind by an older build is not migrated: it is rebuilt as a clean v3
-    /// library, so a local development run never trips over a stale column or a stale row.
+    /// library — but only after a `.v2.bak` copy of the old file exists next to it.
     #[test]
     fn an_older_library_is_rebuilt_as_a_clean_v3_library() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -449,6 +551,122 @@ mod tests {
             layout.add_scratch(db)?;
             session::save(db, &mut layout)?;
             assert_eq!(session::require(db, "editor-1")?.tabs.len(), 1);
+            Ok(())
+        })
+    }
+
+    /// `user_version == 0` on an empty file is the only case that may build the schema outright,
+    /// and it must leave no backup behind because there is nothing to preserve.
+    #[test]
+    fn a_brand_new_library_is_built_at_the_current_version() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("quany.sqlite3");
+        let mut db = Connection::open(&path)?;
+        assert_eq!(read_schema_version(&db)?, 0);
+        initialize(&mut db, &path, dir.path())?;
+
+        assert_eq!(read_schema_version(&db)?, SCHEMA_VERSION);
+        let names = {
+            let mut query = db.prepare(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )?;
+            let names = query
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            names
+        };
+        assert_eq!(
+            names,
+            [
+                "closed_history",
+                "document_sync",
+                "documents",
+                "draft_pieces",
+                "layout_snapshots",
+                "prefs",
+                "revisions",
+                "stage_receipts",
+                "window_tabs",
+                "windows"
+            ]
+        );
+        assert_eq!(pref::<String>(&db, "language")?, "zh");
+        assert!(
+            !dir.path().join("quany.sqlite3.v0.bak").exists(),
+            "an empty file needs no backup"
+        );
+        // Re-running on a current library is a no-op, not a second rebuild.
+        initialize(&mut db, &path, dir.path())?;
+        assert_eq!(read_schema_version(&db)?, SCHEMA_VERSION);
+        Ok(())
+    }
+
+    /// A library from a newer build must be refused before anything is written, and its rows
+    /// must still be there afterwards.
+    #[test]
+    fn a_newer_library_is_refused_and_keeps_every_row() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("quany.sqlite3");
+        {
+            let db = Connection::open(&path)?;
+            db.execute_batch(
+                "CREATE TABLE documents (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);
+                 INSERT INTO documents(body) VALUES('来自更新版本的稿件');
+                 PRAGMA user_version = 99;",
+            )?;
+        }
+
+        let error = Library::open(dir.path(), dir.path(), false)
+            .err()
+            .expect("a v99 library must be refused");
+        let message = error.to_string();
+        assert!(message.contains("v99"), "{message}");
+        assert!(message.contains("v3"), "{message}");
+        assert!(message.contains("已取消写入"), "{message}");
+
+        let db = Connection::open(&path)?;
+        assert_eq!(read_schema_version(&db)?, 99, "the file is untouched");
+        let body: String = db.query_row("SELECT body FROM documents WHERE id=1", [], |row| {
+            row.get(0)
+        })?;
+        assert_eq!(body, "来自更新版本的稿件");
+        Ok(())
+    }
+
+    /// The rebuild may only start once the old file has been copied aside, so the backup has to
+    /// be a complete, still-readable v2 database rather than an empty placeholder.
+    #[test]
+    fn an_older_library_is_backed_up_before_it_is_rebuilt() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("quany.sqlite3");
+        {
+            let db = Connection::open(&path)?;
+            db.execute_batch(
+                "CREATE TABLE documents (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);
+                 INSERT INTO documents(body) VALUES('旧稿');
+                 PRAGMA user_version = 2;",
+            )?;
+        }
+
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        let backup = dir.path().join("quany.sqlite3.v2.bak");
+        assert!(backup.is_file(), "the v2 library must be backed up first");
+
+        let old = Connection::open(&backup)?;
+        assert_eq!(read_schema_version(&old)?, 2);
+        let body: String = old.query_row("SELECT body FROM documents WHERE id=1", [], |row| {
+            row.get(0)
+        })?;
+        assert_eq!(body, "旧稿");
+        drop(old);
+
+        library.access(|Session { db, .. }| {
+            assert_eq!(read_schema_version(db)?, SCHEMA_VERSION);
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM documents", [], |row| row
+                    .get::<_, i64>(0))?,
+                0
+            );
             Ok(())
         })
     }
