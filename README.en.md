@@ -42,7 +42,7 @@ The installer, portable executable and `SHA256SUMS.txt` are written to `release/
 - [Report a vulnerability privately](SECURITY.en.md) · [Repository and release operations](docs/maintaining.en.md)
 - [Release history](https://github.com/la8garlic/QuanY/releases)
 
-[Agent CLI guide](docs/cli.en.md)
+[Agent CLI guide](docs/cli.en.md) · [MCP setup guide](docs/mcp.en.md)
 
 ## Licensing
 
