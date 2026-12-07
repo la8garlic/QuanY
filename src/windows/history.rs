@@ -8,19 +8,26 @@
 //!   closing four windows one after another still offers back the original four.
 //! * layout snapshots — user-named and automatic, rebuildable after the fact.
 use super::{
-    commit_saved_window, destroy, emit_session, live,
+    acquire_watch, destroy_for_restore, emit_session, live,
     manager::WindowManager,
-    native::{capture_geometry, focus, show_when_ready},
+    native::{
+        apply_captured_geometry, capture_all_live_geometries, construct, focus, show_when_ready,
+        CapturedGeometry,
+    },
     session,
     session::{WindowSession, WindowTab},
+    spawn_committed_window,
 };
 use crate::{
     error::Result,
     storage::{self, Library, Session},
 };
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter, Manager};
 
 /// How long after a main editor closes the next one still counts as the same burst.
 pub const BURST_WINDOW: Duration = Duration::from_secs(8);
@@ -182,24 +189,32 @@ fn plan_rebuild_all(
     Ok(plan)
 }
 
-/// Persist a planned window, restoring the viewport index that was active before the rebuild.
-fn save_rebuilt(db: &mut rusqlite::Connection, plan: RebuildWindow) -> Result<WindowSession> {
+/// Persist a planned window inside an existing transaction, restoring the viewport index that was
+/// active before the rebuild.
+fn save_rebuilt_in_tx(db: &rusqlite::Connection, plan: RebuildWindow) -> Result<WindowSession> {
     let RebuildWindow {
         mut layout,
         active_pos,
     } = plan;
-    let tx = db.transaction()?;
     // The first save hands every viewport its real row id; the second records which of them
     // is active now that those ids exist.
-    session::save(&tx, &mut layout)?;
+    session::save(db, &mut layout)?;
     if let Some(tab_id) = active_pos
         .and_then(|pos| layout.tabs.get(pos))
         .map(|tab| tab.tab_id)
     {
         layout.activate(tab_id)?;
     }
-    session::save(&tx, &mut layout)?;
-    session::raise(&tx, &layout.id)?;
+    session::save(db, &mut layout)?;
+    session::raise(db, &layout.id)?;
+    Ok(layout)
+}
+
+/// Persist a planned window in its own transaction, restoring the viewport index that was active
+/// before the rebuild.
+fn save_rebuilt(db: &mut rusqlite::Connection, plan: RebuildWindow) -> Result<WindowSession> {
+    let tx = db.transaction()?;
+    let layout = save_rebuilt_in_tx(&tx, plan)?;
     tx.commit()?;
     Ok(layout)
 }
@@ -230,6 +245,11 @@ fn pop_reopenable(db: &rusqlite::Connection) -> Result<Option<Closed>> {
     }
 }
 
+enum Reopened {
+    Tab(WindowSession),
+    Window(WindowSession),
+}
+
 pub fn reopen_last_closed(app: &AppHandle, into: &str) -> Result<Option<WindowSession>> {
     app.state::<crate::windows::lifecycle::Coordinator>()
         .ensure_idle()?;
@@ -241,8 +261,8 @@ pub fn reopen_last_closed(app: &AppHandle, into: &str) -> Result<Option<WindowSe
         let Some(entry) = entry else {
             return Ok(None);
         };
-        let result = app.state::<Library>().access(|Session { db, tracked }| {
-            let layout = match &entry {
+        let planned = app.state::<Library>().access(|Session { db, tracked }| {
+            let reopened = match &entry {
                 Closed::Tab {
                     window_id,
                     position,
@@ -259,9 +279,7 @@ pub fn reopen_last_closed(app: &AppHandle, into: &str) -> Result<Option<WindowSe
                     layout.insert_tab(tab.clone(), *position);
                     session::save(&tx, &mut layout)?;
                     tx.commit()?;
-                    emit_session(app, &layout)?;
-                    focus(app, &live(app, id)?)?;
-                    layout
+                    Reopened::Tab(layout)
                 }
                 Closed::Window(closed) => {
                     let Some(mut plan) = plan_rebuild(db, closed) else {
@@ -275,12 +293,21 @@ pub fn reopen_last_closed(app: &AppHandle, into: &str) -> Result<Option<WindowSe
                         tracked.track(db, tab.doc_id)?;
                     }
                     let layout = save_rebuilt(db, plan)?;
-                    focus(app, &commit_saved_window(app, &layout)?)?;
-                    layout
+                    Reopened::Window(layout)
                 }
             };
-            Ok(Some(layout))
+            Ok(Some(reopened))
         });
+        let result = match planned {
+            Ok(Some(Reopened::Tab(layout))) => emit_session(app, &layout)
+                .and_then(|()| focus(app, &live(app, &layout.id)?))
+                .map(|()| Some(layout)),
+            Ok(Some(Reopened::Window(layout))) => spawn_committed_window(app, &layout, true)
+                .and_then(|window| focus(app, &window))
+                .map(|()| Some(layout)),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
         match result {
             Ok(Some(layout)) => return Ok(Some(layout)),
             // A stale entry was already dropped from the history; try the next one.
@@ -297,15 +324,21 @@ pub fn reopen_last_closed(app: &AppHandle, into: &str) -> Result<Option<WindowSe
     }
 }
 
-/// Every live main editor window, with the geometry it has right now.
-fn editor_group(app: &AppHandle, db: &rusqlite::Connection) -> Result<Vec<WindowSession>> {
+/// Every live main editor window, with pre-captured geometries applied so callers never run Win32
+/// queries while holding [`Library::access`].
+fn editor_group(
+    app: &AppHandle,
+    db: &rusqlite::Connection,
+    geometries: &HashMap<String, CapturedGeometry>,
+) -> Result<Vec<WindowSession>> {
     let mut layouts: Vec<WindowSession> = session::list(db)?
         .into_iter()
         .filter(|layout| app.get_webview_window(&layout.id).is_some())
         .collect();
     for layout in &mut layouts {
-        // A window that is already tearing down cannot report its placement; keep the stored one.
-        let _ = capture_geometry(app, layout);
+        if let Some(captured) = geometries.get(&layout.id).cloned() {
+            apply_captured_geometry(layout, captured);
+        }
     }
     Ok(layouts)
 }
@@ -313,7 +346,12 @@ fn editor_group(app: &AppHandle, db: &rusqlite::Connection) -> Result<Vec<Window
 /// Snapshot the whole multi-window layout before a run of closes can lose it. `closing` marks
 /// a main editor that is about to disappear; hiding or exiting the last window only counts
 /// when another main editor was closed moments ago.
-pub fn guard_burst(app: &AppHandle, db: &rusqlite::Connection, closing: bool) -> Result<()> {
+pub(super) fn guard_burst_with_geometries(
+    app: &AppHandle,
+    db: &rusqlite::Connection,
+    closing: bool,
+    geometries: &HashMap<String, CapturedGeometry>,
+) -> Result<()> {
     let manager = app.state::<WindowManager>();
     let mut guard = manager.burst().lock().expect("burst guard lock poisoned");
     if !closing && !guard.within_burst(Instant::now()) {
@@ -321,7 +359,7 @@ pub fn guard_burst(app: &AppHandle, db: &rusqlite::Connection, closing: bool) ->
     }
     let mut captured = Vec::new();
     let baseline = guard.close(Instant::now(), || {
-        captured = editor_group(app, db).unwrap_or_default();
+        captured = editor_group(app, db, geometries).unwrap_or_default();
         captured.clone()
     });
     let Some(baseline) = baseline else {
@@ -342,8 +380,9 @@ pub fn guard_burst(app: &AppHandle, db: &rusqlite::Connection, closing: bool) ->
 /// Hiding or exiting the last window still belongs to a burst that just closed another main
 /// editor, so the baseline captured then must survive.
 pub fn guard_burst_on_last_window(app: &AppHandle) -> Result<()> {
+    let geometries = capture_all_live_geometries(app);
     app.state::<Library>()
-        .access(|Session { db, .. }| guard_burst(app, db, false))
+        .access(|Session { db, .. }| guard_burst_with_geometries(app, db, false, &geometries))
 }
 
 /// Store the current editor layout under a user-chosen name.
@@ -354,8 +393,9 @@ pub fn save_layout_snapshot(app: &AppHandle, name: &str) -> Result<storage::Layo
     }
     app.state::<crate::windows::lifecycle::Coordinator>()
         .ensure_idle()?;
+    let geometries = capture_all_live_geometries(app);
     app.state::<Library>().access(|Session { db, .. }| {
-        let layouts = editor_group(app, db)?;
+        let layouts = editor_group(app, db, &geometries)?;
         if layouts.is_empty() {
             return Err("No editor window is open".into());
         }
@@ -400,47 +440,95 @@ pub fn validate_layout_snapshot(app: &AppHandle, snapshot_id: i64) -> Result<()>
 ///
 /// The caller must already hold a flush guard and must not be inside another flush round,
 /// so this deliberately does not call `Coordinator::ensure_idle`.
+///
+/// Three phases keep the restore atomic and deadlock-free:
+/// 1. Persist every replacement row in one SQLite transaction while the old windows still exist.
+/// 2. Construct every replacement WebView2 *outside* [`Library::access`]; if any fails, destroy
+///    the partial windows and erase only the new rows so the previous session survives untouched.
+/// 3. Erase the old rows, release the flush guard *outside* [`Library::access`], tear down the
+///    old windows without closing the standalone outline panel, and reveal the new windows.
 pub fn restore_layout_snapshot(
     app: &AppHandle,
     snapshot_id: i64,
     guard: crate::windows::lifecycle::FlushGuard,
 ) -> Result<()> {
     let manager = app.state::<WindowManager>();
-    app.state::<Library>().access(|Session { db, tracked }| {
-        // Release the flush guard before the library lock unlocks so newly constructed windows
-        // waiting on `window_bootstrap` never race `Coordinator::register_ready`.
-        let _guard = guard;
+    // Phase 1: plan & save all replacement rows atomically; keep old rows intact until construct succeeds.
+    let (old, rebuilt) = app.state::<Library>().access(|Session { db, tracked }| {
         let Some(payload) = storage::read_layout_snapshot(db, snapshot_id)? else {
             return Err("That layout snapshot no longer exists".into());
         };
         let stored: Vec<WindowSession> = serde_json::from_str(&payload)?;
         let mut plan = plan_rebuild_all(db, stored)?;
         // Every restored window gets a brand new label: the old WebView2 instances are still
-        // tearing down, and reusing their labels would race the destroy below.
+        // alive until phase 3, and reusing their labels would collide with them.
         for window in &mut plan {
             window.layout.id = manager.next_id();
         }
-        let total = plan.len();
-        // Go through the full teardown so each old window unregisters and releases its
-        // `WorkspaceWatch` reference instead of leaking both.
         let old: Vec<WindowSession> = session::list(db)?
             .into_iter()
             .filter(|layout| app.get_webview_window(&layout.id).is_some())
             .collect();
-        for window in &old {
-            session::erase(db, &window.id)?;
-            destroy(app, window)?;
-        }
-        for (index, window) in plan.into_iter().enumerate() {
+        let tx = db.transaction()?;
+        let mut rebuilt = Vec::with_capacity(plan.len());
+        for window in plan {
             for tab in &window.layout.tabs {
-                tracked.track(db, tab.doc_id)?;
+                tracked.track(&tx, tab.doc_id)?;
             }
-            let layout = save_rebuilt(db, window)?;
-            let native = commit_saved_window(app, &layout)?;
-            show_when_ready(app, &native, index + 1 == total)?;
+            rebuilt.push(save_rebuilt_in_tx(&tx, window)?);
         }
+        tx.commit()?;
+        Ok((old, rebuilt))
+    })?;
+
+    // Phase 2: build every replacement native window outside `Library::access`.
+    let mut created = Vec::with_capacity(rebuilt.len());
+    for layout in &rebuilt {
+        match construct(app, layout) {
+            Ok(native) => created.push((layout, native)),
+            Err(error) => {
+                for (partial_layout, partial_window) in created {
+                    let _ = partial_window.destroy();
+                    manager.forget(&partial_layout.id);
+                }
+                let _ = app.state::<Library>().access(|Session { db, .. }| {
+                    let tx = db.transaction()?;
+                    for layout in &rebuilt {
+                        session::erase(&tx, &layout.id)?;
+                    }
+                    tx.commit()?;
+                    Ok(())
+                });
+                drop(guard);
+                return Err(error);
+            }
+        }
+    }
+    for (layout, _) in &created {
+        acquire_watch(app, layout);
+    }
+
+    // Phase 3: drop the old rows, release the flush guard outside `Library::access` so newly
+    // booting windows calling `window_bootstrap` never race `Coordinator::register_ready`, then
+    // tear down the old windows and reveal the new ones.
+    app.state::<Library>().access(|Session { db, .. }| {
+        let tx = db.transaction()?;
+        for window in &old {
+            session::erase(&tx, &window.id)?;
+        }
+        tx.commit()?;
         Ok(())
-    })
+    })?;
+    drop(guard);
+    for window in &old {
+        let _ = destroy_for_restore(app, window);
+    }
+    app.emit("windows-changed", ())?;
+    let total = created.len();
+    for (index, (_, native)) in created.into_iter().enumerate() {
+        show_when_ready(app, &native, index + 1 == total)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

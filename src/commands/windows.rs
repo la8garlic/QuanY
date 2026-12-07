@@ -48,12 +48,22 @@ pub async fn list_windows(app: AppHandle, window: WebviewWindow) -> Ipc<Vec<Wind
     .await
 }
 
+/// Run a pure-library window mutation off the Win32 main thread so SQLite contention never stalls
+/// the UI message loop.
+async fn on_worker<T: Send + 'static>(
+    action: impl FnOnce() -> crate::error::Result<T> + Send + 'static,
+) -> Ipc<T> {
+    tauri::async_runtime::spawn_blocking(move || action().map_err(|error| error.to_string()))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn create_scratch(app: AppHandle, window: WebviewWindow) -> Ipc<i64> {
     win::require_editor(&window)?;
     let id = window.label().to_owned();
-    win::on_main(&app, move |app| {
-        let layout = win::update_layout(app, &id, |db, layout| {
+    on_worker(move || {
+        let layout = win::update_layout(&app, &id, |db, layout| {
             layout.add_scratch(db)?;
             Ok(())
         })?;
@@ -71,8 +81,9 @@ pub async fn activate_tab(
     win::require_editor(&window)?;
     let id = window.label().to_owned();
     let window_id = id.clone();
-    let session = win::on_main(&app, move |app| {
-        win::update_layout(app, &id, |_, layout| layout.activate(tab_id))
+    let worker_app = app.clone();
+    let session = on_worker(move || {
+        win::update_layout(&worker_app, &id, |_, layout| layout.activate(tab_id))
     })
     .await?;
     app.state::<crate::events::EventBus>()
@@ -93,8 +104,8 @@ pub async fn move_tab(
 ) -> Ipc<WindowSession> {
     win::require_editor(&window)?;
     let id = window.label().to_owned();
-    win::on_main(&app, move |app| {
-        win::update_layout(app, &id, |_, layout| {
+    on_worker(move || {
+        win::update_layout(&app, &id, |_, layout| {
             let from = layout.tab_index(tab_id)?;
             let tab = layout.tabs.remove(from);
             layout.tabs.insert(position.min(layout.tabs.len()), tab);
@@ -114,8 +125,8 @@ pub async fn set_tab_read_only(
 ) -> Ipc<WindowSession> {
     win::require_editor(&window)?;
     let id = window.label().to_owned();
-    win::on_main(&app, move |app| {
-        win::update_layout(app, &id, |_, layout| {
+    on_worker(move || {
+        win::update_layout(&app, &id, |_, layout| {
             let position = layout.tab_index(tab_id)?;
             layout.tabs[position].read_only = read_only;
             Ok(())
@@ -200,7 +211,7 @@ pub async fn focus_window_document(
 pub async fn close_tab(app: AppHandle, window: WebviewWindow, tab_id: i64) -> Ipc<WindowSession> {
     win::require_editor(&window)?;
     let id = window.label().to_owned();
-    win::on_main(&app, move |app| win::close_tab(app, &id, tab_id)).await
+    on_worker(move || win::close_tab(&app, &id, tab_id)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -248,7 +259,7 @@ pub async fn list_layout_snapshots(
     window: WebviewWindow,
 ) -> Ipc<Vec<storage::LayoutSnapshotSummary>> {
     win::require_editor(&window)?;
-    win::on_main(&app, win::list_layout_snapshots).await
+    on_worker(move || win::list_layout_snapshots(&app)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -268,10 +279,7 @@ pub async fn delete_layout_snapshot(
     snapshot_id: i64,
 ) -> Ipc<()> {
     win::require_editor(&window)?;
-    win::on_main(&app, move |app| {
-        win::delete_layout_snapshot(app, snapshot_id)
-    })
-    .await
+    on_worker(move || win::delete_layout_snapshot(&app, snapshot_id)).await
 }
 
 #[tauri::command]
@@ -470,18 +478,18 @@ pub async fn jump_window_line(
     line: usize,
 ) -> Ipc<()> {
     win::require_app_window(&window)?;
-    win::on_main(&app, move |app| {
-        let target = match target_window {
-            Some(target) => target,
-            None => app
-                .state::<crate::storage::Library>()
-                .access(|Session { db, .. }| win::active_editor_id(app, db))?
-                .ok_or("No editor window is available")?,
-        };
-        if !win::is_main_editor(&target) {
-            return Err("The target must be a main editor window".into());
+    let target = match target_window {
+        Some(target) => target,
+        None => {
+            with_library(app.clone(), |app, _, Session { db, .. }| {
+                win::active_editor_id(app, db)?
+                    .ok_or_else(|| "No editor window is available".into())
+            })
+            .await?
         }
-        win::jump_to_line(app, &target, doc_id, Some(line))
-    })
-    .await
+    };
+    if !win::is_main_editor(&target) {
+        return Err("The target must be a main editor window".to_owned());
+    }
+    win::jump_to_line(&app, &target, doc_id, Some(line)).map_err(|error| error.to_string())
 }

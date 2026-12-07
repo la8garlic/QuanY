@@ -270,25 +270,35 @@ fn close_action(app: &AppHandle, id: &str) -> Result<CloseAction> {
 
 pub async fn close(app: AppHandle, id: String) -> std::result::Result<(), String> {
     let closing = id.clone();
-    let action = on_main(&app, move |app| close_action(app, &closing)).await?;
-    if matches!(action, CloseAction::Exit) {
+    let initial = on_main(&app, move |app| close_action(app, &closing)).await?;
+    if matches!(initial, CloseAction::Exit) {
         return exit(app).await;
     }
-    let _guard = flush(&app, FlushReason::CloseWindow, Some(id.clone())).await?;
+    let guard = flush(&app, FlushReason::CloseWindow, Some(id.clone())).await?;
     publish_pending(&app, Some(id.clone()), None).await?;
-    on_main(&app, move |app| match action {
+    // Re-evaluate after the flush in case the other editor window closed while we were flushing.
+    let should_exit = on_main(&app, move |app| match close_action(app, &id)? {
+        CloseAction::Exit => Ok(true),
         CloseAction::Hide => {
             super::guard_burst_on_last_window(app)?;
             super::save_layouts(app)?;
             // The outline panel cannot outlive the editor it follows, and hiding to the tray is
             // not an exit, so it is closed here rather than left floating over the desktop.
             super::outline_window::close_outline(app)?;
-            super::native::hide(app, &super::live(app, &id)?)
+            super::native::hide(app, &super::live(app, &id)?)?;
+            Ok(false)
         }
-        CloseAction::Destroy => super::close_window(app, &id),
-        CloseAction::Exit => unreachable!("exit handled before closing"),
+        CloseAction::Destroy => {
+            super::close_window(app, &id)?;
+            Ok(false)
+        }
     })
-    .await
+    .await?;
+    drop(guard);
+    if should_exit {
+        return exit(app).await;
+    }
+    Ok(())
 }
 
 pub async fn merge(app: AppHandle, id: String) -> std::result::Result<WindowSession, String> {
@@ -334,7 +344,7 @@ async fn prepare(app: &AppHandle, reason: FlushReason) -> std::result::Result<Fl
 pub async fn exit(app: AppHandle) -> std::result::Result<(), String> {
     on_main(&app, super::guard_burst_on_last_window).await?;
     let _guard = prepare(&app, FlushReason::Exit).await?;
-    on_main(&app, |app| {
+    let result = on_main(&app, |app| {
         // The outline panel is transient, so a real exit tears it down explicitly instead of
         // relying on the window manager.
         for (label, window) in app.webview_windows() {
@@ -351,7 +361,11 @@ pub async fn exit(app: AppHandle) -> std::result::Result<(), String> {
         app.exit(0);
         Ok(())
     })
-    .await
+    .await;
+    if result.is_err() {
+        let _ = app.state::<Library>().set_wal(true);
+    }
+    result
 }
 
 pub async fn install_update(
@@ -399,12 +413,22 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
         }
         tauri::WindowEvent::Focused(true) => {
             crate::events::emit::watch(&app).focus(id.clone());
-            // A show/focus call can trigger this while a session transaction is in progress.
+            // Keep the SQLite z-order write off the Win32 main thread so focusing a window never
+            // stalls behind a disk save holding `Library::access`.
+            let raise_app = app.clone();
+            let raise_id = id.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = with_library(raise_app, move |_, _, Session { db, .. }| {
+                    Ok(session::raise(db, &raise_id)?)
+                })
+                .await
+                {
+                    eprintln!("Could not record editor focus: {error}");
+                }
+            });
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = on_main(&app, move |app| {
                     app.state::<WindowManager>().set_active_editor(&id);
-                    app.state::<Library>()
-                        .access(|Session { db, .. }| Ok(session::raise(db, &id)?))?;
                     // Keep the standalone outline floating above our own editors when the user
                     // switches between editor windows, without ever stealing keyboard focus.
                     if let Some(outline) = app.get_webview_window(TOOL_OUTLINE) {
@@ -414,7 +438,7 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
                 })
                 .await
                 {
-                    eprintln!("Could not record editor focus: {error}");
+                    eprintln!("Could not update focused editor state: {error}");
                 }
             });
         }
