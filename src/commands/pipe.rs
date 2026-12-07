@@ -12,6 +12,7 @@ use super::Ipc;
 use crate::{events::valid_source, runtime::RuntimeProfile, windows};
 use serde::{Deserialize, Serialize};
 use std::{
+    io::Read,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -26,6 +27,8 @@ const MIN_TIMEOUT_MS: u64 = 1_000;
 const MAX_TIMEOUT_MS: u64 = 60_000;
 /// A pipe name is a menu label, not a paragraph.
 const NAME_LIMIT: usize = 32;
+/// `pipes.json` is a short hand-written list; anything bigger is a mistake or an attack.
+const CONFIG_LIMIT: usize = 64 * 1024;
 /// The largest selection a pipe may be handed, in bytes of UTF-8.
 const INPUT_LIMIT: usize = 1024 * 1024;
 /// Output caps: a tool that prints a novel must not pin memory for the whole run.
@@ -79,9 +82,24 @@ fn pipes_path(app: &AppHandle) -> PathBuf {
 /// Read and validate `pipes.json`. A missing, empty or unreadable file simply means "no pipes";
 /// an invalid row is skipped with a note on stderr and never fails the whole load.
 pub fn load_pipes(path: &Path) -> Vec<PipeConfig> {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
     };
+    // One byte past the cap is read on purpose: it is how an oversized file is detected
+    // without ever buffering more than `CONFIG_LIMIT + 1` bytes.
+    let mut text = String::new();
+    if file
+        .take((CONFIG_LIMIT + 1) as u64)
+        .read_to_string(&mut text)
+        .is_err()
+    {
+        eprintln!("pipes.json could not be read; no external pipe is available");
+        return Vec::new();
+    }
+    if text.len() > CONFIG_LIMIT {
+        eprintln!("pipes.json is larger than {CONFIG_LIMIT} bytes; no external pipe is available");
+        return Vec::new();
+    }
     if text.trim().is_empty() {
         return Vec::new();
     }
@@ -173,7 +191,8 @@ fn formats_of(raw: Option<Vec<String>>) -> Vec<String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn list_external_pipes(app: AppHandle) -> Ipc<Vec<PipeSummary>> {
+pub fn list_external_pipes(app: AppHandle, window: WebviewWindow) -> Ipc<Vec<PipeSummary>> {
+    windows::require_editor(&window)?;
     Ok(load_pipes(&pipes_path(&app))
         .into_iter()
         .map(|pipe| PipeSummary {
@@ -233,31 +252,36 @@ async fn execute(config: &PipeConfig, input: String) -> Ipc<String> {
 
     // Writing, reading stdout and reading stderr all have to make progress at once: a tool that
     // fills a pipe buffer while the editor is still writing would otherwise deadlock.
-    let writer = tauri::async_runtime::spawn(async move {
+    let mut writer = tauri::async_runtime::spawn(async move {
         // A tool that stops reading early reports itself through its exit code and stderr, so a
         // failed write is not an error of its own. Leaving `stdin` to fall out of scope is what
         // closes the stream and tells the tool the selection is complete.
         let _ = stdin.write_all(input.as_bytes()).await;
         let _ = stdin.shutdown().await;
     });
-    let out =
+    let mut out =
         tauri::async_runtime::spawn(async move { read_limited(&mut stdout, STDOUT_LIMIT).await });
-    let err =
+    let mut err =
         tauri::async_runtime::spawn(async move { read_limited(&mut stderr, STDERR_LIMIT).await });
 
+    // The handles are awaited by reference so that a timeout leaves them ours to abort.
     let collected = tokio::time::timeout(Duration::from_millis(config.timeout_ms), async {
         let status = child.wait().await;
-        let out = out.await;
-        let err = err.await;
-        let _ = writer.await;
+        let out = (&mut out).await;
+        let err = (&mut err).await;
+        let _ = (&mut writer).await;
         (status, out, err)
     })
     .await;
     let (status, out, err) = match collected {
         Ok(collected) => collected,
         Err(_) => {
-            // The timeout dropped the wait, so the child is still ours to stop.
+            // The timeout dropped the wait, so the child is still ours to stop, and so are
+            // the three readers: without an explicit abort they would outlive the run.
             let _ = child.kill().await;
+            writer.abort();
+            out.abort();
+            err.abort();
             return Err(format!(
                 "The pipe {} timed out after {} ms",
                 config.name, config.timeout_ms
@@ -265,30 +289,52 @@ async fn execute(config: &PipeConfig, input: String) -> Ipc<String> {
         }
     };
     let status = status.map_err(|error| format!("The pipe {} failed: {error}", config.name))?;
-    let out = join(out)?.map_err(|error| format!("Could not read the pipe output: {error}"))?;
-    let err = join(err)?.map_err(|error| format!("Could not read the pipe errors: {error}"))?;
+    let (out, out_truncated) =
+        join(out)?.map_err(|error| format!("Could not read the pipe output: {error}"))?;
+    // stderr is only ever shown inside an error message, so clipping it is harmless.
+    let (err, _err_truncated) =
+        join(err)?.map_err(|error| format!("Could not read the pipe errors: {error}"))?;
     if !status.success() {
         return Err(failure(&config.name, status.code(), &err));
     }
+    if out_truncated {
+        // Silently replacing the selection with a clipped result would lose the user's text.
+        return Err(format!(
+            "The pipe {} output exceeded the {STDOUT_LIMIT} byte limit",
+            config.name
+        ));
+    }
     let text = String::from_utf8(out)
         .map_err(|_| format!("The pipe {} did not write valid UTF-8", config.name))?;
-    Ok(text.replace("\r\n", "\n"))
+    if text.contains('\0') {
+        return Err(format!("The pipe {} wrote a NUL byte", config.name));
+    }
+    Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
 fn join(
-    joined: std::result::Result<std::io::Result<Vec<u8>>, tauri::Error>,
-) -> Ipc<std::io::Result<Vec<u8>>> {
+    joined: std::result::Result<std::io::Result<(Vec<u8>, bool)>, tauri::Error>,
+) -> Ipc<std::io::Result<(Vec<u8>, bool)>> {
     joined.map_err(|error| error.to_string())
 }
 
-/// Read at most `limit` bytes, so a runaway tool cannot pin memory for the whole run.
+/// Read at most `limit` bytes, so a runaway tool cannot pin memory for the whole run, and
+/// report whether it had more to say. A truncated stdout is an error for the caller, never
+/// a silently clipped replacement for the selection.
 async fn read_limited<R: AsyncRead + Unpin>(
     reader: &mut R,
     limit: usize,
-) -> std::io::Result<Vec<u8>> {
+) -> std::io::Result<(Vec<u8>, bool)> {
     let mut buffer = Vec::new();
-    reader.take(limit as u64).read_to_end(&mut buffer).await?;
-    Ok(buffer)
+    reader
+        .take((limit + 1) as u64)
+        .read_to_end(&mut buffer)
+        .await?;
+    let truncated = buffer.len() > limit;
+    if truncated {
+        buffer.truncate(limit);
+    }
+    Ok((buffer, truncated))
 }
 
 /// Truncate to `limit` bytes without ever splitting a character.
@@ -467,5 +513,59 @@ mod tests {
         // A very long first line is clipped rather than shown whole.
         let long = failure("polish", Some(1), "x".repeat(4096).as_bytes());
         assert!(long.len() < 4096);
+    }
+
+    /// An oversized `pipes.json` is refused outright rather than half-parsed.
+    #[test]
+    fn an_oversized_config_file_yields_no_pipes() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let filler = " ".repeat(CONFIG_LIMIT);
+        let body = format!(
+            r#"[
+              {{ "id": "polish-zh", "name": "中文润色", "command": "python" }}
+            ]{filler}"#
+        );
+        assert!(body.len() > CONFIG_LIMIT);
+        assert!(load_pipes(&write(&dir, &body)).is_empty());
+    }
+
+    /// Exactly `limit` bytes is a complete read; one byte more is reported as truncated
+    /// instead of being handed back as if it were the whole output.
+    #[test]
+    fn read_limited_reports_exactly_where_the_limit_was_crossed() {
+        tauri::async_runtime::block_on(async {
+            let exact = vec![b'a'; 16];
+            let mut reader = &exact[..];
+            let (bytes, truncated) = read_limited(&mut reader, 16)
+                .await
+                .expect("a short read succeeds");
+            assert_eq!(bytes, exact);
+            assert!(!truncated, "16 bytes is not more than a 16 byte limit");
+
+            let longer = vec![b'b'; 17];
+            let mut reader = &longer[..];
+            let (bytes, truncated) = read_limited(&mut reader, 16)
+                .await
+                .expect("a clipped read succeeds");
+            assert_eq!(bytes.len(), 16, "the buffer is clipped to the limit");
+            assert!(bytes.iter().all(|byte| *byte == b'b'));
+            assert!(truncated, "17 bytes is more than a 16 byte limit");
+
+            let empty: Vec<u8> = Vec::new();
+            let mut reader = &empty[..];
+            let (bytes, truncated) = read_limited(&mut reader, 0)
+                .await
+                .expect("an empty read succeeds");
+            assert!(bytes.is_empty());
+            assert!(!truncated);
+
+            let one = vec![b'c'];
+            let mut reader = &one[..];
+            let (bytes, truncated) = read_limited(&mut reader, 0)
+                .await
+                .expect("a zero-limit read succeeds");
+            assert!(bytes.is_empty());
+            assert!(truncated, "any output at all exceeds a zero limit");
+        });
     }
 }

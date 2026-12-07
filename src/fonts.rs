@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::io::Cursor;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     env,
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
@@ -231,6 +231,13 @@ fn is_chinese(language: u16) -> bool {
     matches!(language, 0x0804 | 0x0404 | 0x0C04)
 }
 
+/// Whether a family name is one of the monospaced families we recognise by name. The
+/// lower-cased copy is built once instead of once per candidate.
+fn is_known_monospace(english: &str) -> bool {
+    let lower = english.to_lowercase();
+    KNOWN_MONOSPACE.iter().any(|known| lower.contains(known))
+}
+
 struct Names {
     english: Option<String>,
     chinese: Option<String>,
@@ -296,9 +303,7 @@ fn read_face<R: Read + Seek>(reader: &mut R, base: u64, file_len: u64) -> Option
             Some(u32_at(&header, 12)? != 0)
         })
         .unwrap_or(false)
-        || KNOWN_MONOSPACE
-            .iter()
-            .any(|known| english.to_lowercase().contains(known));
+        || is_known_monospace(&english);
     Some(Face {
         family: english,
         label,
@@ -361,7 +366,8 @@ fn is_font_file(path: &Path) -> bool {
         })
 }
 
-fn registry_paths(hive: RegKey) -> Vec<PathBuf> {
+/// Every `REG_SZ` / `REG_EXPAND_SZ` value of the font key, exactly as it is stored.
+fn registry_paths(hive: RegKey) -> Vec<String> {
     let Ok(key) = hive.open_subkey(FONT_REGISTRY) else {
         return Vec::new();
     };
@@ -383,9 +389,85 @@ fn registry_paths(hive: RegKey) -> Vec<PathBuf> {
         if text.is_empty() {
             continue;
         }
-        paths.push(PathBuf::from(text));
+        paths.push(text.to_owned());
     }
     paths
+}
+
+/// The environment variables a `REG_EXPAND_SZ` font path is allowed to reference.
+const FONT_ENV_VARS: [&str; 4] = ["SystemRoot", "WINDIR", "LOCALAPPDATA", "USERPROFILE"];
+
+fn lookup_font_env(name: &str) -> Option<String> {
+    FONT_ENV_VARS
+        .iter()
+        .find(|known| name.eq_ignore_ascii_case(known))
+        .and_then(|known| env::var(known).ok())
+}
+
+/// Expand the `%NAME%` placeholders of a `REG_EXPAND_SZ` value. An unknown or unset
+/// placeholder is left untouched, so a broken entry stays recognisable rather than
+/// silently collapsing into a relative path.
+fn expand_with(text: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let name = &after[..end];
+        match lookup(name) {
+            Some(value) => out.push_str(&value),
+            None => {
+                out.push('%');
+                out.push_str(name);
+                out.push('%');
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn expand_env(text: &str) -> String {
+    expand_with(text, lookup_font_env)
+}
+
+/// Turn a registry value into the file(s) it may point at. A relative name lives in the
+/// user font directory for `HKCU` and in the system font directory for `HKLM`; a per-user
+/// font that is not materialised there yet may still be a system-wide one.
+fn resolve_registry_path(
+    raw: &str,
+    per_user: bool,
+    system: Option<&Path>,
+    user: Option<&Path>,
+) -> Vec<PathBuf> {
+    let expanded = PathBuf::from(expand_env(raw));
+    if expanded.is_absolute() {
+        return vec![expanded];
+    }
+    let mut bases: Vec<&Path> = Vec::new();
+    if per_user {
+        bases.extend(user);
+    }
+    bases.extend(system);
+    bases.into_iter().map(|base| base.join(&expanded)).collect()
+}
+
+/// Drop every path whose lower-cased spelling was already seen. Windows paths are
+/// case-insensitive, so `C:\Windows\Fonts\a.ttf` and `c:\windows\fonts\A.TTF` are one file.
+fn dedupe(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen: HashSet<String> = HashSet::with_capacity(paths.len());
+    let mut kept: Vec<PathBuf> = Vec::with_capacity(paths.len());
+    for path in paths {
+        if seen.insert(path.to_string_lossy().to_lowercase()) {
+            kept.push(path);
+        }
+    }
+    kept
 }
 
 /// The two directories Windows installs fonts into.
@@ -420,26 +502,30 @@ fn candidate_files() -> Vec<PathBuf> {
         }
     }
     // The registry adds fonts installed from a custom folder, plus per-user fonts that
-    // are not yet materialised in the user font directory.
-    for hive in [
-        RegKey::predef(HKEY_LOCAL_MACHINE),
-        RegKey::predef(HKEY_CURRENT_USER),
+    // are not yet materialised in the user font directory. Every standard font is listed
+    // there as well, so the result has to be de-duplicated or each file is parsed twice.
+    let system = env::var_os("SystemRoot").map(|root| PathBuf::from(root).join("Fonts"));
+    let user = env::var_os("LOCALAPPDATA").map(|local| {
+        PathBuf::from(local)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Fonts")
+    });
+    for (hive, per_user) in [
+        (RegKey::predef(HKEY_LOCAL_MACHINE), false),
+        (RegKey::predef(HKEY_CURRENT_USER), true),
     ] {
-        for path in registry_paths(hive) {
-            let resolved = if path.is_absolute() {
-                path
-            } else {
-                directories
-                    .first()
-                    .map(|system| system.join(&path))
-                    .unwrap_or(path)
-            };
-            if resolved.is_file() && is_font_file(&resolved) {
-                files.push(resolved);
+        for raw in registry_paths(hive) {
+            for resolved in
+                resolve_registry_path(&raw, per_user, system.as_deref(), user.as_deref())
+            {
+                if resolved.is_file() && is_font_file(&resolved) {
+                    files.push(resolved);
+                }
             }
         }
     }
-    files
+    dedupe(files)
 }
 
 /// Walk the machine and return every readable font family, deduplicated and sorted.
@@ -465,14 +551,9 @@ pub fn scan() -> Vec<SystemFont> {
                 });
         }
     }
-    let mut sorted: Vec<SystemFont> = fonts.into_values().collect();
-    sorted.sort_by(|left, right| {
-        left.family
-            .to_lowercase()
-            .cmp(&right.family.to_lowercase())
-            .then_with(|| left.family.cmp(&right.family))
-    });
-    sorted
+    // The map is keyed by the lower-cased family, so its values already come out in
+    // case-insensitive order; a second `sort_by` would only repeat that work.
+    fonts.into_values().collect()
 }
 
 static CACHE: OnceLock<Mutex<Option<Vec<SystemFont>>>> = OnceLock::new();
@@ -741,5 +822,89 @@ mod tests {
         assert!(is_font_file(Path::new("a.otf")));
         assert!(!is_font_file(Path::new("a.ttf.bak")));
         assert!(!is_font_file(Path::new("a.woff2")));
+    }
+
+    /// The directory scan and the registry list the same standard fonts; without this the
+    /// scanner would open and parse every one of them twice.
+    #[test]
+    fn duplicate_paths_are_dropped_case_insensitively() {
+        let kept = dedupe(vec![
+            PathBuf::from(r"C:\Windows\Fonts\msyh.ttc"),
+            PathBuf::from(r"c:\windows\fonts\MSYH.TTC"),
+            PathBuf::from(r"C:\Windows\Fonts\consola.ttf"),
+            PathBuf::from(r"C:\Windows\Fonts\msyh.ttc"),
+        ]);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0], PathBuf::from(r"C:\Windows\Fonts\msyh.ttc"));
+        assert_eq!(kept[1], PathBuf::from(r"C:\Windows\Fonts\consola.ttf"));
+    }
+
+    #[test]
+    fn env_placeholders_are_expanded_and_unknown_ones_survive() {
+        let lookup = |name: &str| match name.to_ascii_lowercase().as_str() {
+            "systemroot" => Some(r"C:\Windows".to_owned()),
+            "localappdata" => Some(r"C:\Users\wzx\AppData\Local".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_with(r"%SystemRoot%\Fonts\msyh.ttc", lookup),
+            r"C:\Windows\Fonts\msyh.ttc"
+        );
+        // The match is case-insensitive, exactly as Windows treats a variable name.
+        assert_eq!(
+            expand_with(r"%SYSTEMROOT%\Fonts\a.ttf", lookup),
+            r"C:\Windows\Fonts\a.ttf"
+        );
+        assert_eq!(
+            expand_with(r"%LOCALAPPDATA%\Microsoft\Windows\Fonts\b.ttf", lookup),
+            r"C:\Users\wzx\AppData\Local\Microsoft\Windows\Fonts\b.ttf"
+        );
+        // An unknown variable, an unterminated placeholder and a bare path stay as they are.
+        assert_eq!(
+            expand_with(r"%NOPE%\Fonts\c.ttf", lookup),
+            r"%NOPE%\Fonts\c.ttf"
+        );
+        assert_eq!(
+            expand_with(r"C:\Fonts\%dangling", lookup),
+            r"C:\Fonts\%dangling"
+        );
+        assert_eq!(expand_with(r"msyh.ttc", lookup), r"msyh.ttc");
+        assert_eq!(expand_with("100% done", lookup), "100% done");
+    }
+
+    /// `HKCU` names a per-user font, so a relative value must be tried against the user font
+    /// directory first; only `HKLM` defaults straight to the system directory.
+    #[test]
+    fn relative_registry_names_resolve_per_hive() {
+        let system = Path::new(r"C:\Windows\Fonts");
+        let user = Path::new(r"C:\Users\wzx\AppData\Local\Microsoft\Windows\Fonts");
+
+        assert_eq!(
+            resolve_registry_path("msyh.ttc", false, Some(system), Some(user)),
+            vec![system.join("msyh.ttc")]
+        );
+        assert_eq!(
+            resolve_registry_path("msyh.ttc", true, Some(system), Some(user)),
+            vec![user.join("msyh.ttc"), system.join("msyh.ttc")]
+        );
+        // Without a user directory the per-user value still falls back to the system one.
+        assert_eq!(
+            resolve_registry_path("msyh.ttc", true, Some(system), None),
+            vec![system.join("msyh.ttc")]
+        );
+        // An absolute value is taken as it is, whoever wrote it.
+        assert_eq!(
+            resolve_registry_path(r"D:\MyFonts\x.otf", true, Some(system), Some(user)),
+            vec![PathBuf::from(r"D:\MyFonts\x.otf")]
+        );
+    }
+
+    #[test]
+    fn known_monospace_names_are_matched_case_insensitively() {
+        assert!(is_known_monospace("Cascadia Code"));
+        assert!(is_known_monospace("SARASA MONO SC"));
+        assert!(is_known_monospace("JetBrains Mono"));
+        assert!(!is_known_monospace("Microsoft YaHei"));
+        assert!(!is_known_monospace(""));
     }
 }
