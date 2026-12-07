@@ -6,7 +6,9 @@
  */
 
 @media print {
-  :root { color-scheme: light; --canvas: #fff; --chrome: #fff; --ink: #000; --muted: #333; --subtle: #444; --accent: #000; --accent-soft: transparent; }
+  /* `!important` is required because applyTheme() writes the live theme inline on :root, which
+     would otherwise print light-theme text on white paper in dark mode. */
+  :root { color-scheme: light; --canvas: #fff !important; --chrome: #fff !important; --ink: #000 !important; --muted: #333 !important; --subtle: #444 !important; --accent: #000 !important; --accent-soft: transparent !important; }
   html, body, #root { height: auto; overflow: visible; }
   body { background: #fff; color: #000; user-select: text; }
   /* Every piece of chrome is marked with `data-chrome` in the markup, so one rule hides the

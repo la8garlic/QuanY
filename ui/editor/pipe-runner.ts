@@ -42,7 +42,9 @@ export function pipesForFormat(format: DocumentExtension): readonly PipeSummary[
  */
 function selectionChanges(state: EditorView["state"], from: number, to: number, next: string): ChangeSet {
   const before = Text.of(state.doc.sliceString(from, to).split("\n"));
-  const after = Text.of(next.split("\n"));
+  // A tool on Windows answers with CRLF (and some with a lone CR); a `\r` left inside a
+  // CodeMirror line would be invisible to the reader, so the output is normalised first.
+  const after = Text.of(next.replace(/\r\n?/g, "\n").split("\n"));
   const edits: { from: number; to: number; insert: string }[] = [];
   snapshotDiff(before, after).iterChanges((start, end, _fromB, _toB, inserted) => {
     edits.push({ from: from + start, to: from + end, insert: inserted.toString() });
@@ -91,6 +93,15 @@ export async function runSelectionPipe(options: PipeRunOptions): Promise<void> {
   }
   if (output === selected) {
     notify(t("无改动", "No changes"));
+    return;
+  }
+  // The tool may take up to a minute, and nothing held the viewport still meanwhile: the reader
+  // may have switched tabs, typed over the selection, or the document may simply be shorter now.
+  // Writing the old offsets back in that state would patch the wrong tab or throw a RangeError,
+  // so the result is discarded unless the exact same text is still selected in the same viewport.
+  if (editor.activeTabId !== tabId || editor.active?.docId !== docId || view.state.readOnly
+    || to > view.state.doc.length || view.state.doc.sliceString(from, to) !== selected) {
+    notify(t("原选区已变化，已取消写入外部管道结果", "Selection changed while the pipe was running; result discarded"));
     return;
   }
   const changes = selectionChanges(view.state, from, to, output);
