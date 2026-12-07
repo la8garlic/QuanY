@@ -22,7 +22,7 @@ use std::{
     borrow::Cow,
     fs::{self, File},
     io::{self, Read, Write},
-    os::windows::fs::OpenOptionsExt,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
 };
@@ -103,6 +103,28 @@ fn bind(
 
 fn same_path(first: &Path, second: &Path) -> bool {
     first.to_string_lossy().to_lowercase() == second.to_string_lossy().to_lowercase()
+}
+
+/// Strip `prefix` from `path` comparing one component at a time, case-insensitively.
+///
+/// `Path::strip_prefix` compares components exactly, so a stored path whose case drifted from
+/// the directory that actually holds it (`C:\Notes\a.txt` versus `C:\notes`) makes it fail even
+/// though Windows resolves both to the same file.
+fn strip_prefix_ci(path: &Path, prefix: &Path) -> Option<PathBuf> {
+    let mut rest = path.components();
+    for expected in prefix.components() {
+        let actual = rest.next()?;
+        if actual.as_os_str().to_string_lossy().to_lowercase()
+            != expected.as_os_str().to_string_lossy().to_lowercase()
+        {
+            return None;
+        }
+    }
+    let mut suffix = PathBuf::new();
+    for component in rest {
+        suffix.push(component.as_os_str());
+    }
+    Some(suffix)
 }
 
 fn canonical_destination(path: &Path) -> Result<PathBuf> {
@@ -296,6 +318,13 @@ impl ExternalConflict {
             missing: false,
             fingerprint: None,
         }
+    }
+
+    /// Record whether the linked file is *gone* rather than merely changed, which is what the
+    /// frontend asks before offering "keep mine" versus "the file no longer exists".
+    pub fn with_missing(mut self, missing: bool) -> Self {
+        self.missing = missing;
+        self
     }
 }
 
@@ -512,7 +541,7 @@ pub fn delete_document_permanently(
     let path = tracked
         .save_path(db, id)?
         .ok_or("Only a linked file can be permanently deleted here")?;
-    if path != expected_path {
+    if !same_path(&path, expected_path) {
         return Err(tr(
             "文件路径已变化，请重新核对后再删除。",
             "The file path changed. Confirm its current location before deleting.",
@@ -689,14 +718,15 @@ pub fn move_workspace_path(
 }
 
 /// Delete one file or one empty directory. An open document goes through the full permanent
-/// delete so its viewports, history and snapshots disappear with it.
+/// delete so its viewports, history and snapshots disappear with it; the id of the document that
+/// was removed is handed back so the caller can still close its tabs and refresh its windows.
 pub fn delete_workspace_path(
     db: &mut Connection,
     tracked: &mut TrackedFiles,
     root: &Path,
     relative: &Path,
     expected: &Path,
-) -> Result<()> {
+) -> Result<Option<i64>> {
     let path = crate::folders::path_in_folder(root, relative)?;
     if path == dunce::canonicalize(root)? {
         return Err(tr(
@@ -722,13 +752,16 @@ pub fn delete_workspace_path(
             .into());
         }
         fs::remove_dir(&path)?;
-        return Ok(());
+        return Ok(None);
     }
     match documents::find_id_by_path(db, &path)? {
-        Some(id) => delete_document_permanently(db, tracked, id, &path),
+        Some(id) => {
+            delete_document_permanently(db, tracked, id, &path)?;
+            Ok(Some(id))
+        }
         None => {
             fs::remove_file(&path)?;
-            Ok(())
+            Ok(None)
         }
     }
 }
@@ -744,7 +777,7 @@ fn relocate(
     if source.is_dir() {
         let mut plans = Vec::new();
         for (id, path) in documents_within(db, source)? {
-            let suffix = path.strip_prefix(source).map_err(|_| {
+            let suffix = strip_prefix_ci(&path, source).ok_or_else(|| {
                 tr(
                     "路径不在工作区内。",
                     "The path is outside the workspace folder.",
@@ -888,10 +921,13 @@ pub fn read_document_asset(base_dir: &Path, relative: &str) -> Result<String> {
     let mime =
         asset_mime(extension).ok_or(tr("不支持的图片格式。", "Unsupported image format."))?;
     let mut bytes = Vec::new();
+    // Bound the read itself: the file may grow between the metadata check above and this open,
+    // and an unbounded `read_to_end` would then pull the whole thing into memory.
     File::options()
         .read(true)
         .share_mode(1 | 4)
         .open(&path)?
+        .take(ASSET_LIMIT + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > ASSET_LIMIT {
         return Err(tr(
@@ -930,7 +966,26 @@ pub fn save_document_image(base_dir: &Path, bytes: &[u8]) -> Result<String> {
     ))?;
     let base = dunce::canonicalize(base_dir)?;
     let directory = base.join("assets");
+    // An `assets` junction or symlink planted in the document folder would silently redirect
+    // every pasted image outside it, so refuse to write through a reparse point at all.
+    if let Ok(metadata) = fs::symlink_metadata(&directory) {
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(tr(
+                "图片目录是链接，已拒绝写入。",
+                "The image folder is a link; writing into it was refused.",
+            )
+            .into());
+        }
+    }
     fs::create_dir_all(&directory)?;
+    let canonical_dir = dunce::canonicalize(&directory)?;
+    if !crate::folders::is_within(&canonical_dir, &base) {
+        return Err(tr(
+            "图片目录不在文档所在文件夹内。",
+            "The image folder is outside the document's folder.",
+        )
+        .into());
+    }
     let mut random = [0u8; 4];
     getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
     let stamp = std::time::SystemTime::now()
@@ -1217,31 +1272,47 @@ mod tests {
             assert!(root.path().join("卷二").join("终稿.txt").is_file());
             assert!(!root.path().join("终稿.txt").exists());
 
-            // A file that is not open is simply deleted.
-            delete_workspace_path(
-                db,
-                tracked,
-                root.path(),
-                Path::new("已改名.txt"),
-                &root.path().join("已改名.txt"),
-            )?;
+            // A file that is not open is simply deleted, and no document goes with it.
+            assert_eq!(
+                delete_workspace_path(
+                    db,
+                    tracked,
+                    root.path(),
+                    Path::new("已改名.txt"),
+                    &root.path().join("已改名.txt"),
+                )?,
+                None
+            );
             assert!(!root.path().join("已改名.txt").exists());
 
-            // An open file goes through the full permanent delete.
+            // An open file goes through the full permanent delete, and reports which document
+            // the caller now has to close and broadcast.
             let moved = root.path().join("卷二").join("终稿.txt");
-            delete_workspace_path(db, tracked, root.path(), Path::new("卷二/终稿.txt"), &moved)?;
+            assert_eq!(
+                delete_workspace_path(
+                    db,
+                    tracked,
+                    root.path(),
+                    Path::new("卷二/终稿.txt"),
+                    &moved
+                )?,
+                Some(draft)
+            );
             assert!(!moved.exists());
             assert!(storage::document_summary(db, draft).is_err());
 
             // An empty folder may go; a populated one never does.
             fs::create_dir(root.path().join("空"))?;
-            delete_workspace_path(
-                db,
-                tracked,
-                root.path(),
-                Path::new("空"),
-                &root.path().join("空"),
-            )?;
+            assert_eq!(
+                delete_workspace_path(
+                    db,
+                    tracked,
+                    root.path(),
+                    Path::new("空"),
+                    &root.path().join("空"),
+                )?,
+                None
+            );
             assert!(!root.path().join("空").exists());
             assert!(delete_workspace_path(
                 db,
@@ -1333,6 +1404,45 @@ mod tests {
             Ok(())
         })
     }
+
+    /// Windows resolves a path case-insensitively, so the path stored in SQLite may drift from
+    /// the case of the directory that actually holds the file. Renaming that folder must still
+    /// rewrite every document below it instead of failing on an exact prefix match.
+    #[test]
+    fn relocating_a_folder_tolerates_a_stored_path_whose_case_drifted() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        let folder = root.path().join("Volume");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("chapter.md"), "# 一")?;
+        library.access(|Session { db, tracked }| {
+            let id = open_disk_file(db, tracked, &folder.join("chapter.md"))?.id;
+            let source = dunce::canonicalize(&folder)?;
+            // Store the very same file under a path whose directory case no longer matches disk.
+            let drifted = source
+                .parent()
+                .expect("the folder has a parent")
+                .join("VOLUME")
+                .join("chapter.md");
+            documents::relink_path(db, id, &drifted)?;
+            assert!(
+                drifted.strip_prefix(&source).is_err(),
+                "an exact prefix match must fail, otherwise this proves nothing"
+            );
+
+            let change =
+                rename_workspace_path(db, tracked, root.path(), Path::new("Volume"), "Tome")?;
+            assert_eq!(change.documents, [id]);
+            let moved = root.path().join("Tome").join("chapter.md");
+            assert!(moved.is_file());
+            let expected = path_text(moved)?;
+            assert_eq!(
+                storage::document_summary(db, id)?.path.as_deref(),
+                Some(expected.as_str())
+            );
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1384,6 +1494,22 @@ mod asset_tests {
         let large = base.join("large.png");
         fs::File::create(&large)?.set_len(ASSET_LIMIT + 1)?;
         assert!(read_document_asset(&base, "large.png").is_err());
+        Ok(())
+    }
+
+    /// The size ceiling has to survive a file that grows after the metadata check, so the read
+    /// itself is bounded rather than trusting `metadata().len()`.
+    #[test]
+    fn refuses_an_asset_that_outgrows_the_limit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let base = root.path().join("notes");
+        fs::create_dir(&base)?;
+        let exact = base.join("exact.png");
+        fs::File::create(&exact)?.set_len(ASSET_LIMIT)?;
+        assert!(read_document_asset(&base, "exact.png").is_ok());
+        let over = base.join("over.png");
+        fs::File::create(&over)?.set_len(ASSET_LIMIT + 1)?;
+        assert!(read_document_asset(&base, "over.png").is_err());
         Ok(())
     }
 

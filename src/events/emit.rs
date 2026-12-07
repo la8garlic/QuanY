@@ -280,16 +280,23 @@ pub fn publish_with_events(
             );
             Ok(summary)
         }
-        Err(error) if error.is_external_change() => {
+        Err(error) => {
+            // Only an external change is recoverable; everything else propagates untouched.
+            let crate::error::Error::ExternalChange { path, missing } = &error else {
+                return Err(error);
+            };
             let summary = storage::document_summary(db, id)?;
             if watches.conflict(id).is_none() {
+                // A scratch document has no stored path, so the error's own path is the fallback.
+                // `missing` decides whether the frontend offers "the file is gone" or "it changed".
+                let conflict_path = summary
+                    .path
+                    .as_ref()
+                    .map_or_else(|| path.clone(), |path| path.into());
                 watches.set(
                     app,
                     db,
-                    ExternalConflict::changed(
-                        id,
-                        summary.path.as_ref().expect("linked path").into(),
-                    ),
+                    ExternalConflict::changed(id, conflict_path).with_missing(*missing),
                 )?;
             }
             watches.focus_recheck(db, id)?;
@@ -298,6 +305,5 @@ pub fn publish_with_events(
             }
             Ok(summary)
         }
-        Err(error) => Err(error),
     }
 }
