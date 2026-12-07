@@ -23,9 +23,16 @@ const noSubscription = () => () => {};
 const noBody = () => null;
 const noCursor = () => 0;
 
-export function useOutline(body: ActiveBody | null, format: DocumentExtension): OutlineState {
-  const doc = useSyncExternalStore(body?.subscribeBody ?? noSubscription, body?.getBody ?? noBody);
-  const cursor = useSyncExternalStore(body?.subscribeCursor ?? noSubscription, body?.getCursorPos ?? noCursor);
+export function useOutline(body: ActiveBody | null, format: DocumentExtension, enabled = true): OutlineState {
+  // A closed surface must not listen to the pump at all: every keystroke (debounced to 130ms)
+  // and every cross-line caret move would otherwise re-render the whole shell. Passing `null`
+  // down hands both subscriptions the stable no-ops below, so nothing is registered and the
+  // snapshots stay referentially stable. Flipping `enabled` back on swaps the subscribe
+  // functions, which makes `useSyncExternalStore` resubscribe and re-read the store before the
+  // first effect runs — the current document and caret are picked up immediately.
+  const source = enabled ? body : null;
+  const doc = useSyncExternalStore(source?.subscribeBody ?? noSubscription, source?.getBody ?? noBody);
+  const cursor = useSyncExternalStore(source?.subscribeCursor ?? noSubscription, source?.getCursorPos ?? noCursor);
   return useMemo(() => {
     if (!doc) return empty;
     const items = parseOutline(doc, format);

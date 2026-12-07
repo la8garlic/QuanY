@@ -154,8 +154,12 @@ export class DocumentSyncController {
         this.port.updateMetadata({ ...session.summary, pending: true });
         if (batch.tail.empty) this.port.structureChanged();
       } catch (error) {
-        if (!errorText(error).includes("Document version conflict")) throw error;
+        // A batch that failed is no longer in flight. Leaving `sending` set would make
+        // `reconcile()` skip every later remote patch forever, so it is cleared on *every*
+        // failure — the unsent edits stay safe in `pending` and are simply staged again.
+        const conflict = errorText(error).includes("Document version conflict");
         state.sending = null;
+        if (!conflict) throw error;
         if (++conflicts > 4) throw error;
         await this.reconcile(session);
         if (state.docVersion === batch.baseVersion) await this.refresh(session);
@@ -320,7 +324,9 @@ export class DocumentSyncController {
       session.scrollPos = scrollTop <= 0 ? 0 : mappedPos;
       session.scrollSnapshot = null;
       view.requestMeasure({
-        read: () => view.lineBlockAt(mappedPos).top + pad + offsetInBlock,
+        // The document can shrink between the dispatch and this frame, so the anchor is clamped
+        // to what is still there before it is measured.
+        read: () => view.lineBlockAt(Math.min(mappedPos, view.state.doc.length)).top + pad + offsetInBlock,
         write: top => {
           if (this.port.shown() === session) {
             view.scrollDOM.scrollTop = Math.max(0, top);

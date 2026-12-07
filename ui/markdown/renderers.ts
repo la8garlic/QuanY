@@ -78,7 +78,9 @@ async function loadKatex() {
   katexPromise ??= Promise.all([
     import("katex"),
     import("katex/dist/katex.min.css"),
-  ]).then(([module]) => module);
+  ]).then(([module]) => module)
+    // A failed download must not poison the module forever: let the next formula retry.
+    .catch(error => { katexPromise = null; throw error; });
   return katexPromise;
 }
 function escapeHtml(text: string) {
@@ -123,7 +125,9 @@ interface MermaidApi {
 }
 
 async function loadMermaid(theme: string, colors: ReturnType<typeof palette>) {
-  mermaidPromise ??= import("mermaid").then(module => (module.default ?? module) as unknown as MermaidApi);
+  mermaidPromise ??= import("mermaid").then(module => (module.default ?? module) as unknown as MermaidApi)
+    // A failed download must not poison the module forever: let the next diagram retry.
+    .catch(error => { mermaidPromise = null; throw error; });
   const mermaid = await mermaidPromise;
   if (mermaidTheme !== theme) {
     mermaid.initialize({
@@ -196,7 +200,9 @@ async function loadECharts() {
       CanvasRenderer,
     ]);
     return core;
-  })();
+  })()
+    // A failed download must not poison the module forever: let the next chart retry.
+    .catch(error => { echartsPromise = null; throw error; });
   return echartsPromise;
 }
 
@@ -222,6 +228,28 @@ function chartColors(): string[] {
 
 function asArray(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
+}
+
+/** Option keys that turn a chart into an HTML/CSS injection or a clickable redirect. */
+const UNSAFE_OPTION_KEYS = new Set(["formatter", "extraCssText", "link", "sublink"]);
+/** Keys that must never be copied: walking them is how prototype pollution gets in. */
+const PROTOTYPE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/**
+ * Deep-copy an option parsed from an untrusted `.md` block, dropping every key that can reach
+ * the DOM. ECharts renders `tooltip.formatter` through `innerHTML` and `tooltip.extraCssText`
+ * through `style.cssText`, and `title.link` / `title.sublink` turn a chart into a redirect, so a
+ * crafted document could otherwise paint a full-window overlay over the editor.
+ */
+function sanitizeEChartsOption(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sanitizeEChartsOption);
+  if (value === null || typeof value !== "object") return value;
+  const clean: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (PROTOTYPE_KEYS.has(key) || UNSAFE_OPTION_KEYS.has(key)) continue;
+    clean[key] = sanitizeEChartsOption(entry);
+  }
+  return clean;
 }
 
 /**
@@ -269,6 +297,8 @@ export function simpleChartToOption(input: SimpleChart, theme: string): Record<s
       borderColor: colors.line,
       textStyle: { color: colors.ink, fontSize: 12 },
       valueFormatter: unit ? (value: unknown) => `${value}${unit}` : undefined,
+      // Canvas-only tooltip: never let ECharts build an HTML layer.
+      renderMode: "richText",
     },
     legend: { top: input.title ? 36 : 8, textStyle: { color: colors.muted, fontSize: 12 }, type: "scroll" },
     grid: { left: 12, right: 16, top: input.title ? 62 : 38, bottom: 12, containLabel: true },
@@ -290,8 +320,11 @@ export function simpleChartToOption(input: SimpleChart, theme: string): Record<s
 }
 
 /** Merge the theme into a raw `echarts` block so it blends with the paper background. */
-function themeEChartsOption(option: Record<string, unknown>, theme: string) {
+function themeEChartsOption(input: Record<string, unknown>, theme: string) {
   const colors = palette(theme);
+  // Strip every DOM-reaching key before anything is read, so the theme merge below can never
+  // reintroduce one through a spread.
+  const option = sanitizeEChartsOption(input) as Record<string, unknown>;
   const record = (value: unknown): Record<string, unknown> =>
     value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const each = (value: unknown, apply: (entry: Record<string, unknown>) => unknown) =>
@@ -312,8 +345,9 @@ function themeEChartsOption(option: Record<string, unknown>, theme: string) {
     legend: each(option.legend, entry => ({ ...entry, textStyle: style(entry.textStyle, colors.muted),
       pageTextStyle: style(entry.pageTextStyle, colors.muted) })),
     xAxis: each(option.xAxis, axis), yAxis: each(option.yAxis, axis),
+    // `renderMode` is written after the spread on purpose: a document cannot override it.
     tooltip: { backgroundColor: colors.canvas, borderColor: colors.line, ...record(option.tooltip),
-      textStyle: style(record(option.tooltip).textStyle, colors.ink) },
+      textStyle: style(record(option.tooltip).textStyle, colors.ink), renderMode: "richText" },
   };
 }
 
