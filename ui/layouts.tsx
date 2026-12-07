@@ -66,7 +66,7 @@ export function Layouts({ close }: { close(): void }) {
           placeholder={t("布局名称", "Layout name")}
           aria-label={t("布局名称", "Layout name")}
           onChange={event => setName(event.target.value)}
-          onKeyDown={event => { if (event.key === "Enter" && name.trim()) save(); }} />
+          onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing && name.trim()) save(); }} />
         <button type="button" className="panel-button accent" disabled={busy || !name.trim()}
           onClick={save}><Plus />{t("保存当前布局", "Save current layout")}</button>
       </footer>
