@@ -15,6 +15,7 @@ mod fonts;
 mod format;
 mod language;
 mod launch;
+mod outline_parse;
 mod patch;
 mod runtime;
 mod standby;
