@@ -50,7 +50,7 @@ export interface Preferences {
 }
 
 export const defaultPrefs: Preferences = {
-  theme: "night", font: "sans", ui_font: "", writing_font: "", code_font: "",
+  theme: "sky", font: "sans", ui_font: "", writing_font: "", code_font: "",
   ui_scale: "standard", text_size: 16, leading: 1.88,
   paragraph_spacing: "comfortable", width: "reading", wrap: true, typewriter: true, caret_guide: "rule",
   margin_outline: true,

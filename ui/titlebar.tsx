@@ -1,5 +1,5 @@
 
-import { Ellipsis, Folder, FolderOpen, Pin, Plus, X } from "lucide-react";
+import { EllipsisVertical, File, FileText, Folder, FolderOpen, Pin, Plus, X } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useFloatingPosition } from "./floating-position";
 import { stripExtension, type DocumentExtension } from "./formats";
@@ -256,7 +256,9 @@ export const Titlebar = memo(function Titlebar(props: Props) {
               onAuxClick={event => { if (event.button === 1) { event.preventDefault(); props.closeTab(tab.id); } }}
               onDoubleClick={event => { if (!(event.target as Element).closest("input,.tab-close")) props.beginRename(tab.id); }}
               onContextMenu={event => props.tabMenu(event, tab)}>
-              {tab.format && <span className={"tab-format format-" + tab.format}>{tab.format.toUpperCase()}</span>}
+              {tab.format && <span className={"tab-format format-" + tab.format} title={tab.format.toUpperCase()} aria-hidden="true">
+                {tab.format === "md" ? <FileText /> : <File />}
+              </span>}
               {tab.draft && <i className="tab-dot draft" aria-label={t("草稿", "Draft")} />}
               {props.renaming === tab.id
                 ? <RenameField tab={tab} commit={name => props.rename(tab.id, name)} cancel={props.cancelRename} report={props.report} />
@@ -280,7 +282,7 @@ export const Titlebar = memo(function Titlebar(props: Props) {
           aria-label={t("窗口置顶", "Pin window")} aria-pressed={props.pinned}
           onClick={props.togglePinned}><Pin /></button>
         <button className="icon-button" type="button" title={t("更多操作", "More actions")}
-          aria-label={t("更多操作", "More actions")} aria-haspopup="menu" onClick={props.more}><Ellipsis /></button>
+          aria-label={t("更多操作", "More actions")} aria-haspopup="menu" onClick={props.more}><EllipsisVertical /></button>
       </div>
       <WindowControls close={props.closeWindow} report={props.report} />
       {ghost && <TabGhost {...ghost} />}

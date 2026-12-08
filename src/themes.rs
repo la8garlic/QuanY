@@ -1,6 +1,6 @@
 //! JSON theme files.
 //!
-//! Four built-in themes are compiled into the binary with `include_str!`, so the EXE stays
+//! Five built-in themes are compiled into the binary with `include_str!`, so the EXE stays
 //! self-contained. Extra themes live in `<data_dir>/themes/*.json` and are pure data: every
 //! colour goes through a strict whitelist, so a theme file can never inject CSS or script.
 //! A broken file is skipped and reported through [`ThemeIssue`]; it never affects the others.
@@ -15,8 +15,8 @@ use std::{
 pub const SCHEMA_VERSION: u64 = 1;
 /// A theme file is a handful of colour tokens. Anything bigger is a mistake or an attack.
 pub const MAX_THEME_BYTES: u64 = 64 * 1024;
-pub const BUILTIN_IDS: [&str; 4] = ["night", "paper", "mist", "sage"];
-pub const DEFAULT_LIGHT: &str = "paper";
+pub const BUILTIN_IDS: [&str; 5] = ["sky", "night", "paper", "mist", "sage"];
+pub const DEFAULT_LIGHT: &str = "sky";
 pub const DEFAULT_DARK: &str = "night";
 pub const CHART_SLOTS: usize = 8;
 /// The longest id [`is_safe_id`] accepts.
@@ -28,7 +28,8 @@ const MAX_SUFFIX_LEN: usize = 3;
 /// The last suffix [`export_template`] is willing to try before giving up.
 const MAX_SUFFIX: u32 = 99;
 
-const BUILTIN_SOURCES: [(&str, &str); 4] = [
+const BUILTIN_SOURCES: [(&str, &str); 5] = [
+    ("sky", include_str!("../themes/sky.json")),
     ("night", include_str!("../themes/night.json")),
     ("paper", include_str!("../themes/paper.json")),
     ("mist", include_str!("../themes/mist.json")),
@@ -648,6 +649,7 @@ mod tests {
             assert!(theme.syntax.values().all(|value| is_safe_color(value)));
             assert!(theme.chart.iter().all(|value| is_safe_color(value)));
         }
+        assert_eq!(builtin("sky").mode, "light");
         assert_eq!(builtin("night").mode, "dark");
         assert_eq!(builtin("paper").mode, "light");
         assert_eq!(builtin("mist").mode, "light");
@@ -656,12 +658,25 @@ mod tests {
 
     #[test]
     fn builtin_colours_match_the_stylesheet() {
+        let sky = builtin("sky");
+        assert_eq!(
+            sky.colors.get("canvas").map(String::as_str),
+            Some("#ffffff")
+        );
+        assert_eq!(
+            sky.colors.get("chrome").map(String::as_str),
+            Some("#e7edf6")
+        );
+        assert_eq!(
+            sky.colors.get("accent").map(String::as_str),
+            Some("#0b57d0")
+        );
         let paper = builtin("paper");
         assert_eq!(
             paper.colors.get("canvas").map(String::as_str),
             Some("#fffdf9")
         );
-        assert_eq!(paper.colors.get("ink").map(String::as_str), Some("#292620"));
+        assert_eq!(paper.colors.get("ink").map(String::as_str), Some("#24211c"));
         assert_eq!(
             paper.colors.get("accent").map(String::as_str),
             Some("#9e4c33")
@@ -669,15 +684,15 @@ mod tests {
         let night = builtin("night");
         assert_eq!(
             night.colors.get("canvas").map(String::as_str),
-            Some("#1f1f1f")
+            Some("#25262a")
         );
         assert_eq!(
             night.syntax.get("keyword").map(String::as_str),
-            Some("#c586c0")
+            Some("#d7aefb")
         );
         assert_eq!(
             paper.syntax.get("keyword").map(String::as_str),
-            Some("#cf222e")
+            Some("#9e3e2e")
         );
     }
 
@@ -748,7 +763,7 @@ mod tests {
         );
         assert_eq!(
             light.colors.get("canvas"),
-            builtin("paper").colors.get("canvas")
+            builtin("sky").colors.get("canvas")
         );
     }
 
@@ -771,7 +786,7 @@ mod tests {
         assert_eq!(theme.chart.len(), CHART_SLOTS);
         assert_eq!(theme.chart[0], "#111111");
         assert_eq!(theme.chart[1], "#222222");
-        assert_eq!(theme.chart[2], builtin("paper").chart[2]);
+        assert_eq!(theme.chart[2], builtin("sky").chart[2]);
     }
 
     #[test]

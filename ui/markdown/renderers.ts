@@ -16,7 +16,7 @@ import { subscribeThemeChange } from "../themes";
  */
 export function currentTheme() {
   const root = document.documentElement;
-  return [root.dataset.theme ?? "paper", root.dataset.themeMode ?? "", root.dataset.themeRev ?? ""].join("|");
+  return [root.dataset.theme ?? "sky", root.dataset.themeMode ?? "", root.dataset.themeRev ?? ""].join("|");
 }
 
 /** Dark is a mode, not a theme name, so a custom dark JSON theme renders correctly. */
@@ -48,11 +48,11 @@ function cssVar(name: string, fallback: string) {
 function palette(_theme: string) {
   const dark = isDarkMode();
   return {
-    ink: cssVar("--ink", dark ? "#e7e3db" : "#292620"),
-    muted: cssVar("--muted", dark ? "#aaa299" : "#70685d"),
-    line: cssVar("--line", dark ? "#ffffff13" : "#4136241a"),
-    accent: cssVar("--accent", dark ? "#e0a686" : "#9e4c33"),
-    canvas: cssVar("--canvas", dark ? "#1f1f1f" : "#fffdf9"),
+    ink: cssVar("--ink", dark ? "#e3e3e3" : "#1f1f1f"),
+    muted: cssVar("--muted", dark ? "#c4c7c5" : "#444746"),
+    line: cssVar("--line", dark ? "#ffffff14" : "#1f1f1f14"),
+    accent: cssVar("--accent", dark ? "#a8c7fa" : "#0b57d0"),
+    canvas: cssVar("--canvas", dark ? "#25262a" : "#ffffff"),
   };
 }
 
@@ -219,7 +219,7 @@ interface SimpleChart {
   unit?: string;
 }
 
-const DEFAULT_CHART_COLORS = ["#9e4c33", "#4e9061", "#3f7cac", "#ae6e1c", "#7a5ea8", "#b5495b", "#2f8f83", "#8a6d3b"];
+const DEFAULT_CHART_COLORS = ["#0b57d0", "#146c2e", "#b06000", "#9334e6", "#007b83", "#c5221f", "#1a73e8", "#e37400"];
 
 /** The theme injects `--chart-1..8`; the built-in eight are the fallback. */
 function chartColors(): string[] {

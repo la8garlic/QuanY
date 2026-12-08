@@ -8,7 +8,7 @@
  * Every mutation goes through the host's workspace API and then asks the tree to rescan; nothing
  * here keeps its own copy of the folder, so two windows never disagree about what is on disk.
  */
-import { ChevronRight, MoreHorizontal } from "lucide-react";
+import { ChevronRight, File, FileText, MoreHorizontal } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import { Popup, type Menu } from "../components/popup-menu";
 import { DeleteFile } from "../delete-file";
@@ -322,7 +322,9 @@ export const FolderTree = memo(function FolderTree(props: FolderTreeProps) {
                     if (row.kind === "directory") tree.toggle(row.nodePath);
                     else open(file);
                   }}>
-                  {row.format && <span className={"tab-format format-" + row.format}>{row.format.toUpperCase()}</span>}
+                  {row.format && <span className={"tab-format format-" + row.format} title={row.format.toUpperCase()} aria-hidden="true">
+                    {row.format === "md" ? <FileText /> : <File />}
+                  </span>}
                   <span className="tree-title">{row.title}</span>
                   {row.elsewhere && <small className="elsewhere">{t("已在别窗", "Open elsewhere")}</small>}
                   {row.meta && <small className="tree-meta">{row.meta}</small>}

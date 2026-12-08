@@ -2,7 +2,7 @@
 
 [简体中文](themes.zh-CN.md) · [User guide](guide.en.md) · [Home](../README.en.md)
 
-QuanY ships with four built-in paper themes and lets you add custom themes as pure-data JSON files. A theme file contains **only names and color values** — never CSS or script. Every value is checked against a strict whitelist, so a theme file can never inject styles or run code.
+QuanY ships with five built-in themes (Chrome Sky `sky` [default], Midnight `night`, Rice paper `paper`, Cool mist `mist`, and Sage paper `sage`) and lets you add custom themes as pure-data JSON files. A theme file contains **only names and color values** — never CSS or script. Every value is checked against a strict whitelist, so a theme file can never inject styles or run code.
 
 ## Theme folder
 
@@ -15,7 +15,7 @@ Place custom `.json` theme files inside the `themes/` folder under your data dir
 | Development | `<repo root>\.quany-dev\data\themes\` |
 | Standalone workspace (`--workspace`) | `<workspace>\themes\` |
 
-The quickest way to start is to open **Settings → Appearance & layout** and click **Export current theme as template**. QuanY writes a commented `.json` copy based on your active theme, automatically picking a free filename (`custom-paper.json` → `custom-paper-2.json` → `custom-paper-3.json`…) and **never overwriting an existing file**.
+The quickest way to start is to open **Settings → Appearance & layout** and click **Export current theme as template**. QuanY writes a commented `.json` copy based on your active theme, automatically picking a free filename (such as `custom-sky.json` → `custom-sky-2.json` → `custom-sky-3.json`…) and **never overwriting an existing file**.
 
 After editing a JSON file, click **Reload**. Every open window (editor windows, the standalone outline window and Settings) updates live, including syntax highlighting, Mermaid diagrams and ECharts charts. If a file is invalid, Settings lists its filename and reason without affecting any other theme.
 
@@ -26,10 +26,10 @@ After editing a JSON file, click **Reload**. Every open window (editor windows, 
 | Field | Required | Type | Description |
 | --- | --- | --- | --- |
 | `schema_version` | Yes | `1` | Must be `1` |
-| `id` | Yes | string | Safe identifier matching `^[a-z0-9][a-z0-9_-]{0,47}$`; cannot collide with built-in `night`, `paper`, `mist`, or `sage` |
+| `id` | Yes | string | Safe identifier matching `^[a-z0-9][a-z0-9_-]{0,47}$`; cannot collide with built-in `sky`, `night`, `paper`, `mist`, or `sage` |
 | `name` | Yes | object or string | `{ "zh": "...", "en": "..." }`; a single string uses the same name for both languages. 1–64 characters, no control characters |
 | `mode` | Yes | `"light"` \| `"dark"` | Sets `color-scheme`, shadows and Mermaid light/dark styling |
-| `extends` | No | built-in theme id | Base theme to inherit from; defaults to `paper` for `"light"` and `night` for `"dark"` |
+| `extends` | No | built-in theme id | Base theme to inherit from; defaults to `sky` for `"light"` and `night` for `"dark"` |
 | `colors` | No | object | Interface and paper semantic tokens (see below) |
 | `syntax` | No | object | Code block semantic highlighting tokens (see below) |
 | `chart` | No | string array | Up to 8 colors mapped to `--chart-1` … `--chart-8`; omitted slots inherit from the base theme |
@@ -99,7 +99,7 @@ A custom theme only needs to override the tokens you want to change; everything 
 
 In this example, `ink`, `muted`, `panel`, every remaining `syntax` token and the last six `chart` slots come directly from the built-in `sage` theme.
 
-`extends` may only point to one of the four built-in themes (custom themes cannot inherit from other custom themes, preventing cycles). When `extends` is omitted, `"light"` inherits from `paper` and `"dark"` inherits from `night`.
+`extends` may only point to one of the five built-in themes (custom themes cannot inherit from other custom themes, preventing cycles). When `extends` is omitted, `"light"` inherits from `sky` and `"dark"` inherits from `night`.
 
 ## Validation rules
 

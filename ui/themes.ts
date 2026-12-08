@@ -2,7 +2,7 @@
 /**
  * Dynamic theme engine.
  *
- * The four built-in themes are still declared in `style.css`, so the very first frame is
+ * The five built-in themes are still declared in `tokens.css`, so the very first frame is
  * painted without waiting for the host. As soon as the resolved list arrives, `applyTheme`
  * writes every token as a CSS custom property, which makes an arbitrary JSON theme look
  * exactly like a built-in one.
@@ -31,7 +31,7 @@ const SYNTAX_VARS: Record<string, string> = {
 const CHART_VARS = ["--chart-1", "--chart-2", "--chart-3", "--chart-4", "--chart-5", "--chart-6", "--chart-7", "--chart-8"];
 
 /** Fallbacks for a preference that points at a theme the user has since deleted. */
-const FALLBACK_LIGHT = "paper";
+const FALLBACK_LIGHT = "sky";
 const FALLBACK_DARK = "night";
 
 let registry: ResolvedTheme[] = [];

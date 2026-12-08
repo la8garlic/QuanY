@@ -27,7 +27,7 @@
 
 .writing .cm-line.md-quote {
   padding-left: .95em;
-  border-left: .14rem solid var(--border);
+  border-left: .1875rem solid var(--accent-soft);
   color: var(--muted);
 }
 .writing .cm-line.md-list { padding-left: .1em; }
@@ -61,11 +61,11 @@
 .writing .md-em { font-style: italic; }
 .writing .md-strike { text-decoration: line-through; color: var(--muted); }
 .writing .md-code {
-  padding: .1em .36em;
-  border-radius: .32em;
-  background: var(--hover);
+  padding: .12em .4em;
+  border-radius: .375em;
+  background: var(--surface);
   font-family: var(--code-font);
-  font-size: .9em;
+  font-size: .88em;
   letter-spacing: 0;
   font-variant-ligatures: contextual;
 }
@@ -143,9 +143,9 @@
 .writing .md-codeblock {
   display: block;
   margin: 0;
-  border: 1px solid var(--line);
-  border-radius: .6rem;
-  background: var(--chrome);
+  border: 0;
+  border-radius: .75rem;
+  background: var(--surface);
   overflow: hidden;
   cursor: text;
 }
@@ -154,18 +154,18 @@
   align-items: center;
   justify-content: space-between;
   gap: .5rem;
-  padding: .28rem .6rem;
-  border-bottom: 1px solid var(--line);
-  color: var(--subtle);
+  padding: .34rem .5rem .34rem .9rem;
+  background: var(--surface-2);
+  color: var(--muted);
   font: .72rem var(--ui-font);
   letter-spacing: .02em;
   cursor: pointer;
 }
 .writing .md-codeblock pre {
   margin: 0;
-  padding: .6rem .75rem;
+  padding: .75rem .95rem;
   overflow-x: auto;
-  font: .88em/1.6 var(--code-font);
+  font: .88em/1.64 var(--code-font);
   letter-spacing: 0;
   font-variant-ligatures: contextual;
   white-space: pre;
@@ -181,17 +181,17 @@
 .writing .md-chart-card {
   display: block;
   margin: 0;
-  border: 1px solid var(--line);
-  border-radius: .6rem;
-  background: var(--canvas);
+  border: 0;
+  border-radius: .75rem;
+  background: var(--surface);
   overflow: hidden;
   cursor: pointer;
 }
-.md-mermaid-body { height: auto; min-width: 0; padding: .75rem; overflow-x: auto; }
+.md-mermaid-body { height: auto; min-width: 0; padding: .85rem; overflow-x: auto; }
 .md-mermaid-body svg { display: block; width: auto; max-width: 100%; height: auto; margin-inline: auto; }
 .md-echarts-body { height: 320px; width: 100%; min-width: 0; }
 .md-echarts-body:has(> .md-render-error) { height: auto; padding: .75rem; }
-.writing .md-chart-card .md-codeblock-bar { border-bottom: 1px solid var(--line); }
+.writing .md-chart-card .md-codeblock-bar { background: var(--surface-2); }
 
 /* ---------- Reader view ---------- */
 
@@ -224,20 +224,21 @@
   display: inline-flex;
   align-items: center;
   gap: .3rem;
-  padding: .22rem .6rem;
-  border: 1px solid var(--line);
+  padding: .25rem .7rem;
+  border: 0;
   border-radius: 999px;
-  background: var(--chrome);
+  background: var(--surface);
   color: var(--muted);
   font-size: .78rem;
+  transition: background-color 110ms ease, color 110ms ease;
 }
 .md-reader-exit:hover,
-.md-reader-outline:hover { color: var(--ink); background: var(--hover); }
+.md-reader-outline:hover { color: var(--ink); background: var(--surface-2); }
 .md-reader-exit svg,
 .md-reader-outline svg { width: .85rem; height: .85rem; }
 .md-reader-exit kbd { color: var(--subtle); font: .68rem var(--ui-font); }
 /* The toggle stays lit while the standalone outline window is on screen. */
-.md-reader-outline.on { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.md-reader-outline.on { background: var(--accent-soft); color: var(--accent-ink); font-weight: 500; }
 
 /* One soft wash over the heading a jump landed on, scoped to the reader so it never overrides
    the editor's own `jump-flash` keyframes in `navigation.css`. */
@@ -298,26 +299,26 @@
 }
 .md-reader-sheet blockquote {
   margin: 0 0 var(--paragraph-gap);
-  padding: .1em 0 .1em .95em;
-  border-left: .14rem solid var(--border);
+  padding: .15em 0 .15em .95em;
+  border-left: .1875rem solid var(--accent-soft);
   color: var(--muted);
 }
 .md-reader-sheet blockquote > :last-child { margin-bottom: 0; }
 
 .md-reader-sheet code {
-  padding: .1em .36em;
-  border-radius: .32em;
-  background: var(--hover);
+  padding: .12em .4em;
+  border-radius: .375em;
+  background: var(--surface);
   font-family: var(--code-font);
-  font-size: .9em;
+  font-size: .88em;
   letter-spacing: 0;
   font-variant-ligatures: contextual;
 }
 .md-reader-sheet .md-code {
   margin: .9em 0;
-  border: 1px solid var(--line);
-  border-radius: .6rem;
-  background: var(--chrome);
+  border: 0;
+  border-radius: .75rem;
+  background: var(--surface);
   overflow: hidden;
 }
 .md-reader-sheet .md-code-bar {
@@ -325,18 +326,18 @@
   align-items: center;
   justify-content: space-between;
   gap: .5rem;
-  padding: .3rem .6rem;
-  border-bottom: 1px solid var(--line);
-  color: var(--subtle);
+  padding: .34rem .5rem .34rem .9rem;
+  background: var(--surface-2);
+  color: var(--muted);
   font: .72rem var(--ui-font);
   letter-spacing: .02em;
 }
 .md-reader-sheet .md-code pre {
   margin: 0;
-  padding: .7rem .8rem;
+  padding: .75rem .95rem;
   overflow-x: auto;
   background: transparent;
-  font: .88em/1.6 var(--code-font);
+  font: .88em/1.64 var(--code-font);
   letter-spacing: 0;
   font-variant-ligatures: contextual;
 }
@@ -353,10 +354,11 @@
   display: inline-flex;
   align-items: center;
   gap: .25rem;
-  padding: .1rem .4rem;
-  border-radius: .35rem;
+  padding: .16rem .56rem;
+  border-radius: 999px;
   color: var(--muted);
   font: .72rem var(--ui-font);
+  transition: background-color 110ms ease, color 110ms ease;
 }
 .md-copy:hover { background: var(--hover); color: var(--ink); }
 .md-copy svg { width: .8rem; height: .8rem; }
@@ -367,19 +369,19 @@
   width: 100%;
   border-collapse: separate;
   border-spacing: 0;
-  border: 1px solid var(--line);
-  border-radius: .5rem;
+  border: 0;
+  border-radius: .625rem;
   overflow: hidden;
-  font-size: .94em;
+  font-size: .92em;
 }
 .md-table-scroll th, .md-table-scroll td {
-  padding: .42em .7em;
+  padding: .52em .78em;
   border-bottom: 1px solid var(--line);
   text-align: left;
 }
-.md-table-scroll th { background: var(--chrome); font-weight: 620; }
+.md-table-scroll th { background: var(--surface); color: var(--muted); font-weight: 600; border-bottom: 0; }
+.md-table-scroll tbody tr:hover td { background: var(--hover); }
 .md-table-scroll tr:last-child td { border-bottom: 0; }
-.md-table-scroll td + td, .md-table-scroll th + th { border-left: 1px solid var(--line); }
 
 .md-reader-sheet img {
   display: block;
@@ -387,19 +389,19 @@
   height: auto;
   margin: .9em auto;
   border: 1px solid var(--line);
-  border-radius: .6rem;
-  background: var(--chrome);
+  border-radius: .75rem;
+  background: var(--surface);
   cursor: zoom-in;
 }
 .md-table-scroll :is(th, td)[align="center"] { text-align: center; }
 .md-table-scroll :is(th, td)[align="right"] { text-align: right; }
 .writing .md-table-scroll code {
-  font: .9em var(--code-font);
+  font: .88em var(--code-font);
   letter-spacing: 0;
   font-variant-ligatures: contextual;
-  padding: .04em .22em;
-  border-radius: .2em;
-  background: var(--chrome);
+  padding: .08em .3em;
+  border-radius: .3em;
+  background: var(--surface);
 }
 
 .md-reader-sheet .md-image-missing {
@@ -417,9 +419,9 @@
 .md-reader-sheet .md-figure {
   position: relative;
   margin: 1em 0;
-  border: 1px solid var(--line);
-  border-radius: .6rem;
-  background: var(--canvas);
+  border: 0;
+  border-radius: .75rem;
+  background: var(--surface);
   overflow: hidden;
 }
 .md-reader-sheet .md-figure-bar {
@@ -427,19 +429,19 @@
   align-items: center;
   justify-content: space-between;
   gap: .5rem;
-  padding: .3rem .6rem;
-  border-bottom: 1px solid var(--line);
-  color: var(--subtle);
+  padding: .34rem .5rem .34rem .9rem;
+  background: var(--surface-2);
+  color: var(--muted);
   font: .72rem var(--ui-font);
 }
-.md-reader-sheet .md-figure-body { padding: .6rem; }
+.md-reader-sheet .md-figure-body { padding: .75rem; }
 .md-reader-sheet .md-figure-source {
   margin: 0;
-  padding: .6rem .8rem;
+  padding: .7rem .9rem;
   border-top: 1px solid var(--line);
-  background: var(--chrome);
+  background: var(--surface);
   color: var(--muted);
-  font: .8em/1.6 var(--code-font);
+  font: .82em/1.6 var(--code-font);
   letter-spacing: 0;
   font-variant-ligatures: contextual;
   white-space: pre-wrap;
@@ -450,9 +452,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 1.35rem;
-  height: 1.35rem;
-  border-radius: .3rem;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 50%;
   color: var(--muted);
 }
 .md-icon-button:hover { background: var(--hover); color: var(--ink); }
@@ -482,38 +484,54 @@
 
 /* ---------- Syntax highlighting ---------- */
 
-/* Semantic tokens only. One light palette (GitHub Light) covers the three paper themes, one
-   dark palette (VS Code Dark+) covers night, and the .hljs-* rules below never mention a
-   colour — so a new theme is a token block, never a rewrite of the class map. A JSON theme
-   writes these same variables inline, which is why the dark block also keys off the mode. */
-:root {
-  --hl-keyword: #cf222e;
-  --hl-keyword-decl: #0550ae;
-  --hl-string: #0a3069;
-  --hl-number: #0550ae;
-  --hl-function: #8250df;
-  --hl-type: #953800;
-  --hl-variable: #953800;
-  --hl-tag: #116329;
-  --hl-meta: #0550ae;
+/* Semantic tokens only. `:root` matches the default Chrome Sky palette, `:root[data-theme="paper"]`
+   covers the warm paper palette, and the dark block covers `night` plus any custom dark JSON theme.
+   The `.hljs-*` rules below never mention a colour — so a new theme is a token block, never a rewrite
+   of the class map. A JSON theme writes these same variables inline at runtime. */
+:root,
+:root[data-theme="sky"] {
+  --hl-keyword: #9334e6;
+  --hl-keyword-decl: #0b57d0;
+  --hl-string: #137333;
+  --hl-number: #b06000;
+  --hl-function: #185abc;
+  --hl-type: #0b57d0;
+  --hl-variable: #444746;
+  --hl-tag: #137333;
+  --hl-meta: #0b57d0;
+  --hl-comment: #747775;
+  --hl-addition: #137333;
+  --hl-deletion: #b3261e;
+}
+
+:root[data-theme="paper"] {
+  --hl-keyword: #9e3e2e;
+  --hl-keyword-decl: #255d82;
+  --hl-string: #2e6b46;
+  --hl-number: #8c5a1e;
+  --hl-function: #664794;
+  --hl-type: #255d82;
+  --hl-variable: #5c564e;
+  --hl-tag: #2e6b46;
+  --hl-meta: #255d82;
   --hl-comment: var(--subtle);
-  --hl-addition: #116329;
-  --hl-deletion: #cf222e;
+  --hl-addition: #1e6f43;
+  --hl-deletion: #b3261e;
 }
 
 :is(:root[data-theme="night"], :root[data-theme-mode="dark"]) {
-  --hl-keyword: #c586c0;
-  --hl-keyword-decl: #569cd6;
-  --hl-string: #ce9178;
-  --hl-number: #b5cea8;
-  --hl-function: #dcdcaa;
-  --hl-type: #4ec9b0;
-  --hl-variable: #9cdcfe;
-  --hl-tag: #569cd6;
-  --hl-meta: #569cd6;
-  --hl-comment: #7d8790;
-  --hl-addition: #89d185;
-  --hl-deletion: #f48771;
+  --hl-keyword: #d7aefb;
+  --hl-keyword-decl: #8ab4f8;
+  --hl-string: #81c995;
+  --hl-number: #fdd663;
+  --hl-function: #a8c7fa;
+  --hl-type: #8ab4f8;
+  --hl-variable: #c4c7c5;
+  --hl-tag: #81c995;
+  --hl-meta: #8ab4f8;
+  --hl-comment: #8e918f;
+  --hl-addition: #81c995;
+  --hl-deletion: #f2b8b5;
 }
 
 /* Shared by Live Preview code cards (.md-codeblock) and the reader view (.md-code), so both
@@ -570,9 +588,9 @@
 /* ---------- Status bar toggle ---------- */
 
 .status-chip.md-mode { gap: .25rem; }
-.status-chip.md-mode.on { background: var(--accent-soft); color: var(--accent); }
+.status-chip.md-mode.on { background: var(--accent-soft); color: var(--accent-ink); font-weight: 500; }
 .status-chip.md-kind { gap: .25rem; }
-.status-chip.md-kind.split { background: var(--accent-soft); color: var(--accent); }
+.status-chip.md-kind.split { background: var(--accent-soft); color: var(--accent-ink); font-weight: 500; }
 
 /* ---------- Split view: honest source, dimmed ---------- */
 
@@ -616,6 +634,7 @@
   min-width: 0;
   height: 100%;
 }
+.workspace.md-split > .writing .cm-editor { background: var(--split-source); }
 /* A split pane is narrower than the window, so the writing sheet keeps a small gutter there. */
 .workspace.md-split > .writing .cm-content { width: min(var(--sheet-max), calc(100% - 32px)); }
 .workspace.md-split > .writing .cm-content:not(.cm-lineWrapping) {

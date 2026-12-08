@@ -17,11 +17,11 @@ In the installed edition, choose **Settings → Windows & files → Default app 
 - Choose read-only reading from a tab’s context menu. Press Space to page down and Shift+Space to page up.
 - **Several views of one document**: choose **Clone to a new window (synced)** from a tab’s context menu, or **Clone to a new window here** in the editor context menu, to immediately open a standard mergeable editor window landed at that exact position without dragging. Each view keeps its own scroll position, read-only state and undo history. When one document is open in several views, its tab shows the line that view is on (such as `L2964`), follows the scroll position once the caret is elsewhere, and the status bar shows how many views are synced.
 - **Changes from other windows and agents**: when another window or an external agent, CLI or MCP tool (see the [CLI guide](cli.en.md) and [MCP setup guide](mcp.en.md)) edits the same document, the changed lines flash briefly and keep a thin marker in the left margin. When the changes are off screen or in more than one place, a review pill appears in the lower right; step through the changes with it and press **Esc** to dismiss it. Agent edits are highlighted in warm amber, and the pill’s **Compare** button opens version snapshots while **Revert** puts those lines back exactly.
-- **Window layout snapshots and raising the group**: open **Window layout snapshots…** from **⋯** to name and save the position, tabs and reading place of every editor window, then restore or delete a saved layout in one step. **Show all editor windows** brings every editor window to the front together.
+- **Window layout snapshots and raising the group**: open **Window layout snapshots…** from **⋮** to name and save the position, tabs and reading place of every editor window, then restore or delete a saved layout in one step. **Show all editor windows** brings every editor window to the front together.
 
 ## Markdown writing and reading
 
-QuanY supports both `.txt` and `.md` natively, with distinct document icons and format badges. `.txt` stays clean and lightweight; when a scratch draft contains Markdown headings, fenced code, display math or tables, saving suggests `.md` automatically.
+QuanY supports both `.txt` and `.md` natively, with distinct cool-toned document icons and clean tab format icons. `.txt` stays clean and lightweight; when a scratch draft contains Markdown headings, fenced code, display math or tables, saving suggests `.md` automatically.
 
 - **Three views**:
   - **Live preview** (default): renders formatting, math and diagrams as you write, revealing raw syntax on the line holding the caret.
@@ -108,7 +108,7 @@ A version snapshot is taken before the run. When the tool answers, only the mini
 
 Type directly in **Folders and commands** to search across files, drafts and commands. Start with `>` for commands — an empty `>` lists only the everyday ones rather than every installed theme — or `@` for headings in the current document. Enter `:320` to jump to line 320. Use the arrow keys to select a result, Enter to run it, and Esc to close. Folder search skips individual files over 20 MB and shows up to 200 matching lines.
 
-Open **Snapshots** from **⋯** or **Folders and commands** to create a snapshot, compare a version with the current text, or restore it. Restore is an undoable edit. It keeps the linked file and follows normal autosave.
+Open **Snapshots** from **⋮** or **Folders and commands** to create a snapshot, compare a version with the current text, or restore it. Restore is an undoable edit. It keeps the linked file and follows normal autosave.
 
 To permanently delete a file, choose **Permanently delete current file…**, verify its path and choose **Continue**, then type `DELETE` and confirm. This removes the disk file, recovery text and snapshots.
 
@@ -133,7 +133,7 @@ QuanY detects UTF-8, UTF-8 BOM, BOM-marked UTF-16 LE/BE and GB18030, including G
 
 ## Settings, tray and updates
 
-- **Appearance & layout** controls language, interface size, paper themes and custom JSON themes (see the [theme guide](themes.en.md)), separate installed fonts for interface / writing / code plus the writing preset, text size, line spacing, paragraph spacing, text width, default Markdown editing mode (Live preview / Split view), line wrapping, paper-edge outline ruler, typewriter scrolling and the 4-mode caret line guide (off, dashed rule, margin ticks, line wash — marking only the visual wrapped line holding the caret and staying faint in the unfocused window during side-by-side reference).
+- **Appearance & layout** controls language, interface size, 5 built-in themes (defaulting to **Chrome Sky**, with live mini-window previews) and custom JSON themes (see the [theme guide](themes.en.md)), separate installed fonts for interface / writing / code plus the writing preset, text size, line spacing, paragraph spacing, text width, default Markdown editing mode (Live preview / Split view), line wrapping, paper-edge outline ruler, typewriter scrolling (also toggleable directly from the status bar) and the 4-mode caret line guide (off, dashed rule, margin ticks, line wash — marking only the visual wrapped line holding the caret and staying faint in the unfocused window during side-by-side reference).
 - **Windows & files** controls session restore, keeping the app in the tray when closing the last editor, discarding empty drafts, folder inheritance on detach, default save folder, autosave delay and **Default app (TXT / MD)**.
 - **Shortcuts & tray** lets you record the global summon hotkey and rebindable editor shortcuts, and lists built-in fixed shortcuts for reference. Esc cancels recording, and conflicts leave the earlier binding in place. The installed edition also supports starting in the tray at Windows sign-in.
 - **About & updates** shows the version, edition and data folder, with buttons to open the folder and view third-party notices. The installed edition checks for updates on demand, verifies the downloaded package offline, and saves all windows before starting NSIS. Other editions open the release page.
