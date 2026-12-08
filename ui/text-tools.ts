@@ -1,11 +1,13 @@
 
 import type { EditorView } from "@codemirror/view";
+import { mathSpans } from "./markdown/math";
 import { closesFence, openFence, type Fence } from "./markdown-syntax";
 
-const cjk = "\\u2e80-\\u2fdf\\u3040-\\u30ff\\u3100-\\u312f\\u3200-\\u4dbf\\u4e00-\\u9fff\\uac00-\\ud7af\\uf900-\\ufaff\\ufe30-\\ufe4f";
+const cjkScript = "\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}";
+const cjk = cjkScript + "\\u2e80-\\u2fdf\\u3040-\\u30ff\\u3100-\\u312f\\u3200-\\u32ff\\uf900-\\ufaff\\ufe30-\\ufe4f";
 const halfWidth = "A-Za-z0-9";
-const cjkBeforeLatin = new RegExp("([" + cjk + "])([" + halfWidth + "])", "g");
-const latinBeforeCjk = new RegExp("([" + halfWidth + "])([" + cjk + "])", "g");
+const cjkBeforeLatin = new RegExp(`([${cjk}])([${halfWidth}])`, "gu");
+const latinBeforeCjk = new RegExp(`([${halfWidth}])([${cjk}])`, "gu");
 
 function findClosingBackticks(line: string, from: number, count: number): number {
   let pos = from;
@@ -20,18 +22,75 @@ function findClosingBackticks(line: string, from: number, count: number): number
   return -1;
 }
 
-function mapOutsideProtectedSpans(line: string, transform: (plain: string) => string): string {
+function findMarkdownLinkTargetEnd(line: string, start: number): number {
+  let j = start + 2;
+  let depth = 1;
+  while (j < line.length) {
+    const ch = line[j]!;
+    if (ch === "\\" && j + 1 < line.length) { j += 2; continue; }
+    if (ch === "(") depth++;
+    else if (ch === ")" && --depth === 0) return j + 1;
+    j++;
+  }
+  return -1;
+}
+
+const URL_STOP_NON_ASCII = /[\u3000-\u303f\uff00-\uffef\u2018-\u201f]/;
+
+function findProtectedUrlEnd(line: string, start: number): number {
+  const scheme = /^https?:\/\//i.exec(line.slice(start));
+  if (!scheme) return -1;
+  let i = start + scheme[0].length;
+  let parenDepth = 0;
+  let inPath = false;
+  while (i < line.length) {
+    const ch = line[i]!;
+    const code = line.charCodeAt(i);
+    if (code <= 0x20 || ch === "<" || ch === ">" || ch === "\"" || ch === "'" || ch === "`" || ch === "[" || ch === "]") break;
+    if (code > 0x7e && (!inPath || URL_STOP_NON_ASCII.test(ch))) break;
+    if (ch === "/" || ch === "?" || ch === "#") inPath = true;
+    if (ch === "(") parenDepth++;
+    else if (ch === ")") {
+      if (parenDepth === 0) break;
+      parenDepth--;
+    }
+    i++;
+  }
+  while (i > start + scheme[0].length && /[.,;:!?]/.test(line[i - 1]!)) i--;
+  return i > start + scheme[0].length ? i : -1;
+}
+
+function opensMathBlock(line: string): boolean {
+  const trimmed = line.trim();
+  return trimmed.startsWith("$$") && !trimmed.slice(2).includes("$$");
+}
+
+function closesMathBlock(line: string): boolean {
+  return line.includes("$$");
+}
+
+function isEscapedAt(line: string, pos: number): boolean {
+  let slashes = 0;
+  for (let i = pos - 1; i >= 0 && line[i] === "\\"; i--) slashes++;
+  return (slashes & 1) === 1;
+}
+
+function mapProtectedSegments(
+  line: string,
+  onPlain: (plain: string) => string,
+  onProtected: (span: string) => string,
+): string {
   let out = "";
   let plainStart = 0;
   let i = 0;
   while (i < line.length) {
-    if (line[i] === "`") {
+    if (line[i] === "`" && !isEscapedAt(line, i)) {
       let ticks = 1;
       while (i + ticks < line.length && line[i + ticks] === "`") ticks++;
       const closeEnd = findClosingBackticks(line, i + ticks, ticks);
       if (closeEnd !== -1) {
-        if (i > plainStart) out += transform(line.slice(plainStart, i));
-        out += line.slice(i, closeEnd);
+        if (i > plainStart) out += onPlain(line.slice(plainStart, i));
+        out += onProtected(line.slice(i, closeEnd));
         i = closeEnd;
         plainStart = i;
         continue;
@@ -39,18 +98,48 @@ function mapOutsideProtectedSpans(line: string, transform: (plain: string) => st
       i += ticks;
       continue;
     }
-    if ((line[i] === "h" || line[i] === "H") && /^https?:\/\/\S+/i.test(line.slice(i))) {
-      const match = /^https?:\/\/\S+/i.exec(line.slice(i))!;
-      if (i > plainStart) out += transform(line.slice(plainStart, i));
-      out += match[0];
-      i += match[0].length;
-      plainStart = i;
-      continue;
+    if (line[i] === "]" && line[i + 1] === "(") {
+      const targetEnd = findMarkdownLinkTargetEnd(line, i);
+      if (targetEnd !== -1) {
+        if (i > plainStart) out += onPlain(line.slice(plainStart, i));
+        out += onProtected(line.slice(i, targetEnd));
+        i = targetEnd;
+        plainStart = i;
+        continue;
+      }
+    }
+    if (line[i] === "$" && !isEscapedAt(line, i)) {
+      let matchedEnd = -1;
+      for (const span of mathSpans(line.slice(i))) {
+        if (span.from === 0) matchedEnd = i + span.to;
+        break;
+      }
+      if (matchedEnd !== -1) {
+        if (i > plainStart) out += onPlain(line.slice(plainStart, i));
+        out += onProtected(line.slice(i, matchedEnd));
+        i = matchedEnd;
+        plainStart = i;
+        continue;
+      }
+    }
+    if (line[i] === "h" || line[i] === "H") {
+      const urlEnd = findProtectedUrlEnd(line, i);
+      if (urlEnd !== -1) {
+        if (i > plainStart) out += onPlain(line.slice(plainStart, i));
+        out += onProtected(line.slice(i, urlEnd));
+        i = urlEnd;
+        plainStart = i;
+        continue;
+      }
     }
     i++;
   }
-  if (plainStart < line.length) out += transform(line.slice(plainStart));
+  if (plainStart < line.length) out += onPlain(line.slice(plainStart));
   return out;
+}
+
+function mapOutsideProtectedSpans(line: string, transform: (plain: string) => string): string {
+  return mapProtectedSegments(line, transform, span => span);
 }
 
 function spaceCjkLatin(line: string) {
@@ -71,14 +160,20 @@ export function formatChineseProse(text: string, options: ChineseProseOptions = 
   const result: string[] = [];
   let run: string[] = [];
   let fence: Fence | null = null;
+  let inMathBlock = false;
   const flush = () => {
     // Three or more consecutive blank lines are treated as a single paragraph break.
     result.push(...(run.length >= 3 ? run.slice(0, 1) : run));
     run = [];
   };
-  for (const raw of text.split("\n")) {
+  for (const raw of text.replace(/\r\n?/g, "\n").split("\n")) {
     if (fence !== null) {
       if (closesFence(raw, fence)) fence = null;
+      result.push(raw);
+      continue;
+    }
+    if (inMathBlock) {
+      if (closesMathBlock(raw)) inMathBlock = false;
       result.push(raw);
       continue;
     }
@@ -86,6 +181,12 @@ export function formatChineseProse(text: string, options: ChineseProseOptions = 
     if (opened) {
       flush();
       fence = opened;
+      result.push(raw);
+      continue;
+    }
+    if (opensMathBlock(raw)) {
+      flush();
+      inMathBlock = true;
       result.push(raw);
       continue;
     }
@@ -100,34 +201,152 @@ export function formatChineseProse(text: string, options: ChineseProseOptions = 
 
 /* --------------------------------------------------------------- pasted text */
 
-/** Zero-width spaces, joiners and the BOM: invisible, and never what the author meant to paste. */
-const invisible = /[\u200B-\u200D\u2060\uFEFF]/g;
+/** Zero-width spaces and the BOM: invisible clipboard noise, while preserving ZWJ/ZWNJ joiners. */
+const invisible = /[\u200B\u2060\uFEFF]/g;
 /** A CJK ideograph, kana or Hangul syllable — the characters a hard wrap cuts in the middle of. */
-const cjkIdeograph = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
-/** CJK punctuation that may legitimately start a continuation line. */
-const cjkPunctuation = /[\u3000-\u303f\uff00-\uffef]/;
+const cjkIdeographEnd = new RegExp(`[${cjkScript}\\u3040-\\u30ff]$`, "u");
+/** CJK characters or punctuation that may legitimately continue a wrapped sentence on the next line. */
+const cjkContinuationStart = new RegExp(`^[${cjkScript}\\u3000-\\u303f\\u3040-\\u30ff\\uff00-\\uffef]`, "u");
 /** Lines that must never be swallowed into the one above: structure, not a broken sentence. */
 const structural = /^\s*(?:[-*+>]\s|\d+[.)]\s|#{1,6}\s|\||```|~~~|(?:[-*_]\s*){3,}$)/;
 /** Ending a line with one of these means the break was deliberate. */
 const sentenceEnd = /[。！？；：、…—.!?:;)\]）】」』》"”']$/;
 
+function hasClosingBackticksInParagraph(
+  lines: readonly string[],
+  startLine: number,
+  fromCol: number,
+  count: number,
+): boolean {
+  if (findClosingBackticks(lines[startLine]!, fromCol, count) !== -1) return true;
+  for (let l = startLine + 1; l < lines.length; l++) {
+    const raw = lines[l]!;
+    if (raw.trim() === "" || openFence(raw) !== null) return false;
+    if (findClosingBackticks(raw, 0, count) !== -1) return true;
+  }
+  return false;
+}
+
+/** Clean invisible noise outside inline code spans on one non-fence line, tracking multi-line backticks. */
+function cleanInlineCodeLine(
+  lines: readonly string[],
+  lineIdx: number,
+  openTicks: number | null,
+): { line: string; openTicks: number | null } {
+  const rawLine = lines[lineIdx]!;
+  let out = "";
+  let i = 0;
+  let ticks = openTicks;
+  while (i < rawLine.length) {
+    if (ticks !== null) {
+      const closeEnd = findClosingBackticks(rawLine, i, ticks);
+      if (closeEnd === -1) {
+        out += rawLine.slice(i);
+        return { line: out, openTicks: ticks };
+      }
+      out += rawLine.slice(i, closeEnd);
+      i = closeEnd;
+      ticks = null;
+      continue;
+    }
+    const nextTick = rawLine.indexOf("`", i);
+    if (nextTick === -1) {
+      out += rawLine.slice(i).replace(invisible, "");
+      break;
+    }
+    if (nextTick > i) out += rawLine.slice(i, nextTick).replace(invisible, "");
+    if (isEscapedAt(rawLine, nextTick)) {
+      out += "`";
+      i = nextTick + 1;
+      continue;
+    }
+    let count = 1;
+    while (nextTick + count < rawLine.length && rawLine[nextTick + count] === "`") count++;
+    const closeEnd = findClosingBackticks(rawLine, nextTick + count, count);
+    if (closeEnd !== -1) {
+      out += rawLine.slice(nextTick, closeEnd);
+      i = closeEnd;
+    } else if (hasClosingBackticksInParagraph(lines, lineIdx, nextTick + count, count)) {
+      out += rawLine.slice(nextTick);
+      return { line: out, openTicks: count };
+    } else {
+      out += rawLine.slice(nextTick, nextTick + count);
+      i = nextTick + count;
+    }
+  }
+  return { line: out.replace(/[ \t]+$/, ""), openTicks: null };
+}
+
 /**
  * Turns whatever the clipboard held into text that belongs in a manuscript.
  *
- * It removes what a rich-text source leaves behind (CRLF, zero-width characters, trailing
+ * It removes what a rich-text source leaves behind (CRLF, zero-width spaces/BOM, trailing
  * blanks), collapses runs of blank lines, and rejoins the one kind of line break that is never
  * intentional: a hard wrap in the middle of a Chinese sentence. Blank lines between paragraphs
- * survive, and so does every line that carries structure — lists, headings, quotes, tables and
- * fenced code.
+ * survive, and so does every line that carries structure — lists, headings, quotes, tables,
+ * inline code and fenced code.
  */
 export function cleanPastedText(raw: string): string {
-  const lines = raw.replace(/\r\n?/g, "\n").replace(invisible, "").split("\n");
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  const result: string[] = [];
+  let blanks = 0;
+  let fence: Fence | null = null;
+  let inlineTicks: number | null = null;
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const rawLine = lines[lineIdx]!;
+    if (fence !== null) {
+      // Inside a fence every break and trailing space is the author's; only a matching closing fence ends it.
+      if (closesFence(rawLine, fence)) fence = null;
+      result.push(rawLine);
+      blanks = 0;
+      continue;
+    }
+    const opened = inlineTicks === null ? openFence(rawLine) : null;
+    if (opened) {
+      fence = opened;
+      result.push(rawLine.replace(/[ \t]+$/, ""));
+      blanks = 0;
+      continue;
+    }
+    const startedInInlineCode = inlineTicks !== null;
+    if (rawLine.trim() === "") {
+      inlineTicks = null;
+      blanks++;
+      if (blanks <= 1) result.push("");
+      continue;
+    }
+    const cleaned = cleanInlineCodeLine(lines, lineIdx, inlineTicks);
+    inlineTicks = cleaned.openTicks;
+    const line = cleaned.line;
+    if (line.trim() === "") { blanks++; if (blanks <= 1) result.push(""); continue; }
+    blanks = 0;
+    const previous = result[result.length - 1];
+    if (!startedInInlineCode && inlineTicks === null && previous !== undefined && previous.trim() !== ""
+      && !structural.test(previous) && !structural.test(line)
+      && cjkIdeographEnd.test(previous) && !sentenceEnd.test(previous)
+      && cjkContinuationStart.test(line)) {
+      result[result.length - 1] = previous + line;
+      continue;
+    }
+    result.push(line);
+  }
+  // A trailing blank line outside an unclosed fence only adds an empty row the author did not ask for.
+  if (fence === null) {
+    while (result.length && result[result.length - 1]!.trim() === "") result.pop();
+  }
+  return result.join("\n");
+}
+
+/* ------------------------------------------------------------ selection tools */
+
+/** Collapses runs of blank lines down to one and drops the blanks a paste leaves at the edges. */
+export function collapseExtraNewlines(text: string) {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const result: string[] = [];
   let blanks = 0;
   let fence: Fence | null = null;
   for (const rawLine of lines) {
     if (fence !== null) {
-      // Inside a fence every break and trailing space is the author's; only a matching closing fence ends it.
       if (closesFence(rawLine, fence)) fence = null;
       result.push(rawLine);
       blanks = 0;
@@ -143,84 +362,48 @@ export function cleanPastedText(raw: string): string {
     const line = rawLine.replace(/[ \t]+$/, "");
     if (line.trim() === "") { blanks++; if (blanks <= 1) result.push(""); continue; }
     blanks = 0;
-    const previous = result[result.length - 1];
-    if (previous !== undefined && previous.trim() !== "" && !structural.test(previous) && !structural.test(line)
-      && cjkIdeograph.test(previous.at(-1) ?? "") && !sentenceEnd.test(previous)
-      && (cjkIdeograph.test(line[0] ?? "") || cjkPunctuation.test(line[0] ?? ""))) {
-      result[result.length - 1] = previous + line;
-      continue;
-    }
-    result.push(line);
-  }
-  // A trailing blank line only ever adds an empty row the author did not ask for.
-  while (result.length > 1 && result[result.length - 1]!.trim() === "" && result[result.length - 2]!.trim() === "") result.pop();
-  return result.join("\n");
-}
-
-/* ------------------------------------------------------------ selection tools */
-
-/** Collapses runs of blank lines down to one and drops the blanks a paste leaves at the edges. */
-export function collapseExtraNewlines(text: string) {
-  const lines = text.replace(/\r\n?/g, "\n").split("\n").map(line => line.replace(/[ \t]+$/, ""));
-  const result: string[] = [];
-  let blanks = 0;
-  for (const line of lines) {
-    if (line.trim() === "") { blanks++; if (blanks <= 1) result.push(""); continue; }
-    blanks = 0;
     result.push(line);
   }
   while (result.length && result[0]!.trim() === "") result.shift();
-  while (result.length && result[result.length - 1]!.trim() === "") result.pop();
+  if (fence === null) {
+    while (result.length && result[result.length - 1]!.trim() === "") result.pop();
+  }
   return result.join("\n");
 }
 
 /** Half-width punctuation that reads as a full-width mark when it sits next to Chinese text. */
 const punctuationPairs: readonly (readonly [RegExp, string])[] = [
-  [/(?<=[\u3400-\u9fff\uff00-\uffef]),[ \t]*/g, "，"],
-  [/(?<=[\u3400-\u9fff\uff00-\uffef])\.[ \t]*/g, "。"],
-  [/(?<=[\u3400-\u9fff\uff00-\uffef])![ \t]*/g, "！"],
-  [/(?<=[\u3400-\u9fff\uff00-\uffef])\?[ \t]*/g, "？"],
-  [/(?<=[\u3400-\u9fff\uff00-\uffef]):[ \t]*/g, "："],
-  [/(?<=[\u3400-\u9fff\uff00-\uffef]);[ \t]*/g, "；"],
+  [new RegExp(`(?<=[${cjk}\\uff00-\\uffef]),[ \\t]*`, "gu"), "，"],
+  [new RegExp(`(?<=[${cjk}\\uff00-\\uffef])\\.(?![.\\w])[ \\t]*`, "gu"), "。"],
+  [new RegExp(`(?<=[${cjk}\\uff00-\\uffef])![ \\t]*`, "gu"), "！"],
+  [new RegExp(`(?<=[${cjk}\\uff00-\\uffef])\\?[ \\t]*`, "gu"), "？"],
+  [new RegExp(`(?<=[${cjk}\\uff00-\\uffef]):[ \\t]*`, "gu"), "："],
+  [new RegExp(`(?<=[${cjk}\\uff00-\\uffef]);[ \\t]*`, "gu"), "；"],
 ];
 /** Balanced parentheses whose interior carries CJK text become full-width as a matched pair. */
-const cjkBalancedParens = /\(([^()\n]*[\u3400-\u9fff][^()\n]*)\)/g;
+const cjkBalancedParens = new RegExp(`\\(([^()\\n]*[${cjk}][^()\\n]*)\\)`, "gu");
 /** Blanks that never belong between Chinese text and its own punctuation. */
-const spaceBeforeCjkPunctuation = /([\u3400-\u9fff])[ \t]+(?=[，。、；：？！）》」』】])/g;
-const spaceAfterCjkPunctuation = /(?<=[（《「『【])[ \t]+(?=[\u3400-\u9fff])/g;
+const spaceBeforeCjkPunctuation = new RegExp(`([${cjk}])[ \\t]+(?=[，。、；：？！）》」』】])`, "gu");
+const spaceAfterCjkPunctuation = new RegExp(`(?<=[（《「『【])[ \\t]+(?=[${cjk}])`, "gu");
+
+function uniqueSentinel(line: string): string {
+  let token = "\uE000";
+  while (line.includes(token)) token += "\uE000";
+  return token;
+}
 
 function normalizeCjkParens(line: string): string {
   const placeholders: string[] = [];
-  const masked = (() => {
-    let out = "";
-    let i = 0;
-    while (i < line.length) {
-      if (line[i] === "`") {
-        let ticks = 1;
-        while (i + ticks < line.length && line[i + ticks] === "`") ticks++;
-        const closeEnd = findClosingBackticks(line, i + ticks, ticks);
-        if (closeEnd !== -1) {
-          placeholders.push(line.slice(i, closeEnd));
-          out += "\u0001";
-          i = closeEnd;
-          continue;
-        }
-        out += line.slice(i, i + ticks);
-        i += ticks;
-        continue;
-      }
-      if ((line[i] === "h" || line[i] === "H") && /^https?:\/\/\S+/i.test(line.slice(i))) {
-        const match = /^https?:\/\/\S+/i.exec(line.slice(i))!;
-        placeholders.push(match[0]);
-        out += "\u0001";
-        i += match[0].length;
-        continue;
-      }
-      out += line[i];
-      i++;
-    }
-    return out;
-  })();
+  const sentinel = uniqueSentinel(line);
+  const masked = mapProtectedSegments(
+    line,
+    plain => plain,
+    span => {
+      const idx = placeholders.length;
+      placeholders.push(span);
+      return `${sentinel}${idx}${sentinel}`;
+    },
+  );
 
   let current = masked;
   for (;;) {
@@ -229,13 +412,10 @@ function normalizeCjkParens(line: string): string {
     current = next;
   }
   if (!placeholders.length) return current;
-  let restored = "";
-  let idx = 0;
-  for (let i = 0; i < current.length; i++) {
-    if (current[i] === "\u0001" && idx < placeholders.length) restored += placeholders[idx++]!;
-    else restored += current[i];
-  }
-  return restored;
+  return current.replace(
+    new RegExp(`${sentinel}(\\d+)${sentinel}`, "g"),
+    (_m, idx: string) => placeholders[Number(idx)] ?? "",
+  );
 }
 
 function normalizePlainChunk(chunk: string): string {
@@ -248,19 +428,28 @@ function normalizePlainChunk(chunk: string): string {
 /**
  * The typographic pass a Chinese manuscript needs and an English one does not: a space between
  * CJK and Latin text, full-width punctuation where Chinese is what surrounds it, and no stray
- * blanks around CJK punctuation. URLs, inline code and fenced code blocks are protected, and
- * leading indentation and line breaks are preserved.
+ * blanks around CJK punctuation. URLs, math, link targets, inline code and fenced code blocks are
+ * protected, and leading indentation and line breaks are preserved.
  */
 export function normalizeTypographyAndPunctuation(text: string) {
   let fence: Fence | null = null;
-  return text.split("\n").map(rawLine => {
+  let inMathBlock = false;
+  return text.replace(/\r\n?/g, "\n").split("\n").map(rawLine => {
     if (fence !== null) {
       if (closesFence(rawLine, fence)) fence = null;
+      return rawLine;
+    }
+    if (inMathBlock) {
+      if (closesMathBlock(rawLine)) inMathBlock = false;
       return rawLine;
     }
     const opened = openFence(rawLine);
     if (opened) {
       fence = opened;
+      return rawLine;
+    }
+    if (opensMathBlock(rawLine)) {
+      inMathBlock = true;
       return rawLine;
     }
     const indentMatch = /^([ \t]*)(.*)$/.exec(rawLine)!;

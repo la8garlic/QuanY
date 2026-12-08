@@ -61,7 +61,12 @@ export function FontPicker({ label, value, fallbackLabel, groups, loading, selec
     [groups, value],
   );
 
-  useEffect(() => { setCursor(0); }, [query]);
+  const hasQuery = query.trim().length > 0;
+  const activeCursor = Math.min(cursor, Math.max(0, entries.length - 1));
+
+  useEffect(() => {
+    setCursor(hasQuery && entries.length > 1 ? 1 : 0);
+  }, [query, hasQuery, entries.length]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -83,7 +88,7 @@ export function FontPicker({ label, value, fallbackLabel, groups, loading, selec
     return () => window.removeEventListener("resize", place);
   }, [open, entries.length]);
 
-  useEffect(() => { if (open) active.current?.scrollIntoView({ block: "nearest" }); }, [open, cursor]);
+  useEffect(() => { if (open) active.current?.scrollIntoView({ block: "nearest" }); }, [open, activeCursor]);
 
   useEffect(() => {
     if (!open) return;
@@ -91,6 +96,7 @@ export function FontPicker({ label, value, fallbackLabel, groups, loading, selec
       const target = event.target as Node;
       if (popup.current?.contains(target) || trigger.current?.contains(target)) return;
       setOpen(false);
+      setQuery("");
     };
     document.addEventListener("mousedown", away);
     return () => document.removeEventListener("mousedown", away);
@@ -104,27 +110,33 @@ export function FontPicker({ label, value, fallbackLabel, groups, loading, selec
   }
 
   function onKeyDown(event: KeyboardEvent) {
+    if (event.nativeEvent.isComposing) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
       setOpen(false);
+      setQuery("");
       trigger.current?.focus();
     } else if (event.key === "ArrowDown") {
       event.preventDefault();
-      setCursor(index => Math.min(entries.length - 1, index + 1));
+      setCursor(Math.min(entries.length - 1, activeCursor + 1));
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
-      setCursor(index => Math.max(0, index - 1));
+      const minCursor = hasQuery && entries.length > 1 ? 1 : 0;
+      setCursor(Math.max(minCursor, activeCursor - 1));
     } else if (event.key === "Enter") {
       event.preventDefault();
-      const entry = entries[cursor];
-      if (entry) choose(entry.key);
+      const entry = entries[activeCursor];
+      if (entry && !(hasQuery && entry.key === "")) choose(entry.key);
     }
   }
 
   return <>
     <button type="button" ref={trigger} className="panel-button font-picker-trigger" aria-haspopup="listbox"
-      aria-expanded={open} aria-label={label} onClick={() => setOpen(shown => !shown)}>
+      aria-expanded={open} aria-label={label} onClick={() => setOpen(shown => {
+        if (shown) setQuery("");
+        return !shown;
+      })}>
       <span style={value ? { fontFamily: cssFamily(value) } : undefined}>
         {current ? displayName(current) : value || fallbackLabel}
       </span>
@@ -138,11 +150,13 @@ export function FontPicker({ label, value, fallbackLabel, groups, loading, selec
             onChange={event => setQuery(event.currentTarget.value)} />
         </div>
         <div className="font-picker-list" role="listbox" aria-label={label}>
-          {entries.map((entry, index) => <Fragment key={entry.key + "|" + index}>
+          {entries.map((entry, index) => {
+            const isActive = index === activeCursor && !(hasQuery && entry.key === "");
+            return <Fragment key={entry.key + "|" + index}>
             {entry.heading && <div className="font-picker-group">{entry.heading}</div>}
             <button type="button" role="option" aria-selected={entry.key === value}
-              className={index === cursor ? "font-picker-row active" : "font-picker-row"}
-              ref={index === cursor ? active : undefined}
+              className={isActive ? "font-picker-row active" : "font-picker-row"}
+              ref={isActive ? active : undefined}
               onMouseEnter={() => setCursor(index)} onClick={() => choose(entry.key)}>
               <span style={entry.font ? { fontFamily: cssFamily(entry.font.family) } : undefined}>
                 {entry.font ? entry.font.label : fallbackLabel}
@@ -150,7 +164,8 @@ export function FontPicker({ label, value, fallbackLabel, groups, loading, selec
               {entry.font && entry.font.label !== entry.font.family && <small>{entry.font.family}</small>}
               {entry.key === value && <Check />}
             </button>
-          </Fragment>)}
+          </Fragment>;
+          })}
           {entries.length <= 1 && <p className="overlay-empty">{loading
             ? t("正在读取本机字体…", "Reading installed fonts…")
             : t("没有匹配的字体", "No matching fonts")}</p>}

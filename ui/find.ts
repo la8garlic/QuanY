@@ -15,7 +15,46 @@ export interface RegexMatch {
 
 const MAX_REGEX_MATCHES = 100_000;
 const DEFAULT_REGEX_BUDGET_MS = 150;
-const MULTILINE_HINT = /\\n|\\r|\\s|\\W|\\D|\[\^|\(\?[a-z]*s|\\[pP]\{/;
+
+const SAFE_LINE_LOCAL_ESCAPES = new Set([
+  "d", "w", "S", "b", "B", "t", "f", "v",
+  ".", "*", "+", "?", "(", ")", "[", "]", "{", "}", "|", "\\", "^", "$", "/", "-",
+]);
+
+/**
+ * Strict whitelist check: returns true only when `query` is provably equivalent under
+ * line-by-line `iterLines()` scanning vs full-document `new RegExp(query, "gum")`.
+ */
+function isLineLocalRegex(query: string): boolean {
+  let inCharClass = false;
+  for (let i = 0; i < query.length; i++) {
+    const ch = query[i]!;
+    if (ch === "\n" || ch === "\r") return false;
+    if (ch === "\\") {
+      const next = query[i + 1];
+      if (!next || !SAFE_LINE_LOCAL_ESCAPES.has(next)) return false;
+      i++;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "-") return false;
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      if (query[i + 1] === "^") return false;
+      inCharClass = true;
+      continue;
+    }
+    if (ch === "(" && query[i + 1] === "?") {
+      const after = query[i + 2];
+      const allowedGroup = after === ":" || after === "=" || after === "!"
+        || (after === "<" && query[i + 3] !== undefined);
+      if (!allowedGroup) return false;
+    }
+  }
+  return true;
+}
 
 export function expandReplacement(match: RegexMatch, value: string, doc: Text): string {
   // Standard ECMAScript replacement patterns: $1…$99, $&, $`, $', $$ and $<name>.
@@ -66,6 +105,10 @@ export class FindSession {
   private scanSegment(expression: RegExp, text: string, offset: number, started: number, matches: RegexMatch[]) {
     expression.lastIndex = 0;
     for (let match = expression.exec(text); match !== null; match = expression.exec(text)) {
+      if (matches.length >= MAX_REGEX_MATCHES) {
+        this.truncated = true;
+        return false;
+      }
       matches.push({
         from: offset + match.index,
         to: offset + match.index + match[0].length,
@@ -74,10 +117,6 @@ export class FindSession {
         named: match.groups ?? {},
         hasNamed: match.groups !== undefined,
       });
-      if (matches.length >= MAX_REGEX_MATCHES) {
-        this.truncated = true;
-        return false;
-      }
       if ((matches.length & 63) === 0 && performance.now() - started > this.budgetMs) {
         this.timedOut = true;
         return false;
@@ -112,7 +151,7 @@ export class FindSession {
     }
     const started = performance.now();
     const matches: RegexMatch[] = [];
-    if (MULTILINE_HINT.test(query)) {
+    if (!isLineLocalRegex(query)) {
       this.scanSegment(expression, doc.toString(), 0, started, matches);
     } else {
       let offset = 0;
@@ -182,7 +221,9 @@ export class FindSession {
       if (this.timedOut) return;
       const { from, to } = selection.main;
       const current = matches.find(match => match.from === from && match.to === to)
-        ?? matches.find(match => match.from >= from) ?? matches[0]!;
+        ?? matches.find(match => match.from >= from)
+        ?? (this.truncated ? undefined : matches[0]);
+      if (!current) return;
       const insert = expandReplacement(current, value, doc);
       this.view.dispatch({
         changes: { from: current.from, to: current.to, insert },

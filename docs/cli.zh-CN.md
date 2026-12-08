@@ -95,7 +95,7 @@ quany --json patch --doc 12 --base-version 41 --file edits.json --dry-run
 quany --json patch --doc 12 --base-version 41 --file edits.json --source my-agent
 ~~~
 
-`snapshot_seq` 指向这次修改之前的正文快照。编辑器会据此在改动的行上留下标记，悬浮胶囊提示「AI 修改 N 处」，并提供「对比」（打开版本快照）与「撤回」（把快照内容作为一次普通编辑写回正文）。同一篇文档在其他窗口里的改动走另一套配色，因此不会和 Agent 改稿混为一谈。--source 只接受 `^[a-z0-9][a-z0-9_-]{0,31}$`，用于在胶囊上标出是哪个 Agent 改的。
+`snapshot_seq` 指向这次修改之前的正文快照。编辑器会据此在改动的行上留下标记，悬浮胶囊提示「AI 修改 N 处」，并提供「对比」（打开版本快照）与「撤回」（优先按批次分块逆序精准撤回，保留用户在其他位置的独立编辑并跳过与用户编辑重叠的区间；仅在无追踪变更区间且之后无本地编辑时，才回退读取前置快照恢复）。同一篇文档在其他窗口里的改动走另一套配色，因此不会和 Agent 改稿混为一谈。--source 只接受 `^[a-z0-9][a-z0-9_-]{0,31}$`，用于在胶囊上标出是哪个 Agent 改的。
 
 ### Windows PowerShell 请用 --file 传中文 JSON
 

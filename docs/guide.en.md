@@ -57,7 +57,7 @@ Right-click the text and the menu offers only what can actually work at that spo
 
 ## Paste without formatting and section folding
 
-- **Paste without formatting (Ctrl+Shift+V)** normalizes line endings, strips zero-width characters and trailing blanks, collapses runs of three or more blank lines down to one, and conservatively rejoins Chinese sentences that a hard wrap cut in half. Lists, headings, quotes, tables and fenced code are left exactly as they are. The insert is a single transaction, so one **Ctrl+Z** takes it back.
+- **Paste without formatting (Ctrl+Shift+V)** normalizes line endings, strips non-semantic zero-width noise (such as zero-width spaces and BOM, while preserving meaningful joiners like ZWJ/ZWNJ) and trailing blanks, collapses runs of three or more blank lines down to one, and conservatively rejoins Chinese sentences that a hard wrap cut in half. Lists, headings, quotes, tables, fenced code blocks and inline code are left exactly as they are. The insert is a single transaction, so one **Ctrl+Z** takes it back.
 - **Section folding**: a `.md` file folds an ATX heading (`#` to `######`) up to the next heading of the same or a shallower level; a `.txt` file folds its chapter rules (第 X 章 / 节 / 回 / 卷 / 幕). Folding takes no gutter width — the hidden range simply shows a “…” placeholder in the text — and is toggled from the right-click menu.
 
 ## External pipes

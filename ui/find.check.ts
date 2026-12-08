@@ -82,7 +82,19 @@ test("time-budget guard sets regexTimedOut and refuses partial replace all", () 
   assert.equal(h.text(), lines);
 });
 
-test("100k match cap sets regexTruncated and refuses silent partial replace all", () => {
+test("100k match cap sets regexTruncated only at 100,001+ and refuses silent wrap-around replace", () => {
+  const exact99999 = "a".repeat(99_999);
+  const h99999 = makeFindView(exact99999, 5000);
+  assert.equal(h99999.find.count("a", true), 99_999);
+  assert.equal(h99999.find.regexTruncated, false);
+
+  const exact100k = "a".repeat(100_000);
+  const h100k = makeFindView(exact100k, 5000);
+  assert.equal(h100k.find.count("a", true), 100_000);
+  assert.equal(h100k.find.regexTruncated, false);
+  h100k.find.replace("a", "b", true, true);
+  assert.equal(h100k.text(), "b".repeat(100_000));
+
   const many = "a".repeat(100_005);
   const h = makeFindView(many, 5000);
   const count = h.find.count("a", true);
@@ -90,4 +102,49 @@ test("100k match cap sets regexTruncated and refuses silent partial replace all"
   assert.equal(h.find.regexTruncated, true);
   h.find.replace("a", "b", true, true);
   assert.equal(h.text(), many);
+
+  // Single-step replace when cursor is past the 100,000th match must not wrap to matches[0].
+  const pastView = {
+    state: EditorState.create({ doc: many, selection: { anchor: 100_002 } }),
+    dispatch(spec: Record<string, unknown>) {
+      this.state = this.state.update(spec as never).state;
+    },
+  };
+  const pastFind = new FindSession(pastView as never, 5000);
+  assert.equal(pastFind.count("a", true), 100_000);
+  assert.equal(pastFind.regexTruncated, true);
+  pastFind.replace("a", "X", false, true);
+  assert.equal(pastView.state.doc.toString().slice(0, 5), "aaaaa");
+});
+
+test("multiline regex forms and inline (?m) modifiers match native RegExp gum semantics", () => {
+  const doc = "foo\nbar";
+  const multilineMatches = [
+    "foo\\nbar",
+    "foo\\u000Abar",
+    "foo\\u000abar",
+    "foo\\u{a}bar",
+    "foo\\x0Abar",
+    "foo\\x0abar",
+    "foo\\cJbar",
+    "foo\nbar",
+    "foo[\\t-\\v]bar",
+    "foo[\\x00-\\x1f]bar",
+    "foo(?=\\x0Abar)",
+    "(?<=foo\\u000A)bar",
+  ];
+  for (const pat of multilineMatches) {
+    const h = makeFindView(doc);
+    assert.equal(h.find.count(pat, true), 1, `expected 1 match for ${JSON.stringify(pat)}`);
+  }
+
+  const nonMultilineZero = [
+    "(?-m:^bar)",
+    "(?-m:foo$)",
+    "(?i-m:^BAR)",
+  ];
+  for (const pat of nonMultilineZero) {
+    const h = makeFindView(doc);
+    assert.equal(h.find.count(pat, true), 0, `expected 0 matches for ${JSON.stringify(pat)}`);
+  }
 });
