@@ -16,6 +16,7 @@ import {
   type FlushRequest, type Place, type TabId, type WindowSession,
 } from "../ipc";
 import type { Preferences } from "../preferences";
+import { chordKey } from "../shortcut-chords";
 import { manuscriptStats } from "../statistics";
 import { cleanPastedText } from "../text-tools";
 import { remoteSync, writingConfiguration, writingState } from "../writing";
@@ -325,10 +326,12 @@ export class TabPool implements EditorPort {
    *
    * The clipboard is read and cleaned asynchronously, so the key is claimed synchronously and
    * the insert lands as one transaction — which is also what makes a single Ctrl+Z take it back.
+   * The key is read through `chordKey` so a non-Latin layout (which changes `key` but not `code`)
+   * and a synthetic event (which has no `code` at all) both still paste as plain text.
    */
   private readonly onKeyDown = (event: KeyboardEvent) => {
     if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return;
-    if (event.key.toLowerCase() !== "v") return;
+    if (chordKey(event) !== "V") return;
     const view = this.view;
     if (view.state.readOnly) return;
     event.preventDefault();

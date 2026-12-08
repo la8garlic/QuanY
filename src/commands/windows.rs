@@ -217,7 +217,13 @@ pub async fn close_tab(app: AppHandle, window: WebviewWindow, tab_id: i64) -> Ip
 #[tauri::command(rename_all = "snake_case")]
 pub async fn close_editor_window(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
     win::require_editor(&window)?;
-    lifecycle::close(app, window.label().to_owned()).await
+    lifecycle::close(app.clone(), window.label().to_owned()).await?;
+    if app.state::<lifecycle::Coordinator>().is_exiting() {
+        // Every WebView2 window was already destroyed before `app.exit(0)`; returning `Ok(())`
+        // would post an IPC reply to the dead HWND and log `ERROR_INVALID_WINDOW_HANDLE` in wry.
+        std::future::pending().await
+    }
+    Ok(())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -389,7 +395,10 @@ pub fn acknowledge_window_flush(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn request_app_exit(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
     win::require_editor(&window)?;
-    lifecycle::exit(app).await
+    lifecycle::exit(app).await?;
+    // Every WebView2 window was already destroyed before `app.exit(0)`; returning `Ok(())` would
+    // post an IPC reply to the dead HWND and log `ERROR_INVALID_WINDOW_HANDLE` in wry.
+    std::future::pending().await
 }
 
 #[tauri::command(rename_all = "snake_case")]
