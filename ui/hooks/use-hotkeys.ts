@@ -14,7 +14,8 @@
 import { useCallback, useEffect, useRef } from "react";
 import type { TabId, WindowSession } from "../ipc";
 import type { Preferences } from "../preferences";
-import { shortcutAction, type ShortcutAction } from "../shortcuts";
+import { isBrowserFallback } from "../browser-accelerators";
+import { chordKey, physicalChord, shortcutAction, type ShortcutAction } from "../shortcuts";
 import { page } from "../writing";
 import type { TabPool } from "../tabs";
 import type { OverlayStack } from "./use-overlay-stack";
@@ -44,7 +45,10 @@ export function useHotkeys(options: HotkeyOptions) {
     const { layout, currentPrefs, overlays, actions, pool, host, zoom, toggleFocusMode, openAdjacent, activate } = committed.current;
     if (event.isComposing || event.defaultPrevented || !layout) return;
     const key = event.key.toLowerCase();
-    if (overlays.deleteTarget) return;
+    if (overlays.deleteTarget) {
+      if (isBrowserFallback(physicalChord(event))) event.preventDefault();
+      return;
+    }
     const action = shortcutAction(event, currentPrefs.current.shortcuts);
     if (!action && key === "f11" && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) {
       event.preventDefault();
@@ -54,6 +58,7 @@ export function useHotkeys(options: HotkeyOptions) {
     // The layout panel owns a text field, so it takes Esc itself and swallows everything else.
     if (overlays.control === "layouts") {
       if (key === "escape") { event.preventDefault(); overlays.closeControl(); }
+      else if (isBrowserFallback(physicalChord(event))) event.preventDefault();
       return;
     }
     if (overlays.control && overlays.control !== "snapshots") {
@@ -62,6 +67,8 @@ export function useHotkeys(options: HotkeyOptions) {
         // Ctrl+K closes the very hub it opened; the outline window and the settings window are
         // ordinary toggles that keep working while a full-window panel is up.
         if (action === "palette" || action === "settings" || action === "folderSearch" || action === "outlineWindow") actions[action]();
+      } else if (isBrowserFallback(physicalChord(event))) {
+        event.preventDefault();
       }
       return;
     }
@@ -78,25 +85,37 @@ export function useHotkeys(options: HotkeyOptions) {
     }
     // Alt+1…9 switches tabs. Ctrl+1…6 / Ctrl+0 deliberately stay free for Markdown heading
     // levels, which the editor's own keymap consumes before this window handler sees them.
-    // `code` is used rather than `key` so Shift/layout variations still address the same slot.
-    if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && /^Digit[1-9]$/.test(event.code)
+    // The key token rather than `key` or `code` is used so Shift/layout variations still address
+    // the same slot, and a synthetic event with no `code` still resolves it.
+    const token = chordKey(event);
+    if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && /^[1-9]$/.test(token)
       && !overlays.control && !overlays.menu && !overlays.find) {
       event.preventDefault();
-      const tab = layout.tabs[Number(event.code.slice(5)) - 1];
+      const tab = layout.tabs[Number(token) - 1];
       if (tab) activate(tab.tab_id);
       return;
     }
     if (!event.ctrlKey || event.altKey || event.metaKey) {
       if (key === " " && host.current!.contains(event.target as Node) && page(pool.current!.view, event.shiftKey)) event.preventDefault();
+      else if (isBrowserFallback(physicalChord(event))) event.preventDefault();
+      return;
+    }
+    // Ctrl+P prints instead of opening WebView2's own preview, which no longer exists — see
+    // `browser-accelerators.ts`. It stays out of `actions` because nothing else rebinds it.
+    if (token === "P" && !event.shiftKey) {
+      event.preventDefault();
+      window.print();
       return;
     }
     if (key === "+" || key === "=" || key === "-") {
       event.preventDefault();
       zoom.current(key === "-" ? -1 : 1);
-    } else if (event.code === "Digit0" && event.shiftKey) {
+    } else if (token === "0" && event.shiftKey) {
       // Reset moved off Ctrl+0, which now clears a Markdown heading in the editor.
       event.preventDefault();
       zoom.current("reset");
+    } else if (isBrowserFallback(physicalChord(event))) {
+      event.preventDefault();
     }
   }, []);
 

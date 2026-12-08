@@ -277,7 +277,10 @@ export function App() {
     scratch: create, window: newWindow,
     close: () => activeTabId === null ? run(ipc.closeWindow) : closeTab(activeTabId),
     reopen, outlineWindow: () => openOutlinePanel(ipc.toggleOutlineWindow), open: () => run(chooseFile),
-    find: () => overlays.openFind(false), replace: () => overlays.openFind(true),
+    // The find bar is not rendered while reading, so opening it there would leave `overlays.find`
+    // set and pop the bar up the moment the reader switches back to source editing.
+    find: () => { if (!overlays.reading) overlays.openFind(false); },
+    replace: () => { if (!overlays.reading) overlays.openFind(true); },
     save: () => { if (activeId !== null) save(activeId); },
     saveAs: () => { if (activeId !== null) save(activeId, true); },
     rename: () => { if (activeTabId !== null) overlays.beginRename(activeTabId); },
