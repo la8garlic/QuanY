@@ -10,7 +10,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/release-v3.0.0-9e4c33?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
+[![Release](https://img.shields.io/badge/release-v3.1.0-9e4c33?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-2c2926?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
 [![Windows CI](https://img.shields.io/github/actions/workflow/status/la8garlic/QuanY/windows.yml?branch=main&label=Windows%20x64&style=flat-square)](https://github.com/la8garlic/QuanY/actions/workflows/windows.yml)
 [![License](https://img.shields.io/badge/license-AGPL--3.0%20%7C%20Commercial-4e6e58?style=flat-square)](LICENSE)
@@ -20,7 +20,7 @@
 [**使用指南**](docs/guide.zh-CN.md) ·
 [**CLI 文档**](docs/cli.zh-CN.md) ·
 [**MCP 接入**](docs/mcp.zh-CN.md) ·
-[**v3.0.0 说明**](docs/releases/v3.0.0.zh-CN.md) ·
+[**v3.1.0 说明**](docs/releases/v3.1.0.zh-CN.md) ·
 [**English**](README.en.md)
 
 <br />
@@ -28,7 +28,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/main-window.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/main-window-light.png" />
-  <img src="docs/images/main-window.png" alt="泉涌 v3.0.0 主编辑窗口（自动适配深浅主题）" width="100%" />
+  <img src="docs/images/main-window.png" alt="泉涌 v3.1 主编辑窗口（自动适配深浅主题）" width="100%" />
 </picture>
 
 <sub>Markdown 所见即所得 · Chrome 风格标签栏 · 代码高亮与 KaTeX 公式 · 视觉折行光标标尺 · 纸边大纲刻度 · 外部脚本状态栏</sub>
@@ -103,5 +103,5 @@ npm run distribute
 
 ## 文档与许可证
 
-- **文档**：[使用指南与备份](docs/guide.zh-CN.md) · [JSON 主题编写](docs/themes.zh-CN.md) · [Agent CLI](docs/cli.zh-CN.md) · [MCP 接入](docs/mcp.zh-CN.md) · [v3.0.0 发行说明](docs/releases/v3.0.0.zh-CN.md) · [参与开发](CONTRIBUTING.md) · [维护与发版](docs/maintaining.zh-CN.md) · [安全策略](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md)
+- **文档**：[使用指南与备份](docs/guide.zh-CN.md) · [JSON 主题编写](docs/themes.zh-CN.md) · [Agent CLI](docs/cli.zh-CN.md) · [MCP 接入](docs/mcp.zh-CN.md) · [v3.1.0 发行说明](docs/releases/v3.1.0.zh-CN.md) · [参与开发](CONTRIBUTING.md) · [维护与发版](docs/maintaining.zh-CN.md) · [安全策略](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md)
 - **许可证**：源码采用 **[AGPL-3.0-only](LICENSE)** 与**商业双许可**（个人与开源使用免费；闭源集成或二次分发需联系作者 la8garlic 获取商业授权）。「泉涌」「QuanY」名称及 `assets/` 图标保留商标权；`themes/` 内置配色与模板采用 [MIT 许可](themes/LICENSE)。详见 [NOTICE](NOTICE)。
