@@ -72,13 +72,16 @@ for (const [name, entry] of Object.entries(LANGUAGES)) {
 let corePromise: Promise<Highlighter> | null = null;
 /** Canonical name -> in-flight registration, so one grammar is only ever loaded once. */
 const registrations = new Map<string, Promise<string>>();
-const cache = new Map<string, string>();
+const cache = new Map<string, { source: string; html: string }>();
 
 /** Upper bound on cached results. A long session with many edits must not grow without limit. */
 const CACHE_LIMIT = 400;
 
 function loadCore() {
-  corePromise ??= import("highlight.js/lib/core").then(module => module.default);
+  corePromise ??= import("highlight.js/lib/core")
+    .then(module => module.default)
+    // A failed download must not poison the module forever: let the next block retry.
+    .catch(error => { corePromise = null; throw error; });
   return corePromise;
 }
 
@@ -110,9 +113,10 @@ export async function highlightCode(code: string, lang: string): Promise<string 
   const name = CANONICAL.get(requested);
   if (!name) return null;
 
-  const key = contentKey(requested + "\0" + code);
+  const source = requested + "\0" + code;
+  const key = contentKey(source);
   const cached = cache.get(key);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined && cached.source === source) return cached.html;
 
   try {
     const language = await register(name);
@@ -121,7 +125,7 @@ export async function highlightCode(code: string, lang: string): Promise<string 
     // so the result is safe to assign as innerHTML.
     const html = hljs.highlight(code, { language, ignoreIllegals: true }).value;
     if (cache.size >= CACHE_LIMIT) cache.clear();
-    cache.set(key, html);
+    cache.set(key, { source, html });
     return html;
   } catch {
     return null;

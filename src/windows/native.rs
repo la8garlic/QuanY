@@ -29,11 +29,17 @@ fn settings_title() -> &'static str {
     tr("泉涌 · 设置", "QuanY · Settings")
 }
 
+fn outline_title() -> &'static str {
+    tr("泉涌 · 大纲", "QuanY · Outline")
+}
+
 pub fn update_titles(app: &AppHandle) -> Result<()> {
     let profile = app.state::<RuntimeProfile>();
     for (id, window) in app.webview_windows() {
         if id == SETTINGS {
             window.set_title(settings_title())?;
+        } else if super::is_outline_window(&id) {
+            window.set_title(outline_title())?;
         } else if super::is_main_editor(&id) {
             window.set_title(&window_title(&profile))?;
         }
@@ -119,7 +125,7 @@ pub(super) fn construct_outline(app: &AppHandle) -> Result<WebviewWindow> {
     let profile = app.state::<RuntimeProfile>();
     let mut config = app.config().app.windows[0].clone();
     config.label = TOOL_OUTLINE.to_owned();
-    config.title = tr("泉涌 · 大纲", "QuanY · Outline").into();
+    config.title = outline_title().into();
     config.visible = false;
     config.focus = false;
     config.center = false;
@@ -149,12 +155,21 @@ pub(super) fn construct_outline(app: &AppHandle) -> Result<WebviewWindow> {
     Ok(window)
 }
 
+/// Center point of a saved geometry rectangle, avoiding the DWM invisible left border (`x = -7`)
+/// that would otherwise resolve a window on monitor 2 back onto monitor 1.
+fn geometry_probe_point(geometry: &Geometry) -> (i32, i32) {
+    (
+        geometry.x.saturating_add((geometry.width / 2) as i32),
+        geometry.y.saturating_add((geometry.height / 2) as i32),
+    )
+}
+
 fn position_window(app: &AppHandle, window: &WebviewWindow, layout: &WindowSession) -> Result<()> {
     let cursor = winsafe::GetCursorPos()?;
     let location = layout
         .geometry
         .as_ref()
-        .map_or((cursor.x, cursor.y), |g| (g.x, g.y));
+        .map_or((cursor.x, cursor.y), geometry_probe_point);
     let monitor = app
         .monitor_from_point(f64::from(location.0), f64::from(location.1))?
         .or(app.monitor_from_point(f64::from(cursor.x), f64::from(cursor.y))?)
@@ -172,6 +187,8 @@ fn position_window(app: &AppHandle, window: &WebviewWindow, layout: &WindowSessi
             area.position.y,
             area.position.y + (area.size.height - height) as i32,
         );
+        // Move to the target monitor first so mixed-DPI WM_DPICHANGED scales before sizing.
+        window.set_position(PhysicalPosition::new(x, y))?;
         window.set_size(PhysicalSize::new(width, height))?;
         window.set_position(PhysicalPosition::new(x, y))?;
         if geometry.maximized {
@@ -426,6 +443,12 @@ pub fn save_layouts(app: &AppHandle) -> Result<()> {
 /// Write the live geometry of one window back without broadcasting `windows-changed`, so a
 /// drag or resize never causes the other windows to repaint mid-gesture.
 pub(super) fn persist_geometry(app: &AppHandle, id: &str, ticket: u64) -> Result<()> {
+    if app
+        .state::<super::lifecycle::Coordinator>()
+        .writes_blocked()
+    {
+        return Ok(());
+    }
     let manager = app.state::<WindowManager>();
     if !manager.geometry().claim(id, ticket) {
         return Ok(());
@@ -436,6 +459,12 @@ pub(super) fn persist_geometry(app: &AppHandle, id: &str, ticket: u64) -> Result
     let captured = capture_window_geometry(&window)?;
     app.state::<crate::storage::Library>()
         .access(|crate::storage::Session { db, .. }| {
+            if app
+                .state::<super::lifecycle::Coordinator>()
+                .writes_blocked()
+            {
+                return Ok(());
+            }
             let tx = db.transaction()?;
             let mut layout = super::session::require(&tx, id)?;
             apply_captured_geometry(&mut layout, captured);
@@ -667,5 +696,21 @@ mod tests {
         })?;
         assert!(seen <= 1);
         Ok(())
+    }
+
+    #[test]
+    fn geometry_probe_uses_window_center_not_dwm_left_border() {
+        // Window sitting on secondary monitor at x=1920 has outer_position x = 1913 due to DWM
+        // invisible 7px border; the center falls cleanly inside monitor 2.
+        let secondary = Geometry {
+            x: 1913,
+            y: 100,
+            width: 1040,
+            height: 740,
+            maximized: false,
+        };
+        let (px, py) = geometry_probe_point(&secondary);
+        assert!(px >= 1920, "probe x={px} must fall inside monitor 2");
+        assert_eq!((px, py), (1913 + 520, 100 + 370));
     }
 }

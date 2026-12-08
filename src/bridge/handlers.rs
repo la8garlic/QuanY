@@ -23,8 +23,8 @@ use quany_protocol::{AgentCommand, Failure, Manifest, PatchEdit, Target, BODY_LI
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::{
-    io,
-    path::{Path, PathBuf},
+    fs, io,
+    path::{Component, Path, PathBuf, Prefix},
 };
 use tauri::{AppHandle, Manager};
 
@@ -422,6 +422,299 @@ pub(super) fn plan_patch_dry_run(
     }
 }
 
+pub(super) fn ensure_open_writable(
+    db: &Connection,
+    id: i64,
+) -> Result<std::result::Result<(), Failure>> {
+    Ok(match documents::check_open_writable(db, id)? {
+        documents::OpenAccess::Writable => Ok(()),
+        documents::OpenAccess::ReadOnly => {
+            Err(Failure::new("read_only", "The document is open read-only"))
+        }
+        documents::OpenAccess::NotOpen => Err(Failure::new(
+            "not_open",
+            "The document is not open in any editor window",
+        )),
+    })
+}
+
+pub(super) fn outline_reply(library: &Library, db: &Connection, id: i64) -> Result<Value> {
+    let doc = library.document(db, id)?;
+    let format = doc
+        .summary
+        .path
+        .as_deref()
+        .and_then(|path| crate::format::from_path(Path::new(path)))
+        .unwrap_or(DocumentFormat::PlainText);
+    let line_count = doc.body.bytes().filter(|&byte| byte == b'\n').count() + 1;
+    let items = outline_parse::parse_outline(&doc.body, format);
+    let label = match format {
+        DocumentFormat::Markdown => "md",
+        DocumentFormat::PlainText => "txt",
+    };
+    Ok(json!({
+        "doc_id": id, "doc_version": doc.doc_version, "format": label,
+        "line_count": line_count, "items": items,
+    }))
+}
+
+pub(super) fn search_doc_reply(
+    library: &Library,
+    db: &Connection,
+    id: i64,
+    term: &str,
+    limit: usize,
+) -> Result<Value> {
+    let doc = library.document(db, id)?;
+    let (hits, truncated) = search_document_body(&doc.body, term, limit)?;
+    Ok(json!({
+        "scope": "document", "doc_id": id, "doc_version": doc.doc_version,
+        "hits": hits, "truncated": truncated,
+    }))
+}
+
+pub(super) fn revisions_reply(
+    db: &Connection,
+    id: i64,
+    seq: Option<i64>,
+) -> Result<std::result::Result<Value, Failure>> {
+    let Some(seq) = seq else {
+        let revisions = archive::list(db, id)?;
+        return Ok(Ok(json!({"doc_id": id, "revisions": revisions})));
+    };
+    if seq <= 0 {
+        return Ok(Err(invalid_request("A revision seq must be positive")));
+    }
+    let body = match archive::read(db, id, seq) {
+        Ok(body) => body,
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            return Ok(Err(Failure::new(
+                "revision_not_found",
+                format!("No revision {seq} belongs to document {id}"),
+            )))
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if body.len() > BODY_LIMIT {
+        return Ok(Err(Failure::new(
+            "body_too_large",
+            "The revision exceeds the 4 MiB agent body limit",
+        )));
+    }
+    let line_count = body.bytes().filter(|&byte| byte == b'\n').count() + 1;
+    let char_count = body.chars().count();
+    Ok(Ok(json!({
+        "doc_id": id, "seq": seq, "line_count": line_count,
+        "char_count": char_count, "body": body,
+    })))
+}
+
+pub(super) fn validate_open_request(
+    paths: &[PathBuf],
+    line: Option<usize>,
+) -> std::result::Result<(), Failure> {
+    if paths.is_empty() || paths.len() > 64 || line == Some(0) {
+        return Err(Failure::new(
+            "invalid_request",
+            "Expected 1–64 paths and a positive line number",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn is_unc_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    if (text.starts_with(r"\\") && !text.starts_with(r"\\?\")) || text.starts_with("//") {
+        return true;
+    }
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    )
+}
+
+fn check_no_reparse_between(root: &Path, target: &Path) -> std::result::Result<(), Failure> {
+    let Some(relative) = folders::strip_prefix_ci(target, root) else {
+        return Err(Failure::new(
+            "permission_denied",
+            format!(
+                "Path '{}' is outside bound workspace folders",
+                target.display()
+            ),
+        ));
+    };
+    let mut cursor = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err(Failure::new(
+                "permission_denied",
+                format!("Path '{}' contains an invalid component", target.display()),
+            ));
+        };
+        cursor.push(part);
+        let meta = fs::symlink_metadata(&cursor).map_err(app_error)?;
+        if folders::is_disallowed_reparse_point_with_meta(&cursor, &meta).map_err(app_error)? {
+            return Err(Failure::new(
+                "permission_denied",
+                format!(
+                    "MCP open_or_focus cannot traverse symlink or junction reparse points: '{}'",
+                    cursor.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Enforce the MCP `open_or_focus` workspace boundary: reject UNC paths, paths outside all
+/// currently bound workspace folders, directories, and symlink/junction reparse points.
+pub(super) fn confine_open_paths(
+    paths: &[PathBuf],
+    roots: &[PathBuf],
+) -> std::result::Result<(), Failure> {
+    let canonical_roots: Vec<(PathBuf, PathBuf)> = roots
+        .iter()
+        .filter_map(|root| {
+            let canon = dunce::canonicalize(root).ok()?;
+            let raw = std::path::absolute(root).unwrap_or_else(|_| canon.clone());
+            Some((raw, canon))
+        })
+        .collect();
+    if canonical_roots.is_empty() {
+        return Err(Failure::new(
+            "no_workspace_folder",
+            "No editor window has a bound workspace folder",
+        ));
+    }
+    let check_reparse_under = |(raw_root, canon_root): &(PathBuf, PathBuf),
+                               target: &Path|
+     -> std::result::Result<(), Failure> {
+        let base = if folders::strip_prefix_ci(target, canon_root).is_some() {
+            canon_root.as_path()
+        } else {
+            raw_root.as_path()
+        };
+        check_no_reparse_between(base, target)
+    };
+    for path in paths {
+        if is_unc_path(path) {
+            return Err(Failure::new(
+                "permission_denied",
+                format!("MCP open_or_focus refuses UNC paths: '{}'", path.display()),
+            ));
+        }
+        let abs = std::path::absolute(path).map_err(|error| invalid_request(error.to_string()))?;
+        if is_unc_path(&abs) {
+            return Err(Failure::new(
+                "permission_denied",
+                format!("MCP open_or_focus refuses UNC paths: '{}'", abs.display()),
+            ));
+        }
+        match fs::symlink_metadata(&abs) {
+            Ok(meta) => {
+                if folders::is_disallowed_reparse_point_with_meta(&abs, &meta).map_err(app_error)? {
+                    return Err(Failure::new(
+                        "permission_denied",
+                        format!(
+                            "MCP open_or_focus cannot open symlink or junction reparse points: '{}'",
+                            abs.display()
+                        ),
+                    ));
+                }
+                if meta.is_dir() {
+                    return Err(Failure::new(
+                        "permission_denied",
+                        format!(
+                            "MCP open_or_focus cannot bind directories: '{}'",
+                            abs.display()
+                        ),
+                    ));
+                }
+                let canon = dunce::canonicalize(&abs).map_err(app_error)?;
+                let Some(matched_root) = canonical_roots
+                    .iter()
+                    .find(|(_, canon_root)| folders::is_within(&canon, canon_root))
+                else {
+                    return Err(Failure::new(
+                        "permission_denied",
+                        format!(
+                            "Path '{}' is outside all bound workspace folders",
+                            abs.display()
+                        ),
+                    ));
+                };
+                check_reparse_under(matched_root, &abs)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let mut ancestor = abs.as_path();
+                let ancestor_meta = loop {
+                    match fs::symlink_metadata(ancestor) {
+                        Ok(meta) => break meta,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            ancestor = ancestor.parent().ok_or_else(|| {
+                                Failure::new(
+                                    "permission_denied",
+                                    format!(
+                                        "Path '{}' is outside all bound workspace folders",
+                                        abs.display()
+                                    ),
+                                )
+                            })?;
+                        }
+                        Err(err) => return Err(app_error(err)),
+                    }
+                };
+                if folders::is_disallowed_reparse_point_with_meta(ancestor, &ancestor_meta)
+                    .map_err(app_error)?
+                {
+                    return Err(Failure::new(
+                        "permission_denied",
+                        format!(
+                            "MCP open_or_focus cannot traverse symlink or junction reparse points: '{}'",
+                            ancestor.display()
+                        ),
+                    ));
+                }
+                let canon_anc = dunce::canonicalize(ancestor).map_err(app_error)?;
+                let Some(matched_root) = canonical_roots.iter().find(|(_, canon_root)| {
+                    folders::same_path_ci(&canon_anc, canon_root)
+                        || folders::is_within(&canon_anc, canon_root)
+                }) else {
+                    return Err(Failure::new(
+                        "permission_denied",
+                        format!(
+                            "Path '{}' is outside all bound workspace folders",
+                            abs.display()
+                        ),
+                    ));
+                };
+                check_reparse_under(matched_root, ancestor)?;
+                let tail = abs.strip_prefix(ancestor).map_err(|_| {
+                    Failure::new(
+                        "permission_denied",
+                        format!(
+                            "Path '{}' is outside all bound workspace folders",
+                            abs.display()
+                        ),
+                    )
+                })?;
+                if tail
+                    .components()
+                    .any(|component| !matches!(component, Component::Normal(_)))
+                {
+                    return Err(Failure::new(
+                        "permission_denied",
+                        format!("Path '{}' contains an invalid component", abs.display()),
+                    ));
+                }
+            }
+            Err(error) => return Err(app_error(error)),
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn resolve_target(
     app: &AppHandle,
     target: Target,
@@ -501,12 +794,20 @@ pub(super) async fn dispatch(
             new_window,
             read_only,
             create,
+            confined,
         } => {
-            if paths.is_empty() || paths.len() > 64 || line == Some(0) {
-                return Err(Failure::new(
-                    "invalid_request",
-                    "Expected 1–64 paths and a positive line number",
-                ));
+            validate_open_request(&paths, line)?;
+            if confined {
+                let roots = with_library(app.clone(), move |app, _, Session { db, .. }| {
+                    let layouts = windows::agent_windows(app, db)?;
+                    Ok(layouts
+                        .into_iter()
+                        .filter_map(|(layout, _)| layout.folder)
+                        .collect::<Vec<_>>())
+                })
+                .await
+                .map_err(app_error)?;
+                confine_open_paths(&paths, &roots)?;
             }
             let opened = windows::open_paths(
                 app,
@@ -552,11 +853,8 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(app_error)?;
             with_library(app.clone(), move |app, _, Session { db, tracked }| {
-                if !documents::is_document_open_writable(db, id)? {
-                    return Ok(Err(Failure::new(
-                        "read_only",
-                        "The document is open read-only",
-                    )));
+                if let Err(failure) = ensure_open_writable(db, id)? {
+                    return Ok(Err(failure));
                 }
                 let outcome = match write_body(db, id, base_version, &body)? {
                     Ok(outcome) => outcome,
@@ -619,11 +917,8 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(app_error)?;
             with_library(app.clone(), move |app, _, Session { db, tracked }| {
-                if !documents::is_document_open_writable(db, id)? {
-                    return Ok(Err(Failure::new(
-                        "read_only",
-                        "The document is open read-only",
-                    )));
+                if let Err(failure) = ensure_open_writable(db, id)? {
+                    return Ok(Err(failure));
                 }
                 if dry_run {
                     let planned = match plan_patch_dry_run(db, id, base_version, &edits)? {
@@ -674,23 +969,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(app_error)?;
             with_library(app.clone(), move |_, library, Session { db, .. }| {
-                let doc = library.document(db, id)?;
-                let format = doc
-                    .summary
-                    .path
-                    .as_deref()
-                    .and_then(|path| crate::format::from_path(Path::new(path)))
-                    .unwrap_or(DocumentFormat::PlainText);
-                let line_count = doc.body.bytes().filter(|&byte| byte == b'\n').count() + 1;
-                let items = outline_parse::parse_outline(&doc.body, format);
-                let label = match format {
-                    DocumentFormat::Markdown => "md",
-                    DocumentFormat::PlainText => "txt",
-                };
-                Ok(json!({
-                    "doc_id": id, "doc_version": doc.doc_version, "format": label,
-                    "line_count": line_count, "items": items,
-                }))
+                outline_reply(library, db, id)
             })
             .await
             .map_err(app_error)
@@ -762,11 +1041,7 @@ pub(super) async fn dispatch(
                         .map_err(app_error)?;
                     let term = term.clone();
                     with_library(app.clone(), move |_, library, Session { db, .. }| {
-                        let doc = library.document(db, id)?;
-                        let (hits, truncated) = search_document_body(&doc.body, &term, limit)?;
-                        Ok(json!({"scope": "document", "doc_id": id,
-                            "doc_version": doc.doc_version, "hits": hits,
-                            "truncated": truncated}))
+                        search_doc_reply(library, db, id, &term, limit)
                     })
                     .await
                     .map_err(app_error)
@@ -818,35 +1093,7 @@ pub(super) async fn dispatch(
             }
             let id = resolve_target(app, target).await?;
             with_library(app.clone(), move |_, _, Session { db, .. }| {
-                let Some(seq) = seq else {
-                    let revisions = archive::list(db, id)?;
-                    return Ok(Ok(json!({"doc_id": id, "revisions": revisions})));
-                };
-                if seq <= 0 {
-                    return Ok(Err(invalid_request("A revision seq must be positive")));
-                }
-                let body = match archive::read(db, id, seq) {
-                    Ok(body) => body,
-                    Err(rusqlite::Error::QueryReturnedNoRows) => {
-                        return Ok(Err(Failure::new(
-                            "revision_not_found",
-                            format!("No revision {seq} belongs to document {id}"),
-                        )))
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                if body.len() > BODY_LIMIT {
-                    return Ok(Err(Failure::new(
-                        "body_too_large",
-                        "The revision exceeds the 4 MiB agent body limit",
-                    )));
-                }
-                let line_count = body.bytes().filter(|&byte| byte == b'\n').count() + 1;
-                let char_count = body.chars().count();
-                Ok(Ok(
-                    json!({"doc_id": id, "seq": seq, "line_count": line_count,
-                    "char_count": char_count, "body": body}),
-                ))
+                revisions_reply(db, id, seq)
             })
             .await
             .map_err(app_error)?
@@ -913,11 +1160,8 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(app_error)?;
             with_library(app.clone(), move |app, _, Session { db, tracked }| {
-                if !documents::is_document_open_writable(db, id)? {
-                    return Ok(Err(Failure::new(
-                        "read_only",
-                        "The document is open read-only",
-                    )));
+                if let Err(failure) = ensure_open_writable(db, id)? {
+                    return Ok(Err(failure));
                 }
                 if storage::document_summary(db, id)?.path.is_none() {
                     return Ok(Err(Failure::new(

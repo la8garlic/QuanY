@@ -1176,3 +1176,585 @@ fn revision_snapshots_are_listed_newest_first_and_readable_by_seq() -> Result<()
         Ok(())
     })
 }
+
+#[test]
+fn dead_filtered_subscriber_is_probed_even_while_ignored_events_arrive() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let directory = dunce::canonicalize(root.path())?;
+    let pipe = pipe_name(&directory)?;
+    let events = EventBus::new();
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        let server = listener(&pipe, true)?;
+        let bus = events.clone();
+        let handle = tokio::spawn(async move {
+            server.connect().await?;
+            stream_events(
+                server,
+                &bus,
+                vec![EventTopic::Document],
+                Duration::from_millis(40),
+            )
+            .await
+        });
+        let client = tokio::task::spawn_blocking(move || -> Result<()> {
+            let pipe = fs::OpenOptions::new().read(true).write(true).open(&pipe)?;
+            let mut reader = std::io::BufReader::new(pipe);
+            let mut line = Vec::new();
+            reader.read_until(b'\n', &mut line)?;
+            let sub: BridgeEvent = serde_json::from_slice(&line)?;
+            assert!(matches!(sub, BridgeEvent::Subscribed { .. }));
+            // Disconnect abruptly without sending anything.
+            drop(reader);
+            Ok(())
+        })
+        .await?;
+        client?;
+
+        // Continuously emit ignored Activity events faster than idle_probe.
+        for seq in 0..20 {
+            events.emit(BridgeEvent::Activity {
+                ts_ms: seq,
+                window_id: "editor-1".into(),
+                doc_id: 1,
+                inserted_chars: 1,
+                deleted_utf16: 0,
+                doc_version: seq,
+            });
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let outcome = tokio::time::timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("dead filtered subscriber must be probed and exit")
+            .expect("stream task joins");
+        assert!(outcome.is_ok());
+        Ok(())
+    })
+}
+
+#[test]
+fn unauthorized_responses_release_rpc_permits_without_waiting() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let directory = dunce::canonicalize(root.path())?;
+    let (manifest, _) = status_bridge(&directory)?;
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        let server = listener(&manifest.pipe, true)?;
+        let info = manifest.clone();
+        let handle = tokio::spawn(serve(
+            info.pipe.clone(),
+            info.token.clone(),
+            server,
+            EventBus::new(),
+            move |command| async move {
+                match command {
+                    AgentCommand::Status => Ok(json!({"running": true})),
+                    _ => Err(Failure::new("unused", "unused")),
+                }
+            },
+        ));
+        let workflow = tokio::task::spawn_blocking(move || -> Result<()> {
+            let started = std::time::Instant::now();
+            // Open more unauthorized connections than RPC_PERMITS and hold them open.
+            let mut held = Vec::new();
+            for _ in 0..(RPC_PERMITS + 4) {
+                let mut pipe = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&manifest.pipe)?;
+                serde_json::to_writer(
+                    &mut pipe,
+                    &Request {
+                        token: "wrong".into(),
+                        command: AgentCommand::Status,
+                    },
+                )?;
+                pipe.write_all(b"\n")?;
+                pipe.flush()?;
+                let mut line = Vec::new();
+                std::io::BufReader::new(&mut pipe).read_until(b'\n', &mut line)?;
+                let resp: Response = serde_json::from_slice(&line)?;
+                assert!(matches!(resp, Response::Err { error } if error.error == "unauthorized"));
+                held.push(pipe);
+            }
+            // A valid request must succeed immediately instead of waiting 5s per held pipe.
+            assert_eq!(
+                ok(request(&manifest, &manifest.token, AgentCommand::Status)?)["running"],
+                true
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "unauthorized drain took {:?}",
+                started.elapsed()
+            );
+            Ok(())
+        })
+        .await?;
+        handle.abort();
+        workflow
+    })
+}
+
+#[test]
+fn handler_logic_covers_patch_outline_search_revisions_publish_and_open_confinement() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let data_dir = dunce::canonicalize(root.path().join("data").join(".."))?;
+    let ws = root.path().join("workspace");
+    let outside = root.path().join("outside");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&outside)?;
+    let ws = dunce::canonicalize(&ws)?;
+    let outside = dunce::canonicalize(&outside)?;
+    let note_path = ws.join("chapter.md");
+    let outside_path = outside.join("secret.txt");
+    fs::write(&note_path, "# 第一章\n正文 needle\n## 第二节")?;
+    fs::write(&outside_path, "outside secret")?;
+
+    let library = Arc::new(Library::open(&data_dir, &ws, false)?);
+    let manifest = Manifest {
+        protocol_version: VERSION,
+        app_version: "test".into(),
+        pid: std::process::id(),
+        mode: "workspace".into(),
+        data_dir: data_dir.clone(),
+        pipe: pipe_name(&data_dir)?,
+        token: new_token()?,
+    };
+
+    // Seed one linked document open in editor-1 (with workspace folder `ws`), plus one closed
+    // historical document (`tabs == 0`) and one read-only document.
+    let (open_id, closed_id, readonly_id) = library.access(|Session { db, tracked }| {
+        let open_file = crate::files::open_disk_file(db, tracked, &note_path)?;
+        let closed_id = storage::insert_scratch_with_body(db, "historical")?;
+        let readonly_id = storage::insert_scratch_with_body(db, "locked")?;
+        let mut layout = WindowSession::new("editor-1".into());
+        layout.folder = Some(ws.clone());
+        layout.insert_tab(session::WindowTab::new(open_file.id, false), 0);
+        layout.insert_tab(session::WindowTab::new(readonly_id, true), 1);
+        let tab_open = layout.tabs[0].tab_id;
+        session::save(db, &mut layout)?;
+        if tab_open > 0 {
+            layout.activate(tab_open)?;
+            session::save(db, &mut layout)?;
+        }
+        Ok((open_file.id, closed_id, readonly_id))
+    })?;
+
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        let server = listener(&manifest.pipe, true)?;
+        let info = manifest.clone();
+        let lib = library.clone();
+        let ws_root = ws.clone();
+        let handle = tokio::spawn(serve(
+            info.pipe.clone(),
+            info.token.clone(),
+            server,
+            EventBus::new(),
+            move |command| {
+                let library = lib.clone();
+                let ws_root = ws_root.clone();
+                async move {
+                    match command {
+                        AgentCommand::Patch {
+                            target,
+                            base_version,
+                            edits,
+                            publish,
+                            dry_run,
+                            ..
+                        } => {
+                            let edits = patch::normalize_edits(&edits)?;
+                            library
+                                .access(|Session { db, tracked }| {
+                                    let layouts = session::list(db)?
+                                        .into_iter()
+                                        .map(|l| (l, true))
+                                        .collect::<Vec<_>>();
+                                    let id = target_doc(db, target, &layouts)?;
+                                    if let Err(failure) = ensure_open_writable(db, id)? {
+                                        return Ok(Err(failure));
+                                    }
+                                    if dry_run {
+                                        return Ok(plan_patch_dry_run(db, id, base_version, &edits)?
+                                            .map(|planned| {
+                                                json!({
+                                                    "doc_id": id,
+                                                    "dry_run": true,
+                                                    "valid": true,
+                                                    "applied_edits": planned.len(),
+                                                })
+                                            }));
+                                    }
+                                    let outcome = match patch_body(db, id, base_version, &edits)? {
+                                        Ok(outcome) => outcome,
+                                        Err(failure) => return Ok(Err(failure)),
+                                    };
+                                    let mut summary = storage::document_summary(db, id)?;
+                                    let mut published = false;
+                                    if publish && summary.path.is_some() {
+                                        summary = crate::files::publish(db, tracked, id, None)?;
+                                        published = !summary.pending;
+                                    }
+                                    Ok(Ok(json!({
+                                        "doc_id": id,
+                                        "doc_version": outcome.doc_version,
+                                        "applied_edits": outcome.edits.len(),
+                                        "snapshot_seq": outcome.snapshot_seq,
+                                        "pending": summary.pending,
+                                        "published": published,
+                                    })))
+                                })
+                                .map_err(app_error)?
+                        }
+                        AgentCommand::Outline { target } => library
+                            .access(|Session { db, .. }| {
+                                let layouts = session::list(db)?
+                                    .into_iter()
+                                    .map(|l| (l, true))
+                                    .collect::<Vec<_>>();
+                                let id = target_doc(db, target, &layouts)?;
+                                outline_reply(&library, db, id)
+                            })
+                            .map_err(app_error),
+                        AgentCommand::Search {
+                            term,
+                            target,
+                            window_id,
+                            max_hits,
+                        } => match target {
+                            Some(target) => library
+                                .access(|Session { db, .. }| {
+                                    let layouts = session::list(db)?
+                                        .into_iter()
+                                        .map(|l| (l, true))
+                                        .collect::<Vec<_>>();
+                                    let id = target_doc(db, target, &layouts)?;
+                                    search_doc_reply(
+                                        &library,
+                                        db,
+                                        id,
+                                        &term,
+                                        max_hits.unwrap_or(100),
+                                    )
+                                })
+                                .map_err(app_error),
+                            None => {
+                                let layouts = library
+                                    .access(|Session { db, .. }| {
+                                        Ok(session::list(db)?
+                                            .into_iter()
+                                            .map(|l| (l, true))
+                                            .collect::<Vec<_>>())
+                                    })
+                                    .map_err(app_error)?;
+                                let (wid, root) =
+                                    resolve_workspace_folder(&layouts, window_id.as_deref())?;
+                                let generation = std::sync::atomic::AtomicU64::new(1);
+                                let res = crate::folders::search_folder_contents(
+                                    &root,
+                                    &term,
+                                    1,
+                                    &generation,
+                                    |_| Ok(()),
+                                )
+                                .map_err(app_error)?;
+                                Ok(json!({
+                                    "scope": "folder",
+                                    "window_id": wid,
+                                    "hits": res.hits,
+                                }))
+                            }
+                        },
+                        AgentCommand::Revisions { target, seq } => library
+                            .access(|Session { db, .. }| {
+                                let layouts = session::list(db)?
+                                    .into_iter()
+                                    .map(|l| (l, true))
+                                    .collect::<Vec<_>>();
+                                let id = target_doc(db, target, &layouts)?;
+                                revisions_reply(db, id, seq)
+                            })
+                            .map_err(app_error)?,
+                        AgentCommand::Publish { target } => library
+                            .access(|Session { db, tracked }| {
+                                let layouts = session::list(db)?
+                                    .into_iter()
+                                    .map(|l| (l, true))
+                                    .collect::<Vec<_>>();
+                                let id = target_doc(db, target, &layouts)?;
+                                if let Err(failure) = ensure_open_writable(db, id)? {
+                                    return Ok(Err(failure));
+                                }
+                                let summary = crate::files::publish(db, tracked, id, None)?;
+                                let doc_version = storage::document_version(db, id)?;
+                                Ok(Ok(json!({
+                                    "doc_id": id,
+                                    "doc_version": doc_version,
+                                    "path": summary.path,
+                                    "pending": summary.pending,
+                                    "published": !summary.pending,
+                                })))
+                            })
+                            .map_err(app_error)?,
+                        AgentCommand::Open {
+                            paths,
+                            line,
+                            confined,
+                            ..
+                        } => {
+                            validate_open_request(&paths, line)?;
+                            if confined {
+                                confine_open_paths(&paths, &[ws_root])?;
+                            }
+                            Ok(json!({"allowed": true}))
+                        }
+                        _ => Err(Failure::new("unused", "unused")),
+                    }
+                }
+            },
+        ));
+
+        let workflow = tokio::task::spawn_blocking(move || -> Result<()> {
+            let token = &manifest.token;
+
+            // 1. Outline
+            let outline = ok(request(
+                &manifest,
+                token,
+                AgentCommand::Outline {
+                    target: Target::Doc(open_id),
+                },
+            )?);
+            assert_eq!(outline["format"], "md");
+            assert_eq!(outline["items"].as_array().expect("items").len(), 2);
+
+            // 2. Search (document & folder)
+            let doc_search = ok(request(
+                &manifest,
+                token,
+                AgentCommand::Search {
+                    term: "needle".into(),
+                    target: Some(Target::Doc(open_id)),
+                    window_id: None,
+                    max_hits: None,
+                },
+            )?);
+            assert_eq!(doc_search["hits"][0]["line"], 2);
+            let folder_search = ok(request(
+                &manifest,
+                token,
+                AgentCommand::Search {
+                    term: "needle".into(),
+                    target: None,
+                    window_id: Some("editor-1".into()),
+                    max_hits: None,
+                },
+            )?);
+            assert_eq!(folder_search["hits"].as_array().expect("hits").len(), 1);
+
+            // 3. Patch (dry_run, real patch, closed historical doc refused as not_open, read_only refused)
+            let dry = ok(request(
+                &manifest,
+                token,
+                AgentCommand::Patch {
+                    target: Target::Doc(open_id),
+                    base_version: 0,
+                    edits: vec![PatchEdit::Lines {
+                        start_line: 2,
+                        end_line: 2,
+                        insert: Some("正文 updated".into()),
+                    }],
+                    publish: false,
+                    source: None,
+                    dry_run: true,
+                },
+            )?);
+            assert_eq!(dry["valid"], true);
+
+            let patched = ok(request(
+                &manifest,
+                token,
+                AgentCommand::Patch {
+                    target: Target::Doc(open_id),
+                    base_version: 0,
+                    edits: vec![PatchEdit::Lines {
+                        start_line: 2,
+                        end_line: 2,
+                        insert: Some("正文 updated".into()),
+                    }],
+                    publish: false,
+                    source: None,
+                    dry_run: false,
+                },
+            )?);
+            assert_eq!(patched["doc_version"], 1);
+            assert_eq!(patched["pending"], true);
+            assert_eq!(patched["published"], false);
+
+            let closed_err = request(
+                &manifest,
+                token,
+                AgentCommand::Patch {
+                    target: Target::Doc(closed_id),
+                    base_version: 0,
+                    edits: vec![PatchEdit::Lines {
+                        start_line: 1,
+                        end_line: 1,
+                        insert: Some("x".into()),
+                    }],
+                    publish: false,
+                    source: None,
+                    dry_run: false,
+                },
+            )?;
+            assert!(matches!(closed_err, Response::Err { error } if error.error == "not_open"));
+
+            let ro_err = request(
+                &manifest,
+                token,
+                AgentCommand::Patch {
+                    target: Target::Doc(readonly_id),
+                    base_version: 0,
+                    edits: vec![PatchEdit::Lines {
+                        start_line: 1,
+                        end_line: 1,
+                        insert: Some("x".into()),
+                    }],
+                    publish: false,
+                    source: None,
+                    dry_run: false,
+                },
+            )?;
+            assert!(matches!(ro_err, Response::Err { error } if error.error == "read_only"));
+
+            // 4. Revisions (list + read seq + missing seq)
+            let revs = ok(request(
+                &manifest,
+                token,
+                AgentCommand::Revisions {
+                    target: Target::Doc(open_id),
+                    seq: None,
+                },
+            )?);
+            let seq = revs["revisions"][0]["seq"].as_i64().expect("seq");
+            let rev_body = ok(request(
+                &manifest,
+                token,
+                AgentCommand::Revisions {
+                    target: Target::Doc(open_id),
+                    seq: Some(seq),
+                },
+            )?);
+            assert!(rev_body["body"].as_str().expect("body").contains("needle"));
+            assert!(matches!(
+                request(
+                    &manifest,
+                    token,
+                    AgentCommand::Revisions {
+                        target: Target::Doc(open_id),
+                        seq: Some(9999),
+                    }
+                )?,
+                Response::Err { error } if error.error == "revision_not_found"
+            ));
+
+            // 5. Publish (closed doc refused; open doc publishes to disk)
+            assert!(matches!(
+                request(
+                    &manifest,
+                    token,
+                    AgentCommand::Publish {
+                        target: Target::Doc(closed_id),
+                    }
+                )?,
+                Response::Err { error } if error.error == "not_open"
+            ));
+            let published = ok(request(
+                &manifest,
+                token,
+                AgentCommand::Publish {
+                    target: Target::Doc(open_id),
+                },
+            )?);
+            assert_eq!(published["published"], true);
+            assert!(fs::read_to_string(&note_path)?.contains("正文 updated"));
+
+            // 6. Open confinement
+            let allowed = ok(request(
+                &manifest,
+                token,
+                AgentCommand::Open {
+                    paths: vec![note_path.clone()],
+                    line: Some(1),
+                    new_window: false,
+                    read_only: false,
+                    create: false,
+                    confined: true,
+                },
+            )?);
+            assert_eq!(allowed["allowed"], true);
+
+            // Create inside workspace is permitted at the boundary check.
+            let create_inside = ok(request(
+                &manifest,
+                token,
+                AgentCommand::Open {
+                    paths: vec![ws.join("new_chapter.txt")],
+                    line: None,
+                    new_window: false,
+                    read_only: false,
+                    create: true,
+                    confined: true,
+                },
+            )?);
+            assert_eq!(create_inside["allowed"], true);
+
+            for blocked in [
+                outside_path.clone(),
+                ws.clone(),
+                PathBuf::from(r"\\server\share\evil.txt"),
+                outside.join("new_outside.txt"),
+            ] {
+                let err = request(
+                    &manifest,
+                    token,
+                    AgentCommand::Open {
+                        paths: vec![blocked.clone()],
+                        line: None,
+                        new_window: false,
+                        read_only: false,
+                        create: false,
+                        confined: true,
+                    },
+                )?;
+                assert!(
+                    matches!(err, Response::Err { ref error } if error.error == "permission_denied"),
+                    "expected permission_denied for {}, got {err:?}",
+                    blocked.display()
+                );
+            }
+
+            // Empty workspace roots also block confined Open.
+            assert!(confine_open_paths(&[note_path.clone()], &[]).is_err());
+
+            // Junction inside workspace pointing outside is blocked.
+            let junction = ws.join("escape_junc");
+            if std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&outside)
+                .status()?
+                .success()
+            {
+                assert!(confine_open_paths(&[junction.join("secret.txt")], &[ws.clone()]).is_err());
+            }
+
+            Ok(())
+        })
+        .await?;
+        handle.abort();
+        workflow
+    })
+}

@@ -178,6 +178,7 @@ watch upgrades the connection to a long-lived stream. The first frame is the sub
 | activity | ts_ms, window_id, doc_id, inserted_chars, deleted_utf16, doc_version | Character-count delta after one edit is staged. |
 | document_focus | ts_ms, window_id, doc_id | The active document of a window changed. |
 | document_saved | ts_ms, doc_id, is_draft, pending | A document finished writing to disk. |
+| status_changed | ts_ms, slots | Status bar slots updated. |
 | lagged | dropped | This subscriber fell behind and the bridge dropped old events. |
 
 **Privacy boundary: the event stream carries metadata and character counts only, never any document body text.** An external process cannot read an unpublished manuscript from it. The counts are derived inside the editor from the patch in O(edits), without re-reading the body.
@@ -190,7 +191,7 @@ See `examples/typing-speed.py` for a complete runnable example using only the Py
 
 ## Errors and exit codes
 
-Shared business error codes (the `error` field of an error object): invalid_request, document_not_found, read_only, version_conflict, window_not_found, no_workspace_folder, revision_not_found, body_too_large, not_open, unlinked_draft, not_running, timeout, operation_failed.
+Shared business error codes (the `error` field of an error object): invalid_request, document_not_found, read_only, version_conflict, window_not_found, no_workspace_folder, revision_not_found, body_too_large, not_open, unlinked_draft, permission_denied, not_running, timeout, operation_failed.
 
 | Exit code | Meaning |
 | --- | --- |

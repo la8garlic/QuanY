@@ -434,6 +434,24 @@ pub fn validate_layout_snapshot(app: &AppHandle, snapshot_id: i64) -> Result<()>
     })
 }
 
+/// Split existing `windows` rows into live windows (still open on screen) and stale orphaned
+/// rows (no live WebView2), so `restore_layout_snapshot` cleans up stale rows too.
+fn partition_restore_windows(
+    sessions: Vec<WindowSession>,
+    is_live: impl Fn(&str) -> bool,
+) -> (Vec<WindowSession>, Vec<String>) {
+    let mut live = Vec::new();
+    let mut stale = Vec::new();
+    for layout in sessions {
+        if is_live(&layout.id) {
+            live.push(layout);
+        } else {
+            stale.push(layout.id);
+        }
+    }
+    (live, stale)
+}
+
 /// Rebuild every window of a snapshot. Documents that no longer exist are skipped rather
 /// than failing the whole restore, and the native layer clamps each frame onto a monitor
 /// that is still attached.
@@ -454,7 +472,7 @@ pub fn restore_layout_snapshot(
 ) -> Result<()> {
     let manager = app.state::<WindowManager>();
     // Phase 1: plan & save all replacement rows atomically; keep old rows intact until construct succeeds.
-    let (old, rebuilt) = app.state::<Library>().access(|Session { db, tracked }| {
+    let (old, stale_ids, rebuilt) = app.state::<Library>().access(|Session { db, tracked }| {
         let Some(payload) = storage::read_layout_snapshot(db, snapshot_id)? else {
             return Err("That layout snapshot no longer exists".into());
         };
@@ -465,10 +483,9 @@ pub fn restore_layout_snapshot(
         for window in &mut plan {
             window.layout.id = manager.next_id();
         }
-        let old: Vec<WindowSession> = session::list(db)?
-            .into_iter()
-            .filter(|layout| app.get_webview_window(&layout.id).is_some())
-            .collect();
+        let (old, stale_ids) = partition_restore_windows(session::list(db)?, |id| {
+            app.get_webview_window(id).is_some()
+        });
         let tx = db.transaction()?;
         let mut rebuilt = Vec::with_capacity(plan.len());
         for window in plan {
@@ -478,7 +495,7 @@ pub fn restore_layout_snapshot(
             rebuilt.push(save_rebuilt_in_tx(&tx, window)?);
         }
         tx.commit()?;
-        Ok((old, rebuilt))
+        Ok((old, stale_ids, rebuilt))
     })?;
 
     // Phase 2: build every replacement native window outside `Library::access`.
@@ -508,15 +525,25 @@ pub fn restore_layout_snapshot(
         acquire_watch(app, layout);
     }
 
-    // Phase 3: drop the old rows, release the flush guard outside `Library::access` so newly
-    // booting windows calling `window_bootstrap` never race `Coordinator::register_ready`, then
-    // tear down the old windows and reveal the new ones.
-    app.state::<Library>().access(|Session { db, .. }| {
+    // Phase 3: drop the old and stale rows, untrack documents no longer open anywhere, release the
+    // flush guard outside `Library::access` so newly booting windows calling `window_bootstrap`
+    // never race `Coordinator::register_ready`, then tear down the old windows and reveal the new ones.
+    app.state::<Library>().access(|Session { db, tracked }| {
         let tx = db.transaction()?;
         for window in &old {
             session::erase(&tx, &window.id)?;
         }
+        for stale_id in &stale_ids {
+            session::erase(&tx, stale_id)?;
+        }
         tx.commit()?;
+        for window in &old {
+            for tab in &window.tabs {
+                if session::recipients(db, tab.doc_id)?.is_empty() {
+                    tracked.untrack(tab.doc_id);
+                }
+            }
+        }
         Ok(())
     })?;
     drop(guard);
@@ -726,5 +753,20 @@ mod tests {
             assert_eq!(rebuilt.tabs.len(), 2);
             Ok(())
         })
+    }
+
+    #[test]
+    fn restore_partition_separates_live_windows_from_stale_rows() {
+        let sessions = vec![
+            session("editor-1"),
+            session("editor-2"),
+            session("editor-3"),
+        ];
+        let (live, stale) = partition_restore_windows(sessions, |id| id != "editor-2");
+        assert_eq!(
+            live.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["editor-1", "editor-3"]
+        );
+        assert_eq!(stale, ["editor-2"]);
     }
 }

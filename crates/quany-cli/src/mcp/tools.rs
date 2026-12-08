@@ -10,7 +10,7 @@ use super::{
 };
 use quany_protocol::{AgentCommand, Failure, PatchEdit, Target, BODY_LIMIT};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf, Prefix};
 
 const OVERVIEW: &str = "get_workspace_overview";
 const READ: &str = "read_document";
@@ -65,7 +65,7 @@ pub(crate) fn definitions(options: &McpOptions) -> Vec<Value> {
             "Workspace overview",
             "One call that returns the bridge status plus every open editor window. Start here: it \
              tells you which document is active and which workspace folder is bound.",
-            json!({"type": "object", "properties": {}}),
+            json!({"type": "object", "properties": {}, "additionalProperties": false}),
             read_annotations(),
         ),
         tool(
@@ -369,6 +369,53 @@ impl From<Failure> for ToolError {
     }
 }
 
+pub(super) fn allowed_keys(name: &str) -> &'static [&'static str] {
+    match name {
+        OVERVIEW => &[],
+        READ => &["doc_id", "path", "start_line", "end_line", "numbered"],
+        OUTLINE => &["doc_id", "path"],
+        TREE => &["window_id"],
+        SEARCH => &[
+            "term",
+            "doc_id",
+            "path",
+            "active_document",
+            "window_id",
+            "max_hits",
+        ],
+        REVISIONS => &["doc_id", "path", "seq"],
+        PATCH => &["doc_id", "base_version", "edits", "dry_run"],
+        WRITE => &["doc_id", "base_version", "body"],
+        DRAFT => &["body", "new_window"],
+        OPEN => &[
+            "doc_id",
+            "paths",
+            "line",
+            "new_window",
+            "read_only",
+            "create",
+        ],
+        STATUS => &["text", "clear", "ttl_secs"],
+        PUBLISH => &["doc_id"],
+        _ => &[],
+    }
+}
+
+fn reject_unknown_keys(name: &str, args: &Value) -> Result<(), RpcError> {
+    let Some(object) = args.as_object() else {
+        return Ok(());
+    };
+    let allowed = allowed_keys(name);
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(RpcError::invalid_params(format!(
+                "Unknown parameter '{key}' for tool '{name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn call<C: BridgeClient>(
     params: &Value,
     session: &Session,
@@ -399,6 +446,7 @@ pub(crate) fn call<C: BridgeClient>(
             denial_text(name, session),
         )));
     }
+    reject_unknown_keys(name, arguments)?;
     match dispatch(name, arguments, session, client) {
         Ok((text, structured)) => Ok(tool_success(&text, structured)),
         Err(ToolError::Params(error)) => Err(error),
@@ -474,7 +522,9 @@ fn failure_text(failure: &Failure) -> String {
         "revision_not_found" => {
             format!("找不到该修订快照（{message}）。请先不带 seq 列一次修订列表。")
         }
-        "body_too_large" => format!("内容超过大小上限（{message}）。请拆小后再写。"),
+        "body_too_large" => format!(
+            "内容超过 4 MiB 单次传输上限（{message}）。请用 start_line / end_line 分段读取，或拆小后再写入。"
+        ),
         "not_open" => format!("目标文档没有打开（{message}）。请先 open_or_focus。"),
         "timeout" => format!("等待 QuanY 响应超时（{message}）。请确认应用是否卡住后重试。"),
         other => format!("{other}: {message}"),
@@ -497,7 +547,7 @@ fn dispatch<C: BridgeClient>(
         PATCH => patch(args, session, client),
         WRITE => write_document(args, session, client),
         DRAFT => create_draft(args, client),
-        OPEN => open_or_focus(args, client),
+        OPEN => open_or_focus(args, session, client),
         STATUS => set_status(args, session, client),
         PUBLISH => publish(args, client),
         other => Err(RpcError::invalid_params(format!("Unknown tool '{other}'")).into()),
@@ -962,7 +1012,22 @@ fn create_draft<C: BridgeClient>(args: &Value, client: &C) -> Result<(String, Va
     Ok((text, response))
 }
 
-fn open_or_focus<C: BridgeClient>(args: &Value, client: &C) -> Result<(String, Value), ToolError> {
+fn is_unc_path(raw: &str, resolved: &Path) -> bool {
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return true;
+    }
+    matches!(
+        resolved.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    )
+}
+
+fn open_or_focus<C: BridgeClient>(
+    args: &Value,
+    session: &Session,
+    client: &C,
+) -> Result<(String, Value), ToolError> {
     let doc_id = integer_argument(args, "doc_id")?;
     let paths = string_array(args, "paths")?;
     let line = positive_argument(args, "line")?;
@@ -972,13 +1037,28 @@ fn open_or_focus<C: BridgeClient>(args: &Value, client: &C) -> Result<(String, V
     if doc_id.is_some() && paths.is_some() {
         return Err(RpcError::invalid_params("'doc_id' and 'paths' are mutually exclusive").into());
     }
+    if create && !session.options.allow_publish {
+        return Err(Failure::new(
+            "permission_denied",
+            "创建新文件（`create: true`）会向磁盘写入文件，需要以 `--allow-publish` 启动 `quany mcp`。",
+        )
+        .into());
+    }
     if let Some(paths) = paths {
         if paths.is_empty() || paths.len() > MAX_PATHS {
             return Err(RpcError::invalid_params("'paths' accepts 1 to 64 entries").into());
         }
         let mut absolute = Vec::with_capacity(paths.len());
         for path in &paths {
-            absolute.push(resolve_path(path, "paths")?);
+            let resolved = resolve_path(path, "paths")?;
+            if is_unc_path(path, &resolved) {
+                return Err(Failure::new(
+                    "permission_denied",
+                    format!("出于安全边界限制，MCP open_or_focus 不允许打开 UNC 网络路径：{path}"),
+                )
+                .into());
+            }
+            absolute.push(resolved);
         }
         let count = absolute.len().to_string();
         let response = client.call(AgentCommand::Open {
@@ -987,6 +1067,7 @@ fn open_or_focus<C: BridgeClient>(args: &Value, client: &C) -> Result<(String, V
             new_window,
             read_only,
             create,
+            confined: true,
         })?;
         let mut text = format!("已请求打开 {count} 个文件\n\n");
         text.push_str(&pretty(&response));
@@ -1071,9 +1152,18 @@ fn publish<C: BridgeClient>(args: &Value, client: &C) -> Result<(String, Value),
     let version = field(&response, "doc_version");
     let path = field(&response, "path");
     let pending = field(&response, "pending");
-    let published = field(&response, "published");
+    let published = response.get("published").and_then(Value::as_bool);
+    if published != Some(true) {
+        return Err(Failure::new(
+            "publish_conflict",
+            format!(
+                "未能发布到磁盘：文档 {doc_id}（{path}）存在外部磁盘冲突或原文件缺失，内容仍保留在应用待发布状态（doc_version {version}，pending {pending}）。请在 QuanY 中处理冲突后再发布。"
+            ),
+        )
+        .into());
+    }
     let text = format!(
-        "已发布到磁盘：doc_id {doc_id} · doc_version {version} · path {path} · pending {pending} · published {published}"
+        "已发布到磁盘：doc_id {doc_id} · doc_version {version} · path {path} · pending {pending} · published true"
     );
     Ok((text, response))
 }

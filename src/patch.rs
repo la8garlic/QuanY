@@ -276,6 +276,185 @@ fn advance_to(
     Ok(byte)
 }
 
+enum LineOp<'a> {
+    Insert {
+        before: usize,
+        text: &'a str,
+    },
+    Replace {
+        start: usize,
+        end: usize,
+        text: &'a str,
+    },
+    Delete {
+        start: usize,
+        end: usize,
+    },
+}
+
+impl LineOp<'_> {
+    fn sort_key(&self) -> (usize, u8) {
+        match self {
+            Self::Insert { before, .. } => (*before, 0),
+            Self::Replace { start, .. } | Self::Delete { start, .. } => (*start, 1),
+        }
+    }
+
+    fn range(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::Insert { .. } => None,
+            Self::Replace { start, end, .. } | Self::Delete { start, end } => Some((*start, *end)),
+        }
+    }
+}
+
+fn plan_line_batch(
+    text: &str,
+    index: &LineIndex,
+    raw_lines: &[(usize, usize, Option<&str>)],
+) -> std::result::Result<Vec<Edit>, Failure> {
+    if raw_lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let count = index.count();
+    let mut ops = Vec::with_capacity(raw_lines.len());
+    for &(start_line, end_line, insert) in raw_lines {
+        if start_line == 0
+            || start_line > count + 1
+            || end_line < start_line - 1
+            || end_line > count
+        {
+            return Err(invalid_request(format!(
+                "Line range {start_line}..={end_line} is outside 1..={count}"
+            )));
+        }
+        if end_line == start_line - 1 {
+            let insert = insert.ok_or_else(|| {
+                invalid_request("Inserting before a line requires an insert string")
+            })?;
+            ops.push(LineOp::Insert {
+                before: start_line,
+                text: insert,
+            });
+        } else if let Some(insert) = insert {
+            ops.push(LineOp::Replace {
+                start: start_line,
+                end: end_line,
+                text: insert,
+            });
+        } else {
+            ops.push(LineOp::Delete {
+                start: start_line,
+                end: end_line,
+            });
+        }
+    }
+
+    ops.sort_by_key(LineOp::sort_key);
+    for pair in ops.windows(2) {
+        let (prev, next) = (&pair[0], &pair[1]);
+        match (prev, next) {
+            (LineOp::Insert { before: p1, .. }, LineOp::Insert { before: p2, .. }) if p1 == p2 => {
+                return Err(invalid_request(
+                    "Patch edits overlap or insert twice at the same offset",
+                ));
+            }
+            (prev_op, LineOp::Insert { before: p, .. }) => {
+                if let Some((_, end)) = prev_op.range() {
+                    if *p <= end {
+                        return Err(invalid_request(
+                            "Patch edits overlap or insert twice at the same offset",
+                        ));
+                    }
+                }
+            }
+            (prev_op, next_op) => {
+                if let (Some((_, e1)), Some((s2, _))) = (prev_op.range(), next_op.range()) {
+                    if e1 >= s2 {
+                        return Err(invalid_request(
+                            "Patch edits overlap or insert twice at the same offset",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Merge adjacent line deletions at the line level before mapping to UTF-16 so deleting
+    // contiguous lines including the last line never overlaps on the preceding `\n`.
+    let mut merged: Vec<LineOp<'_>> = Vec::with_capacity(ops.len());
+    for op in ops {
+        match (merged.last_mut(), &op) {
+            (Some(LineOp::Delete { end: prev_end, .. }), LineOp::Delete { start, end })
+                if *prev_end + 1 == *start =>
+            {
+                *prev_end = *end;
+            }
+            _ => merged.push(op),
+        }
+    }
+
+    let multiple_ops = merged.len() > 1;
+    let mut edits = Vec::with_capacity(merged.len());
+    let mut i = 0;
+    while i < merged.len() {
+        if let (
+            LineOp::Insert {
+                before: k,
+                text: ins,
+            },
+            Some(LineOp::Delete { start, end }),
+        ) = (&merged[i], merged.get(i + 1))
+        {
+            if *start == *k && *end == count {
+                let from = if *k == 1 { 0 } else { index.start(*k) };
+                edits.push(Edit {
+                    from,
+                    to: index.total,
+                    insert: (*ins).to_owned(),
+                });
+                i += 2;
+                continue;
+            }
+        }
+        let edit = match &merged[i] {
+            LineOp::Insert {
+                before: 1,
+                text: ins,
+            } if text.is_empty() && multiple_ops => Edit {
+                from: 0,
+                to: 0,
+                insert: format!("{ins}\n"),
+            },
+            LineOp::Insert { before, text: ins } => {
+                plan_lines(text, index, *before, *before - 1, Some(ins))?
+            }
+            LineOp::Replace {
+                start,
+                end,
+                text: ins,
+            } => plan_lines(text, index, *start, *end, Some(ins))?,
+            LineOp::Delete { start, end } => plan_lines(text, index, *start, *end, None)?,
+        };
+        edits.push(edit);
+        i += 1;
+    }
+
+    // Coalesce zero-width line edits that share the same UTF-16 offset (e.g. insert-before an
+    // empty line + replace that empty line, or replace empty final line + append at EOF).
+    let mut coalesced: Vec<Edit> = Vec::with_capacity(edits.len());
+    for edit in edits {
+        if let Some(prev) = coalesced.last_mut() {
+            if prev.from == prev.to && edit.from == edit.to && prev.from == edit.from {
+                prev.insert.push_str(&edit.insert);
+                continue;
+            }
+        }
+        coalesced.push(edit);
+    }
+    Ok(coalesced)
+}
+
 /// Convert a batch of line/offset edits into sorted, disjoint UTF-16 edits against `text`.
 ///
 /// The body is walked twice at most — once to index its lines, once to measure every endpoint —
@@ -287,17 +466,21 @@ pub fn plan_patch(text: &str, edits: &[PatchEdit]) -> std::result::Result<Planne
         )));
     }
     let index = LineIndex::new(text);
+    let mut raw_lines = Vec::new();
     let mut planned = Vec::with_capacity(edits.len());
     for edit in edits {
-        planned.push(match edit {
+        match edit {
             PatchEdit::Lines {
                 start_line,
                 end_line,
                 insert,
-            } => plan_lines(text, &index, *start_line, *end_line, insert.as_deref())?,
-            PatchEdit::Range { from, to, insert } => plan_range(index.total, *from, *to, insert)?,
-        });
+            } => raw_lines.push((*start_line, *end_line, insert.as_deref())),
+            PatchEdit::Range { from, to, insert } => {
+                planned.push(plan_range(index.total, *from, *to, insert)?);
+            }
+        }
     }
+    planned.extend(plan_line_batch(text, &index, &raw_lines)?);
     planned.sort_by(|a, b| a.from.cmp(&b.from).then(a.to.cmp(&b.to)));
     for pair in planned.windows(2) {
         let (previous, next) = (&pair[0], &pair[1]);
@@ -635,5 +818,154 @@ mod tests {
             failure.message,
             "Range endpoints must not split a surrogate pair"
         );
+    }
+
+    #[test]
+    fn adjacent_line_deletions_including_last_line_succeed() {
+        let text = "a\nb\nc";
+        let planned = plan_patch(
+            text,
+            &[
+                PatchEdit::Lines {
+                    start_line: 2,
+                    end_line: 2,
+                    insert: None,
+                },
+                PatchEdit::Lines {
+                    start_line: 3,
+                    end_line: 3,
+                    insert: None,
+                },
+            ],
+        )
+        .expect("adjacent deletions including last line");
+        assert_eq!(replay(text, &planned.edits), "a");
+
+        let two = "a\nb";
+        let planned_all = plan_patch(
+            two,
+            &[
+                PatchEdit::Lines {
+                    start_line: 2,
+                    end_line: 2,
+                    insert: None,
+                },
+                PatchEdit::Lines {
+                    start_line: 1,
+                    end_line: 1,
+                    insert: None,
+                },
+            ],
+        )
+        .expect("deleting lines 1 and 2 on a 2-line doc");
+        assert_eq!(replay(two, &planned_all.edits), "");
+    }
+
+    #[test]
+    fn insert_before_and_replace_empty_line_and_append_after_empty_final_line_succeed() {
+        let text = "a\n\nc";
+        let planned = plan_patch(
+            text,
+            &[
+                PatchEdit::Lines {
+                    start_line: 2,
+                    end_line: 1,
+                    insert: Some("X".into()),
+                },
+                PatchEdit::Lines {
+                    start_line: 2,
+                    end_line: 2,
+                    insert: Some("B".into()),
+                },
+            ],
+        )
+        .expect("insert-before empty line + replace empty line");
+        assert_eq!(planned.edits.len(), 1);
+        assert_eq!(replay(text, &planned.edits), "a\nX\nB\nc");
+
+        // Reversed input order produces the exact same result.
+        let reversed = plan_patch(
+            text,
+            &[
+                PatchEdit::Lines {
+                    start_line: 2,
+                    end_line: 2,
+                    insert: Some("B".into()),
+                },
+                PatchEdit::Lines {
+                    start_line: 2,
+                    end_line: 1,
+                    insert: Some("X".into()),
+                },
+            ],
+        )
+        .expect("reversed order");
+        assert_eq!(replay(text, &reversed.edits), "a\nX\nB\nc");
+
+        let trailing = "a\n";
+        let eof = plan_patch(
+            trailing,
+            &[
+                PatchEdit::Lines {
+                    start_line: 2,
+                    end_line: 2,
+                    insert: Some("B".into()),
+                },
+                PatchEdit::Lines {
+                    start_line: 3,
+                    end_line: 2,
+                    insert: Some("EOF".into()),
+                },
+            ],
+        )
+        .expect("replace empty final line + append at EOF");
+        assert_eq!(eof.edits.len(), 1);
+        assert_eq!(replay(trailing, &eof.edits), "a\nB\nEOF");
+    }
+
+    #[test]
+    fn insert_before_last_line_plus_delete_last_line_succeeds() {
+        let text = "a\nb\nc";
+        let planned = plan_patch(
+            text,
+            &[
+                PatchEdit::Lines {
+                    start_line: 3,
+                    end_line: 2,
+                    insert: Some("X".into()),
+                },
+                PatchEdit::Lines {
+                    start_line: 3,
+                    end_line: 3,
+                    insert: None,
+                },
+            ],
+        )
+        .expect("insert-before last line + delete last line");
+        assert_eq!(replay(text, &planned.edits), "a\nb\nX");
+
+        // Deleting two lines with an insert in between does not merge across the insert.
+        let split = plan_patch(
+            text,
+            &[
+                PatchEdit::Lines {
+                    start_line: 2,
+                    end_line: 2,
+                    insert: None,
+                },
+                PatchEdit::Lines {
+                    start_line: 3,
+                    end_line: 2,
+                    insert: Some("X".into()),
+                },
+                PatchEdit::Lines {
+                    start_line: 3,
+                    end_line: 3,
+                    insert: None,
+                },
+            ],
+        )
+        .expect("delete 2 + insert before 3 + delete 3");
+        assert_eq!(replay(text, &split.edits), "a\nX");
     }
 }

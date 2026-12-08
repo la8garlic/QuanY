@@ -178,6 +178,7 @@ watch 把连接升级为长连接，首帧是订阅握手，之后持续推送�
 | activity | ts_ms, window_id, doc_id, inserted_chars, deleted_utf16, doc_version | 一次编辑落库后的字数增量。 |
 | document_focus | ts_ms, window_id, doc_id | 窗口的激活文档发生切换。 |
 | document_saved | ts_ms, doc_id, is_draft, pending | 文档保存落盘完成。 |
+| status_changed | ts_ms, slots | 状态栏槽位变化。 |
 | lagged | dropped | 本订阅者落后过多，桥接已丢弃旧事件。 |
 
 **隐私边界：事件流只携带元数据与字数增量，从不包含任何文档正文。** 外部程序无法据此读取未发布的稿件内容。字数增量在编辑器内由 patch 直接以 O(edits) 算出，不会重读全文。
@@ -190,7 +191,7 @@ status-slot 只能写入纯文本：source 必须匹配 `^[a-z0-9][a-z0-9_-]{0,3
 
 ## 错误码与退出码
 
-统一业务错误码（错误对象的 `error` 字段）：invalid_request、document_not_found、read_only、version_conflict、window_not_found、no_workspace_folder、revision_not_found、body_too_large、not_open、unlinked_draft、not_running、timeout、operation_failed。
+统一业务错误码（错误对象的 `error` 字段）：invalid_request、document_not_found、read_only、version_conflict、window_not_found、no_workspace_folder、revision_not_found、body_too_large、not_open、unlinked_draft、permission_denied、not_running、timeout、operation_failed。
 
 | 退出码 | 含义 |
 | --- | --- |

@@ -113,7 +113,13 @@ pub async fn bookmark_tab(
     place: Place,
 ) -> Ipc<()> {
     windows::require_editor(&window)?;
-    with_library(app, move |_, _, Session { db, .. }| {
+    if app.state::<lifecycle::Coordinator>().writes_blocked() {
+        return Ok(());
+    }
+    with_library(app, move |app, _, Session { db, .. }| {
+        if app.state::<lifecycle::Coordinator>().writes_blocked() {
+            return Ok(());
+        }
         Ok(session::update_tab_place(db, tab_id, &place)?)
     })
     .await

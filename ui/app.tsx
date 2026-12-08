@@ -462,13 +462,13 @@ export function App() {
         <div className={"writing" + (!active ? " writing-empty" : "")} ref={host} onContextMenu={editorMenu} />
         {splitMode && active && editor && (
           <Suspense fallback={null}>
-            <MarkdownSplit editor={editor} docId={active.summary.is_draft ? null : active.docId} />
+            <MarkdownSplit key={active.tabId} editor={editor} docId={active.summary.is_draft ? null : active.docId} />
           </Suspense>
         )}
         {layout && !layout.tabs.length && <button className="empty-editor" data-chrome type="button" onClick={create}><FileText />{t("新建草稿", "New draft")}</button>}
         {overlays.reading && markdownActive && active && (
           <Suspense fallback={null}>
-            <MarkdownReader body={readerBody} docId={active.summary.is_draft ? null : active.docId} scrollFraction={reading.scroll.current}
+            <MarkdownReader key={active.tabId} body={readerBody} docId={active.summary.is_draft ? null : active.docId} scrollFraction={reading.scroll.current}
               shortcut={prefs.shortcuts.toggleReading} outlineOpen={outlineOpen}
               onToggleOutline={() => openOutlinePanel(ipc.toggleOutlineWindow)}
               onActiveLineChange={setReaderLine}
@@ -493,7 +493,7 @@ export function App() {
             }} close={overlays.closeControl} />}
           {overlays.control === "layouts" && <Layouts close={overlays.closeControl} />}
           {overlays.find && active && !overlays.reading && <FindBar view={editor!.view} request={overlays.find} close={overlays.closeFind}
-            subscribeBody={editor!.subscribeBody} />}
+            subscribeBody={editor!.subscribeBody} subscribeMeta={editor!.subscribeMeta} />}
         </Suspense>
         {overlays.convert !== null && <ConvertCard docId={overlays.convert} editor={editor!} run={run} save={save} close={overlays.closeConvert} />}
         {diskConflict && <DiskConflictBanner conflict={diskConflict} editor={editor!} run={run} save={save}

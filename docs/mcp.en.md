@@ -12,7 +12,7 @@ stdout carries JSON-RPC frames only; logs and diagnostics always go to stderr, s
 - **Every change is preceded by a snapshot.** The `snapshot_seq` in the response addresses the body as it stood before the change; the editor marks the touched lines and offers Diff and Undo.
 - **Changes are visible.** The editor shows a warm amber review pill on the edited lines, labelled with the source (`--source` or the client name), in a different palette from human edits and cross-window syncs.
 - **Your file format is preserved.** Writing back keeps the original encoding (UTF-8, UTF-8 BOM, BOM-marked UTF-16, GB18030) and the existing newline style.
-- **No dangerous capabilities.** MCP exposes no permanent document deletion, no external command pipes, and no settings changes. It can reach only open documents and the bound workspace folder.
+- **No dangerous capabilities.** MCP exposes no permanent document deletion, no external command pipes, and no settings changes. It can reach only open documents and the bound workspace folder (`open_or_focus` confines `paths` to bound workspace folders, rejects UNC paths, directories and symlinks/junctions, and requires `--allow-publish` for `create: true`).
 
 ## Three permission profiles
 
@@ -129,7 +129,7 @@ Tool names are literal; call them exactly as written. Every write needs `base_ve
 | `patch_document` | The preferred way to edit: apply 1–256 incremental edits on `base_version`; untouched lines are never resent. | `doc_id`, `base_version` (required), `edits` (required), `dry_run` |
 | `write_document` | Replace the whole body. Only for new short content or a deliberate rewrite; prefer `patch_document`. | `doc_id`, `base_version` (required), `body` (required, 4 MiB cap) |
 | `create_draft` | Create an unsaved draft holding the given body. | `body` (required), `new_window` |
-| `open_or_focus` | Open files, or focus an existing tab by `doc_id`, optionally jumping to a line. | `doc_id` or `paths` (one only), `line`, `new_window`, `read_only`, `create` |
+| `open_or_focus` | Open files inside a bound workspace folder, or focus an existing tab by `doc_id`, optionally jumping to a line; `create: true` requires `--allow-publish`. | `doc_id` or `paths` (one only), `line`, `new_window`, `read_only`, `create` |
 | `set_status_slot` | Show one line of plain text in the main window status bar, or clear the slot, owned by this server's source id. | `text`, `clear`, `ttl_secs` (only with `text`) |
 
 `edits` uses exactly the CLI shapes: `{"start_line":5,"end_line":5,"insert":"…"}` (omit `insert` to delete) or `{"from":120,"to":124,"insert":"…"}` (UTF-16 code units). `dry_run: true` validates the version, writability and coordinates without writing to the library, creating a snapshot, or notifying viewports.
@@ -138,7 +138,7 @@ Tool names are literal; call them exactly as written. Every write needs `base_ve
 
 | Tool | Purpose | Key arguments |
 | --- | --- | --- |
-| `publish_document` | Write a pending body back to its linked disk file. The only tool that writes changes to disk. | `doc_id` (defaults to the active document) |
+| `publish_document` | Write a pending body back to its linked disk file. The only tool that writes changes to disk; returns `publish_conflict` on disk conflicts or missing files. | `doc_id` (defaults to the active document) |
 
 ## The 7 resource URIs
 
@@ -164,6 +164,9 @@ A client that prefers resources over tools can read the URIs below; the data mat
 | `version_conflict` | The document changed after it was read (by a person or another agent). Call `read_document` again for the current `doc_version` and redo the edit against the new body; the error carries `current_version` and `base_version`. |
 | `read_only` | The target document is open read-only. Ask the user to reopen it writable, or work on another document. This is a document-level restriction, unrelated to the `--read-only` profile. |
 | `no_workspace_folder` | The current window has no bound workspace folder. Bind one in the app, then use `get_workspace_tree` or a folder search. |
+| `not_open` | The target document is not currently open in any editor window (for example a closed historical document). Open it with `open_or_focus` first. |
+| `permission_denied` | Blocked by the MCP safety boundary: e.g. `open_or_focus` received a path outside bound workspace folders, a UNC path, a directory, or a symlink/junction, or `create: true` was passed without `--allow-publish`. |
+| `publish_conflict` | The disk file changed externally or went missing since it was opened, so publishing stopped to avoid silent overwrites. Pending edits remain safe inside QuanY; resolve the conflict in the app first. |
 | Some tools are missing | A server started with `--read-only` registers only 6 tools; `publish_document` needs `--allow-publish`. Restart the client connection after changing flags. |
 | Several libraries bleed together | Each `QUANY_DATA_DIR` / `--workspace` instance is independent, with its own library and windows. When running more than one, give each server a distinct `--source` (for example `novel-agent` and `notes-agent`) so the review pills and status slots show who made the change. |
 | Chinese text turns into `?` | That is Windows PowerShell 5.1 pipe encoding, not MCP. On the CLI side use `patch --file`; MCP never goes through a pipe, because `body` and `edits` are UTF-8 strings inside a JSON-RPC frame. |

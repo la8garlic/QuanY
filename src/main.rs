@@ -74,6 +74,12 @@ fn main() {
                     Ok(request) if !request.paths.is_empty() => {
                         let app = app.clone();
                         tauri::async_runtime::spawn(async move {
+                            if !wait_for_setup(&app).await {
+                                eprintln!(
+                                    "QuanY single-instance request ignored before setup finished"
+                                );
+                                return;
+                            }
                             if let Err(error) = windows::open_paths(
                                 &app,
                                 request.paths,
@@ -85,7 +91,22 @@ fn main() {
                             }
                         });
                     }
-                    Ok(request) if !request.background => standby::signal(app, "full"),
+                    Ok(request) if !request.background => {
+                        if setup_ready(app) {
+                            standby::signal(app, "full");
+                        } else {
+                            let app = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if wait_for_setup(&app).await {
+                                    standby::signal(&app, "full");
+                                } else {
+                                    eprintln!(
+                                    "QuanY single-instance summon ignored before setup finished"
+                                );
+                                }
+                            });
+                        }
+                    }
                     Ok(_) => (),
                     Err(error) => show_error(&error.to_string()),
                 },
@@ -251,12 +272,34 @@ fn main() {
     }
 }
 
+fn setup_ready(app: &tauri::AppHandle) -> bool {
+    app.try_state::<storage::Library>().is_some()
+        && app.try_state::<windows::WindowManager>().is_some()
+        && app.try_state::<windows::lifecycle::Coordinator>().is_some()
+        && app.try_state::<standby::Standby>().is_some()
+}
+
+async fn wait_for_setup(app: &tauri::AppHandle) -> bool {
+    for _ in 0..400 {
+        if setup_ready(app) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    false
+}
+
 pub fn show_error(error: &str) {
-    rfd::MessageDialog::new()
-        .set_title("QuanY · 泉涌")
-        .set_description(error)
-        .set_level(rfd::MessageLevel::Error)
-        .show();
+    let message = error.to_owned();
+    let _ = std::thread::Builder::new()
+        .name("quany-error-dialog".into())
+        .spawn(move || {
+            rfd::MessageDialog::new()
+                .set_title("QuanY · 泉涌")
+                .set_description(&message)
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+        });
 }
 
 fn startup_error(error: &dyn Error) -> ! {

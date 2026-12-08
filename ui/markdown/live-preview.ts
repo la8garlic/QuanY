@@ -13,8 +13,8 @@
  *     stays 100% pixel-exact across the entire document.
  */
 
-import { markdownLanguage } from "@codemirror/lang-markdown";
-import { TreeFragment, type SyntaxNode, type Tree } from "@lezer/common";
+import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
+import type { SyntaxNode, Tree } from "@lezer/common";
 import { EditorState, Facet, StateEffect, StateField, Transaction, type Extension, type Range, type Text } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, WidgetType, type ViewUpdate } from "@codemirror/view";
 import { t } from "../i18n";
@@ -163,8 +163,8 @@ class ImageWidget extends WidgetType {
 }
 
 class TaskWidget extends WidgetType {
-  constructor(readonly checked: boolean, readonly from: number, readonly to: number) { super(); }
-  eq(other: TaskWidget) { return other.checked === this.checked && other.from === this.from && other.to === this.to; }
+  constructor(readonly checked: boolean) { super(); }
+  eq(other: TaskWidget) { return other.checked === this.checked; }
   toDOM(view: EditorView) {
     const box = document.createElement("span");
     box.className = "md-task" + (this.checked ? " checked" : "");
@@ -177,7 +177,15 @@ class TaskWidget extends WidgetType {
       event.preventDefault();
       event.stopPropagation();
       if (view.state.readOnly) return;
-      view.dispatch({ changes: { from: this.from, to: this.to, insert: this.checked ? "[ ]" : "[x]" } });
+      let from = -1;
+      try {
+        from = view.posAtDOM(box);
+      } catch {
+        from = -1;
+      }
+      if (from < 0 || from + 3 > view.state.doc.length) return;
+      if (!/^\[[ xX]\]$/.test(view.state.doc.sliceString(from, from + 3))) return;
+      view.dispatch({ changes: { from, to: from + 3, insert: this.checked ? "[ ]" : "[x]" } });
     });
     return box;
   }
@@ -372,9 +380,11 @@ function hideSingleLine(doc: Text, ranges: Range<Decoration>[], start: number, e
   }
 }
 
-function scanContent(state: EditorState, fragments: readonly TreeFragment[] = []) {
+function scanContent(state: EditorState) {
   const { doc } = state;
-  const tree = markdownLanguage.parser.parse(doc.toString(), fragments);
+  // Reuse CodeMirror's incremental syntax tree (with a small parse budget for offscreen blocks)
+  // instead of copying the whole document into a string and re-parsing from scratch.
+  const tree = ensureSyntaxTree(state, doc.length, 25) ?? syntaxTree(state);
   const blocks: Range<Decoration>[] = [];
   const inlineMath: Range<Decoration>[] = [];
   let cursor = 0;
@@ -444,25 +454,19 @@ function scanContent(state: EditorState, fragments: readonly TreeFragment[] = []
       }
     },
   });
-  scanMath(doc.length);
-  return {
-    tree,
-    fragments: TreeFragment.addTree(tree, fragments),
-    blocks,
-    inlineMath: Decoration.set(inlineMath),
-  };
+  scanMath(Math.min(doc.length, tree.length));
+  return { tree, blocks, inlineMath: Decoration.set(inlineMath) };
 }
 
 const content = StateField.define({
   create: state => scanContent(state),
   update(value, transaction) {
-    if (!transaction.docChanged) {
-      return transaction.startState.facet(assetDocument) === transaction.state.facet(assetDocument)
-        ? value : scanContent(transaction.state, value.fragments);
+    if (!transaction.docChanged
+      && transaction.startState.facet(assetDocument) === transaction.state.facet(assetDocument)
+      && syntaxTree(transaction.startState) === syntaxTree(transaction.state)) {
+      return value;
     }
-    const changed: { fromA: number; toA: number; fromB: number; toB: number }[] = [];
-    transaction.changes.iterChangedRanges((fromA, toA, fromB, toB) => changed.push({ fromA, toA, fromB, toB }));
-    return scanContent(transaction.state, TreeFragment.applyChanges(value.fragments, changed));
+    return scanContent(transaction.state);
   },
 });
 
@@ -475,8 +479,10 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
 const blockDecorations = StateField.define<DecorationSet>({
   create: buildBlockDecorations,
   update(value, transaction) {
+    // The document, asset id, or incremental parse frontier moved: rebuild blocks.
     if (transaction.docChanged
-      || transaction.startState.facet(assetDocument) !== transaction.state.facet(assetDocument)) {
+      || transaction.startState.facet(assetDocument) !== transaction.state.facet(assetDocument)
+      || syntaxTree(transaction.startState) !== syntaxTree(transaction.state)) {
       return buildBlockDecorations(transaction.state);
     }
     if (!transaction.selection) return value;
@@ -647,7 +653,7 @@ function buildInlineDecorations(view: EditorView, docId: DocId | null, pointerSe
               return false;
             }
             ranges.push(Decoration.replace({
-              widget: new TaskWidget(/\[[xX]\]/.test(doc.sliceString(node.from, node.to)), node.from, node.to),
+              widget: new TaskWidget(/\[[xX]\]/.test(doc.sliceString(node.from, node.to))),
             }).range(node.from, node.to));
             return false;
           }
@@ -822,7 +828,8 @@ function livePreview(docId: DocId | null) {
 
     update(update: ViewUpdate) {
       const forced = update.transactions.some(tr => tr.effects.some(effect => effect.is(refreshLivePreview)));
-      if (update.docChanged || update.viewportChanged || forced) {
+      if (update.docChanged || update.viewportChanged || forced
+        || syntaxTree(update.startState) !== syntaxTree(update.state)) {
         this.revealSig = this.signature(update.state, this.pointerSelecting);
         this.decorations = buildInlineDecorations(update.view, docId, this.pointerSelecting);
         return;

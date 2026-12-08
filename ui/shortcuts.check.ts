@@ -194,6 +194,7 @@ test("readings of the default table agree with what the parser produces", () => 
   for (const [action, chord] of Object.entries(defaultShortcuts)) {
     assert.ok(isAssignable(chord), action + " default is not assignable: " + chord);
   }
+  assert.equal(isAssignable("F7"), false);
   assert.equal(readShortcuts(null).find, defaultShortcuts.find);
   assert.equal(readShortcuts({}).rename, defaultShortcuts.rename);
 });

@@ -103,11 +103,12 @@ export class TabPool implements EditorPort {
       configure: session => this.configure(session),
       alive: session => this.exists(session),
       writable: session => this.writable(session),
+      canPaste: session => !this.dead && this.visible === session && !this.view.state.readOnly && this.writable(session),
       report: (error, docId) => this.onError(error, docId),
     });
     this.pump = new EditorPump({
       visible: () => this.visible,
-      restoring: () => this.restoringScroll,
+      restoring: () => this.isRestoring(),
       capture: session => this.captureViewport(session),
       bookmark: session => this.scheduleBookmark(session),
       localEdit: (session, update) => this.sync.localEdit(session, update),
@@ -140,8 +141,18 @@ export class TabPool implements EditorPort {
   addHold(docId: DocId) { this.conflicts.addHold(docId); }
   externalConflict(conflict: ExternalConflict) { this.conflicts.set(conflict); }
   clearConflict(docId: DocId) { this.conflicts.clear(docId); }
-  trackRemote(session: TabSession, changes: ChangeSet, doc: Text, meta?: RemoteMeta) {
-    this.review.trackRemote(session, changes, doc, meta);
+  trackRemote(session: TabSession, changes: ChangeSet, doc: Text, meta?: RemoteMeta, docBefore?: Text) {
+    this.review.trackRemote(session, changes, doc, meta, docBefore);
+  }
+  promoteRemoteMeta(session: TabSession, meta: RemoteMeta) {
+    this.review.promoteRemoteMeta(session, meta);
+  }
+  replayMissedRemote(
+    session: TabSession,
+    patches: readonly { display: ChangeSet; docBefore: Text; meta: RemoteMeta }[],
+    tail: ChangeSet,
+  ) {
+    this.review.replayMissedRemote(session, patches, tail);
   }
   shiftRemote(session: TabSession, update: ViewUpdate) { this.review.shiftRemote(session, update); }
   stopRemoteTimers(session: TabSession) { this.review.stopTimers(session.tabId); }
@@ -253,10 +264,10 @@ export class TabPool implements EditorPort {
    * through the same review surface an agent patch gets, so the reader sees the warm amber marks
    * and the pill that can compare, revert and step through them.
    */
-  trackToolChange(tabId: TabId, changes: ChangeSet, source: string, snapshotSeq: number | null) {
+  trackToolChange(tabId: TabId, changes: ChangeSet, source: string, snapshotSeq: number | null, docBefore?: Text) {
     const session = this.sessionOf(tabId);
     if (!session || changes.empty) return;
-    this.review.trackRemote(session, changes, this.view.state.doc, { origin: "agent", source, snapshotSeq });
+    this.review.trackRemote(session, changes, this.view.state.doc, { origin: "agent", source, snapshotSeq }, docBefore);
   }
 
   /* ------------------------------------------------------------ sync facade */
@@ -292,13 +303,17 @@ export class TabPool implements EditorPort {
     return this.windowLayout?.tabs.find(tab => tab.tab_id === tabId)?.place ?? null;
   }
 
+  private isRestoring() {
+    return this.restoringScroll || Boolean(this.view.scrollDOM.dataset.printHeight);
+  }
+
   private captureViewport(session: TabSession) {
-    if (this.visible !== session || this.restoringScroll) return;
+    if (this.visible !== session || this.isRestoring()) return;
     captureViewport(this.view, session);
   }
 
   place(session: TabSession): Place {
-    if (this.visible === session && !this.restoringScroll) this.captureViewport(session);
+    if (this.visible === session && !this.isRestoring()) this.captureViewport(session);
     const { anchor, head } = session.editorState.selection.main;
     return { cursor_start: anchor, cursor_end: head, scroll_top: session.scrollTop, scroll_pos: session.scrollPos };
   }
@@ -333,15 +348,18 @@ export class TabPool implements EditorPort {
     if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return;
     if (chordKey(event) !== "V") return;
     const view = this.view;
-    if (view.state.readOnly) return;
+    const session = this.visible;
+    if (!session || view.state.readOnly) return;
+    const docId = session.docId;
     event.preventDefault();
     event.stopPropagation();
     void navigator.clipboard.readText().then(raw => {
+      if (this.dead || this.visible !== session || session.docId !== docId || !this.exists(session) || this.locked(session) || view.state.readOnly) return;
       const text = cleanPastedText(raw);
-      if (!text || view.state.readOnly) return;
+      if (!text) return;
       const { from, to } = view.state.selection.main;
       view.dispatch({ changes: { from, to, insert: text }, userEvent: "input.paste" });
-    }).catch(error => this.onError(error, this.visible?.docId ?? null));
+    }).catch(error => { if (!this.dead) this.onError(error, docId); });
   };
 
   configure(session: TabSession, relabel = false) {
@@ -393,6 +411,7 @@ export class TabPool implements EditorPort {
         if (!this.passive && session.summary.pending && session.summary.path) this.sync.schedule(session);
       }
     }
+    let metaChanged = false;
     for (const [tabId, session] of this.cache.entries()) {
       const tab = tabs.get(tabId);
       if (!tab || tab.doc_id !== session.docId) {
@@ -400,12 +419,15 @@ export class TabPool implements EditorPort {
         this.review.stopTimers(tabId);
         if (this.sync.hasPending(tabId)) {
           this.onError(new Error(t("标签关闭时还有编辑尚未暂存。", "A tab closed before its last edit could be saved.")), session.docId);
-        } else this.forget(tabId);
+        }
+        this.forget(tabId);
       } else {
+        if (session.readOnly !== tab.read_only) metaChanged = true;
         session.readOnly = tab.read_only;
         this.configure(session);
       }
     }
+    if (metaChanged) this.structureChanged();
     const generation = ++this.activation;
     const id = layout.active_tab;
     if (id === this.visible?.tabId) return;
@@ -435,6 +457,7 @@ export class TabPool implements EditorPort {
       const previous = this.visible;
       this.captureViewport(previous);
       clearTimeout(this.bookmarkTimer);
+      this.review.stopTimers(previous.tabId);
       if (!this.passive && this.windowLayout?.tabs.some(tab => tab.tab_id === previous.tabId)) {
         void this.sync.queue(previous, () => ipc.bookmarkTab(previous.tabId, this.place(previous)))
           .catch(error => this.onError(error, previous.docId));

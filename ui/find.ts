@@ -4,59 +4,142 @@ import { selectText } from "./writing";
 import type { Text } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 
-interface Match {
+export interface RegexMatch {
   from: number;
   to: number;
   text: string;
   groups: (string | undefined)[];
   named: Record<string, string | undefined>;
+  hasNamed: boolean;
+}
+
+const MAX_REGEX_MATCHES = 100_000;
+const DEFAULT_REGEX_BUDGET_MS = 150;
+const MULTILINE_HINT = /\\n|\\r|\\s|\\W|\\D|\[\^|\(\?[a-z]*s|\\[pP]\{/;
+
+export function expandReplacement(match: RegexMatch, value: string, doc: Text): string {
+  // Standard ECMAScript replacement patterns: $1…$99, $&, $`, $', $$ and $<name>.
+  return value.replace(/\$(?:\$|&|`|'|\d{1,2}|<[^>]*>)/g, token => {
+    const body = token.slice(1);
+    if (body === "$") return "$";
+    if (body === "&") return match.text;
+    if (body === "`") return doc.sliceString(0, match.from);
+    if (body === "'") return doc.sliceString(match.to, doc.length);
+    if (body.startsWith("<")) {
+      if (!match.hasNamed) return token;
+      return match.named[body.slice(1, -1)] ?? "";
+    }
+    const n = Number(body);
+    if (n === 0) return token;
+    if (n <= match.groups.length) return match.groups[n - 1] ?? "";
+    if (body.length === 2) {
+      const n1 = Number(body[0]);
+      if (n1 >= 1 && n1 <= match.groups.length) return (match.groups[n1 - 1] ?? "") + body[1]!;
+    }
+    return token;
+  });
+}
+
+function advancePastZeroWidth(text: string, index: number): number | null {
+  if (index >= text.length) return null;
+  const cp = text.codePointAt(index)!;
+  return index + (cp > 0xffff ? 2 : 1);
 }
 
 /** The index reuses unchanged CodeMirror document nodes across edits and replacements. */
 export class FindSession {
   private index: LiteralIndex | null = null;
-  private pattern: { query: string; doc: Text; matches: Match[] } | null = null;
+  private pattern: { query: string; doc: Text; matches: RegexMatch[]; timedOut: boolean; truncated: boolean } | null = null;
   private invalid = false;
+  private timedOut = false;
+  private truncated = false;
 
-  constructor(private readonly view: EditorView) {}
+  constructor(private readonly view: EditorView, private readonly budgetMs = DEFAULT_REGEX_BUDGET_MS) {}
 
   /** True when the last regex query could not be compiled. */
   get regexInvalid() { return this.invalid; }
+  /** True when the last regex scan exceeded the time budget. */
+  get regexTimedOut() { return this.timedOut; }
+  /** True when the last regex scan stopped at the match limit. */
+  get regexTruncated() { return this.truncated; }
 
-  private regexMatches(query: string): Match[] | null {
+  private scanSegment(expression: RegExp, text: string, offset: number, started: number, matches: RegexMatch[]) {
+    expression.lastIndex = 0;
+    for (let match = expression.exec(text); match !== null; match = expression.exec(text)) {
+      matches.push({
+        from: offset + match.index,
+        to: offset + match.index + match[0].length,
+        text: match[0],
+        groups: match.slice(1),
+        named: match.groups ?? {},
+        hasNamed: match.groups !== undefined,
+      });
+      if (matches.length >= MAX_REGEX_MATCHES) {
+        this.truncated = true;
+        return false;
+      }
+      if ((matches.length & 63) === 0 && performance.now() - started > this.budgetMs) {
+        this.timedOut = true;
+        return false;
+      }
+      if (match[0].length === 0) {
+        const nextIndex = advancePastZeroWidth(text, match.index);
+        if (nextIndex === null) break;
+        expression.lastIndex = nextIndex;
+      }
+    }
+    return true;
+  }
+
+  private regexMatches(query: string): RegexMatch[] | null {
     const doc = this.view.state.doc;
-    if (this.pattern?.query === query && this.pattern.doc === doc) return this.pattern.matches;
+    if (this.pattern?.query === query && this.pattern.doc === doc) {
+      this.invalid = false;
+      this.timedOut = this.pattern.timedOut;
+      this.truncated = this.pattern.truncated;
+      return this.pattern.matches;
+    }
     this.pattern = null;
     this.invalid = false;
+    this.timedOut = false;
+    this.truncated = false;
     let expression: RegExp;
     try {
-      expression = new RegExp(query, "gu");
+      expression = new RegExp(query, "gum");
     } catch {
       this.invalid = true;
       return null;
     }
-    const text = doc.toString();
-    const matches: Match[] = [];
-    for (let match = expression.exec(text); match !== null; match = expression.exec(text)) {
-      // Zero-width matches would otherwise spin forever on the same offset.
-      if (match[0].length === 0) {
-        if (match.index + 1 > text.length) break;
-        expression.lastIndex = match.index + 1;
-        continue;
+    const started = performance.now();
+    const matches: RegexMatch[] = [];
+    if (MULTILINE_HINT.test(query)) {
+      this.scanSegment(expression, doc.toString(), 0, started, matches);
+    } else {
+      let offset = 0;
+      for (const line of doc.iterLines()) {
+        if (performance.now() - started > this.budgetMs) {
+          this.timedOut = true;
+          break;
+        }
+        if (!this.scanSegment(expression, line, offset, started, matches)) break;
+        offset += line.length + 1;
       }
-      matches.push({
-        from: match.index, to: match.index + match[0].length, text: match[0],
-        groups: match.slice(1), named: match.groups ?? {},
-      });
-      if (matches.length >= 100_000) break;
     }
-    this.pattern = { query, doc, matches };
+    this.pattern = { query, doc, matches, timedOut: this.timedOut, truncated: this.truncated };
     return matches;
   }
 
   count(query: string, regex = false) {
-    if (!query) return 0;
+    if (!query) {
+      this.invalid = false;
+      this.timedOut = false;
+      this.truncated = false;
+      return 0;
+    }
     if (regex) return this.regexMatches(query)?.length ?? 0;
+    this.invalid = false;
+    this.timedOut = false;
+    this.truncated = false;
     if (this.index?.query !== query) this.index = new LiteralIndex(query);
     return this.index!.count(this.view.state.doc);
   }
@@ -68,29 +151,19 @@ export class FindSession {
     if (regex) {
       const matches = this.regexMatches(query)!;
       // Wrap around once at either end, matching the literal index behaviour.
-      let previous: Match | undefined;
+      let previous: RegexMatch | undefined;
       for (const match of matches) {
-        if (match.to > boundary) break;
+        if (match.from === match.to ? match.to >= boundary : match.to > boundary) break;
         previous = match;
       }
-      const at = backwards ? previous ?? matches[matches.length - 1]! : matches.find(match => match.from >= boundary) ?? matches[0]!;
+      const at = backwards
+        ? previous ?? matches[matches.length - 1]!
+        : matches.find(match => (selection.main.empty && match.from === match.to ? match.from > boundary : match.from >= boundary)) ?? matches[0]!;
       selectText(this.view, at.from, at.to);
       return;
     }
     const at = this.index!.nearest(doc, boundary, backwards);
     selectText(this.view, at, at + query.length);
-  }
-
-  private expansion(match: Match, value: string) {
-    // Standard replacement patterns: $1…$99, $&, $`, $', $$ and $<name>.
-    return value.replace(/\$(?:\$|&|`|'|\d{1,2}|<[^>]*>)/g, token => {
-      const body = token.slice(1);
-      if (body === "$") return "$";
-      if (body === "&") return match.text;
-      if (body === "`" || body === "'") return "";
-      if (body.startsWith("<")) return match.named[body.slice(1, -1)] ?? "";
-      return match.groups[Number(body) - 1] ?? "";
-    });
   }
 
   replace(query: string, value: string, all: boolean, regex = false) {
@@ -99,16 +172,18 @@ export class FindSession {
     if (regex) {
       const matches = this.regexMatches(query)!;
       if (all) {
+        if (this.timedOut || this.truncated) return;
         this.view.dispatch({
-          changes: matches.map(match => ({ from: match.from, to: match.to, insert: this.expansion(match, value) })),
+          changes: matches.map(match => ({ from: match.from, to: match.to, insert: expandReplacement(match, value, doc) })),
           userEvent: "input.replace.all",
         });
         return;
       }
+      if (this.timedOut) return;
       const { from, to } = selection.main;
       const current = matches.find(match => match.from === from && match.to === to)
         ?? matches.find(match => match.from >= from) ?? matches[0]!;
-      const insert = this.expansion(current, value);
+      const insert = expandReplacement(current, value, doc);
       this.view.dispatch({
         changes: { from: current.from, to: current.to, insert },
         selection: { anchor: current.from + insert.length }, userEvent: "input.replace",

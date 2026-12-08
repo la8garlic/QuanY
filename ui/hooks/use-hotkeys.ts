@@ -78,7 +78,7 @@ export function useHotkeys(options: HotkeyOptions) {
     }
     if (action) { event.preventDefault(); actions[action](); return; }
     if (event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey && !overlays.control && !overlays.menu && !overlays.find
-      && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+      && overlays.renaming === null && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
       event.preventDefault();
       openAdjacent(event.key === "ArrowLeft" ? -1 : 1);
       return;
@@ -89,7 +89,7 @@ export function useHotkeys(options: HotkeyOptions) {
     // the same slot, and a synthetic event with no `code` still resolves it.
     const token = chordKey(event);
     if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && /^[1-9]$/.test(token)
-      && !overlays.control && !overlays.menu && !overlays.find) {
+      && !overlays.control && !overlays.menu && !overlays.find && overlays.renaming === null) {
       event.preventDefault();
       const tab = layout.tabs[Number(token) - 1];
       if (tab) activate(tab.tab_id);

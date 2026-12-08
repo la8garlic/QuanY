@@ -114,6 +114,24 @@ function extractMath(source: string) {
   return { source: parts.join(""), slots };
 }
 
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+function safeEncodeURIComponent(value: string): string {
+  try {
+    return encodeURIComponent(value);
+  } catch {
+    return encodeURIComponent(value.replace(LONE_SURROGATE, "\uFFFD"));
+  }
+}
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function restoreMath(fragment: DocumentFragment, slots: MathSlot[]) {
   const walker = document.createTreeWalker(fragment, NodeFilter.SHOW_TEXT);
   const textNodes: Text[] = [];
@@ -126,7 +144,7 @@ function restoreMath(fragment: DocumentFragment, slots: MathSlot[]) {
       if (!slot) continue;
       const span = document.createElement("span");
       span.className = slot.display ? "md-math-block" : "md-math-inline";
-      span.dataset.math = encodeURIComponent(slot.tex);
+      span.dataset.math = safeEncodeURIComponent(slot.tex);
       span.dataset.display = slot.display ? "1" : "0";
       parts.push(node.data.slice(copied, match.index), span);
       copied = match.index + match[0].length;
@@ -243,7 +261,8 @@ function decorateCodeBlocks(root: DocumentFragment) {
     copy.className = "md-copy";
     copy.textContent = t("复制", "Copy");
     copy.addEventListener("click", () => {
-      void copyText(rawCode).then(() => {
+      void copyText(rawCode).then(copied => {
+        if (!copied) return;
         copy.textContent = t("已复制", "Copied");
         window.setTimeout(() => { copy.textContent = t("复制", "Copy"); }, 1400);
       });
@@ -330,13 +349,13 @@ interface Live { dispose(): void }
 export function imageSource(docId: DocId | null, src: string) {
   if (/^(data:|https?:)/i.test(src)) return Promise.resolve(src);
   if (docId === null) return Promise.resolve(null);
-  return ipc.readDocumentAsset(docId, src.replace(/^\.\//, "")).catch(() => null);
+  return ipc.readDocumentAsset(docId, safeDecodeURIComponent(src).replace(/^\.\//, "")).catch(() => null);
 }
 
 export function hydrateInline(root: HTMLElement, docId: DocId | null, cancelled: () => boolean,
   measure = () => {}, openImage?: (image: HTMLImageElement) => void) {
   for (const node of root.querySelectorAll<HTMLElement>("[data-math]")) {
-    void renderMath(decodeURIComponent(node.dataset.math!), node.dataset.display === "1").then(html => {
+    void renderMath(safeDecodeURIComponent(node.dataset.math!), node.dataset.display === "1").then(html => {
       if (cancelled()) return;
       node.innerHTML = html;
       measure();
@@ -446,8 +465,22 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
   const live = useRef<Live[]>([]);
   const rendered = useRef(onRendered);
   rendered.current = onRendered;
+  const programmaticScroll = useRef(false);
+  const programmaticTimer = useRef<number | undefined>(undefined);
   const [theme, setTheme] = useState(currentTheme);
   useEffect(() => watchTheme(setTheme), []);
+
+  const guardProgrammaticScroll = () => {
+    programmaticScroll.current = true;
+    window.clearTimeout(programmaticTimer.current);
+    programmaticTimer.current = window.setTimeout(() => { programmaticScroll.current = false; }, 120);
+  };
+
+  const setScrollTop = (box: HTMLDivElement, top: number) => {
+    if (Math.abs(box.scrollTop - top) < 0.5) return;
+    guardProgrammaticScroll();
+    box.scrollTop = top;
+  };
 
   const attach = (node: HTMLDivElement | null) => {
     scroller.current = node;
@@ -463,6 +496,8 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
       const box = scroller.current;
       const span = box ? box.scrollHeight - box.clientHeight : 0;
       const fraction = box && span > 0 ? box.scrollTop / span : null;
+      // Clearing `node` clamps `box.scrollTop` to 0 before restoring it; suppress scroll echo across the whole paint.
+      if (box && box.scrollTop > 0) guardProgrammaticScroll();
       for (const item of live.current) item.dispose();
       live.current = [];
       node.textContent = "";
@@ -484,7 +519,7 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
         }
       }
       hydrate(node, docId, theme, handles, () => cancelled);
-      if (box && fraction !== null) box.scrollTop = fraction * Math.max(0, box.scrollHeight - box.clientHeight);
+      if (box && fraction !== null) setScrollTop(box, fraction * Math.max(0, box.scrollHeight - box.clientHeight));
       rendered.current?.();
     };
     if (debounceMs > 0) {
@@ -495,8 +530,9 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
     return () => { cancelled = true; };
   }, [body, docId, theme, debounceMs]);
 
-  // Dispose chart handles when the preview itself goes away.
+  // Dispose chart handles and timers when the preview itself goes away.
   useEffect(() => () => {
+    window.clearTimeout(programmaticTimer.current);
     for (const item of live.current) item.dispose();
     live.current = [];
   }, []);
@@ -508,12 +544,17 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
     const box = scroller.current;
     if (!box) return;
     placed.current = true;
-    box.scrollTop = Math.max(0, Math.min(1, initialFraction)) * Math.max(0, box.scrollHeight - box.clientHeight);
+    setScrollTop(box, Math.max(0, Math.min(1, initialFraction)) * Math.max(0, box.scrollHeight - box.clientHeight));
   });
+
+  const handleScroll: UIEventHandler<HTMLDivElement> = event => {
+    if (programmaticScroll.current) return;
+    onScroll?.(event);
+  };
 
   return (
     <div className={"md-preview" + (className ? " " + className : "")} ref={attach}
-      onScroll={onScroll} onDoubleClick={onDoubleClick}>
+      onScroll={handleScroll} onDoubleClick={onDoubleClick}>
       {children}
       <article className="md-reader-sheet" ref={host} />
     </div>

@@ -355,8 +355,14 @@ fn run(app: &AppHandle, receive: mpsc::Receiver<Request>, watch: Arc<DocumentWat
             };
             request = next;
         }
+        if app.state::<Coordinator>().writes_blocked() {
+            return;
+        }
         let library = app.state::<Library>();
         let result = library.access(|Session { db, tracked }| {
+            if app.state::<Coordinator>().writes_blocked() {
+                return Ok(());
+            }
             let current = documents::open_documents(db)?;
             stamps.retain(|id, _| current.contains_key(id));
             watch
@@ -366,6 +372,9 @@ fn run(app: &AppHandle, receive: mpsc::Receiver<Request>, watch: Arc<DocumentWat
                 .retain(|id, _| current.contains_key(id));
             let mut focused = HashSet::new();
             if app.state::<Coordinator>().ensure_idle().is_err() {
+                if app.state::<Coordinator>().writes_blocked() {
+                    return Ok(());
+                }
                 // Keep the established `previous` mapping: dropping it would force a full
                 // disk comparison of every open document once the round ends. Replay the
                 // whole batch after a longer backoff so nothing is lost either.
@@ -455,7 +464,7 @@ fn run(app: &AppHandle, receive: mpsc::Receiver<Request>, watch: Arc<DocumentWat
                         Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
                             stamps.remove(&id);
                             let next = retries.get(&id).copied().unwrap_or(0) + 1;
-                            if next <= 3 {
+                            if next <= 3 && !app.state::<Coordinator>().writes_blocked() {
                                 let send = watch.send.clone();
                                 tauri::async_runtime::spawn(async move {
                                     tokio::time::sleep(Duration::from_millis(250)).await;

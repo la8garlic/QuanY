@@ -109,7 +109,8 @@ export async function runSelectionPipe(options: PipeRunOptions): Promise<void> {
     notify(t("无改动", "No changes"));
     return;
   }
+  const docBefore = view.state.doc;
   view.dispatch({ changes, userEvent: "input.format" });
-  editor.trackToolChange(tabId, changes, pipe.id, snapshotSeq);
+  editor.trackToolChange(tabId, changes, pipe.id, snapshotSeq, docBefore);
   notify(t(`${pipe.name} 已改写选区，Ctrl+Z 可撤回`, `${pipe.name} rewrote the selection. Ctrl+Z undoes it`));
 }
