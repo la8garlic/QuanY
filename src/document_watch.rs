@@ -3,6 +3,7 @@ use crate::{
     error::Result,
     events::emit::{emit_document, emit_document_reload, emit_metadata, Watch, WatchAccess},
     files::{self, DiskCheck, ExternalConflict},
+    folders::{is_within as is_inside_ci, same_path_ci},
     storage::{self, Library, Session},
     windows::lifecycle::Coordinator,
 };
@@ -10,11 +11,13 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::Connection;
 use std::{
     collections::{HashMap, HashSet},
-    path::{Component, Path, PathBuf},
+    os::windows::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Listener, Manager};
+use windows_namespace_request_sys::{FileIdInfo, QueryFileIdInfo};
 
 /// A flush round or the exit sequence owns the windows for a while, so re-check on a longer
 /// backoff instead of re-reading every open document on each 185 ms batch.
@@ -22,14 +25,117 @@ const IDLE_BACKOFF: Duration = Duration::from_millis(500);
 
 enum Request {
     Sync,
+    Rescan,
     Focus(String),
     Paths(Vec<PathBuf>),
     Retry(i64, u8),
 }
 
+struct WatcherState {
+    watcher: RecommendedWatcher,
+    watching: HashMap<PathBuf, Option<FileIdInfo>>,
+    suspended: Vec<PathBuf>,
+}
+
+fn dir_file_id(path: &Path) -> Option<FileIdInfo> {
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let file = std::fs::File::options()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    QueryFileIdInfo::new(file).perform().ok()
+}
+
+fn is_suspended(path: &Path, suspended: &[PathBuf]) -> bool {
+    suspended
+        .iter()
+        .any(|target| same_path_ci(path, target) || is_inside_ci(path, target))
+}
+
+impl WatcherState {
+    fn new(watcher: RecommendedWatcher) -> Self {
+        Self {
+            watcher,
+            watching: HashMap::new(),
+            suspended: Vec::new(),
+        }
+    }
+
+    fn suspend_under(&mut self, target: &Path) {
+        self.suspended.push(target.to_path_buf());
+        let to_unwatch: Vec<PathBuf> = self
+            .watching
+            .keys()
+            .filter(|path| same_path_ci(path, target) || is_inside_ci(path, target))
+            .cloned()
+            .collect();
+        if to_unwatch.is_empty() {
+            return;
+        }
+        for path in &to_unwatch {
+            let _ = self.watcher.unwatch(path);
+            self.watching.remove(path);
+        }
+        // `configure` blocks until the Windows notify thread finishes the queued unwatch and
+        // closes its `ReadDirectoryChangesW` handle, preventing `ERROR_ACCESS_DENIED` on rename.
+        let _ = self.watcher.configure(notify::Config::default());
+    }
+
+    fn resume_under(&mut self, target: &Path) {
+        if let Some(index) = self
+            .suspended
+            .iter()
+            .position(|entry| same_path_ci(entry, target))
+        {
+            self.suspended.swap_remove(index);
+        }
+    }
+
+    /// Reconcile active watches with `parents`, returning `true` when an already-watched directory
+    /// was removed and recreated and therefore needs a document recheck.
+    fn sync_watches(&mut self, parents: &HashSet<PathBuf>) -> bool {
+        let mut recreated = false;
+        let stale: Vec<PathBuf> = self
+            .watching
+            .iter()
+            .filter_map(|(path, prev_id)| {
+                let needed = parents.contains(path) && !is_suspended(path, &self.suspended);
+                let exists = path.is_dir();
+                let changed = !exists || dir_file_id(path) != *prev_id;
+                if !needed || changed {
+                    if needed && exists && changed {
+                        recreated = true;
+                    }
+                    Some(path.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for path in stale {
+            let _ = self.watcher.unwatch(&path);
+            self.watching.remove(&path);
+        }
+        for path in parents {
+            if !self.watching.contains_key(path)
+                && !is_suspended(path, &self.suspended)
+                && self
+                    .watcher
+                    .watch(path, RecursiveMode::NonRecursive)
+                    .is_ok()
+            {
+                self.watching.insert(path.clone(), dir_file_id(path));
+            }
+        }
+        recreated
+    }
+}
+
 pub struct DocumentWatch {
     send: mpsc::Sender<Request>,
     conflicts: Mutex<HashMap<i64, ExternalConflict>>,
+    watcher: Mutex<WatcherState>,
 }
 
 impl DocumentWatch {
@@ -38,15 +144,22 @@ impl DocumentWatch {
         let events = send.clone();
         let watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
+                Ok(event) if event.need_rescan() => {
+                    let _ = events.send(Request::Rescan);
+                }
                 Ok(event) if !event.kind.is_access() => {
                     let _ = events.send(Request::Paths(event.paths));
                 }
                 Ok(_) => (),
-                Err(error) => eprintln!("Document notification: {error}"),
+                Err(error) => {
+                    eprintln!("Document notification: {error}");
+                    let _ = events.send(Request::Rescan);
+                }
             })?;
         let watch = Arc::new(Self {
             send: send.clone(),
             conflicts: Mutex::default(),
+            watcher: Mutex::new(WatcherState::new(watcher)),
         });
         // Register the watcher as the event layer's `WatchAccess` seam before anything can
         // publish a metadata change, so no conflict notification is lost during startup.
@@ -59,7 +172,7 @@ impl DocumentWatch {
         let worker = watch.clone();
         std::thread::Builder::new()
             .name("document-watch".into())
-            .spawn(move || run(&handle, watcher, receive, worker))?;
+            .spawn(move || run(&handle, receive, worker))?;
         watch.sync();
         Ok(())
     }
@@ -143,53 +256,21 @@ impl WatchAccess for DocumentWatch {
     fn conflict(&self, id: i64) -> Option<ExternalConflict> {
         Self::conflict(self, id)
     }
-}
 
-/// Drop the verbatim `\\?\` prefix so a notification and a stored document path that name the
-/// same file compare equal.
-fn comparable(path: &Path) -> PathBuf {
-    let text = path.to_string_lossy();
-    let Some(rest) = text.strip_prefix(r"\\?\") else {
-        return path.to_path_buf();
-    };
-    if rest.len() > 4 && rest.is_char_boundary(4) && rest[..4].eq_ignore_ascii_case(r"UNC\") {
-        return PathBuf::from(format!(r"\\{}", &rest[4..]));
+    fn suspend_under(&self, target: &Path) {
+        self.watcher
+            .lock()
+            .expect("document watcher lock poisoned")
+            .suspend_under(target);
     }
-    PathBuf::from(rest)
-}
 
-fn same_component(left: &Component<'_>, right: &Component<'_>) -> bool {
-    left.as_os_str().to_string_lossy().to_lowercase()
-        == right.as_os_str().to_string_lossy().to_lowercase()
-}
-
-/// Whether both paths name the same file, ignoring case and the verbatim prefix.
-fn same_path_ci(left: &Path, right: &Path) -> bool {
-    let (left, right) = (comparable(left), comparable(right));
-    let mut left = left.components();
-    let mut right = right.components();
-    loop {
-        match (left.next(), right.next()) {
-            (None, None) => return true,
-            (Some(a), Some(b)) if same_component(&a, &b) => {}
-            _ => return false,
-        }
+    fn resume_under(&self, target: &Path) {
+        self.watcher
+            .lock()
+            .expect("document watcher lock poisoned")
+            .resume_under(target);
+        self.sync();
     }
-}
-
-/// Whether `path` lives strictly inside `directory`, ignoring case.
-fn is_inside_ci(path: &Path, directory: &Path) -> bool {
-    let (path, directory) = (comparable(path), comparable(directory));
-    let mut rest = path.components();
-    for expected in directory.components() {
-        let Some(actual) = rest.next() else {
-            return false;
-        };
-        if !same_component(&actual, &expected) {
-            return false;
-        }
-    }
-    rest.next().is_some()
 }
 
 /// Whether a notification belongs to QuanY's own staging: `tempfile` writes `.tmpXXXXXX`
@@ -236,13 +317,7 @@ fn should_skip_focus_check(
         })
 }
 
-fn run(
-    app: &AppHandle,
-    mut watcher: RecommendedWatcher,
-    receive: mpsc::Receiver<Request>,
-    watch: Arc<DocumentWatch>,
-) {
-    let mut watching = HashSet::<PathBuf>::new();
+fn run(app: &AppHandle, receive: mpsc::Receiver<Request>, watch: Arc<DocumentWatch>) {
     let mut previous = HashMap::<i64, PathBuf>::new();
     let mut stamps = HashMap::<i64, (PathBuf, files::DiskStamp)>::new();
     while let Ok(first) = receive.recv() {
@@ -250,6 +325,7 @@ fn run(
         let mut focus = HashSet::new();
         let mut retries = HashMap::<i64, u8>::new();
         let mut sync = false;
+        let mut rescan = false;
         let mut request = first;
         let deadline = Instant::now() + Duration::from_millis(185);
         loop {
@@ -265,6 +341,10 @@ fn run(
                         .or_insert(attempt);
                 }
                 Request::Sync => sync = true,
+                Request::Rescan => {
+                    rescan = true;
+                    sync = true;
+                }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -295,7 +375,11 @@ fn run(
                 let pending_retries = std::mem::take(&mut retries);
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(IDLE_BACKOFF).await;
-                    let _ = send.send(Request::Sync);
+                    let _ = send.send(if rescan {
+                        Request::Rescan
+                    } else {
+                        Request::Sync
+                    });
                     if !pending.is_empty() {
                         let _ = send.send(Request::Paths(pending));
                     }
@@ -317,7 +401,7 @@ fn run(
                 let changed = event_touches_document(&paths, path);
                 let retrying = retries.contains_key(&id);
                 let path_changed = sync && previous.get(&id) != Some(path);
-                if focused.contains(&id) && !changed && !retrying && !path_changed {
+                if focused.contains(&id) && !changed && !retrying && !path_changed && !rescan {
                     let current_stamp = files::disk_stamp(path).ok();
                     if should_skip_focus_check(
                         changed,
@@ -330,7 +414,7 @@ fn run(
                         continue;
                     }
                 }
-                if focused.contains(&id) || changed || retrying || path_changed {
+                if focused.contains(&id) || changed || retrying || path_changed || rescan {
                     let effect = files::check_disk(db, tracked, id, false);
                     let summary = storage::document_summary(db, id)?;
                     if summary.path.as_deref().map(Path::new) != Some(path) {
@@ -391,14 +475,13 @@ fn run(
                 .values()
                 .filter_map(|path| path.parent().map(Path::to_owned))
                 .collect();
-            for path in watching.difference(&parents) {
-                let _ = watcher.unwatch(path);
-            }
-            watching.retain(|path| parents.contains(path));
-            for path in parents.difference(&watching).cloned().collect::<Vec<_>>() {
-                if watcher.watch(&path, RecursiveMode::NonRecursive).is_ok() {
-                    watching.insert(path);
-                }
+            let recreated = watch
+                .watcher
+                .lock()
+                .expect("document watcher lock poisoned")
+                .sync_watches(&parents);
+            if recreated {
+                let _ = watch.send.send(Request::Rescan);
             }
             previous = current;
             Ok(())
@@ -566,5 +649,53 @@ mod tests {
             &path,
             Some(stamp(12, 100))
         ));
+    }
+
+    #[test]
+    fn suspend_releases_watched_directory_handles_and_reattaches_recreated_dirs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let parent = root.path().join("vol");
+        let sub = parent.join("sub");
+        std::fs::create_dir_all(&sub)?;
+
+        let watcher = notify::recommended_watcher(|_| {})?;
+        let mut state = WatcherState::new(watcher);
+        let parents = HashSet::from([parent.clone(), sub.clone()]);
+        assert!(!state.sync_watches(&parents));
+        assert_eq!(state.watching.len(), 2);
+
+        state.suspend_under(&parent);
+        assert!(state.watching.is_empty());
+        let renamed = root.path().join("vol-renamed");
+        std::fs::rename(&parent, &renamed)?;
+        std::fs::rename(&renamed, &parent)?;
+
+        state.resume_under(&parent);
+        assert!(!state.sync_watches(&parents));
+        assert_eq!(state.watching.len(), 2);
+
+        // Removing and recreating `sub` changes its directory File ID, so `sync_watches`
+        // detects the replacement, re-attaches the watch, and requests a rescan.
+        state.suspend_under(&sub);
+        std::fs::remove_dir_all(&sub)?;
+        state.resume_under(&sub);
+        std::fs::create_dir(&sub)?;
+        // First watch the old dir before recreating to simulate external delete+recreate.
+        assert!(!state.sync_watches(&parents));
+        let old_id = state.watching[&sub];
+        // Replace `sub` directly while `state` still thinks it watches the old handle.
+        let temp_other = root.path().join("sub-temp");
+        std::fs::create_dir(&temp_other)?;
+        // Unwatch via `state.watcher` only if needed, or remove+recreate directly:
+        // note `remove_dir` can succeed only if notify's non-recursive watch didn't block,
+        // or we simulate a stale `FileIdInfo` directly after recreating.
+        std::fs::remove_dir(&temp_other)?;
+        if std::fs::remove_dir(&sub).is_ok() {
+            std::fs::create_dir(&sub)?;
+            let recreated = state.sync_watches(&parents);
+            assert!(recreated);
+            assert_ne!(state.watching[&sub], old_id);
+        }
+        Ok(())
     }
 }

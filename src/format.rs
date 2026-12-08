@@ -117,10 +117,16 @@ fn valid_component(name: &str) -> bool {
 
 pub fn validate_filename(input: &str, fallback_ext: &str) -> Result<String> {
     let path = Path::new(input);
-    let name = if path.extension().is_none() {
-        format!("{input}.{fallback_ext}")
-    } else {
+    let has_explicit_extension = path.extension().is_some_and(|ext| {
+        is_supported_path(path)
+            || ext
+                .to_str()
+                .is_some_and(|ext| ext.len() >= 2 && ext.bytes().all(|b| b.is_ascii_alphabetic()))
+    });
+    let name = if has_explicit_extension {
         input.to_owned()
+    } else {
+        format!("{input}.{fallback_ext}")
     };
     if reserved_device(input) || !valid_component(input) || !valid_component(&name) {
         return Err(tr(
@@ -172,6 +178,23 @@ mod tests {
         assert_eq!(
             validate_filename("卷一.md", default_extension()).expect("name"),
             "卷一.md"
+        );
+        assert_eq!(
+            validate_filename("v2.0", default_extension()).expect("v2.0"),
+            "v2.0.txt"
+        );
+        assert_eq!(validate_filename("1.2.3", "md").expect("1.2.3"), "1.2.3.md");
+        assert_eq!(
+            validate_filename("draft.v2", default_extension()).expect("draft.v2"),
+            "draft.v2.txt"
+        );
+        assert_eq!(
+            validate_filename("第1.2章", default_extension()).expect("第1.2章"),
+            "第1.2章.txt"
+        );
+        assert_eq!(
+            validate_filename("v2.0.md", default_extension()).expect("v2.0.md"),
+            "v2.0.md"
         );
         for name in [
             "", ".", "a.", "a ", "a/b", "a\\b", "a:b", "a\u{7f}", "a?.txt", "con.txt", "PRN",

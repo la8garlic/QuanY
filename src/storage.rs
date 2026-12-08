@@ -377,9 +377,26 @@ fn relocate_portable_paths(db: &mut Connection, dir: &Path) -> Result<()> {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut update =
                 tx.prepare(&format!("UPDATE {table} SET {column}=?1 WHERE rowid=?2"))?;
+            let mut has_collision = (table == "documents")
+                .then(|| {
+                    tx.prepare("SELECT EXISTS(SELECT 1 FROM documents WHERE path=?1 AND rowid<>?2)")
+                })
+                .transpose()?;
             for (id, path) in paths {
                 if let Some(relative) = portable_relative_path(Path::new(&path), previous) {
-                    update.execute(params![dir.join(relative).to_string_lossy(), id])?;
+                    let rewritten = dir.join(relative);
+                    let target = rewritten.to_string_lossy();
+                    if let Some(check) = has_collision.as_mut() {
+                        let collides: bool =
+                            check.query_row(params![target, id], |row| row.get(0))?;
+                        if collides {
+                            eprintln!(
+                                "Warning: skipping portable path relocation for document {id} ({path} -> {target}): target path already exists in library"
+                            );
+                            continue;
+                        }
+                    }
+                    update.execute(params![target, id])?;
                 }
             }
         }
@@ -1083,6 +1100,47 @@ mod tests {
 
             delete_layout_snapshot(db, named)?;
             assert!(read_layout_snapshot(db, named)?.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn relocate_portable_paths_skips_unique_path_collisions_instead_of_crashing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        library.access(|Session { db, .. }| {
+            set_pref(db, "portable_location", &r"C:\USB\QuanY")?;
+            let new_root = Path::new(r"D:\Portable\QuanY");
+            // Both the pre-relocation row and a row already pointing at the new root exist.
+            db.execute(
+                "INSERT INTO documents(path,body,modified) VALUES(?1,'old copy',0)",
+                [r"C:\USB\QuanY\Drafts\章.txt"],
+            )?;
+            let old_id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO documents(path,body,modified) VALUES(?1,'new copy',0)",
+                [new_root.join(r"Drafts\章.txt").to_string_lossy()],
+            )?;
+            let new_id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO documents(path,body,modified) VALUES(?1,'other',0)",
+                [r"C:\USB\QuanY\Drafts\二.txt"],
+            )?;
+            let other_id = db.last_insert_rowid();
+
+            relocate_portable_paths(db, new_root)?;
+            assert_eq!(
+                document_summary(db, old_id)?.path.as_deref(),
+                Some(r"C:\USB\QuanY\Drafts\章.txt")
+            );
+            assert_eq!(
+                document_summary(db, new_id)?.path.as_deref(),
+                new_root.join(r"Drafts\章.txt").to_str()
+            );
+            assert_eq!(
+                document_summary(db, other_id)?.path.as_deref(),
+                new_root.join(r"Drafts\二.txt").to_str()
+            );
             Ok(())
         })
     }

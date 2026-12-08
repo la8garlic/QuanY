@@ -275,7 +275,7 @@ pub fn reopen_last_closed(app: &AppHandle, into: &str) -> Result<Option<WindowSe
                     };
                     let tx = db.transaction()?;
                     let mut layout = session::require(&tx, id)?;
-                    tracked.track(&tx, tab.doc_id)?;
+                    tracked.track_best_effort(&tx, tab.doc_id)?;
                     layout.insert_tab(tab.clone(), *position);
                     session::save(&tx, &mut layout)?;
                     tx.commit()?;
@@ -290,7 +290,7 @@ pub fn reopen_last_closed(app: &AppHandle, into: &str) -> Result<Option<WindowSe
                         plan.layout.id = manager.next_id();
                     }
                     for tab in &plan.layout.tabs {
-                        tracked.track(db, tab.doc_id)?;
+                        tracked.track_best_effort(db, tab.doc_id)?;
                     }
                     let layout = save_rebuilt(db, plan)?;
                     Reopened::Window(layout)
@@ -473,7 +473,7 @@ pub fn restore_layout_snapshot(
         let mut rebuilt = Vec::with_capacity(plan.len());
         for window in plan {
             for tab in &window.layout.tabs {
-                tracked.track(&tx, tab.doc_id)?;
+                tracked.track_best_effort(&tx, tab.doc_id)?;
             }
             rebuilt.push(save_rebuilt_in_tx(&tx, window)?);
         }
