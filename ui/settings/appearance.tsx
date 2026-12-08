@@ -25,7 +25,7 @@ export interface AppearanceProps extends SectionProps {
 
 export function AppearanceSection(props: AppearanceProps) {
   const { prefs, change, busy, themes, setThemes, themeNotice, setThemeNotice, fonts, fontsLoading, readFonts, run } = props;
-  const skin = t("纸张主题", "Paper theme"), font = t("正文默认预设", "Default writing preset");
+  const skin = t("外观主题", "Theme"), font = t("正文默认预设", "Default writing preset");
   const fontHelp = t("未指定本机正文字体时使用；点击会切回该预设。", "Used when no installed writing font is chosen; clicking switches back to this preset.");
   const size = t("正文字号", "Text size"), wrap = t("自动换行", "Wrap lines"), width = t("正文宽度", "Text width");
   const typewriter = t("打字机居中滚动", "Typewriter scrolling");

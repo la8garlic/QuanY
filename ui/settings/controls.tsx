@@ -27,10 +27,20 @@ export function Row({ label, help, children }: { label: string; help?: string; c
   </div>;
 }
 
-/** Three dots that preview a theme's paper, text and accent colours. */
+/** Miniature Chrome-style window preview built from the theme's own colour tokens. */
 function ThemeSwatch({ theme }: { theme: ResolvedTheme }) {
-  return <span className="theme-dots" aria-hidden="true">
-    {["canvas", "ink", "accent"].map(token => <i key={token} style={{ background: theme.colors[token] ?? "transparent" }} />)}
+  const chrome = theme.colors.chrome ?? "var(--chrome)";
+  const canvas = theme.colors.canvas ?? "var(--canvas)";
+  const accent = theme.colors.accent ?? "var(--accent)";
+  const ink = theme.colors.ink ?? "var(--ink)";
+  return <span className="theme-preview" style={{ background: canvas }} aria-hidden="true">
+    <span className="theme-preview-bar" style={{ background: chrome }}>
+      <span className="theme-preview-tab" style={{ background: canvas }} />
+    </span>
+    <span className="theme-preview-body">
+      <i className="theme-preview-h" style={{ background: accent }} />
+      <i className="theme-preview-line" style={{ background: ink }} />
+    </span>
   </span>;
 }
 
@@ -39,12 +49,14 @@ export function ThemeGrid({ themes, value, select }: {
   value: string;
   select(id: string): void;
 }) {
-  return <div className="theme-grid" role="group" aria-label={t("纸张主题", "Paper theme")}>
+  return <div className="theme-grid" role="group" aria-label={t("外观主题", "Theme")}>
     {themes.map(theme => <button type="button" key={theme.id} aria-pressed={theme.id === value}
       className={theme.builtin ? "theme-card" : "theme-card custom"} onClick={() => select(theme.id)}>
       <ThemeSwatch theme={theme} />
-      <span>{t(theme.name.zh, theme.name.en)}</span>
-      {!theme.builtin && <small>{t("自定义", "Custom")}</small>}
+      <span className="theme-card-label">
+        <span>{t(theme.name.zh, theme.name.en)}</span>
+        {!theme.builtin && <small>{t("自定义", "Custom")}</small>}
+      </span>
     </button>)}
   </div>;
 }

@@ -2,7 +2,7 @@
 
 [English](themes.en.md) · [使用指南](guide.zh-CN.md) · [返回首页](../README.md)
 
-泉涌（QuanY）内置 4 套纸张主题，同时支持把自定义主题写成纯数据 JSON 文件。
+泉涌（QuanY）内置 5 套主题（晴空蓝 `sky`［默认］、深夜黑 `night`、宣纸白 `paper`、薄雾灰 `mist`、松烟青纸 `sage`），同时支持把自定义主题写成纯数据 JSON 文件。
 主题文件**只包含颜色与名称**，不含任何 CSS 或脚本；所有色值都会经过严格白名单校验，
 因此一个主题文件永远无法注入样式或执行代码。
 
@@ -19,7 +19,7 @@
 
 最快的做法：打开 **设置中心 → 外观与排版**，点「导出当前主题模板」。
 泉涌会以当前主题为蓝本写出一份带完整字段与说明的 `.json`，
-文件名自动避让（`custom-paper.json` → `custom-paper-2.json` → `custom-paper-3.json`…），
+文件名自动避让（如 `custom-sky.json` → `custom-sky-2.json` → `custom-sky-3.json`…），
 **绝不覆盖你已有的文件**。
 
 改完 JSON 后点「重新加载」，所有已打开的窗口（主编辑窗、独立大纲窗口、设置窗）
@@ -33,10 +33,10 @@
 | 字段 | 必填 | 类型 | 说明 |
 | --- | --- | --- | --- |
 | `schema_version` | 是 | `1` | 固定为 `1` |
-| `id` | 是 | 字符串 | 安全标识符，正则 `^[a-z0-9][a-z0-9_-]{0,47}$`；不可与内置 `night` / `paper` / `mist` / `sage` 重名 |
+| `id` | 是 | 字符串 | 安全标识符，正则 `^[a-z0-9][a-z0-9_-]{0,47}$`；不可与内置 `sky` / `night` / `paper` / `mist` / `sage` 重名 |
 | `name` | 是 | 对象或字符串 | `{ "zh": "...", "en": "..." }`；写成单个字符串时中英文同名。1–64 字符，不含控制字符 |
 | `mode` | 是 | `"light"` \| `"dark"` | 决定 `color-scheme`、阴影与 Mermaid 明暗 |
-| `extends` | 否 | 内置主题 id | 继承哪一套基座；不填时 `light` 继承 `paper`，`dark` 继承 `night` |
+| `extends` | 否 | 内置主题 id | 继承哪一套基座；不填时 `light` 继承 `sky`，`dark` 继承 `night` |
 | `colors` | 否 | 对象 | 界面与纸张语义 Token，见下表 |
 | `syntax` | 否 | 对象 | 代码块语义高亮 Token，见下表 |
 | `chart` | 否 | 字符串数组 | 最多 8 个颜色，依次映射到 `--chart-1` … `--chart-8`；未填满的槽位沿用基座 |
@@ -107,8 +107,8 @@
 上面这份主题的 `ink`、`muted`、`panel`、其余全部 `syntax` 颜色以及 `chart` 的后 6 个槽位，
 都直接来自内置的 `sage`。
 
-`extends` 只能指向 4 套内置主题之一（不支持自定义主题互相继承，避免循环）。
-不写 `extends` 时按 `mode` 自动选择：`light` → `paper`，`dark` → `night`。
+`extends` 只能指向 5 套内置主题之一（不支持自定义主题互相继承，避免循环）。
+不写 `extends` 时按 `mode` 自动选择：`light` → `sky`，`dark` → `night`。
 
 ## 校验规则
 

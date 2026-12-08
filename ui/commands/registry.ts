@@ -122,9 +122,9 @@ export function buildCommands(ctx: CommandContext): AppCommand[] {
     },
     {
       id: "theme",
-      title: currentMode() === "dark" ? t("切换为宣纸白", "Switch to Rice paper") : t("切换为深夜黑", "Switch to Midnight"),
-      keywords: "theme 主题 明暗 light dark",
-      run: () => ctx.run(() => ctx.changePreference("theme", currentMode() === "dark" ? "paper" : "night")),
+      title: currentMode() === "dark" ? t("切换为晴空蓝", "Switch to Chrome Sky") : t("切换为深夜黑", "Switch to Midnight"),
+      keywords: "theme 主题 明暗 light dark sky",
+      run: () => ctx.run(() => ctx.changePreference("theme", currentMode() === "dark" ? "sky" : "night")),
     },
     ...installedThemes().map(theme => ({
       id: "theme-" + theme.id,

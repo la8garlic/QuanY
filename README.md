@@ -10,17 +10,17 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/release-v3.1.0-9e4c33?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-2c2926?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
+[![Release](https://img.shields.io/badge/release-v3.2.0-0b57d0?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-444746?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
 [![Windows CI](https://img.shields.io/github/actions/workflow/status/la8garlic/QuanY/windows.yml?branch=main&label=Windows%20x64&style=flat-square)](https://github.com/la8garlic/QuanY/actions/workflows/windows.yml)
-[![License](https://img.shields.io/badge/license-AGPL--3.0%20%7C%20Commercial-4e6e58?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/license-AGPL--3.0%20%7C%20Commercial-146c2e?style=flat-square)](LICENSE)
 
 [**下载安装包**](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) ·
 [**便携版**](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe) ·
 [**使用指南**](docs/guide.zh-CN.md) ·
 [**CLI 文档**](docs/cli.zh-CN.md) ·
 [**MCP 接入**](docs/mcp.zh-CN.md) ·
-[**v3.1.0 说明**](docs/releases/v3.1.0.zh-CN.md) ·
+[**v3.2.0 说明**](docs/releases/v3.2.0.zh-CN.md) ·
 [**English**](README.en.md)
 
 <br />
@@ -28,10 +28,10 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/main-window.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/main-window-light.png" />
-  <img src="docs/images/main-window.png" alt="泉涌 v3.1 主编辑窗口（自动适配深浅主题）" width="100%" />
+  <img src="docs/images/main-window.png" alt="泉涌主编辑窗口（自动适配深浅主题）" width="100%" />
 </picture>
 
-<sub>Markdown 所见即所得 · Chrome 风格标签栏 · 代码高亮与 KaTeX 公式 · 视觉折行光标标尺 · 纸边大纲刻度 · 外部脚本状态栏</sub>
+<sub>晴空蓝 / 深夜黑 · Markdown 所见即所得 · Chrome Refresh 无缝标签栏 · 代码高亮与 KaTeX 公式 · 纸边大纲刻度 · 外部脚本状态栏</sub>
 
 </div>
 
@@ -42,12 +42,12 @@
 - **纯粹的 TXT / Markdown 读写**：稿件直接以标准 `.txt` / `.md` 存放在本地目录，草稿与快照存于 SQLite 稿本。`.txt` 零渲染开销；`.md` 支持所见即所得、左右对照与纯净阅读（**Ctrl+E**），按需渲染代码高亮、KaTeX 公式、Mermaid 与 ECharts 图表，支持截屏直贴 `assets/`、选区贴链、纯净粘贴（**Ctrl+Shift+V**）、章节折叠、中文排版，以及 UTF-8 / UTF-16 / GB18030 无损兼容。
 - **多窗口克隆与高效导航**：Chrome 风格标签可自由拆窗与合并；支持将同一文档克隆到多个编辑窗同步对照（各自保留独立滚动、只读状态与撤销栈），并可用**窗口布局快照**一键保存和还原整套窗口排布；**Ctrl+K** 混合检索目录/草稿/命令/章节/行号，**Ctrl+Shift+F** 全文搜文件夹，**Ctrl+B** 独立大纲窗实时跟随当前聚焦稿件。
 - **人机同步改稿与双向数据管道**：外部工具与 AI 修改均以最小差异精准落笔，自动保留前置快照，并以暖琥珀色高亮与审阅胶囊支持逐处跳转、对比与一键撤回，配合 `base_version` 乐观并发防覆盖。提供内置零依赖 **MCP Server**（`quany mcp`）、完整 **Agent CLI**（`quany`）、不外泄正文的只读实时事件流（`watch`）与状态栏回写（`status-slot`，见 [`examples/typing-speed.py`](examples/typing-speed.py)），以及本机 `pipes.json` 外部管道。
-- **全链路性能优化与外观定制**：编辑器与 React 外壳解耦减少打字重绘；大纲与查找按文本树节点缓存，公式与图表按内容哈希缓存且按需加载；长文增量传输、纯 LF 快速解码、目录与字体扫描去重、窗口锁与原生 Win32 调用解耦，后端启用 `#![forbid(unsafe_code)]` 与 `unwrap_used = "deny"`。内置 4 套主题（深夜黑 / 宣纸白 / 暖灰护眼 / 松烟青纸）+ 纯 JSON 热重载主题、三区本机字体、打字机居中滚动与 4 档视觉折行光标提示。
+- **全链路性能优化与外观定制**：编辑器与 React 外壳解耦减少打字重绘；大纲与查找按文本树节点缓存，公式与图表按内容哈希缓存且按需加载；长文增量传输、纯 LF 快速解码、目录与字体扫描去重、窗口锁与原生 Win32 调用解耦，后端启用 `#![forbid(unsafe_code)]` 与 `unwrap_used = "deny"`。采用清爽的 Chrome Refresh / Material 3 视觉体系，内置 5 套主题（晴空蓝［默认］ / 深夜黑 / 宣纸白 / 薄雾灰 / 松烟青纸）+ 纯 JSON 热重载主题、三区本机字体、打字机居中滚动与 4 档视觉折行光标提示。
 
 <div align="center">
   <img src="docs/images/markdown-split.png" alt="泉涌 Markdown 左右对照模式与 Mermaid 流程图渲染" width="100%" />
   <br />
-  <sub>宣纸白主题 · Markdown 左右对照（Split View）· 实时 Mermaid 流程图与 GFM 表格</sub>
+  <sub>晴空蓝主题 · Markdown 左右对照（Split View）· 实时 Mermaid 流程图与 GFM 表格</sub>
 </div>
 
 ---
@@ -103,5 +103,5 @@ npm run distribute
 
 ## 文档与许可证
 
-- **文档**：[使用指南与备份](docs/guide.zh-CN.md) · [JSON 主题编写](docs/themes.zh-CN.md) · [Agent CLI](docs/cli.zh-CN.md) · [MCP 接入](docs/mcp.zh-CN.md) · [v3.1.0 发行说明](docs/releases/v3.1.0.zh-CN.md) · [参与开发](CONTRIBUTING.md) · [维护与发版](docs/maintaining.zh-CN.md) · [安全策略](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md)
+- **文档**：[使用指南与备份](docs/guide.zh-CN.md) · [JSON 主题编写](docs/themes.zh-CN.md) · [Agent CLI](docs/cli.zh-CN.md) · [MCP 接入](docs/mcp.zh-CN.md) · [v3.2.0 发行说明](docs/releases/v3.2.0.zh-CN.md) · [参与开发](CONTRIBUTING.md) · [维护与发版](docs/maintaining.zh-CN.md) · [安全策略](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md)
 - **许可证**：源码采用 **[AGPL-3.0-only](LICENSE)** 与**商业双许可**（个人与开源使用免费；闭源集成或二次分发需联系作者 la8garlic 获取商业授权）。「泉涌」「QuanY」名称及 `assets/` 图标保留商标权；`themes/` 内置配色与模板采用 [MIT 许可](themes/LICENSE)。详见 [NOTICE](NOTICE)。

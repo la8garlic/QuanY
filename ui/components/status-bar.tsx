@@ -121,17 +121,33 @@ export interface StatusBarProps {
   onToggleStats(): void;
 }
 
+/** Compact display label: show `parent / filename` while keeping the full disk path in the tooltip. */
+function compactPath(path: string): { dir: string; file: string } | null {
+  const normalized = path.replaceAll("\\", "/");
+  const slash = normalized.lastIndexOf("/");
+  if (slash < 0) return null;
+  const file = normalized.slice(slash + 1);
+  if (!file) return null;
+  const rest = normalized.slice(0, slash);
+  const parentSlash = rest.lastIndexOf("/");
+  const parent = parentSlash >= 0 ? rest.slice(parentSlash + 1) : rest;
+  return { dir: parent && !parent.endsWith(":") ? parent + " / " : "", file };
+}
+
 export function StatusBar(props: StatusBarProps) {
   const { editor, active, metric, activeFormat, markdownActive, reading, dirty, syncCount, pathLabel } = props;
   const showEncoding = active !== null && active.summary.encoding !== "utf-8";
   // Typewriter centring is a writing aid, so it only earns a slot while writing: the reading view
   // has no caret to centre and no document needs the chip before one is open.
   const showTypewriter = !reading && active !== null;
+  const compact = pathLabel ? compactPath(pathLabel) : null;
   return (
     <footer className="statusbar" data-chrome>
       <div className="status-left">
         {active && <i className={"status-dot" + (active.summary.is_draft ? " draft" : dirty ? " dirty" : "")} />}
-        {pathLabel && <span className="status-path" title={pathLabel}>{pathLabel}</span>}
+        {pathLabel && <span className="status-path" title={pathLabel}>
+          {compact ? <>{compact.dir && <span className="status-dir">{compact.dir}</span>}{compact.file}</> : pathLabel}
+        </span>}
         {active?.summary.is_draft && <button type="button" className={"status-chip draft-format format-" + activeFormat}
           aria-pressed={markdownActive} title={t("切换草稿 TXT / Markdown 模式", "Toggle draft TXT / Markdown mode")}
           onClick={() => editor.toggleDraftFormat(active.docId)}>{activeFormat.toUpperCase()}</button>}

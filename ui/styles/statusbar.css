@@ -1,28 +1,42 @@
 /**
  * The status strip and the out-of-process slots that share it.
  *
- * The strip is the only chrome that repaints on every keystroke, so it holds nothing but text
- * and small transparent buttons.
+ * Blends seamlessly into the canvas with a hair-thin top separator and clean Material 3 pill
+ * chips, keeping keystroke repaints lightweight and distraction-free.
  */
 
 .statusbar {
-  flex: 0 0 1.875rem; display: flex; justify-content: space-between; align-items: center; gap: .5625rem;
-  padding: 0 .8125rem; border-top: .0625rem solid var(--line); color: var(--subtle); font-size: .78125rem;
+  flex: 0 0 1.875rem; display: flex; justify-content: space-between; align-items: center; gap: .625rem;
+  padding: 0 .75rem; background: var(--canvas); border-top: .0625rem solid var(--line);
+  color: var(--subtle); font-size: .75rem;
 }
-.status-left { display: flex; align-items: center; gap: .375rem; min-width: 0; }
+.status-left { display: flex; align-items: center; gap: .4375rem; min-width: 0; }
 .status-dot { background: var(--saved); }
 .status-dot.draft { background: var(--draft); }
 .status-dot.dirty { background: var(--accent); }
-.status-path { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.status-path { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; color: var(--muted); }
+.status-dir { color: var(--subtle); }
 .status-chip, .sync-chip, .word-count { flex: none; white-space: nowrap; }
-.status-chip { display: flex; align-items: center; gap: .1875rem; border-radius: .625rem; padding: .0625rem .3125rem; font-size: .71875rem; background: var(--hover); color: var(--muted); }
-.status-chip:hover, .status-chip.locked, .sync-chip { color: var(--accent); }
-.sync-chip { font-size: .71875rem; }
+.status-chip {
+  display: inline-flex; align-items: center; gap: .25rem; height: 1.3125rem;
+  border-radius: 999px; padding: 0 .5625rem; font-size: .6875rem;
+  background: var(--surface); color: var(--muted);
+  transition: background-color 110ms ease, color 110ms ease;
+}
+.status-chip:hover { background: var(--surface-2); color: var(--ink); }
+.status-chip.locked, .sync-chip { color: var(--accent); }
+.sync-chip { font-size: .6875rem; }
 .status-chip svg { width: .75rem; height: .75rem; }
-.word-count { padding: .0625rem .375rem; border-radius: .625rem; font-variant-numeric: tabular-nums; }
-.word-count:hover, .word-count[aria-expanded="true"] { background: var(--hover); color: var(--ink); }
-/* Typewriter centring is a mode, so an on chip reads like the reading-view chip: accent on soft. */
-.status-chip.typewriter.on { background: var(--accent-soft); color: var(--accent); }
+.word-count {
+  height: 1.3125rem; padding: 0 .5625rem; border-radius: 999px; color: var(--muted);
+  font-variant-numeric: tabular-nums; transition: background-color 110ms ease, color 110ms ease;
+}
+.word-count:hover, .word-count[aria-expanded="true"] { background: var(--surface); color: var(--ink); }
+/* Typewriter centring is a mode, so an on chip reads like the reading-view chip: tonal accent pill. */
+.status-chip.typewriter.on { background: var(--accent-soft); color: var(--accent-ink); font-weight: 500; }
+@media (max-width: 640px) {
+  .status-dir { display: none; }
+}
 @media (max-width: 420px) {
   .status-path { display: none; }
 }
@@ -34,7 +48,7 @@
 /* External status bar slot, written by out-of-process plugins over the agent bridge. */
 .external-status {
   flex: none; display: flex; align-items: center; gap: .3125rem; min-width: 0;
-  color: var(--muted); font-size: .71875rem; white-space: nowrap;
+  color: var(--subtle); font-size: .6875rem; white-space: nowrap;
 }
 .external-status-item { overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .external-status-sep { color: var(--subtle); }
