@@ -108,7 +108,8 @@ pub async fn download_update(
         .expect("更新状态锁损坏")
         .take()
         .ok_or_else(|| tr("请先检查更新。", "Check for updates first."))?;
-    let update = staged.update;
+    let mut update = staged.update;
+    update.timeout = Some(Duration::from_secs(300));
     match update.download(|_, _| {}, || {}).await {
         Ok(bytes) => {
             *state.0.lock().expect("更新状态锁损坏") = Some(StagedUpdate {

@@ -39,13 +39,13 @@ fn closing_hashes() -> &'static Regex {
     CLOSING.get_or_init(|| Regex::new(r"[ \t]+#+[ \t]*$").expect("valid regex"))
 }
 
-/// `^(#{1,2})[ \t]+(.+)$` — a hand-written `#`/`##` heading in a plain-text manuscript.
+/// `^(#{1,2})[ \t\u{00A0}\u{3000}]+(.+)$` — a hand-written `#`/`##` heading in a plain-text manuscript.
 ///
-/// The whitespace is spelled `[ \t]` rather than `\s` on purpose: this build of `regex` is
+/// The whitespace is spelled explicitly rather than `\s` on purpose: this build of `regex` is
 /// compiled without the Perl classes, so `\s` and `\d` would fail to compile the pattern at all.
 fn hash_heading() -> &'static Regex {
     static HASH: OnceLock<Regex> = OnceLock::new();
-    HASH.get_or_init(|| Regex::new(r"^(#{1,2})[ \t]+(.+)$").expect("valid regex"))
+    HASH.get_or_init(|| Regex::new(r"^(#{1,2})[ \t\u{00A0}\u{3000}]+(.+)$").expect("valid regex"))
 }
 
 /// `第一章`, `第 12 回`, `第三卷` … — the chapter/volume wording a Chinese manuscript uses.
@@ -53,7 +53,7 @@ fn chapter_heading() -> &'static Regex {
     static CHAPTER: OnceLock<Regex> = OnceLock::new();
     CHAPTER.get_or_init(|| {
         Regex::new(
-            r"^第[ \t]*[0-9０-９〇零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[ \t]*[章节回卷幕]",
+            r"^第[ \t\u{00A0}\u{3000}]*[0-9０-９〇零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[ \t\u{00A0}\u{3000}]*[章节回卷幕]",
         )
         .expect("valid regex")
     })
@@ -280,5 +280,19 @@ mod tests {
         assert!(markdown("").is_empty());
         // A bare `#` has no title, so it is not a heading either.
         assert!(plain("#\n##").is_empty());
+    }
+
+    #[test]
+    fn plain_text_recognises_fullwidth_and_nbsp_spaces_in_headings() {
+        let body = "第\u{3000}一\u{3000}章 雾夜\n第\u{00A0}2\u{00A0}节 巷口\n#\u{3000}总纲\n##\u{00A0}分卷";
+        assert_eq!(
+            plain(body),
+            vec![
+                (1, "第\u{3000}一\u{3000}章 雾夜".to_owned(), 1),
+                (1, "第\u{00A0}2\u{00A0}节 巷口".to_owned(), 2),
+                (1, "总纲".to_owned(), 3),
+                (2, "分卷".to_owned(), 4),
+            ]
+        );
     }
 }

@@ -14,7 +14,19 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 #[tauri::command(rename_all = "snake_case")]
 pub async fn record_recent_document(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<()> {
     windows::require_editor(&window)?;
+    if app
+        .state::<windows::lifecycle::Coordinator>()
+        .writes_blocked()
+    {
+        return Ok(());
+    }
     with_library(app, move |app, _, Session { db, .. }| {
+        if app
+            .state::<windows::lifecycle::Coordinator>()
+            .writes_blocked()
+        {
+            return Ok(());
+        }
         let mut recent: Vec<i64> = storage::pref(db, "recent_documents")?;
         if recent.first() == Some(&doc_id) {
             return Ok(());

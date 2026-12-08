@@ -249,13 +249,19 @@ fn collect_names(records: &[NameRecord], table: &[u8], name_id: u16) -> Names {
         english: None,
         chinese: None,
     };
+    let mut zh_cn: Option<String> = None;
+    let mut zh_other: Option<String> = None;
     let mut fallback: Option<String> = None;
     for record in records.iter().filter(|record| record.name_id == name_id) {
         let Some(text) = decode_name(record, table, string_offset) else {
             continue;
         };
         if record.platform == 3 && is_chinese(record.language) {
-            names.chinese.get_or_insert(text);
+            if record.language == 0x0804 {
+                zh_cn.get_or_insert(text);
+            } else {
+                zh_other.get_or_insert(text);
+            }
             continue;
         }
         if record.platform == 3 && record.language == 0x0409 {
@@ -270,6 +276,7 @@ fn collect_names(records: &[NameRecord], table: &[u8], name_id: u16) -> Names {
             fallback = Some(text);
         }
     }
+    names.chinese = zh_cn.or(zh_other);
     if names.english.is_none() {
         names.english = fallback;
     }
@@ -395,7 +402,16 @@ fn registry_paths(hive: RegKey) -> Vec<String> {
 }
 
 /// The environment variables a `REG_EXPAND_SZ` font path is allowed to reference.
-const FONT_ENV_VARS: [&str; 4] = ["SystemRoot", "WINDIR", "LOCALAPPDATA", "USERPROFILE"];
+const FONT_ENV_VARS: [&str; 8] = [
+    "SystemRoot",
+    "WINDIR",
+    "LOCALAPPDATA",
+    "USERPROFILE",
+    "ProgramFiles",
+    "ProgramData",
+    "APPDATA",
+    "SystemDrive",
+];
 
 fn lookup_font_env(name: &str) -> Option<String> {
     FONT_ENV_VARS
@@ -906,5 +922,42 @@ mod tests {
         assert!(is_known_monospace("JetBrains Mono"));
         assert!(!is_known_monospace("Microsoft YaHei"));
         assert!(!is_known_monospace(""));
+    }
+
+    #[test]
+    fn simplified_chinese_wins_over_traditional_chinese_regardless_of_record_order() {
+        let font = sfnt(
+            &[
+                windows(1, 0x0409, "Noto Sans CJK"),
+                windows(1, 0x0404, "思源黑體"),
+                windows(1, 0x0804, "思源黑体"),
+            ],
+            None,
+        );
+        let faces = parse_font_bytes(&font);
+        assert_eq!(faces.len(), 1);
+        assert_eq!(faces[0].label, "思源黑体");
+
+        // Traditional Chinese remains the fallback when 0x0804 is absent.
+        let tc_only = sfnt(
+            &[
+                windows(1, 0x0409, "Taipei Sans"),
+                windows(1, 0x0404, "台北黑體"),
+            ],
+            None,
+        );
+        assert_eq!(parse_font_bytes(&tc_only)[0].label, "台北黑體");
+    }
+
+    #[test]
+    fn font_env_vars_include_common_windows_install_roots() {
+        for name in ["ProgramFiles", "ProgramData", "APPDATA", "SystemDrive"] {
+            assert!(
+                FONT_ENV_VARS
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(name)),
+                "missing {name} in FONT_ENV_VARS"
+            );
+        }
     }
 }

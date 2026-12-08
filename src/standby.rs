@@ -18,6 +18,8 @@ use winreg::{
 };
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const STARTUP_APPROVED_RUN: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const VALUE: &str = "QuanY";
 
 pub struct Standby(Mutex<Bindings>);
@@ -61,15 +63,48 @@ fn launch_command(exe: &std::path::Path) -> String {
     format!("\"{}\" --background", exe.display())
 }
 
+fn is_startup_approved(bytes: &[u8]) -> bool {
+    // Windows marks disabled StartupApproved entries with an odd leading status byte (e.g. 0x03).
+    bytes.first().is_none_or(|&byte| byte & 1 == 0)
+}
+
+fn delete_value_if_present(key: &RegKey, name: &str) -> io::Result<()> {
+    match key.delete_value(name) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn clear_startup_approved() -> io::Result<()> {
+    match RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(STARTUP_APPROVED_RUN, KEY_SET_VALUE)
+    {
+        Ok(key) => delete_value_if_present(&key, VALUE),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 fn startup_enabled(profile: &RuntimeProfile) -> io::Result<bool> {
     if !profile.capabilities.autostart {
         return Ok(false);
     }
     let run = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN, KEY_READ);
     let value = run.and_then(|key| key.get_value::<String, _>(VALUE));
-    match value {
-        Ok(cmd) => Ok(cmd == launch_command(&env::current_exe()?)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+    let matches_run = match value {
+        Ok(cmd) => cmd == launch_command(&env::current_exe()?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !matches_run {
+        return Ok(false);
+    }
+    let approved =
+        RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(STARTUP_APPROVED_RUN, KEY_READ);
+    match approved.and_then(|key| key.get_raw_value(VALUE)) {
+        Ok(raw) => Ok(is_startup_approved(&raw.bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
         Err(e) => Err(e),
     }
 }
@@ -98,8 +133,10 @@ pub fn set_autostart(
             RegKey::predef(HKEY_CURRENT_USER).create_subkey_with_flags(RUN, KEY_SET_VALUE)?;
         if enabled {
             run.set_value(VALUE, &launch_command(&env::current_exe()?))?;
+            clear_startup_approved()?;
         } else {
-            run.delete_value(VALUE)?;
+            delete_value_if_present(&run, VALUE)?;
+            clear_startup_approved()?;
         }
         startup_enabled(&profile)
     })()
@@ -317,4 +354,22 @@ pub fn install(app: &tauri::App) -> Result<()> {
         })
         .build(app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_approved_binary_flags_match_windows_task_manager_semantics() {
+        assert!(is_startup_approved(&[]));
+        assert!(is_startup_approved(&[
+            0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]));
+        assert!(is_startup_approved(&[0x06, 0, 0, 0]));
+        assert!(!is_startup_approved(&[
+            0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]));
+        assert!(!is_startup_approved(&[0x07, 0, 0, 0]));
+    }
 }

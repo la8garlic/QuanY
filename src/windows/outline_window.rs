@@ -122,6 +122,7 @@ pub fn open_outline(app: &AppHandle, host_id: &str) -> Result<bool> {
         let panel = window.outer_size()?;
         let spot = place_beside(host_rect, (panel.width, panel.height), area, gap);
         window.set_position(PhysicalPosition::new(spot.x, spot.y))?;
+        window.set_size(tauri::PhysicalSize::new(spot.width, spot.height))?;
         Ok(())
     })();
     let shown = placed.and_then(|()| native::show_when_ready(app, &window, true));
