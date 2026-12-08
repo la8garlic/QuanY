@@ -9,6 +9,8 @@ import { FileText } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { errorText, t } from "../i18n";
 import { ipc, listen, type CachedOutline } from "../ipc";
+import { plainOutlineTitle } from "../navigation/outline-markdown";
+import { OutlineTitle } from "../navigation/outline-title";
 import { PanelShell, PanelTitlebar, usePanelChrome } from "./chrome";
 
 const VIRTUAL_AFTER = 120;
@@ -76,10 +78,10 @@ export function OutlineWindow() {
   const row = (index: number) => {
     const item = items[index]!;
     return (
-      <button type="button" key={index} title={item.title}
+      <button type="button" key={index} title={plainOutlineTitle(item.title)}
         className={"toc-item level-" + item.level + (index === cached.active_index ? " current" : "")}
         aria-current={index === cached.active_index ? "true" : undefined}
-        onClick={() => jump(index, item.line)}>{item.title}</button>
+        onClick={() => jump(index, item.line)}><OutlineTitle text={item.title} /></button>
     );
   };
 

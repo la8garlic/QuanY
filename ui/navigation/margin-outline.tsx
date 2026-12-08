@@ -10,6 +10,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import type { OutlineItem } from "../formats";
 import { t } from "../i18n";
+import { plainOutlineTitle } from "./outline-markdown";
+import { OutlineTitle } from "./outline-title";
 import type { OutlineState } from "./use-outline";
 
 /** More ticks than this cannot be told apart, so a long document is sampled. */
@@ -138,10 +140,10 @@ export function MarginOutline({ outline, suppressed, avoidTop, avoidBottom, jump
   const start = virtual ? Math.max(0, Math.floor(scrollTop / rowHeight) - 15) : 0;
   const end = virtual ? Math.min(items.length, Math.ceil((scrollTop + viewport) / rowHeight) + 15) : items.length;
   const row = (item: OutlineItem, index: number) => (
-    <button type="button" key={item.pos} title={item.title}
+    <button type="button" key={item.pos} title={plainOutlineTitle(item.title)}
       className={"toc-item level-" + item.level + (index === currentIndex ? " current" : "")}
       aria-current={index === currentIndex ? "true" : undefined}
-      onClick={() => { setOpen(false); jump(item); }}>{item.title}</button>
+      onClick={() => { setOpen(false); jump(item); }}><OutlineTitle text={item.title} /></button>
   );
 
   return (
@@ -153,7 +155,8 @@ export function MarginOutline({ outline, suppressed, avoidTop, avoidBottom, jump
         {ticks.map(tick => (
           <button type="button" key={tick.item.pos} className={"tick-line" + (tick.index === currentIndex ? " active" : "")}
             style={{ top: `calc(${Math.min(1, Math.max(0, tick.item.ratio)) * 100}% - 1px)` }}
-            title={tick.item.title} aria-label={t("跳到", "Jump to") + " " + tick.item.title}
+            title={plainOutlineTitle(tick.item.title)}
+            aria-label={t("跳到", "Jump to") + " " + plainOutlineTitle(tick.item.title)}
             onClick={() => jump(tick.item)} />
         ))}
       </div>

@@ -20,7 +20,7 @@ import { errorText, locale, t } from "./i18n";
 import { desktop, ipc, type DocId, type TabId } from "./ipc";
 import { buildTreeRows, type TreeRow } from "./navigation/folder-tree";
 import { MarginOutline } from "./navigation/margin-outline";
-import { useOutline, usePublishOutline } from "./navigation/use-outline";
+import { useOutline, usePublishOutline, type OutlineState } from "./navigation/use-outline";
 import { useOutlineWindow } from "./navigation/use-outline-window";
 import { useWorkspaceTree } from "./navigation/use-workspace-tree";
 import { defaultPrefs, usePreferences, type FontPreset, type Preferences, type StatusMetric } from "./preferences";
@@ -57,6 +57,13 @@ export function App() {
   const host = useRef<HTMLDivElement>(null);
   const pool = useRef<TabPool | null>(null);
   const overlays = useOverlayStack();
+  /**
+   * Whether the reader is on screen, readable from handlers that run outside a render — the
+   * outline's jump and the `doc-jump` event both have to route to the reader instead of the
+   * editor that it is covering.
+   */
+  const readingRef = useRef(overlays.reading);
+  readingRef.current = overlays.reading;
   /** Filled in by the document actions; the session calls it when paths are dropped on us. */
   const incomingDrops = useRef<(paths: string[]) => Promise<void>>(async () => {});
   const applyEditorPrefs = useCallback((next: Preferences) => pool.current?.setPreferences(next), []);
@@ -78,7 +85,7 @@ export function App() {
     void action().catch(error => report(error, docId));
   }, [report]);
 
-  const session = useWindowSession({ host, pool, preferences, dropPaths: incomingDrops, overlays, report });
+  const session = useWindowSession({ host, pool, preferences, dropPaths: incomingDrops, overlays, report, readingRef });
   const { editor, layout, windows, documents, mergePreview, externalDrag, windowState, focus, receiveLayout } = session;
 
   /** Whether the standalone outline window is on screen; the host owns the answer and broadcasts it. */
@@ -124,13 +131,30 @@ export function App() {
   const outlineNeeded = prefs.margin_outline || outlineOpen || overlays.control === "hub";
   /** The headings of the visible document, shared by the margin ruler, the hub and the outline window. */
   const outline = useOutline(editor ?? null, activeFormat, outlineNeeded);
+  /**
+   * The heading the reader is actually showing. The caret does not move while the reader scrolls,
+   * so the caret-derived `outline.currentIndex` would freeze on whatever line was last edited;
+   * while reading, the visible heading wins everywhere the outline is drawn or published.
+   */
+  const [readerLine, setReaderLine] = useState<number | null>(null);
+  const effectiveOutline = useMemo<OutlineState>(() => {
+    if (!overlays.reading || !outline.items.length) return outline;
+    let currentIndex = -1;
+    if (readerLine !== null) {
+      for (let index = 0; index < outline.items.length; index++) {
+        if (outline.items[index]!.line > readerLine) break;
+        currentIndex = index;
+      }
+    }
+    return currentIndex === outline.currentIndex ? outline : { items: outline.items, currentIndex };
+  }, [outline, overlays.reading, readerLine]);
   /** What the standalone outline window shows as "the document it follows". */
   const activeDocTitle = activeSummary
     ? (activeSummary.path
       ? stripExtension(activeSummary.name ?? fileName(activeSummary.path))
       : activeSummary.name ?? t("未命名草稿", "Untitled draft"))
     : "";
-  const publishOutlineNow = usePublishOutline(outline, activeId, activeDocTitle, outlineOpen);
+  const publishOutlineNow = usePublishOutline(effectiveOutline, activeId, activeDocTitle, outlineOpen);
   const diskConflict = useSyncExternalStore(
     useCallback((receive: () => void) => editor ? editor.subscribeConflicts(receive) : () => {}, [editor]),
     useCallback(() => activeId !== null && editor ? editor.conflict(activeId) : undefined, [editor, activeId]),
@@ -142,6 +166,9 @@ export function App() {
   );
   // Leaving a `.md` tab must never strand the reader over a plain-text document.
   useEffect(() => { if (!markdownActive) overlays.setReading(false); }, [markdownActive, overlays]);
+  // A scroll position belongs to one document and one visit: a new tab, or leaving the reader,
+  // must not leave a stale heading lit in the outline or published to the outline window.
+  useEffect(() => { setReaderLine(null); }, [activeId, overlays.reading]);
 
   const canMerge = windows.some(window => window.id !== desktop.label);
   const dirty = Boolean(active && (active.summary.pending || editor!.dirty(active.tabId)));
@@ -188,7 +215,7 @@ export function App() {
     dropTab, detach, openElsewhere, openFile, openInNewWindow, goto, jump, openHit, checkpoint, reopen,
     openFolder, newWindow, openAdjacent, formatProse,
   } = useDocumentActions({
-    pool, layout, windows, documents, windowState, currentPrefs, overlays,
+    pool, layout, windows, documents, windowState, currentPrefs, overlays, readingRef,
     focus, receiveLayout, jumpTarget: session.jumpTarget, run, notify,
     noticeCleared: id => setNotice(previous => previous?.docId === id ? null : previous),
     dropPaths: incomingDrops,
@@ -442,14 +469,18 @@ export function App() {
         {overlays.reading && markdownActive && active && (
           <Suspense fallback={null}>
             <MarkdownReader body={readerBody} docId={active.summary.is_draft ? null : active.docId} scrollFraction={reading.scroll.current}
-              shortcut={prefs.shortcuts.toggleReading} exit={reading.toggle} />
+              shortcut={prefs.shortcuts.toggleReading} outlineOpen={outlineOpen}
+              onToggleOutline={() => openOutlinePanel(ipc.toggleOutlineWindow)}
+              onActiveLineChange={setReaderLine}
+              exit={reading.toggle} />
           </Suspense>
         )}
-        {/* The paper-edge ruler steps aside for the reader, the find bar and the bottom banners. */}
-        {!overlays.reading && prefs.margin_outline && (
-          <MarginOutline outline={outline} suppressed={outlineOpen}
-            avoidTop={Boolean(overlays.find)}
-            avoidBottom={Boolean(remoteChanges?.showPill) || Boolean(notice) || Boolean(diskConflict)}
+        {/* The paper-edge ruler stays during the reading view — the reader needs it most — but
+            steps below the reader's toolbar and above any bottom banner. */}
+        {prefs.margin_outline && (
+          <MarginOutline outline={effectiveOutline} suppressed={outlineOpen}
+            avoidTop={Boolean(overlays.find) || overlays.reading}
+            avoidBottom={!overlays.reading && (Boolean(remoteChanges?.showPill) || Boolean(notice) || Boolean(diskConflict))}
             jump={jump} openOutline={() => openOutlinePanel(ipc.openOutlineWindow)} />
         )}
         <Suspense fallback={null}>
@@ -476,9 +507,11 @@ export function App() {
       </section>
       {editor && <StatusBar editor={editor} active={active} metric={prefs.status_metric} activeFormat={activeFormat}
         markdownActive={markdownActive} mdEditMode={prefs.md_edit_mode} reading={overlays.reading} dirty={dirty}
+        typewriter={prefs.typewriter}
         syncCount={syncCount} pathLabel={pathLabel}
         toggleReadingHint={prefs.shortcuts.toggleReading} statsOpen={overlays.statsOpen}
         onToggleReading={reading.toggle} onToggleMdMode={() => run(() => changePreference("md_edit_mode", prefs.md_edit_mode === "split" ? "live" : "split"))} onResumeEditing={tabId => readOnly(tabId, false)}
+        onToggleTypewriter={() => run(() => changePreference("typewriter", !prefs.typewriter))}
         onConvert={overlays.openConvert} onToggleDraftFormat={docId => editor.toggleDraftFormat(docId)}
         onToggleStats={overlays.toggleStats} />}
       {overlays.statsOpen && editor && <StatsPopup editor={editor} metric={prefs.status_metric}
@@ -486,7 +519,7 @@ export function App() {
       {overlays.menu && <Popup menu={overlays.menu} close={overlays.closeMenu} />}
       <Suspense fallback={null}>
         {layout && editor && overlays.control === "hub" && (
-          <CommandHub rows={rows} commands={paletteCommands(commands, prefs)} body={editor} outline={outline}
+          <CommandHub rows={rows} commands={paletteCommands(commands, prefs)} body={editor} outline={effectiveOutline}
             goto={goto} jump={jump} close={overlays.closeControl}
             chooseFolder={() => run(chooseFolder)}
             unbindFolder={() => run(() => ipc.setFolder(null))}

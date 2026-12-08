@@ -206,12 +206,14 @@
   z-index: 2;
   display: flex;
   justify-content: flex-end;
+  gap: .35rem;
   padding: .5rem .75rem;
   background: linear-gradient(var(--canvas) 72%, transparent);
   pointer-events: none;
 }
 .md-reader-toolbar button { pointer-events: auto; }
-.md-reader-exit {
+.md-reader-exit,
+.md-reader-outline {
   display: inline-flex;
   align-items: center;
   gap: .3rem;
@@ -222,14 +224,31 @@
   color: var(--muted);
   font-size: .78rem;
 }
-.md-reader-exit:hover { color: var(--ink); background: var(--hover); }
-.md-reader-exit svg { width: .85rem; height: .85rem; }
+.md-reader-exit:hover,
+.md-reader-outline:hover { color: var(--ink); background: var(--hover); }
+.md-reader-exit svg,
+.md-reader-outline svg { width: .85rem; height: .85rem; }
 .md-reader-exit kbd { color: var(--subtle); font: .68rem var(--ui-font); }
+/* The toggle stays lit while the standalone outline window is on screen. */
+.md-reader-outline.on { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+
+/* One soft wash over the heading a jump landed on, the same pulse the editor gives its own line. */
+@keyframes jump-flash {
+  from { background-color: color-mix(in srgb, var(--accent) 18%, transparent); }
+  to { background-color: transparent; }
+}
+.md-reader-sheet .md-jump-flash { animation: jump-flash 850ms ease-out forwards; border-radius: 4px; }
+@media (prefers-reduced-motion: reduce) {
+  .md-reader-sheet .md-jump-flash { animation: none; }
+}
 
 .md-reader-sheet {
   width: min(var(--sheet-max), calc(100% - 2 * var(--gutter)));
   margin-inline: auto;
-  padding: 8px 0 96px;
+  /* Half a viewport of paper below the last line, so a heading near the end can still be scrolled
+     up to the comfortable reading position instead of sticking to the bottom edge. Printing
+     flattens this back to `0`. */
+  padding: 8px 0 max(96px, 50vh);
   color: var(--ink);
   font: var(--text-size)/var(--leading) var(--writing-font);
   letter-spacing: .014em;
@@ -620,7 +639,7 @@
   scrollbar-width: thin;
   scrollbar-color: var(--border) transparent;
 }
-.md-split-preview .md-reader-sheet { padding: 26px 0 72px; width: min(var(--sheet-max), calc(100% - 32px)); }
+.md-split-preview .md-reader-sheet { padding: 26px 0 max(72px, 50vh); width: min(var(--sheet-max), calc(100% - 32px)); }
 @media (max-width: 900px) {
   .md-split-preview .md-reader-sheet { padding-top: 18px; }
 }

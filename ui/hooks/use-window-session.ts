@@ -14,7 +14,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { desktop, ipc, listen, type DocId, type DocumentData, type DocumentSummary, type RuntimeInfo, type TabId, type WindowSession } from "../ipc";
 import { parsePreferences, usePreferences } from "../preferences";
 import { TabPool } from "../tabs";
-import { moveToLine } from "../editor/reveal";
+import { jumpReaderToLine } from "../markdown/reader-nav";
+import { moveToLine, placeCaret } from "../editor/reveal";
 import type { OverlayStack } from "./use-overlay-stack";
 
 export interface WindowSessionOptions {
@@ -28,6 +29,8 @@ export interface WindowSessionOptions {
   overlays: OverlayStack;
   /** The editor pool; the window creates it, so preferences can reach it before it mounts. */
   pool: { current: TabPool | null };
+  /** True while the reading view covers this editor, so a jump scrolls the page instead. */
+  readingRef: { readonly current: boolean };
   /** Surface an error in the save bar. */
   report(error: unknown, docId?: DocId | null): void;
 }
@@ -38,7 +41,7 @@ export interface WindowSessionOptions {
  * `pool` is the live ref (safe to use from event handlers at any time); `editor` is the same
  * object mirrored into state, so render code can subscribe to it with `useSyncExternalStore`.
  */
-export function useWindowSession({ host, pool, preferences, dropPaths, overlays, report }: WindowSessionOptions) {
+export function useWindowSession({ host, pool, preferences, dropPaths, overlays, readingRef, report }: WindowSessionOptions) {
   const { currentPrefs, receivePrefs, syncPref } = preferences;
   const { setFind } = overlays;
   const [editor, setEditor] = useState<TabPool | null>(null);
@@ -105,6 +108,20 @@ export function useWindowSession({ host, pool, preferences, dropPaths, overlays,
   }, [report, setFind]);
 
   /**
+   * Honour a jump in the reading view, where scrolling the editor would be invisible.
+   *
+   * Returns `false` when the reader is not the surface on screen, so the caller keeps its normal
+   * editor behaviour. The caret is parked on the line without focus or scrolling: it is the
+   * bookmark the reader returns to, and moving it must not drag the typewriter or the page.
+   */
+  const jumpInReader = useCallback((mounted: TabPool, tabId: TabId, line: number) => {
+    if (!readingRef.current || mounted.activeTabId !== tabId) return false;
+    if (!jumpReaderToLine(line, true)) return false;
+    placeCaret(mounted, tabId, line);
+    return true;
+  }, [readingRef]);
+
+  /**
    * A jump or a focus is remembered until its viewport is actually on screen.
    *
    * The pool reports a structural change every time the visible viewport moves, which is exactly
@@ -116,14 +133,18 @@ export function useWindowSession({ host, pool, preferences, dropPaths, overlays,
     if (jump && mounted.active?.tabId === jump.id) {
       jumpTarget.current = null;
       focusTarget.current = null;
-      requestAnimationFrame(() => { if (alive.current) moveToLine(mounted, jump.id, jump.line); });
+      requestAnimationFrame(() => {
+        if (!alive.current) return;
+        if (jumpInReader(mounted, jump.id, jump.line)) return;
+        moveToLine(mounted, jump.id, jump.line);
+      });
     }
     if (focusTarget.current !== null && mounted.active?.tabId === focusTarget.current) {
       const id = focusTarget.current;
       focusTarget.current = null;
       requestAnimationFrame(() => { if (alive.current) mounted.focus(id); });
     }
-  }, []);
+  }, [jumpInReader]);
 
   useEffect(() => {
     alive.current = true;
@@ -157,7 +178,11 @@ export function useWindowSession({ host, pool, preferences, dropPaths, overlays,
         jumpTarget.current = { id: tabId, line };
         if (mounted.activeTabId === tabId) {
           jumpTarget.current = null;
-          requestAnimationFrame(() => { if (alive.current) moveToLine(mounted, tabId, line); });
+          requestAnimationFrame(() => {
+            if (!alive.current) return;
+            if (jumpInReader(mounted, tabId, line)) return;
+            moveToLine(mounted, tabId, line);
+          });
         }
       })),
       listen("doc-meta-changed", doc => afterBootstrap(() => mounted.updateMetadata(doc))),
@@ -219,7 +244,7 @@ export function useWindowSession({ host, pool, preferences, dropPaths, overlays,
       pool.current = null;
       setEditor(null);
     };
-  }, [currentPrefs, dropPaths, host, metadata, receiveLayout, receivePrefs, refreshInventory, report, resolveTargets, syncPref]);
+  }, [currentPrefs, dropPaths, host, jumpInReader, metadata, receiveLayout, receivePrefs, refreshInventory, report, resolveTargets, syncPref]);
 
   // The host paints the first frame as soon as a body is mounted; the txt handler is registered
   // once, right after it, so a cold start never blocks the window.
