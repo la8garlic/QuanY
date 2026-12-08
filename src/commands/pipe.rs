@@ -651,16 +651,18 @@ mod tests {
     #[test]
     fn exiting_pipe_does_not_hang_if_a_grandchild_inherits_stdout() {
         tauri::async_runtime::block_on(async {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let script = dir.path().join("grandchild.cmd");
+            fs::write(
+                &script,
+                "@echo off\r\nstart /b \"\" cmd /c \"ping -n 7 127.0.0.1 >nul\"\r\necho done\r\n",
+            )
+            .expect("write test batch script");
             let config = PipeConfig {
                 id: "grandchild".into(),
                 name: "grandchild".into(),
-                command: "powershell".into(),
-                args: vec![
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-Command".into(),
-                    "Start-Process -WindowStyle Hidden cmd -ArgumentList '/c','ping -n 4 127.0.0.1 >nul'; Write-Output 'done'".into(),
-                ],
+                command: "cmd".into(),
+                args: vec!["/c".into(), script.to_string_lossy().into_owned()],
                 timeout_ms: 10_000,
                 formats: vec!["txt".into()],
             };
@@ -668,7 +670,11 @@ mod tests {
             let result = execute(&config, String::new()).await;
             let elapsed = started.elapsed();
             assert!(
-                elapsed < Duration::from_secs(5),
+                elapsed >= Duration::from_millis(200),
+                "expected grandchild to hold stdout open through grace period, took only {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(3),
                 "execute waited {elapsed:?} on inherited grandchild handles"
             );
             assert_eq!(result.expect("pipe succeeds").trim(), "done");
