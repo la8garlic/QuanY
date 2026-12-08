@@ -205,11 +205,16 @@ fn sanitize_app_name(raw: &str) -> Option<String> {
         return None;
     }
     let lower = reference.to_ascii_lowercase();
-    if let Some(index) = lower.find(".exe") {
-        let path = Path::new(&reference[..index + ".exe".len()]);
+    if lower.ends_with(".exe") {
+        let path = Path::new(reference);
         return path
             .file_stem()
             .and_then(|stem| non_empty(&stem.to_string_lossy()));
+    }
+    // DLL/MUI resource tables (`@%SystemRoot%\system32\shell32.dll,-30481`) are not app names;
+    // return `None` so `app_display_name` falls back to the open command's executable.
+    if reference.contains(['\\', '/']) || lower.ends_with(".dll") || lower.ends_with(".mui") {
+        return None;
     }
     // An MSIX package id: `Publisher.Package_<version>_<arch>__<hash>` keeps only `Package`.
     let package = reference.split('_').next().unwrap_or(reference);
@@ -562,6 +567,16 @@ mod tests {
         );
         assert_eq!(sanitize_app_name("@{?}"), None);
         assert_eq!(sanitize_app_name("@"), None);
+    }
+
+    #[test]
+    fn dll_and_path_resource_strings_fall_back() {
+        assert_eq!(
+            sanitize_app_name(r"@%SystemRoot%\system32\shell32.dll,-30481"),
+            None
+        );
+        assert_eq!(sanitize_app_name("@imageres.dll,-102"), None);
+        assert_eq!(sanitize_app_name("@notepad.exe.mui,-1"), None);
     }
 
     /// Reads the live registry, so it asserts shape and internal consistency only.

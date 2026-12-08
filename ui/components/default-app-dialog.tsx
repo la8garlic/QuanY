@@ -63,8 +63,8 @@ export function DefaultAppDialog(props: DefaultAppDialogProps) {
   const shown = status ?? applied?.result.status ?? null;
   /** Sent extensions Windows still does not open with QuanY — the only case that needs guidance. */
   const pending = applied !== null && (
-    (applied.txt && !applied.result.status.txt.is_quany)
-    || (applied.md && !applied.result.status.md.is_quany)
+    (applied.txt && !(shown?.txt.is_quany ?? false))
+    || (applied.md && !(shown?.md.is_quany ?? false))
   );
 
   // A dialog opened straight from the title bar may have been handed `null` before the first read.
