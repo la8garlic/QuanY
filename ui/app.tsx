@@ -480,7 +480,7 @@ export function App() {
         {prefs.margin_outline && (
           <MarginOutline outline={effectiveOutline} suppressed={outlineOpen}
             avoidTop={Boolean(overlays.find) || overlays.reading}
-            avoidBottom={!overlays.reading && (Boolean(remoteChanges?.showPill) || Boolean(notice) || Boolean(diskConflict))}
+            avoidBottom={Boolean(notice) || Boolean(diskConflict) || (!overlays.reading && Boolean(remoteChanges?.showPill))}
             jump={jump} openOutline={() => openOutlinePanel(ipc.openOutlineWindow)} />
         )}
         <Suspense fallback={null}>

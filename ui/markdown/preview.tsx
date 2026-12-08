@@ -70,10 +70,11 @@ function splitRichBlocks(source: string): Segment[] {
     if (!info) continue;
     const lang = source.slice(info.from, info.to).trim().split(/\s+/, 1)[0]!.toLowerCase();
     if (!RICH_LANGS.has(lang)) continue;
+    // Unclosed rich fences must not swallow the rest of the page into a broken chart.
+    if (node.getChildren("CodeMark").length < 2) continue;
     result.push({ kind: "markdown", text: source.slice(copied, node.from), startLine: lineAt(source, copied) });
     const lines = source.slice(node.from, node.to).split("\n");
-    const closingFence = node.getChildren("CodeMark").length > 1;
-    result.push({ kind: "rich", lang, text: lines.slice(1, closingFence ? -1 : undefined).join("\n") });
+    result.push({ kind: "rich", lang, text: lines.slice(1, -1).join("\n") });
     copied = node.to;
   }
   result.push({ kind: "markdown", text: source.slice(copied), startLine: lineAt(source, copied) });

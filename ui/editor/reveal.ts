@@ -44,15 +44,18 @@ function readingMargin(height: number) {
  * within 24px is close enough that a second correction would only cause a visible twitch.
  */
 function settleAt(view: EditorView, at: number, margin: number) {
-  view.requestMeasure({
-    read: current => current.coordsAtPos(at),
-    write: (coords, current) => {
-      if (!coords) return;
-      const offset = coords.top - (current.scrollDOM.getBoundingClientRect().top + margin);
-      if (Math.abs(offset) <= 24) return;
-      // The browser clamps at the real scroll limit, so the document's end never over-scrolls.
-      current.scrollDOM.scrollTop = Math.max(0, current.scrollDOM.scrollTop + offset);
-    },
+  requestAnimationFrame(() => {
+    if (!view.dom.isConnected) return;
+    view.requestMeasure({
+      read: current => current.coordsAtPos(Math.min(at, current.state.doc.length)),
+      write: (coords, current) => {
+        if (!coords) return;
+        const offset = coords.top - (current.scrollDOM.getBoundingClientRect().top + margin);
+        if (Math.abs(offset) <= 24) return;
+        // The browser clamps at the real scroll limit, so the document's end never over-scrolls.
+        current.scrollDOM.scrollTop = Math.max(0, current.scrollDOM.scrollTop + offset);
+      },
+    });
   });
 }
 

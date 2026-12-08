@@ -76,8 +76,12 @@ function buildDecorations(view: EditorView): DecorationSet {
             addLines(quoteLine, node.from, node.to, quoted);
             return true;
           case "FencedCode": {
+            const marks = node.node.getChildren("CodeMark");
+            if (marks.length < 2) return false;
             addLines(codeLine, node.from, node.to);
-            for (const mark of node.node.getChildren("CodeMark")) add(dim, mark.from, mark.to);
+            for (const mark of marks) add(dim, mark.from, mark.to);
+            const info = node.node.getChild("CodeInfo");
+            if (info) add(dim, info.from, info.to);
             return false;
           }
           case "InlineCode": {
@@ -87,7 +91,7 @@ function buildDecorations(view: EditorView): DecorationSet {
             return false;
           }
           case "StrongEmphasis": {
-            const content = betweenMarks(node.node, "StrongEmphasisMark");
+            const content = betweenMarks(node.node, "EmphasisMark");
             if (content) add(strong, content.from, content.to);
             return true;
           }

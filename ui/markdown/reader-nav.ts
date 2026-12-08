@@ -17,12 +17,20 @@ function headings(reader: HTMLElement) {
     .filter(entry => Number.isFinite(entry.line));
 }
 
+const flashTimers = new WeakMap<HTMLElement, number>();
+
 function flash(target: HTMLElement) {
+  const previous = flashTimers.get(target);
+  if (previous !== undefined) window.clearTimeout(previous);
   // Re-adding the class without dropping it first would not restart the animation.
   target.classList.remove("md-jump-flash");
   void target.offsetWidth;
   target.classList.add("md-jump-flash");
-  window.setTimeout(() => target.classList.remove("md-jump-flash"), 850);
+  const timer = window.setTimeout(() => {
+    target.classList.remove("md-jump-flash");
+    if (flashTimers.get(target) === timer) flashTimers.delete(target);
+  }, 850);
+  flashTimers.set(target, timer);
 }
 
 /**
