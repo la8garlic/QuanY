@@ -462,7 +462,7 @@ async fn prepare(app: &AppHandle, reason: FlushReason) -> std::result::Result<Fl
 
 pub async fn exit(app: AppHandle) -> std::result::Result<(), String> {
     on_main(&app, super::guard_burst_on_last_window).await?;
-    let _guard = prepare(&app, FlushReason::Exit).await?;
+    let guard = prepare(&app, FlushReason::Exit).await?;
     // Everything below runs after the last edit, the last geometry and the WAL are on disk, so a
     // failure to tear one window down must never stop the others: the process is leaving either
     // way. `super::close_window` is deliberately not used — it would delete the session rows the
@@ -500,6 +500,7 @@ pub async fn exit(app: AppHandle) -> std::result::Result<(), String> {
         // Let the message queue pump whatever the runtime posted behind the last `WM_DESTROY`.
         on_main(&app, |_| Ok(())).await?;
     }
+    drop(guard);
     let result = on_main(&app, |app| {
         app.state::<Coordinator>().allow_exit();
         app.exit(0);
