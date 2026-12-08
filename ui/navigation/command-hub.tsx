@@ -129,6 +129,8 @@ export function CommandHub(props: CommandHubProps) {
     }).sort((a, b) => b.points - a.points).slice(0, 100).map(result => result.item);
   }, [term, commands, rows, doc, outline.items, close, treeProps, props]);
 
+  useEffect(() => { setSelected(0); }, [term]);
+
   const index = Math.min(selected, Math.max(0, (term ? items.length : browsable.length) - 1));
   useEffect(() => {
     const list = results.current;

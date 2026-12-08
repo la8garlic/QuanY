@@ -4,6 +4,7 @@ import "./test-hooks.mjs";
 
 const {
   cleanPastedText,
+  collapseExtraNewlines,
   formatChineseProse,
   normalizeTypographyAndPunctuation,
   toggleBold,
@@ -118,4 +119,95 @@ test("inline formatting toggles do not strip outer marks across two separate spa
 
   assert.equal(toggleInlineCode("`a` and `b`"), "``a` and `b``");
   assert.equal(toggleInlineCode("`code`"), "code");
+});
+
+test("cleanPastedText preserves ZWJ/ZWNJ emoji and strips zero-width noise only outside code", () => {
+  const input = [
+    "团队成员：👩‍💻 👨‍👩‍👧‍👦 🏳️‍🌈 和波斯语\u200C连字。",
+    "正文\u200B有\u2060噪声\uFEFF，但行内`a\u200Bb\uFEFF`保留",
+    "跨行行内代码 `第一行",
+    "第二行` 不会合并",
+    "```ts",
+    "const z = '\u200B\u2060\uFEFF';",
+    "```",
+    "",
+  ].join("\n");
+
+  const expected = [
+    "团队成员：👩‍💻 👨‍👩‍👧‍👦 🏳️‍🌈 和波斯语\u200C连字。",
+    "正文有噪声，但行内`a\u200Bb\uFEFF`保留",
+    "跨行行内代码 `第一行",
+    "第二行` 不会合并",
+    "```ts",
+    "const z = '\u200B\u2060\uFEFF';",
+    "```",
+  ].join("\n");
+
+  assert.equal(cleanPastedText(input), expected);
+});
+
+test("cleanPastedText preserves trailing blank lines inside unclosed fence and joins non-BMP CJK wraps", () => {
+  assert.equal(cleanPastedText("生僻字𠮷\n测试"), "生僻字𠮷测试");
+  assert.equal(cleanPastedText("第一段\n\n"), "第一段");
+  assert.equal(cleanPastedText("```py\ndef f():\n\n\n"), "```py\ndef f():\n\n\n");
+});
+
+test("collapseExtraNewlines preserves fenced code blocks", () => {
+  const input = [
+    "",
+    "第一段",
+    "",
+    "",
+    "```py",
+    "def a():  ",
+    "",
+    "",
+    "def b():",
+    "```",
+    "",
+    "",
+  ].join("\n");
+
+  const expected = [
+    "第一段",
+    "",
+    "```py",
+    "def a():  ",
+    "",
+    "",
+    "def b():",
+    "```",
+  ].join("\n");
+
+  assert.equal(collapseExtraNewlines(input), expected);
+});
+
+test("normalizeTypographyAndPunctuation and formatChineseProse protect links, URLs, math, ellipsis, filenames, CRLF, sentinel, and ext CJK", () => {
+  const input = [
+    "见[说明](assets/图1.png)和中文(见https://example.com)与看https://example.com测试",
+    "「https://example.com」与公式$a,b$和\u0001`code`",
+    "中文...与设计.md和𠮷test",
+    "$$",
+    "x = 1, y = 2",
+    "$$",
+    "```js",
+    "const a = '中文,test';",
+    "```",
+  ].join("\r\n");
+
+  const normalized = normalizeTypographyAndPunctuation(input);
+  assert.equal(normalized, [
+    "见[说明](assets/图1.png)和中文（见https://example.com）与看https://example.com测试",
+    "「https://example.com」与公式$a,b$和\u0001`code`",
+    "中文...与设计.md 和𠮷 test",
+    "$$",
+    "x = 1, y = 2",
+    "$$",
+    "```js",
+    "const a = '中文,test';",
+    "```",
+  ].join("\n"));
+
+  const prose = formatChineseProse("```js\r\nconst a='中文test';\r\n```\r\n𠮷test", { spaceCjkLatin: true });
+  assert.equal(prose, "```js\nconst a='中文test';\n```\n𠮷 test");
 });

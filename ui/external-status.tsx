@@ -34,7 +34,7 @@ export function ExternalStatus() {
       {slots.map((slot, index) => (
         <Fragment key={slot.source}>
           {index > 0 && <span className="external-status-sep">·</span>}
-          <span className="external-status-item">{slot.text}</span>
+          <span className="external-status-item" title={slot.text}>{slot.text}</span>
         </Fragment>
       ))}
     </span>

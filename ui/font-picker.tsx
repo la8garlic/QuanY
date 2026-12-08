@@ -61,7 +61,12 @@ export function FontPicker({ label, value, fallbackLabel, groups, loading, selec
     [groups, value],
   );
 
-  useEffect(() => { setCursor(0); }, [query]);
+  const hasQuery = query.trim().length > 0;
+  const activeCursor = Math.min(cursor, Math.max(0, entries.length - 1));
+
+  useEffect(() => {
+    setCursor(hasQuery && entries.length > 1 ? 1 : 0);
+  }, [hasQuery, entries.length]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -83,7 +88,7 @@ export function FontPicker({ label, value, fallbackLabel, groups, loading, selec
     return () => window.removeEventListener("resize", place);
   }, [open, entries.length]);
 
-  useEffect(() => { if (open) active.current?.scrollIntoView({ block: "nearest" }); }, [open, cursor]);
+  useEffect(() => { if (open) active.current?.scrollIntoView({ block: "nearest" }); }, [open, activeCursor]);
 
   useEffect(() => {
     if (!open) return;
@@ -91,6 +96,7 @@ export function FontPicker({ label, value, fallbackLabel, groups, loading, selec
       const target = event.target as Node;
       if (popup.current?.contains(target) || trigger.current?.contains(target)) return;
       setOpen(false);
+      setQuery("");
     };
     document.addEventListener("mousedown", away);
     return () => document.removeEventListener("mousedown", away);
@@ -104,21 +110,23 @@ export function FontPicker({ label, value, fallbackLabel, groups, loading, selec
   }
 
   function onKeyDown(event: KeyboardEvent) {
+    if (event.nativeEvent.isComposing) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
       setOpen(false);
+      setQuery("");
       trigger.current?.focus();
     } else if (event.key === "ArrowDown") {
       event.preventDefault();
-      setCursor(index => Math.min(entries.length - 1, index + 1));
+      setCursor(Math.min(entries.length - 1, activeCursor + 1));
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
-      setCursor(index => Math.max(0, index - 1));
+      setCursor(Math.max(0, activeCursor - 1));
     } else if (event.key === "Enter") {
       event.preventDefault();
-      const entry = entries[cursor];
-      if (entry) choose(entry.key);
+      const entry = entries[activeCursor];
+      if (entry && !(hasQuery && entry.key === "")) choose(entry.key);
     }
   }
 
@@ -141,8 +149,8 @@ export function FontPicker({ label, value, fallbackLabel, groups, loading, selec
           {entries.map((entry, index) => <Fragment key={entry.key + "|" + index}>
             {entry.heading && <div className="font-picker-group">{entry.heading}</div>}
             <button type="button" role="option" aria-selected={entry.key === value}
-              className={index === cursor ? "font-picker-row active" : "font-picker-row"}
-              ref={index === cursor ? active : undefined}
+              className={index === activeCursor ? "font-picker-row active" : "font-picker-row"}
+              ref={index === activeCursor ? active : undefined}
               onMouseEnter={() => setCursor(index)} onClick={() => choose(entry.key)}>
               <span style={entry.font ? { fontFamily: cssFamily(entry.font.family) } : undefined}>
                 {entry.font ? entry.font.label : fallbackLabel}

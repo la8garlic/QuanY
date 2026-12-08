@@ -15,8 +15,8 @@ import type { EditorState, Text } from "@codemirror/state";
  * only ever called while that popover is open.
  */
 
-/** Han, kana and Hangul: each of these characters is a word on its own. */
-const CJK = "\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uAC00-\uD7A3";
+/** Han, kana (including prolonged sound mark) and Hangul: each of these characters is a word on its own. */
+const CJK = "\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\u30FC";
 
 /**
  * One token is either a single CJK character or a run of letters and digits. Inside a run an

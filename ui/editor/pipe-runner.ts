@@ -63,6 +63,24 @@ export interface PipeRunOptions {
 }
 
 /**
+ * True only when the document instance and the selected slice are identical to when the pipe started.
+ *
+ * Checking string equality at `[from, to]` alone is unsafe: prepending duplicate text shifts the
+ * original target while leaving identical text at the old offsets.
+ */
+export function isSelectionUnchanged(
+  docAtStart: Text,
+  currentDoc: Text,
+  from: number,
+  to: number,
+  selected: string,
+): boolean {
+  return currentDoc === docAtStart
+    && to <= currentDoc.length
+    && currentDoc.sliceString(from, to) === selected;
+}
+
+/**
  * Run one pipe over the selection and write back what it produced.
  *
  * Nothing happens to the document until the tool has answered: a selection that comes back
@@ -72,7 +90,8 @@ export async function runSelectionPipe(options: PipeRunOptions): Promise<void> {
   const { editor, view, tabId, docId, pipe, notify, report } = options;
   const { from, to } = view.state.selection.main;
   if (from === to || view.state.readOnly) return;
-  const selected = view.state.doc.sliceString(from, to);
+  const docAtStart = view.state.doc;
+  const selected = docAtStart.sliceString(from, to);
   notify(t(`正在运行 ${pipe.name}…`, `Running ${pipe.name}…`));
   let snapshotSeq: number | null = null;
   try {
@@ -99,8 +118,8 @@ export async function runSelectionPipe(options: PipeRunOptions): Promise<void> {
   // may have switched tabs, typed over the selection, or the document may simply be shorter now.
   // Writing the old offsets back in that state would patch the wrong tab or throw a RangeError,
   // so the result is discarded unless the exact same text is still selected in the same viewport.
-  if (editor.activeTabId !== tabId || editor.active?.docId !== docId || view.state.readOnly
-    || to > view.state.doc.length || view.state.doc.sliceString(from, to) !== selected) {
+  if (editor.activeTabId !== tabId || editor.active?.docId !== docId || !editor.isTabEditable(tabId)
+    || !isSelectionUnchanged(docAtStart, view.state.doc, from, to, selected)) {
     notify(t("原选区已变化，已取消写入外部管道结果", "Selection changed while the pipe was running; result discarded"));
     return;
   }

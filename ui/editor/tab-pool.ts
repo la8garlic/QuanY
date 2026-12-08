@@ -212,6 +212,10 @@ export class TabPool implements EditorPort {
   showConflict(id: DocId) { this.conflicts.show(id); }
   dismissConflict(id: DocId) { this.conflicts.dismiss(id); }
   dirty(tabId: TabId) { return this.sync.dirty(tabId); }
+  isTabEditable(tabId: TabId) {
+    const session = this.visible;
+    return !this.dead && session?.tabId === tabId && this.exists(session) && !this.locked(session) && !this.view.state.readOnly;
+  }
 
   bodyFor(docId: DocId) {
     for (const session of this.cache.all()) if (session.docId === docId) return session.editorState.doc;

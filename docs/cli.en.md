@@ -95,7 +95,7 @@ quany --json patch --doc 12 --base-version 41 --file edits.json --dry-run
 quany --json patch --doc 12 --base-version 41 --file edits.json --source my-agent
 ~~~
 
-`snapshot_seq` addresses the body as it stood before the patch. The editor marks the changed lines, raises a pill reading "AI edited N places", and offers Diff (opens the version snapshots) and Undo (writes that snapshot back as one ordinary edit). Edits arriving from other windows use a different colour, so a human sync is never confused with an agent rewrite. --source only accepts `^[a-z0-9][a-z0-9_-]{0,31}$` and names the agent on the pill.
+`snapshot_seq` addresses the body as it stood before the patch. The editor marks the changed lines, raises a pill reading "AI edited N places", and offers Diff (opens the version snapshots) and Undo (preferentially reverts tracked patches in reverse batch order, preserving independent user edits elsewhere and skipping spans that overlap with user edits; only when no tracked spans exist and no local edits followed does it fall back to restoring from the pre-patch snapshot). Edits arriving from other windows use a different colour, so a human sync is never confused with an agent rewrite. --source only accepts `^[a-z0-9][a-z0-9_-]{0,31}$` and names the agent on the pill.
 
 ### Use --file for Chinese JSON on Windows PowerShell
 

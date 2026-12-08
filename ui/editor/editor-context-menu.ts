@@ -49,12 +49,18 @@ function isActiveMenuTarget(ctx: EditorMenuContext): boolean {
     && ctx.editor.activeDocId === ctx.docId;
 }
 
+function isEditableMenuTarget(ctx: EditorMenuContext): boolean {
+  return isActiveMenuTarget(ctx)
+    && !ctx.view.state.readOnly
+    && ctx.editor.isTabEditable(ctx.tabId);
+}
+
 /** Copy, cut and paste, all through the clipboard API so the menu and the keys behave alike. */
 function clipboardAction(view: EditorView, kind: "copy" | "cut" | "paste", ctx: EditorMenuContext): () => void {
   return () => {
     if (kind === "paste") {
       void navigator.clipboard.readText().then(text => {
-        if (!text || !isActiveMenuTarget(ctx) || view.state.readOnly) return;
+        if (!text || !isEditableMenuTarget(ctx)) return;
         const { from, to } = view.state.selection.main;
         view.dispatch({ changes: { from, to, insert: text }, userEvent: "input.paste" });
       }).catch(error => ctx.notify(String(error)));
@@ -62,10 +68,11 @@ function clipboardAction(view: EditorView, kind: "copy" | "cut" | "paste", ctx: 
     }
     const { from, to } = view.state.selection.main;
     if (from === to) return;
-    const selected = view.state.doc.sliceString(from, to);
+    const docAtStart = view.state.doc;
+    const selected = docAtStart.sliceString(from, to);
     void navigator.clipboard.writeText(selected).then(() => {
-      if (kind !== "cut" || !isActiveMenuTarget(ctx) || view.state.readOnly) return;
-      if (to > view.state.doc.length || view.state.doc.sliceString(from, to) !== selected) return;
+      if (kind !== "cut" || !isEditableMenuTarget(ctx)) return;
+      if (view.state.doc !== docAtStart || to > view.state.doc.length || view.state.doc.sliceString(from, to) !== selected) return;
       view.dispatch({ changes: { from, to }, userEvent: "delete.cut" });
     }).catch(error => ctx.notify(String(error)));
   };
@@ -80,7 +87,7 @@ function clipboardAction(view: EditorView, kind: "copy" | "cut" | "paste", ctx: 
 function cleanPasteAction(view: EditorView, ctx: EditorMenuContext): () => void {
   return () => {
     void navigator.clipboard.readText().then(raw => {
-      if (!isActiveMenuTarget(ctx) || view.state.readOnly) return;
+      if (!isEditableMenuTarget(ctx)) return;
       const text = cleanPastedText(raw);
       if (!text) return;
       const { from, to } = view.state.selection.main;
@@ -94,7 +101,7 @@ function transformRow(view: EditorView, label: string, transform: (text: string)
   return {
     label,
     run: () => {
-      if (!isActiveMenuTarget(ctx)) return;
+      if (!isEditableMenuTarget(ctx)) return;
       if (!formatSelection(view, transform)) ctx.notify(t("选区没有可改的地方", "Nothing to change in the selection"));
     },
   };
