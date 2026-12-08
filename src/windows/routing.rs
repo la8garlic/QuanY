@@ -62,7 +62,7 @@ pub fn restore(app: &AppHandle, visible: bool) -> Result<()> {
         }
         for layout in &sessions {
             for tab in &layout.tabs {
-                tracked.track(db, tab.doc_id)?;
+                tracked.track_best_effort(db, tab.doc_id)?;
             }
         }
         Ok((sessions, false))

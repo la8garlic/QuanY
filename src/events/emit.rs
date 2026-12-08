@@ -38,6 +38,11 @@ pub trait WatchAccess: Send + Sync + 'static {
     fn focus_recheck(&self, db: &Connection, id: i64) -> Result<()>;
     /// The conflict currently recorded for a document, if any.
     fn conflict(&self, id: i64) -> Option<ExternalConflict>;
+    /// Temporarily unwatch `target` and any subdirectories below it so Windows directory
+    /// renames/moves/deletes cannot fail on an open `ReadDirectoryChangesW` handle.
+    fn suspend_under(&self, target: &std::path::Path);
+    /// Re-enable watching under `target` and schedule a watch sync.
+    fn resume_under(&self, target: &std::path::Path);
 }
 
 /// Managed state holding the registered watcher, if one was started.

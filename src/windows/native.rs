@@ -242,6 +242,31 @@ pub(super) fn hide(app: &AppHandle, window: &WebviewWindow) -> Result<()> {
     Ok(())
 }
 
+/// Run `winsafe::EnumWindows` until `predicate` returns `false`, treating an early stop
+/// (`winsafe::co::ERROR::SUCCESS` or a caller-flagged stop) as `Ok(())`.
+fn interpret_enum_windows_result(
+    result: winsafe::SysResult<()>,
+    stopped_early: bool,
+) -> Result<()> {
+    match result {
+        Ok(()) | Err(winsafe::co::ERROR::SUCCESS) => Ok(()),
+        Err(_) if stopped_early => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn enum_windows_until(mut predicate: impl FnMut(winsafe::HWND) -> bool) -> Result<()> {
+    let mut stopped_early = false;
+    let result = winsafe::EnumWindows(|hwnd| {
+        if !predicate(hwnd) {
+            stopped_early = true;
+            return false;
+        }
+        true
+    });
+    interpret_enum_windows_result(result, stopped_early)
+}
+
 /// Lift the outline window above the editors without stealing keyboard focus, so switching
 /// between editor windows never buries the outline behind them while leaving non-QuanY apps alone.
 pub(super) fn raise_without_focus(window: &WebviewWindow) -> Result<()> {
@@ -250,7 +275,7 @@ pub(super) fn raise_without_focus(window: &WebviewWindow) -> Result<()> {
     }
     let raw = window.hwnd()?.0 as usize;
     let mut raised = Ok(());
-    winsafe::EnumWindows(|candidate| {
+    enum_windows_until(|candidate| {
         if candidate.ptr() as usize == raw {
             raised = candidate
                 .SetWindowPos(
@@ -319,7 +344,7 @@ pub(super) fn capture_window_geometry(window: &WebviewWindow) -> Result<Captured
         // WINDOWPLACEMENT reports the normal rectangle in work-area coordinates.
         let raw = window.hwnd()?.0 as usize;
         let mut placement = None;
-        winsafe::EnumWindows(|candidate| {
+        enum_windows_until(|candidate| {
             if candidate.ptr() as usize == raw {
                 let mut normal = winsafe::WINDOWPLACEMENT::default();
                 placement = Some(
@@ -496,7 +521,7 @@ pub fn probe_tab_drop(app: &AppHandle, source_id: &str) -> Result<TabDropTarget>
     }
     let mut target = None;
     if !hits.is_empty() {
-        winsafe::EnumWindows(|candidate| {
+        enum_windows_until(|candidate| {
             if let Some(found) = hits.remove(&(candidate.ptr() as usize)) {
                 target = Some(found);
                 return false;
@@ -620,5 +645,27 @@ mod tests {
         };
         let reconciled = reconcile_geometry(normal, Some(&previous));
         assert_eq!((reconciled.width, reconciled.height), (1050, 745));
+    }
+
+    #[test]
+    fn enum_windows_until_treats_early_stop_as_success() -> Result<()> {
+        assert!(interpret_enum_windows_result(Ok(()), false).is_ok());
+        assert!(interpret_enum_windows_result(Err(winsafe::co::ERROR::SUCCESS), true).is_ok());
+        assert!(interpret_enum_windows_result(Err(winsafe::co::ERROR::SUCCESS), false).is_ok());
+        assert!(
+            interpret_enum_windows_result(Err(winsafe::co::ERROR::INVALID_PARAMETER), true).is_ok()
+        );
+        assert!(
+            interpret_enum_windows_result(Err(winsafe::co::ERROR::INVALID_PARAMETER), false)
+                .is_err()
+        );
+
+        let mut seen = 0usize;
+        enum_windows_until(|_| {
+            seen += 1;
+            false
+        })?;
+        assert!(seen <= 1);
+        Ok(())
     }
 }

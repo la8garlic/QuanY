@@ -53,6 +53,34 @@ impl TrackedFiles {
         Ok(())
     }
 
+    /// Best-effort tracking used during startup/session/history restore so an offline SMB share,
+    /// unready removable drive, or permission error logs a warning and leaves the document
+    /// untracked instead of aborting restore.
+    pub fn track_best_effort(&mut self, db: &Connection, id: i64) -> Result<()> {
+        if self.0.contains_key(&id) {
+            return Ok(());
+        }
+        let Some(path) = linked_path(db, id)? else {
+            return Ok(());
+        };
+        match metadata_handle(&path) {
+            Ok(file) => {
+                if let Err(error) = self.track_file(id, &path, file) {
+                    eprintln!(
+                        "Warning: could not track {} for document {id}: {error}",
+                        path.display()
+                    );
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => eprintln!(
+                "Warning: could not open metadata for {} (document {id}): {error}",
+                path.display()
+            ),
+        }
+        Ok(())
+    }
+
     pub fn track_file(&mut self, id: i64, path: &Path, file: File) -> Result<()> {
         match Tracked::new(path, file) {
             Ok(tracked) => {
@@ -95,6 +123,22 @@ impl TrackedFiles {
                     .is_ok_and(|file| tracked.matches(&file) && single_link(&file))
         });
         let Some(path) = candidate else {
+            let fallback = {
+                let linked = &tracked.linked;
+                std::fs::symlink_metadata(linked).ok().and_then(|meta| {
+                    let disallowed =
+                        crate::folders::is_disallowed_reparse_point_with_meta(linked, &meta)
+                            .unwrap_or(true);
+                    (!disallowed && meta.is_file() && format::is_supported_path(linked))
+                        .then(|| linked.clone())
+                })
+            };
+            if let Some(live_path) = fallback {
+                if let Ok(file) = metadata_handle(&live_path) {
+                    self.track_file(id, &live_path, file)?;
+                    return Ok(Some(live_path));
+                }
+            }
             return Ok(None);
         };
         let changed = crate::db::documents::relink_tracked_path(db, id, &path, &tracked.linked)?;
@@ -231,6 +275,50 @@ mod tests {
             let replacement = files::open_disk_file(db, tracked, &first)?.id;
             assert_ne!(replacement, a);
             assert_eq!(crate::chunks::read_body(db, replacement)?, "new file");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn atomic_replace_falls_back_to_live_path_and_preserves_conflict_detection() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        let path = root.path().join("manuscript.txt");
+        let tmp = root.path().join("manuscript.tmp");
+        fs::write(&path, "original")?;
+        library.access(|Session { db, tracked }| {
+            let id = files::open_disk_file(db, tracked, &path)?.id;
+            crate::storage::replace_content(db, id, "unsaved local")?;
+
+            // Atomically replace `manuscript.txt` with a new file (different File ID, old deleted).
+            fs::write(&tmp, "external replacement")?;
+            fs::rename(&tmp, &path)?;
+
+            let expected = dunce::canonicalize(&path)?;
+            assert_eq!(tracked.resolve(db, id)?, Some(expected.clone()));
+            assert_eq!(tracked.save_path(db, id)?, Some(expected));
+
+            assert!(matches!(
+                files::check_disk(db, tracked, id, false)?,
+                files::DiskCheck::Conflict(conflict) if !conflict.missing
+            ));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn track_best_effort_leaves_inaccessible_path_untracked_without_failing() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        library.access(|Session { db, tracked }| {
+            // An illegal Win32 filename causes `CreateFileW` to fail with `ERROR_INVALID_NAME`
+            // (non-`NotFound`) instantaneously without touching the network.
+            let bad_path = root.path().join("bad|name.txt");
+            let id = crate::db::documents::insert_empty_linked(db, &bad_path)?;
+            assert!(tracked.track(db, id).is_err());
+            tracked.track_best_effort(db, id)?;
+            assert!(!tracked.0.contains_key(&id));
+            assert_eq!(tracked.resolve(db, id)?, Some(bad_path));
             Ok(())
         })
     }

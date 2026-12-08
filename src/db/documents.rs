@@ -14,6 +14,7 @@ use crate::{
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     path::{Path, PathBuf},
 };
@@ -304,12 +305,48 @@ pub fn bookmark_tab(db: &Connection, tab_id: i64, place: &Place) -> rusqlite::Re
     Ok(())
 }
 
+/// Reject NUL characters and normalize `\r\n` / `\r` to `\n` in staged edits so
+/// `Text::restore_endings` never emits `\r\r\n` and saves/exit are never trapped by `\0`.
+pub fn normalize_stage_edits(edits: &mut [Edit]) -> Result<()> {
+    for edit in edits {
+        if edit.insert.contains('\0') {
+            return Err(Error::validation(tr(
+                "正文含空字符，无法保存为纯文本。",
+                "Plain text cannot contain null characters.",
+            )));
+        }
+        if edit.insert.contains('\r') {
+            edit.insert = edit.insert.replace("\r\n", "\n").replace('\r', "\n");
+        }
+    }
+    Ok(())
+}
+
+fn normalized_edits(edits: &[Edit]) -> Result<Cow<'_, [Edit]>> {
+    for edit in edits {
+        if edit.insert.contains('\0') {
+            return Err(Error::validation(tr(
+                "正文含空字符，无法保存为纯文本。",
+                "Plain text cannot contain null characters.",
+            )));
+        }
+    }
+    if edits.iter().any(|edit| edit.insert.contains('\r')) {
+        let mut owned = edits.to_vec();
+        normalize_stage_edits(&mut owned)?;
+        Ok(Cow::Owned(owned))
+    } else {
+        Ok(Cow::Borrowed(edits))
+    }
+}
+
 /// Apply one batch of UTF-16 edits against `patch.base_version`, or reject it as stale.
 pub fn stage(
     db: &mut Connection,
     patch: &StageDocument,
     external_hold: bool,
 ) -> Result<StageResult> {
+    let edits = normalized_edits(&patch.edits)?;
     let id = patch.doc_id;
     let version = document_version(db, id)?;
     let receipt: Option<String> = db
@@ -338,7 +375,7 @@ pub fn stage(
     if external_hold {
         hold_external(&tx, id)?;
     }
-    if patch.edits.is_empty() {
+    if edits.is_empty() {
         tx.commit()?;
         return Ok(StageResult {
             doc_version: version,
@@ -346,7 +383,7 @@ pub fn stage(
         });
     }
     archive::checkpoint(&tx, id, false)?;
-    chunks::apply(&tx, id, patch.utf16_length, &patch.edits)?;
+    chunks::apply(&tx, id, patch.utf16_length, &edits)?;
     tx.execute(
         "UPDATE documents SET pending=1, modified=unixepoch() WHERE id=?1",
         [id],
@@ -450,7 +487,8 @@ pub fn reset_after_reload(
         "UPDATE documents SET baseline=?2,encoding=?3,modified=unixepoch(),pending=0 WHERE id=?1",
         params![id, baseline, encoding.as_str()],
     )?;
-    clear_stage_receipt(db, id)
+    clear_stage_receipt(db, id)?;
+    clear_holds(db, id)
 }
 
 /// Record a rename without touching anything else about the document.
@@ -670,6 +708,65 @@ mod tests {
                     base: 0
                 })
             ));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stage_rejects_nul_and_normalizes_carriage_returns() -> Result<()> {
+        let (_dir, library) = seeded()?;
+        library.access(|Session { db, .. }| {
+            let id = insert_scratch(db)?;
+            let nul_patch = StageDocument {
+                doc_id: id,
+                tab_id: 0,
+                base_version: 0,
+                token: "nul".into(),
+                utf16_length: 0,
+                edits: vec![Edit {
+                    from: 0,
+                    to: 0,
+                    insert: "bad\0text".into(),
+                }],
+                place: Place::default(),
+            };
+            assert!(stage(db, &nul_patch, false).is_err());
+            assert_eq!(document_version(db, id)?, 0);
+            assert_eq!(chunks::read_body(db, id)?, "");
+
+            let crlf_patch = StageDocument {
+                doc_id: id,
+                tab_id: 0,
+                base_version: 0,
+                token: "crlf".into(),
+                utf16_length: 0,
+                edits: vec![Edit {
+                    from: 0,
+                    to: 0,
+                    insert: "one\r\ntwo\rthree".into(),
+                }],
+                place: Place::default(),
+            };
+            assert_eq!(stage(db, &crlf_patch, false)?.doc_version, 1);
+            let stored = chunks::read_body(db, id)?;
+            assert_eq!(stored, "one\ntwo\nthree");
+            assert!(!stored.contains('\r'));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn reset_after_reload_clears_external_and_agent_holds() -> Result<()> {
+        let (_dir, library) = seeded()?;
+        library.access(|Session { db, .. }| {
+            let id = insert_scratch(db)?;
+            hold_external(db, id)?;
+            hold_agent_write(db, id)?;
+            assert!(has_external_hold(db, id)?);
+            assert!(agent_write_held(db, id)?);
+            reset_after_reload(db, id, b"fresh", Encoding::Utf8)?;
+            assert!(!has_external_hold(db, id)?);
+            assert!(!agent_write_held(db, id)?);
             Ok(())
         })
     }

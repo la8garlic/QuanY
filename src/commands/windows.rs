@@ -170,7 +170,7 @@ pub async fn new_standalone_window(
                 read_only,
                 place,
             } => {
-                tracked.track(db, doc_id)?;
+                tracked.track_best_effort(db, doc_id)?;
                 let mut tab = session::WindowTab::new(doc_id, read_only);
                 if let Some(place) = place {
                     tab.place = place;

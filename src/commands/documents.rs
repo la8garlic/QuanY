@@ -51,7 +51,7 @@ pub async fn read_document(app: AppHandle, window: WebviewWindow, doc_id: i64) -
 pub async fn stage_document(
     app: AppHandle,
     window: WebviewWindow,
-    patch: StageDocument,
+    mut patch: StageDocument,
     external_hold: Option<bool>,
 ) -> Ipc<StagedDocument> {
     windows::require_editor(&window)?;
@@ -76,6 +76,7 @@ pub async fn stage_document(
         if !writable && !patch.edits.is_empty() {
             return Err(Error::ReadOnly);
         }
+        docs::normalize_stage_edits(&mut patch.edits)?;
         let result = library.stage(db, &patch, external_hold == Some(true))?;
         if external_hold == Some(true) {
             crate::events::emit::watch(app).focus_recheck(db, patch.doc_id)?;
@@ -307,7 +308,7 @@ pub async fn open_existing_document(
     let id = window.label().to_owned();
     with_library(app, move |app, _, Session { db, tracked }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
-        tracked.track(db, doc_id)?;
+        tracked.track_best_effort(db, doc_id)?;
         windows::attach_document(app, db, &id, doc_id, read_only)
     })
     .await

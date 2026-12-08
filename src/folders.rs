@@ -3,10 +3,11 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
-    fs,
-    io::Read,
-    os::windows::fs::MetadataExt,
-    path::{Path, PathBuf},
+    ffi::OsStr,
+    fs::{self, File},
+    io::{self, Read},
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -14,6 +15,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 use tokio::sync::watch;
+use windows_namespace_request_sys::query::{FileInformationClass, QueryFileInformation};
 
 const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_HITS: usize = 200;
@@ -22,26 +24,127 @@ const MAX_HITS: usize = 200;
 const MAX_WALK_DEPTH: usize = 24;
 /// Directories that belong to tooling rather than to the manuscript: they hold tens of thousands
 /// of files, are never opened here, and would drown a scan or a search.
-const IGNORED_DIRECTORIES: [&str; 3] = [".git", "node_modules", "target"];
+pub(crate) const IGNORED_DIRECTORIES: [&str; 3] = [".git", "node_modules", "target"];
+
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+/// `FileAttributeTagInfo` in Win32 `FILE_INFO_BY_HANDLE_CLASS`.
+const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9;
+
+pub(crate) fn is_ignored_directory_name(name: &OsStr) -> bool {
+    let lower = name.to_string_lossy().to_lowercase();
+    IGNORED_DIRECTORIES.contains(&lower.as_str())
+}
+
+/// Only NTFS symlinks and mount-point junctions redirect filesystem traversal outside the
+/// workspace; cloud placeholders (OneDrive/iCloud/Dropbox `0x9000_xxxx`), deduplication, and
+/// WOF compression reparse tags are regular entries.
+pub(crate) fn is_disallowed_reparse_tag(tag: u32) -> bool {
+    matches!(tag, IO_REPARSE_TAG_MOUNT_POINT | IO_REPARSE_TAG_SYMLINK)
+}
+
+fn query_reparse_tag(path: &Path) -> io::Result<u32> {
+    let file = File::options()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let info = QueryFileInformation::new(
+        file,
+        FileInformationClass::from_raw(FILE_ATTRIBUTE_TAG_INFO_CLASS),
+    )
+    .with_capacity(8)
+    .perform()
+    .map_err(io::Error::other)?;
+    let bytes: [u8; 4] = info
+        .get(4..8)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or_else(|| io::Error::other("Truncated FILE_ATTRIBUTE_TAG_INFO response"))?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+/// Returns `true` when `path` is a symlink or directory junction (never following the link),
+/// while allowing non-redirecting reparse points such as OneDrive Files On-Demand.
+pub(crate) fn is_disallowed_reparse_point_with_meta(
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> io::Result<bool> {
+    if metadata.file_type().is_symlink() {
+        return Ok(true);
+    }
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(false);
+    }
+    Ok(is_disallowed_reparse_tag(query_reparse_tag(path)?))
+}
 
 #[derive(Default)]
 pub struct WorkspaceWatch(Mutex<HashMap<String, Subscription>>);
 
 struct Subscription {
+    root: PathBuf,
     ref_count: usize,
+    suspended: usize,
     changes: watch::Sender<u64>,
     native: Option<RecommendedWatcher>,
     reconnect: Arc<AtomicBool>,
+}
+
+fn is_staging_temp_component(name: &OsStr) -> bool {
+    let path = Path::new(name);
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("tmp"))
+    {
+        return true;
+    }
+    path.extension().is_none() && name.to_string_lossy().to_lowercase().starts_with(".tmp")
+}
+
+fn is_ignored_workspace_path(root: &Path, path: &Path) -> bool {
+    let relative = strip_prefix_ci(path, root).unwrap_or_else(|| path.to_path_buf());
+    relative.components().any(|component| match component {
+        Component::Normal(name) => {
+            is_ignored_directory_name(name) || is_staging_temp_component(name)
+        }
+        _ => false,
+    })
+}
+
+fn should_notify_workspace_event(root: &Path, event: &notify::Event) -> bool {
+    if event.need_rescan() {
+        return true;
+    }
+    if event.kind.is_access() {
+        return false;
+    }
+    if event.paths.is_empty() {
+        return true;
+    }
+    event
+        .paths
+        .iter()
+        .any(|path| !is_ignored_workspace_path(root, path))
 }
 
 impl Subscription {
     fn connect(&mut self, root: &Path) -> notify::Result<()> {
         let changes = self.changes.clone();
         let reconnect = self.reconnect.clone();
+        let watched_root = root.to_path_buf();
         let mut watcher =
             notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-                if result.is_err() {
-                    reconnect.store(true, Ordering::Release);
+                match result {
+                    Ok(event) => {
+                        if !should_notify_workspace_event(&watched_root, &event) {
+                            return;
+                        }
+                    }
+                    Err(_) => {
+                        reconnect.store(true, Ordering::Release);
+                    }
                 }
                 changes.send_modify(|revision| *revision += 1);
             })?;
@@ -50,10 +153,19 @@ impl Subscription {
         self.changes.send_modify(|revision| *revision += 1);
         Ok(())
     }
+
+    fn disconnect(&mut self) {
+        if let Some(mut watcher) = self.native.take() {
+            let _ = watcher.unwatch(&self.root);
+            // `configure` waits for the Windows notify thread to finish the queued unwatch
+            // and close its `ReadDirectoryChangesW` handle before a rename/delete begins.
+            let _ = watcher.configure(notify::Config::default());
+        }
+    }
 }
 
 pub fn root_key(path: &Path) -> String {
-    path.to_string_lossy().to_lowercase()
+    strip_verbatim_prefix(path).to_string_lossy().to_lowercase()
 }
 
 impl WorkspaceWatch {
@@ -62,12 +174,14 @@ impl WorkspaceWatch {
         let subscription = subscriptions
             .entry(root_key(root))
             .or_insert_with(|| Subscription {
+                root: root.to_path_buf(),
                 ref_count: 0,
+                suspended: 0,
                 changes: watch::channel(0).0,
                 native: None,
                 reconnect: Arc::default(),
             });
-        if subscription.ref_count == 0 {
+        if subscription.ref_count == 0 && subscription.suspended == 0 {
             if let Err(error) = subscription.connect(root) {
                 eprintln!(
                     "Folder notifications unavailable for {}: {error}",
@@ -86,7 +200,47 @@ impl WorkspaceWatch {
             .expect("active folder subscription");
         subscription.ref_count -= 1;
         if subscription.ref_count == 0 {
+            subscription.disconnect();
             subscriptions.remove(&key);
+        }
+    }
+
+    /// Temporarily release any recursive directory watch covering or inside `target` so Win32
+    /// directory renames/moves/deletes cannot be blocked by an open `ReadDirectoryChangesW` handle.
+    pub fn suspend_under(&self, target: &Path) -> Vec<PathBuf> {
+        let mut subscriptions = self.0.lock().expect("folder watches lock poisoned");
+        let mut suspended = Vec::new();
+        for subscription in subscriptions.values_mut() {
+            if same_path_ci(&subscription.root, target)
+                || is_within(target, &subscription.root)
+                || is_within(&subscription.root, target)
+            {
+                subscription.suspended += 1;
+                subscription.disconnect();
+                suspended.push(subscription.root.clone());
+            }
+        }
+        suspended
+    }
+
+    pub fn resume(&self, roots: &[PathBuf]) {
+        let mut subscriptions = self.0.lock().expect("folder watches lock poisoned");
+        for root in roots {
+            if let Some(subscription) = subscriptions.get_mut(&root_key(root)) {
+                subscription.suspended = subscription.suspended.saturating_sub(1);
+                if subscription.suspended == 0
+                    && subscription.ref_count > 0
+                    && subscription.native.is_none()
+                {
+                    let watched = subscription.root.clone();
+                    if let Err(error) = subscription.connect(&watched) {
+                        eprintln!(
+                            "Folder notifications unavailable for {}: {error}",
+                            watched.display()
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -94,15 +248,17 @@ impl WorkspaceWatch {
         let (mut changes, interval, reconnect, native) = {
             let mut subscriptions = self.0.lock().expect("folder watches lock poisoned");
             let subscription = subscriptions.get_mut(&root_key(root))?;
-            if subscription.reconnect.swap(false, Ordering::AcqRel) {
-                subscription.native.take();
-            }
-            if subscription.native.is_none() {
-                if let Err(error) = subscription.connect(root) {
-                    eprintln!(
-                        "Folder notifications unavailable for {}: {error}",
-                        root.display()
-                    );
+            if subscription.suspended == 0 {
+                if subscription.reconnect.swap(false, Ordering::AcqRel) {
+                    subscription.native.take();
+                }
+                if subscription.native.is_none() {
+                    if let Err(error) = subscription.connect(root) {
+                        eprintln!(
+                            "Folder notifications unavailable for {}: {error}",
+                            root.display()
+                        );
+                    }
                 }
             }
             let native = subscription.native.is_some();
@@ -188,23 +344,25 @@ impl Iterator for Walk<'_> {
                     }
                 };
                 let path = entry.path();
-                let metadata = match entry.metadata() {
+                if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                    continue;
+                }
+                let metadata = match fs::symlink_metadata(&path) {
                     Ok(metadata) => metadata,
                     Err(error) => {
                         return Some(Entry::Error(format!("{}: {error}", path.display())))
                     }
                 };
-                // Skip all reparse points, including NTFS directory junctions.
-                if metadata.file_attributes() & 0x400 != 0 {
-                    continue;
+                match is_disallowed_reparse_point_with_meta(&path, &metadata) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => {
+                        return Some(Entry::Error(format!("{}: {error}", path.display())))
+                    }
                 }
                 let relative = path.strip_prefix(self.root).expect("workspace descendant");
                 if metadata.is_dir() {
-                    let name = path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().to_lowercase())
-                        .unwrap_or_default();
-                    if IGNORED_DIRECTORIES.contains(&name.as_str()) {
+                    if path.file_name().is_some_and(is_ignored_directory_name) {
                         continue;
                     }
                     if relative.components().count() > MAX_WALK_DEPTH {
@@ -365,6 +523,48 @@ pub fn search_folder_contents(
     Ok(result)
 }
 
+/// Drop the verbatim `\\?\` prefix (`\\?\C:\...` -> `C:\...`, `\\?\UNC\...` -> `\\...`)
+/// so long (>=260 char) and short Windows paths that name the same location compare equal.
+pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    let Some(rest) = text.strip_prefix(r"\\?\") else {
+        return path.to_path_buf();
+    };
+    if rest.len() > 4 && rest.is_char_boundary(4) && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        return PathBuf::from(format!(r"\\{}", &rest[4..]));
+    }
+    PathBuf::from(rest)
+}
+
+pub(crate) fn same_component(left: &Component<'_>, right: &Component<'_>) -> bool {
+    left.as_os_str().to_string_lossy().to_lowercase()
+        == right.as_os_str().to_string_lossy().to_lowercase()
+}
+
+/// Strip `prefix` from `path` comparing one component at a time, case-insensitively and
+/// normalizing any `\\?\` / `\\?\UNC\` verbatim prefix.
+pub(crate) fn strip_prefix_ci(path: &Path, prefix: &Path) -> Option<PathBuf> {
+    let path = strip_verbatim_prefix(path);
+    let prefix = strip_verbatim_prefix(prefix);
+    let mut rest = path.components();
+    for expected in prefix.components() {
+        let actual = rest.next()?;
+        if !same_component(&actual, &expected) {
+            return None;
+        }
+    }
+    let mut suffix = PathBuf::new();
+    for component in rest {
+        suffix.push(component.as_os_str());
+    }
+    Some(suffix)
+}
+
+/// Whether both paths name the same location, ignoring case and `\\?\` verbatim prefixes.
+pub(crate) fn same_path_ci(left: &Path, right: &Path) -> bool {
+    strip_prefix_ci(left, right).is_some_and(|rest| rest.as_os_str().is_empty())
+}
+
 /// Resolve a workspace-relative path and prove the canonical result still lives inside `root`.
 /// This is the single boundary check every file-system command goes through: `..` segments,
 /// absolute paths, drive letters and junctions are all refused before anything is touched.
@@ -376,8 +576,9 @@ pub(crate) fn path_in_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
     {
         return Err("Expected a relative path inside the workspace folder".into());
     }
+    let root = dunce::canonicalize(root)?;
     let path = dunce::canonicalize(root.join(relative))?;
-    if !path.starts_with(dunce::canonicalize(root)?) {
+    if !is_within(&path, &root) {
         return Err("Path is outside the workspace folder".into());
     }
     Ok(path)
@@ -385,13 +586,7 @@ pub(crate) fn path_in_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
 
 /// Whether `path` is strictly below `dir`. Windows paths are case-insensitive, so is this.
 pub(crate) fn is_within(path: &Path, dir: &Path) -> bool {
-    let prefix = format!(
-        "{}\\",
-        dir.to_string_lossy()
-            .trim_end_matches(['\\', '/'])
-            .to_lowercase()
-    );
-    path.to_string_lossy().to_lowercase().starts_with(&prefix)
+    strip_prefix_ci(path, dir).is_some_and(|rest| !rest.as_os_str().is_empty())
 }
 
 pub fn document_in_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
@@ -718,5 +913,140 @@ mod tests {
         assert_eq!(natural_cmp("第02章.txt", "第2章.txt"), Ordering::Equal);
         assert_eq!(natural_cmp("a.txt", "B.txt"), Ordering::Less);
         assert_eq!(natural_cmp("第1章.txt", "第1章.txt"), Ordering::Equal);
+    }
+
+    #[test]
+    fn reparse_tag_classifier_only_rejects_symlinks_and_mount_points() {
+        assert!(is_disallowed_reparse_tag(IO_REPARSE_TAG_SYMLINK));
+        assert!(is_disallowed_reparse_tag(IO_REPARSE_TAG_MOUNT_POINT));
+        // Cloud placeholders (OneDrive/iCloud/Dropbox), dedup, WOF, ProjFS must be allowed.
+        for allowed in [
+            0x9000_001A, // IO_REPARSE_TAG_CLOUD
+            0x9000_101A, // IO_REPARSE_TAG_CLOUD_1
+            0x9000_F01A, // IO_REPARSE_TAG_CLOUD_MASK
+            0x8000_0017, // IO_REPARSE_TAG_DEDUP
+            0x8000_0014, // IO_REPARSE_TAG_WOF
+            0x9000_001C, // IO_REPARSE_TAG_PROJFS
+            0,
+        ] {
+            assert!(!is_disallowed_reparse_tag(allowed), "tag {allowed:#x}");
+        }
+    }
+
+    #[test]
+    fn scan_skips_junctions_and_symlinks() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        fs::write(outside.path().join("escaped.txt"), "secret")?;
+        fs::write(root.path().join("local.txt"), "ok")?;
+
+        let junction = root.path().join("junc");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(outside.path())
+            .status()?;
+        if status.success() {
+            let meta = fs::symlink_metadata(&junction)?;
+            assert!(is_disallowed_reparse_point_with_meta(&junction, &meta)?);
+            let folder = scan_folder(root.path());
+            assert_eq!(folder.files, [Path::new("local.txt")]);
+            assert!(folder.directories.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verbatim_prefix_paths_compare_and_contain_consistently() -> Result<()> {
+        let short_dir = Path::new(r"C:\Notes\Volume");
+        let long_child = Path::new(r"\\?\C:\notes\volume\sub\chapter.md");
+        assert!(is_within(long_child, short_dir));
+        assert_eq!(
+            strip_prefix_ci(long_child, short_dir),
+            Some(PathBuf::from(r"sub\chapter.md"))
+        );
+        assert!(same_path_ci(
+            Path::new(r"\\?\C:\Notes\Volume"),
+            Path::new(r"c:\notes\volume")
+        ));
+
+        let unc_dir = Path::new(r"\\Server\Share\Notes");
+        let unc_long = Path::new(r"\\?\UNC\server\share\notes\chapter.md");
+        assert!(is_within(unc_long, unc_dir));
+        assert_eq!(
+            strip_prefix_ci(unc_long, unc_dir),
+            Some(PathBuf::from("chapter.md"))
+        );
+        assert!(!is_within(
+            Path::new(r"\\?\C:\Notes\Volume2\a.md"),
+            short_dir
+        ));
+        assert!(!is_within(short_dir, short_dir));
+
+        let root = tempfile::tempdir()?;
+        let deep = root
+            .path()
+            .join("a".repeat(90))
+            .join("b".repeat(90))
+            .join("c".repeat(90));
+        fs::create_dir_all(&deep)?;
+        let deep_file = deep.join("long.txt");
+        fs::write(&deep_file, "long path")?;
+        let rel = PathBuf::from("a".repeat(90))
+            .join("b".repeat(90))
+            .join("c".repeat(90))
+            .join("long.txt");
+        let resolved = path_in_folder(root.path(), &rel)?;
+        assert!(is_within(&resolved, &dunce::canonicalize(root.path())?));
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_watch_filters_access_ignored_dirs_and_temp_files() -> Result<()> {
+        use notify::{
+            event::{AccessKind, CreateKind, Flag, ModifyKind},
+            Event, EventKind,
+        };
+        let root = Path::new(r"C:\Workspace\target-root");
+        let access =
+            Event::new(EventKind::Access(AccessKind::Read)).add_path(root.join("chapter.txt"));
+        assert!(!should_notify_workspace_event(root, &access));
+
+        for ignored in [
+            root.join(".git").join("index"),
+            root.join("node_modules").join("pkg").join("a.txt"),
+            root.join("TARGET").join("debug").join("a.txt"),
+            root.join(".tmpAbC123"),
+            root.join(".tmpAbC123").join("deleting"),
+            root.join("chapter.txt.tmp"),
+        ] {
+            let ev = Event::new(EventKind::Create(CreateKind::File)).add_path(ignored);
+            assert!(!should_notify_workspace_event(root, &ev));
+        }
+
+        let real =
+            Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join("chapter.txt"));
+        assert!(should_notify_workspace_event(root, &real));
+
+        let rescan = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        assert!(should_notify_workspace_event(root, &rescan));
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_watch_suspend_releases_directory_handle_for_rename() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("workspace");
+        let renamed = parent.path().join("workspace-renamed");
+        fs::create_dir(&root)?;
+        let watches = WorkspaceWatch::default();
+        watches.acquire(&root);
+        let suspended = watches.suspend_under(&root);
+        assert_eq!(suspended.len(), 1);
+        fs::rename(&root, &renamed)?;
+        fs::rename(&renamed, &root)?;
+        watches.resume(&suspended);
+        watches.release(&root);
+        Ok(())
     }
 }

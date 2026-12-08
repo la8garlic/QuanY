@@ -140,8 +140,29 @@ impl Text {
                 .ok_or_else(unsupported)?;
             (Encoding::Gb18030, text.into_owned())
         };
+        Self::from_decoded(encoding, text)
+    }
+
+    /// Decode bytes known to be plain UTF-8 without interpreting a leading `\u{feff}` as a BOM.
+    pub fn read_utf8(raw: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(raw)
+            .map_err(|_| {
+                tr(
+                    "不支持此文件编码，请使用 UTF-8、带 BOM 的 UTF-16 或 GB18030。",
+                    "Unsupported encoding. Use UTF-8, UTF-16 with a BOM, or GB18030.",
+                )
+            })?
+            .to_owned();
+        Self::from_decoded(Encoding::Utf8, text)
+    }
+
+    fn from_decoded(encoding: Encoding, text: String) -> Result<Self> {
         if text.contains('\0') {
-            return Err(null().into());
+            return Err(tr(
+                "文件含空字符，请选择纯文本文件。",
+                "The file contains null characters. Choose a plain-text file.",
+            )
+            .into());
         }
         let mut breaks = text.match_indices(['\r', '\n']).peekable();
         let mut newline = Ending::CrLf;
@@ -355,6 +376,16 @@ mod tests {
             mixed.encode_utf8("one\ntwo\nthree\nfour"),
             b"one\ntwo\r\nthree\rfour"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn read_utf8_preserves_leading_zwnbsp_without_switching_to_bom() -> Result<()> {
+        let raw = "\u{feff}hello\r\nworld".as_bytes();
+        let text = Text::read_utf8(raw)?;
+        assert_eq!(text.encoding, Encoding::Utf8);
+        assert_eq!(text.body, "\u{feff}hello\nworld");
+        assert_eq!(text.encode(&text.body)?, raw);
         Ok(())
     }
 }

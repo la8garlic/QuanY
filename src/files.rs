@@ -20,9 +20,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
+    ffi::OsStr,
     fs::{self, File},
     io::{self, Read, Write},
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    os::windows::fs::OpenOptionsExt,
     path::{Component, Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
 };
@@ -102,29 +103,7 @@ fn bind(
 }
 
 fn same_path(first: &Path, second: &Path) -> bool {
-    first.to_string_lossy().to_lowercase() == second.to_string_lossy().to_lowercase()
-}
-
-/// Strip `prefix` from `path` comparing one component at a time, case-insensitively.
-///
-/// `Path::strip_prefix` compares components exactly, so a stored path whose case drifted from
-/// the directory that actually holds it (`C:\Notes\a.txt` versus `C:\notes`) makes it fail even
-/// though Windows resolves both to the same file.
-fn strip_prefix_ci(path: &Path, prefix: &Path) -> Option<PathBuf> {
-    let mut rest = path.components();
-    for expected in prefix.components() {
-        let actual = rest.next()?;
-        if actual.as_os_str().to_string_lossy().to_lowercase()
-            != expected.as_os_str().to_string_lossy().to_lowercase()
-        {
-            return None;
-        }
-    }
-    let mut suffix = PathBuf::new();
-    for component in rest {
-        suffix.push(component.as_os_str());
-    }
-    Some(suffix)
+    crate::folders::same_path_ci(first, second)
 }
 
 fn canonical_destination(path: &Path) -> Result<PathBuf> {
@@ -183,6 +162,7 @@ fn write_document(
     } else {
         chosen
     };
+    let replace_existing = same_link && (destination.is_none() || target.try_exists()?);
     documents::owner_of_path(db, target, Some(id))?;
     let base = documents::baseline(db, id)?;
     let body = chunks::read_body(db, id)?;
@@ -196,14 +176,17 @@ fn write_document(
     let (bytes, encoding): (Cow<'_, [u8]>, Encoding) = match base.as_deref() {
         Some(base)
             if summary.encoding.is_utf8()
-                && !base.starts_with(b"\xef\xbb\xbf")
                 && !base.contains(&b'\r')
                 && std::str::from_utf8(base).is_ok() =>
         {
             (Cow::Borrowed(body.as_bytes()), Encoding::Utf8)
         }
         Some(base) => {
-            let text = Text::read(base)?;
+            let text = if summary.encoding.is_utf8() && std::str::from_utf8(base).is_ok() {
+                Text::read_utf8(base)?
+            } else {
+                Text::read(base)?
+            };
             if convert {
                 (Cow::Owned(text.encode_utf8(&body)), Encoding::Utf8)
             } else if text.body == body {
@@ -215,7 +198,7 @@ fn write_document(
         None => (Cow::Borrowed(body.as_bytes()), Encoding::Utf8),
     };
 
-    if same_link {
+    if replace_existing {
         if !overwrite && has_external_hold(db, id)? {
             return Err(Error::external_change(target, false));
         }
@@ -260,10 +243,12 @@ fn write_document(
                 &target.to_string_lossy(),
                 &staged_path.to_string_lossy(),
                 Some(&backup.to_string_lossy()),
-                Default::default(),
+                winsafe::co::REPLACEFILE::IGNORE_MERGE_ERRORS
+                    | winsafe::co::REPLACEFILE::IGNORE_ACL_ERRORS,
             );
             drop(original);
             if let Err(error) = replacement {
+                drop(new_identity);
                 if backup.try_exists()? {
                     return Err(rollback_replacement(
                         error.into(),
@@ -281,6 +266,7 @@ fn write_document(
                 bind(db, id, target, &bytes, &body, encoding)
             })();
             if let Err(error) = commit {
+                drop(new_identity);
                 return Err(rollback_replacement(error, target, &backup, backup_dir));
             }
             tracked.track_file(id, target, new_identity)?;
@@ -532,6 +518,24 @@ pub fn rename_linked(
     Ok(storage::document_summary(db, id)?)
 }
 
+fn restore_parked_file(
+    parked: &Path,
+    path: &Path,
+    restore_attrs: Option<winsafe::co::FILE_ATTRIBUTE>,
+    temporary: tempfile::TempDir,
+    error: Error,
+) -> Result<()> {
+    if let Some(attrs) = restore_attrs {
+        let _ = winsafe::SetFileAttributes(&parked.to_string_lossy(), attrs);
+    }
+    let restore = winsafe::MoveFile(&parked.to_string_lossy(), &path.to_string_lossy());
+    if restore.is_err() {
+        // Preserve the only copy if Windows rejects the rollback.
+        let _ = temporary.keep();
+    }
+    rollback(error, restore)
+}
+
 pub fn delete_document_permanently(
     db: &mut Connection,
     tracked: &mut TrackedFiles,
@@ -556,15 +560,26 @@ pub fn delete_document_permanently(
         let temporary = tempfile::tempdir_in(parent(&path)?)?;
         let parked = temporary.path().join("deleting");
         winsafe::MoveFile(&path.to_string_lossy(), &parked.to_string_lossy())?;
-        if let Err(error) = tx.commit() {
-            let restore = winsafe::MoveFile(&parked.to_string_lossy(), &path.to_string_lossy());
-            if restore.is_err() {
-                // Preserve the only copy if Windows rejects the rollback.
-                let _ = temporary.keep();
+        let attrs = match winsafe::GetFileAttributes(&parked.to_string_lossy()) {
+            Ok(attrs) => attrs,
+            Err(error) => {
+                return restore_parked_file(&parked, &path, None, temporary, error.into());
             }
-            return rollback(error.into(), restore);
+        };
+        let restore_attrs = if attrs.has(winsafe::co::FILE_ATTRIBUTE::READONLY) {
+            let writable = attrs & !winsafe::co::FILE_ATTRIBUTE::READONLY;
+            if let Err(error) = winsafe::SetFileAttributes(&parked.to_string_lossy(), writable) {
+                return restore_parked_file(&parked, &path, None, temporary, error.into());
+            }
+            Some(attrs)
+        } else {
+            None
+        };
+        if let Err(error) = fs::remove_file(&parked) {
+            return restore_parked_file(&parked, &path, restore_attrs, temporary, error.into());
         }
-        temporary.close()?;
+        tx.commit()?;
+        let _ = temporary.close();
     }
     tracked.untrack(id);
     Ok(())
@@ -580,15 +595,50 @@ pub struct WorkspaceChange {
 fn relative_to(root: &Path, path: &Path) -> Result<PathBuf> {
     let root = dunce::canonicalize(root)?;
     let path = dunce::canonicalize(path)?;
-    path.strip_prefix(&root)
-        .map(Path::to_path_buf)
-        .map_err(|_| {
-            tr(
-                "路径不在工作区内。",
-                "The path is outside the workspace folder.",
+    crate::folders::strip_prefix_ci(&path, &root).ok_or_else(|| {
+        tr(
+            "路径不在工作区内。",
+            "The path is outside the workspace folder.",
+        )
+        .into()
+    })
+}
+
+/// Validate an uncanonicalized workspace-relative path: reject tooling directories (`.git`,
+/// `node_modules`, `target`) and refuse any symlink or junction component before canonicalization
+/// can resolve it to a real target.
+fn ensure_workspace_relative_safe(root: &Path, relative: &Path) -> Result<()> {
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err("Expected a relative path inside the workspace folder".into());
+    }
+    let mut cursor = dunce::canonicalize(root)?;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        if crate::folders::is_ignored_directory_name(name) {
+            return Err(tr(
+                "受保护的工具目录不能在此操作。",
+                "Protected tooling directories cannot be modified here.",
             )
-            .into()
-        })
+            .into());
+        }
+        cursor.push(name);
+        if let Ok(metadata) = fs::symlink_metadata(&cursor) {
+            if crate::folders::is_disallowed_reparse_point_with_meta(&cursor, &metadata)? {
+                return Err(tr(
+                    "符号链接和目录联接不能在此操作。",
+                    "Symlinks and junctions cannot be modified here.",
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every linked document stored below `dir`, with the path it currently holds.
@@ -645,6 +695,7 @@ pub fn rename_workspace_path(
     relative: &Path,
     new_name: &str,
 ) -> Result<WorkspaceChange> {
+    ensure_workspace_relative_safe(root, relative)?;
     let source = crate::folders::path_in_folder(root, relative)?;
     if source == dunce::canonicalize(root)? {
         return Err(tr(
@@ -654,6 +705,13 @@ pub fn rename_workspace_path(
         .into());
     }
     let target = if source.is_dir() {
+        if crate::folders::is_ignored_directory_name(OsStr::new(new_name)) {
+            return Err(tr(
+                "受保护的工具目录不能在此操作。",
+                "Protected tooling directories cannot be modified here.",
+            )
+            .into());
+        }
         parent(&source)?.join(format::validate_directory_name(new_name)?)
     } else {
         format::ensure_supported_extension(&source)?;
@@ -680,6 +738,7 @@ pub fn move_workspace_path(
     relative: &Path,
     target_dir: Option<&Path>,
 ) -> Result<WorkspaceChange> {
+    ensure_workspace_relative_safe(root, relative)?;
     let source = crate::folders::path_in_folder(root, relative)?;
     let root = dunce::canonicalize(root)?;
     if source == root {
@@ -689,18 +748,26 @@ pub fn move_workspace_path(
         )
         .into());
     }
+    if !source.is_dir() {
+        format::ensure_supported_extension(&source)?;
+    }
     let destination = match target_dir {
-        Some(directory) => crate::folders::directory_in_folder(&root, directory)?,
+        Some(directory) => {
+            ensure_workspace_relative_safe(&root, directory)?;
+            crate::folders::directory_in_folder(&root, directory)?
+        }
         None => root.clone(),
     };
-    if source.is_dir() && (destination == source || destination.starts_with(&source)) {
+    if source.is_dir()
+        && (same_path(&destination, &source) || crate::folders::is_within(&destination, &source))
+    {
         return Err(tr(
             "不能把目录移动到它自己内部。",
             "A folder cannot be moved inside itself.",
         )
         .into());
     }
-    if destination == parent(&source)? {
+    if same_path(&destination, parent(&source)?) {
         return Ok(no_op(relative));
     }
     let name = source
@@ -727,6 +794,7 @@ pub fn delete_workspace_path(
     relative: &Path,
     expected: &Path,
 ) -> Result<Option<i64>> {
+    ensure_workspace_relative_safe(root, relative)?;
     let path = crate::folders::path_in_folder(root, relative)?;
     if path == dunce::canonicalize(root)? {
         return Err(tr(
@@ -754,6 +822,7 @@ pub fn delete_workspace_path(
         fs::remove_dir(&path)?;
         return Ok(None);
     }
+    format::ensure_supported_extension(&path)?;
     match documents::find_id_by_path(db, &path)? {
         Some(id) => {
             delete_document_permanently(db, tracked, id, &path)?;
@@ -777,7 +846,7 @@ fn relocate(
     if source.is_dir() {
         let mut plans = Vec::new();
         for (id, path) in documents_within(db, source)? {
-            let suffix = strip_prefix_ci(&path, source).ok_or_else(|| {
+            let suffix = crate::folders::strip_prefix_ci(&path, source).ok_or_else(|| {
                 tr(
                     "路径不在工作区内。",
                     "The path is outside the workspace folder.",
@@ -895,7 +964,7 @@ pub fn resolve_asset_path(base_dir: &Path, relative: &str) -> Result<PathBuf> {
     }
     let base = dunce::canonicalize(base_dir)?;
     let resolved = dunce::canonicalize(base.join(candidate))?;
-    if !resolved.starts_with(&base) {
+    if !crate::folders::is_within(&resolved, &base) {
         return Err(tr("图片路径无效。", "Invalid image path.").into());
     }
     Ok(resolved)
@@ -967,9 +1036,9 @@ pub fn save_document_image(base_dir: &Path, bytes: &[u8]) -> Result<String> {
     let base = dunce::canonicalize(base_dir)?;
     let directory = base.join("assets");
     // An `assets` junction or symlink planted in the document folder would silently redirect
-    // every pasted image outside it, so refuse to write through a reparse point at all.
+    // every pasted image outside it, while cloud placeholders (OneDrive) must still work.
     if let Ok(metadata) = fs::symlink_metadata(&directory) {
-        if metadata.file_attributes() & 0x400 != 0 {
+        if crate::folders::is_disallowed_reparse_point_with_meta(&directory, &metadata)? {
             return Err(tr(
                 "图片目录是链接，已拒绝写入。",
                 "The image folder is a link; writing into it was refused.",
@@ -1443,6 +1512,214 @@ mod tests {
             Ok(())
         })
     }
+
+    #[test]
+    fn deletes_readonly_document_permanently_without_leaving_db_inconsistent() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        let path = root.path().join("readonly.txt");
+        fs::write(&path, "locked")?;
+        library.access(|Session { db, tracked }| {
+            let id = open_disk_file(db, tracked, &path)?.id;
+            let mut perms = fs::metadata(&path)?.permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&path, perms)?;
+
+            delete_document_permanently(db, tracked, id, &dunce::canonicalize(&path)?)?;
+            assert!(!path.exists());
+            assert!(storage::document_summary(db, id).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn utf8_document_starting_with_bom_char_never_doubles_bom() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        library.access(|Session { db, tracked }| {
+            // Case 1: LF scratch doc starting with U+FEFF published as UTF-8, then edited and re-saved.
+            let id = storage::insert_scratch_with_body(db, "\u{feff}hello")?;
+            let path = root.path().join("zwnbsp-lf.txt");
+            let first = publish(db, tracked, id, Some(&path))?;
+            assert_eq!(first.encoding, Encoding::Utf8);
+            assert_eq!(fs::read(&path)?, "\u{feff}hello".as_bytes());
+
+            storage::replace_content(db, id, "\u{feff}world")?;
+            let second = publish(db, tracked, id, None)?;
+            assert_eq!(second.encoding, Encoding::Utf8);
+            assert_eq!(fs::read(&path)?, "\u{feff}world".as_bytes());
+
+            // Case 2: CRLF UTF-8 baseline where user prepends U+FEFF.
+            let crlf_path = root.path().join("zwnbsp-crlf.txt");
+            fs::write(&crlf_path, b"first\r\nsecond")?;
+            let crlf_id = open_disk_file(db, tracked, &crlf_path)?.id;
+            storage::replace_content(db, crlf_id, "\u{feff}first\nsecond")?;
+            assert_eq!(
+                publish(db, tracked, crlf_id, None)?.encoding,
+                Encoding::Utf8
+            );
+            assert_eq!(fs::read(&crlf_path)?, b"\xef\xbb\xbffirst\r\nsecond");
+
+            storage::replace_content(db, crlf_id, "\u{feff}first\nthird")?;
+            assert_eq!(
+                publish(db, tracked, crlf_id, None)?.encoding,
+                Encoding::Utf8
+            );
+            assert_eq!(fs::read(&crlf_path)?, b"\xef\xbb\xbffirst\r\nthird");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn save_as_back_to_missing_original_path_writes_fresh_file() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        let path = root.path().join("vanished.txt");
+        fs::write(&path, "initial")?;
+        library.access(|Session { db, tracked }| {
+            let id = open_disk_file(db, tracked, &path)?.id;
+            storage::replace_content(db, id, "recovered")?;
+            fs::remove_file(&path)?;
+
+            // Plain save still reports missing external change.
+            assert!(publish(db, tracked, id, None)
+                .expect_err("plain save detects missing")
+                .is_external_change());
+
+            // Explicit Save As back to the same missing path writes the fresh file.
+            let saved = publish(db, tracked, id, Some(&path))?;
+            assert!(!saved.pending);
+            assert_eq!(fs::read(&path)?, b"recovered");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn workspace_guards_refuse_unsupported_extensions_ignored_dirs_and_symlinks() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        let real_dir = root.path().join("real_dir");
+        let dest_dir = root.path().join("dest_dir");
+        fs::create_dir(&real_dir)?;
+        fs::create_dir(&dest_dir)?;
+        fs::write(real_dir.join("chapter.txt"), "content")?;
+        fs::write(root.path().join("real.txt"), "hello")?;
+        fs::write(root.path().join("binary.exe"), "bin")?;
+        let git_dir = root.path().join(".git");
+        fs::create_dir(&git_dir)?;
+        fs::write(git_dir.join("config.txt"), "git")?;
+
+        library.access(|Session { db, tracked }| {
+            assert!(move_workspace_path(
+                db,
+                tracked,
+                root.path(),
+                Path::new("binary.exe"),
+                Some(Path::new("dest_dir")),
+            )
+            .is_err());
+            assert!(delete_workspace_path(
+                db,
+                tracked,
+                root.path(),
+                Path::new("binary.exe"),
+                &root.path().join("binary.exe"),
+            )
+            .is_err());
+            assert!(root.path().join("binary.exe").exists());
+
+            assert!(move_workspace_path(
+                db,
+                tracked,
+                root.path(),
+                Path::new(".git/config.txt"),
+                Some(Path::new("dest_dir")),
+            )
+            .is_err());
+            assert!(delete_workspace_path(
+                db,
+                tracked,
+                root.path(),
+                Path::new(".git/config.txt"),
+                &git_dir.join("config.txt"),
+            )
+            .is_err());
+            assert!(git_dir.join("config.txt").exists());
+
+            // Junction inside workspace pointing to `real_dir` must be refused without touching `real_dir`.
+            let junction = root.path().join("link_dir");
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&real_dir)
+                .status()?;
+            if status.success() {
+                assert!(rename_workspace_path(
+                    db,
+                    tracked,
+                    root.path(),
+                    Path::new("link_dir"),
+                    "moved_link"
+                )
+                .is_err());
+                assert!(move_workspace_path(
+                    db,
+                    tracked,
+                    root.path(),
+                    Path::new("link_dir"),
+                    Some(Path::new("dest_dir")),
+                )
+                .is_err());
+                assert!(delete_workspace_path(
+                    db,
+                    tracked,
+                    root.path(),
+                    Path::new("link_dir"),
+                    &real_dir,
+                )
+                .is_err());
+                assert!(real_dir.join("chapter.txt").is_file());
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn renaming_a_folder_syncs_documents_beyond_260_chars() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        let deep_rel = PathBuf::from("Volume")
+            .join("a".repeat(90))
+            .join("b".repeat(90))
+            .join("c".repeat(90));
+        let deep_dir = root.path().join(&deep_rel);
+        fs::create_dir_all(&deep_dir)?;
+        let doc_path = deep_dir.join("chapter.md");
+        fs::write(&doc_path, "# deep")?;
+
+        library.access(|Session { db, tracked }| {
+            let id = open_disk_file(db, tracked, &doc_path)?.id;
+            let change =
+                rename_workspace_path(db, tracked, root.path(), Path::new("Volume"), "Tome")?;
+            assert_eq!(change.documents, [id]);
+            let moved_path = root
+                .path()
+                .join("Tome")
+                .join("a".repeat(90))
+                .join("b".repeat(90))
+                .join("c".repeat(90))
+                .join("chapter.md");
+            assert!(dunce::canonicalize(&moved_path)?.is_file());
+            let stored = storage::document_summary(db, id)?
+                .path
+                .expect("stored path");
+            assert!(crate::folders::same_path_ci(
+                Path::new(&stored),
+                &dunce::canonicalize(&moved_path)?
+            ));
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1660,6 +1937,34 @@ mod external_tests {
             overwrite_disk(db, tracked, id)?;
             assert!(!has_external_hold(db, id)?);
             assert_eq!(fs::read(&path)?, b"mine");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn force_reload_clears_external_hold_and_allows_subsequent_save() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("manuscript.txt");
+        fs::write(&path, "disk v1")?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        library.access(|Session { db, tracked }| {
+            let id = open_disk_file(db, tracked, &path)?.id;
+            storage::replace_content(db, id, "mine")?;
+            hold_external(db, id)?;
+            assert!(has_external_hold(db, id)?);
+
+            fs::write(&path, "disk v2")?;
+            assert!(matches!(
+                check_disk(db, tracked, id, true)?,
+                DiskCheck::Reloaded(_)
+            ));
+            assert!(!has_external_hold(db, id)?);
+            assert_eq!(library.document(db, id)?.body, "disk v2");
+
+            storage::replace_content(db, id, "mine after reload")?;
+            let saved = publish(db, tracked, id, None)?;
+            assert!(!saved.pending);
+            assert_eq!(fs::read(&path)?, b"mine after reload");
             Ok(())
         })
     }

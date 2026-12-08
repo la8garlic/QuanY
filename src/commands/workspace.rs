@@ -266,10 +266,38 @@ pub async fn choose_document_path(
 fn relative_path(root: &Path, path: &Path) -> Result<String> {
     let root = dunce::canonicalize(root)?;
     let path = dunce::canonicalize(path)?;
-    let relative = path
-        .strip_prefix(&root)
-        .map_err(|_| "Path is outside the workspace folder")?;
+    let relative =
+        folders::strip_prefix_ci(&path, &root).ok_or("Path is outside the workspace folder")?;
     Ok(relative.to_string_lossy().replace('\\', "/"))
+}
+
+struct WatchSuspendGuard<'a> {
+    app: &'a AppHandle,
+    target: PathBuf,
+    workspace_roots: Vec<PathBuf>,
+}
+
+impl<'a> WatchSuspendGuard<'a> {
+    fn new(app: &'a AppHandle, root: &Path, relative: &str) -> Self {
+        let target = folders::path_in_folder(root, Path::new(relative))
+            .unwrap_or_else(|_| root.join(relative));
+        crate::events::emit::watch(app).suspend_under(&target);
+        let workspace_roots = app.state::<WorkspaceWatch>().suspend_under(&target);
+        Self {
+            app,
+            target,
+            workspace_roots,
+        }
+    }
+}
+
+impl Drop for WatchSuspendGuard<'_> {
+    fn drop(&mut self) {
+        self.app
+            .state::<WorkspaceWatch>()
+            .resume(&self.workspace_roots);
+        crate::events::emit::watch(self.app).resume_under(&self.target);
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -305,8 +333,10 @@ pub async fn rename_workspace_path(
     with_library(app, move |app, _, Session { db, tracked }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         let root = workspace(db, &target)?;
+        let _watch_guard = WatchSuspendGuard::new(app, &root, &relative);
         let change =
             files::rename_workspace_path(db, tracked, &root, Path::new(&relative), &new_name)?;
+        drop(_watch_guard);
         for id in &change.documents {
             emit_metadata(app, db, &storage::document_summary(db, *id)?)?;
         }
@@ -327,6 +357,7 @@ pub async fn move_workspace_path(
     with_library(app, move |app, _, Session { db, tracked }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         let root = workspace(db, &target)?;
+        let _watch_guard = WatchSuspendGuard::new(app, &root, &relative);
         let change = files::move_workspace_path(
             db,
             tracked,
@@ -334,6 +365,7 @@ pub async fn move_workspace_path(
             Path::new(&relative),
             target_dir.as_deref().map(Path::new),
         )?;
+        drop(_watch_guard);
         for id in &change.documents {
             emit_metadata(app, db, &storage::document_summary(db, *id)?)?;
         }
@@ -354,10 +386,16 @@ pub async fn delete_workspace_path(
     with_library(app, move |app, _, Session { db, tracked }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         let root = workspace(db, &target)?;
+        let _watch_guard = WatchSuspendGuard::new(app, &root, &relative);
         // The viewport rows are dropped by the cascading delete, so the windows that have to be
         // told to fall back to a sibling tab must be collected *before* anything is removed.
-        let path = folders::path_in_folder(&root, Path::new(&relative))?;
-        let affected = match crate::db::documents::find_id_by_path(db, &path)? {
+        let affected = match folders::path_in_folder(&root, Path::new(&relative))
+            .ok()
+            .and_then(|path| {
+                crate::db::documents::find_id_by_path(db, &path)
+                    .ok()
+                    .flatten()
+            }) {
             Some(id) => session::recipients(db, id)?,
             None => Vec::new(),
         };
@@ -368,6 +406,7 @@ pub async fn delete_workspace_path(
             Path::new(&relative),
             Path::new(&expected_path),
         )? {
+            drop(_watch_guard);
             windows::history::forget_document(db, deleted_id);
             app.emit("document-deleted", deleted_id)?;
             for id in affected {
