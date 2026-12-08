@@ -22,6 +22,10 @@
 .icon-button:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
 .icon-button.selected { background: var(--accent-soft); color: var(--accent-ink); }
 .pin-button.selected svg { fill: var(--accent-soft); }
+/* 顶部栏的「设为默认打开方式」提醒：与 .icon-button 同尺寸，用温和的草稿色点亮。 */
+.default-app-hint { color: var(--draft); }
+.default-app-hint:hover:not(:disabled) { background: color-mix(in srgb, var(--draft) 14%, transparent); color: var(--draft); }
+.default-app-hint svg { width: 1rem; height: 1rem; stroke-width: 1.9; }
 .ribbon {
   display: flex; align-self: stretch; align-items: flex-end; gap: .125rem; flex: 1; min-width: 0;
   overflow: hidden; padding: .4375rem .25rem 0;

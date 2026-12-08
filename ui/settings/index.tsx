@@ -1,12 +1,13 @@
 
 import { Info, Keyboard, Palette, PanelTop, X } from "lucide-react";
-import { useEffect, useLayoutEffect, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useCallback, useRef, useState, type KeyboardEvent } from "react";
 import "../styles/settings.css";
 import { errorText, t } from "../i18n";
-import { desktop, ipc, listen, type RuntimeInfo, type StandbySettings, type SystemFont, type ThemeListing } from "../ipc";
+import { desktop, ipc, listen, type DefaultAppStatus, type RuntimeInfo, type StandbySettings, type SystemFont, type ThemeListing } from "../ipc";
 import { loadPreferences, usePreferences, type Preferences } from "../preferences";
 import { defaultShortcuts, isAssignable, physicalChord, shortcutActions, type ShortcutAction } from "../shortcuts";
 import { loadThemes, watchThemes } from "../themes";
+import { DefaultAppDialog } from "../components/default-app-dialog";
 import { AboutSection, type ReleaseState } from "./about";
 import { AppearanceSection } from "./appearance";
 import { ShortcutsSection, type GlobalKey } from "./shortcuts";
@@ -45,6 +46,39 @@ export function Settings() {
   const [fonts, setFonts] = useState<SystemFont[]>([]);
   const [fontsLoading, setFontsLoading] = useState(false);
   const [themeNotice, setThemeNotice] = useState("");
+  const [association, setAssociation] = useState<DefaultAppStatus | null>(null);
+  const [defaultAppOpen, setDefaultAppOpen] = useState(false);
+  /** Mirrors the editor window: one in-flight read, and a mount flag so a late answer is dropped. */
+  const associationReading = useRef(false);
+  const associationAlive = useRef(true);
+
+  /** Read-only, exactly like the editor window: only the dialog's confirm writes the registry. */
+  const refreshAssociation = useCallback(async () => {
+    if (associationReading.current) return;
+    associationReading.current = true;
+    try {
+      const value = await ipc.getDefaultAppStatus();
+      // The window may be gone by the time the registry answers; writing state then warns React.
+      if (associationAlive.current) setAssociation(value);
+    } catch {
+      // A failed read keeps the last answer so the row's summary never flickers.
+    } finally {
+      associationReading.current = false;
+    }
+  }, []);
+
+  // The settings window is often left open while the user fixes the binding in Windows, so it
+  // refreshes on focus exactly like the editor does.
+  useEffect(() => {
+    associationAlive.current = true;
+    const read = () => { void refreshAssociation(); };
+    read();
+    window.addEventListener("focus", read);
+    return () => {
+      associationAlive.current = false;
+      window.removeEventListener("focus", read);
+    };
+  }, [refreshAssociation]);
 
   const readFonts = (refresh = false) => {
     setFontsLoading(true);
@@ -100,13 +134,15 @@ export function Settings() {
   useEffect(() => {
     const escape = (event: globalThis.KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
+      // A modal surface owns Escape while it is up: the dialog closes itself, never this window.
+      if (defaultAppOpen || document.querySelector("dialog[open]")) return;
       event.preventDefault();
       if (recording === null) closeSettings(setError);
       else if (!busy) record(null);
     };
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
-  }, [recording, busy]);
+  }, [recording, busy, defaultAppOpen]);
 
   function run(action: () => Promise<unknown>, block = true) {
     setError("");
@@ -192,7 +228,8 @@ export function Settings() {
                 themes={themes} setThemes={setThemes} themeNotice={themeNotice} setThemeNotice={setThemeNotice}
                 fonts={fonts} fontsLoading={fontsLoading} readFonts={readFonts} />
               : section === "windows" ? <WindowsSection prefs={prefs} change={changeTo} busy={busy} run={run}
-                info={info} folder={folder} setFolder={setFolder} />
+                info={info} folder={folder} setFolder={setFolder}
+                association={association} openDefaultApp={() => setDefaultAppOpen(true)} />
               : section === "shortcuts" ? <ShortcutsSection prefs={prefs} change={changeTo} busy={busy} run={run}
                 info={info} standby={standby} setStandby={setStandby} recording={recording} record={record}
                 clearError={() => setError("")} resetKeys={resetKeys} />
@@ -202,6 +239,17 @@ export function Settings() {
           {error && <p className="overlay-error" role="alert">{error}</p>}
         </section>
       </div>
+      {defaultAppOpen && <DefaultAppDialog
+        status={association}
+        suppressHint={prefs.suppress_default_app_hint}
+        onRefresh={refreshAssociation}
+        onSetSuppressHint={suppress => change("suppress_default_app_hint", suppress)}
+        onApply={async (txt, md) => {
+          const result = await ipc.applyDefaultApps(txt, md);
+          setAssociation(result.status);
+          return result;
+        }}
+        close={() => setDefaultAppOpen(false)} />}
     </main>
   );
 }

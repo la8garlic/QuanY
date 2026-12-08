@@ -16,11 +16,13 @@ use std::{collections::BTreeMap, path::PathBuf};
 /// Preferences that only exist for the runtime to own; a renderer must never write them.
 const RESERVED: [&str; 2] = ["portable_location", "recent_documents"];
 /// Preferences that switch window behaviour and therefore must stay strictly boolean.
-const BOOLEANS: [&str; 4] = [
+const BOOLEANS: [&str; 5] = [
     "restore_session",
     "close_to_tray",
     "silent_empty_draft",
     "margin_outline",
+    // Remembers that the user dismissed the "make QuanY the default app" hint.
+    "suppress_default_app_hint",
 ];
 /// Font preferences whose value is spliced into a CSS font list.
 const FONTS: [&str; 3] = ["ui_font", "writing_font", "code_font"];

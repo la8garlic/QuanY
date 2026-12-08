@@ -4,6 +4,7 @@ import { FileText } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { buildCommands, moreMenuItems, paletteCommands, type CommandContext } from "./commands/registry";
 import { Popup } from "./components/popup-menu";
+import { DefaultAppDialog } from "./components/default-app-dialog";
 import { StatsPopup, StatusBar } from "./components/status-bar";
 import { ConvertCard, DiskConflictBanner, NoticeBanner, RemotePill, ToastNote, type Failure } from "./components/workspace-banners";
 import { useDocumentActions, useToast } from "./hooks/use-document-actions";
@@ -17,7 +18,7 @@ import { editorContextMenu } from "./editor/editor-context-menu";
 import { refreshPipes, runSelectionPipe } from "./editor/pipe-runner";
 import { documentExtension, fileName, stripExtension } from "./formats";
 import { errorText, locale, t } from "./i18n";
-import { desktop, ipc, type DocId, type TabId } from "./ipc";
+import { desktop, ipc, type DefaultAppStatus, type DocId, type TabId } from "./ipc";
 import { buildTreeRows, type TreeRow } from "./navigation/folder-tree";
 import { MarginOutline } from "./navigation/margin-outline";
 import { useOutline, usePublishOutline, type OutlineState } from "./navigation/use-outline";
@@ -72,6 +73,11 @@ export function App() {
 
   const [notice, setNotice] = useState<Failure | null>(null);
   const [focusMode, setFocusMode] = useState(false);
+  /** What Windows opens `.txt` and `.md` with today; `null` until the first read lands. */
+  const [defaultAppStatus, setDefaultAppStatus] = useState<DefaultAppStatus | null>(null);
+  /** Two guards for one background read: never overlap, never touch an unmounted shell. */
+  const defaultAppReading = useRef(false);
+  const defaultAppAlive = useRef(true);
   /** The term the folder search starts from, seeded by "search the folder for this selection". */
   const [searchSeed, setSearchSeed] = useState("");
   const { toast, notify } = useToast();
@@ -84,6 +90,19 @@ export function App() {
   const run = useCallback((action: () => Promise<unknown>, docId: DocId | null = null) => {
     void action().catch(error => report(error, docId));
   }, [report]);
+  /** Read-only: the registry is only ever written from the dialog's confirm button. */
+  const refreshDefaultAppStatus = useCallback(async () => {
+    if (defaultAppReading.current) return;
+    defaultAppReading.current = true;
+    try {
+      const status = await ipc.getDefaultAppStatus();
+      if (defaultAppAlive.current) setDefaultAppStatus(status);
+    } catch {
+      // A read that fails leaves the previous answer in place: the hint must not flicker.
+    } finally {
+      defaultAppReading.current = false;
+    }
+  }, []);
 
   const session = useWindowSession({ host, pool, preferences, dropPaths: incomingDrops, overlays, report, readingRef });
   const { editor, layout, windows, documents, mergePreview, externalDrag, windowState, focus, receiveLayout } = session;
@@ -171,6 +190,8 @@ export function App() {
   useEffect(() => { setReaderLine(null); }, [activeId, overlays.reading]);
 
   const canMerge = windows.some(window => window.id !== desktop.label);
+  /** The reminder only exists while something is actually wrong, and only until it is dismissed. */
+  const showDefaultAppHint = Boolean(defaultAppStatus && !defaultAppStatus.all_default && !prefs.suppress_default_app_hint);
   const dirty = Boolean(active && (active.summary.pending || editor!.dirty(active.tabId)));
   const pathLabel = active?.summary.path ?? (active?.summary.is_draft ? t("临时草稿", "Draft") : "");
   const currentWindows = useMemo(
@@ -240,6 +261,19 @@ export function App() {
     window.addEventListener("focus", warm);
     return () => window.removeEventListener("focus", warm);
   }, []);
+
+  // Coming back from Windows' Default apps is the moment the answer changes, so focus is the
+  // refresh signal; the first read covers a cold start.
+  useEffect(() => {
+    defaultAppAlive.current = true;
+    void refreshDefaultAppStatus();
+    const onFocus = () => { void refreshDefaultAppStatus(); };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      defaultAppAlive.current = false;
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [refreshDefaultAppStatus]);
 
   /** Open the folder search already filled with `query`, so it starts without typing. */
   function openFolderSearch(query: string) {
@@ -456,6 +490,7 @@ export function App() {
       {layout ? <Titlebar tabs={tabs} active={layout.active_tab} pinned={layout.pinned}
         folder={layout.folder} hubOpen={overlays.control === "hub"}
         shortcuts={prefs.shortcuts} frozen={editor!.frozen} mergePreview={mergePreview} renaming={overlays.renaming}
+        showDefaultAppHint={showDefaultAppHint} openDefaultApp={overlays.openDefaultApp}
         {...titlebarActions} />
         : <header className="titlebar starting" data-tauri-drag-region data-chrome>{t("泉涌", "QuanY")}</header>}
       <section className={"workspace" + (splitMode ? " md-split" : "")}>
@@ -546,6 +581,17 @@ export function App() {
               ? Promise.reject(new Error(t("文件路径已失效。", "The file path is no longer available.")))
               : ipc.deleteDocument(target.id, target.path);
           }} />}
+        {overlays.defaultAppOpen && <DefaultAppDialog
+          status={defaultAppStatus}
+          suppressHint={prefs.suppress_default_app_hint}
+          onRefresh={refreshDefaultAppStatus}
+          onSetSuppressHint={suppress => changePreference("suppress_default_app_hint", suppress)}
+          onApply={async (txt, md) => {
+            const result = await ipc.applyDefaultApps(txt, md);
+            setDefaultAppStatus(result.status);
+            return result;
+          }}
+          close={overlays.closeDefaultApp} />}
       </Suspense>
     </main>
   );

@@ -130,6 +130,26 @@ export interface RuntimeInfo {
   default_folder: string;
   capabilities: { autostart: boolean; file_association: boolean; in_app_update: boolean };
 }
+/**
+ * What the host read back from the shell for one extension. `current_app` is the friendly name
+ * Windows shows, so the UI can say who owns the extension today without touching the registry.
+ */
+export interface ExtensionDefaultStatus {
+  extension: ".txt" | ".md";
+  is_quany: boolean;
+  has_user_choice: boolean;
+  prog_id: string | null;
+  current_app: string | null;
+}
+export interface DefaultAppStatus {
+  txt: ExtensionDefaultStatus;
+  md: ExtensionDefaultStatus;
+  all_default: boolean;
+}
+export interface ApplyDefaultAppResult {
+  status: DefaultAppStatus;
+  opened_windows_settings: boolean;
+}
 export interface WindowBootstrap {
   layout: WindowSession;
   prefs: Record<string, Json>;
@@ -297,7 +317,11 @@ export const ipc = {
   downloadUpdate: () => invoke<void>("download_update"),
   installUpdate: () => invoke<void>("install_update"),
   openReleases: () => invoke<void>("open_releases"),
-  registerTxtHandler: () => invoke<void>("register_txt_handler"),
+  /** 只读：当前 `.txt` / `.md` 的系统默认打开方式。绝不写注册表。 */
+  getDefaultAppStatus: () => invoke<DefaultAppStatus>("get_default_app_status"),
+  /** 只为 `true` 的扩展名注册用户级候选，并在受 UserChoice 保护时打开 Windows 设置页。 */
+  applyDefaultApps: (txt: boolean, md: boolean) => invoke<ApplyDefaultAppResult>("apply_default_apps", { txt, md }),
+  /** Legacy entry: offers both extensions, then lets Windows ask. The dialog supersedes it. */
   openDefaultApps: () => invoke<void>("open_default_apps"),
   /** Read a document-relative image as a `data:` URL. The host confines it to the document folder. */
   readDocumentAsset: (doc_id: DocId, relative_path: string) => invoke<string>("read_document_asset", { doc_id, relative_path }),

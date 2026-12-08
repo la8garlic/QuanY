@@ -166,7 +166,7 @@ impl RuntimeProfile {
             default_folder,
             capabilities: RuntimeCapabilities {
                 autostart: installed,
-                file_association: installed,
+                file_association: true,
                 in_app_update: installed,
             },
         })
@@ -238,13 +238,15 @@ mod tests {
         assert_eq!(profile.default_folder, drafts);
     }
 
-    fn assert_capabilities(profile: &RuntimeProfile, enabled: bool) {
+    fn assert_capabilities(profile: &RuntimeProfile, installed: bool) {
         assert_eq!(
             profile.capabilities,
             RuntimeCapabilities {
-                autostart: enabled,
-                file_association: enabled,
-                in_app_update: enabled,
+                autostart: installed,
+                // Every mode can offer itself as a TXT/Markdown handler; the choice stays with the
+                // user, so nothing here needs an installer.
+                file_association: true,
+                in_app_update: installed,
             }
         );
     }

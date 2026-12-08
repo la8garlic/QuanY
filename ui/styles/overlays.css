@@ -193,3 +193,63 @@
 .search-snippet mark { background: var(--accent-soft); color: var(--accent); border-radius: .125rem; }
 .search-no-folder { min-height: 0; overflow: auto; padding: .5rem .875rem .875rem; }
 .search-footer { justify-content: flex-start; }
+
+/* ------------------------------------------------ default file associations dialog */
+
+/* Narrower than the spotlight: two rows and a footer, so nothing needs to be scanned at width. */
+.overlay-dialog .overlay-panel { width: min(27.5rem, 100%); }
+.default-app-dialog { display: flex; flex-direction: column; min-height: 0; max-height: calc(100dvh - 1rem); }
+.default-app-dialog header {
+  display: flex; flex: none; align-items: center; justify-content: space-between; gap: .5rem;
+  padding: .4375rem .875rem; border-bottom: .0625rem solid var(--line);
+}
+.default-app-dialog h2 { margin: 0; font-size: .9375rem; font-weight: 600; }
+.default-app-body { padding: .875rem 1rem; display: grid; gap: .75rem; overflow: auto; min-height: 0; }
+.default-app-body p { margin: 0; }
+/* The note and the error carry their own skin, so the plain intro copy never reaches them. */
+.default-app-body > p:not(.default-app-note, .overlay-error) { color: var(--muted); font-size: .8125rem; line-height: 1.65; }
+.default-app-options { display: grid; gap: .5rem; }
+.default-app-option {
+  display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: .625rem;
+  padding: .625rem .75rem; border-radius: .75rem; border: .0625rem solid var(--line);
+  background: var(--surface); cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.default-app-option:hover { background: var(--hover); }
+/* The whole row is the target, so the accent has to follow the checkbox rather than a class. */
+.default-app-option:has(input:checked) {
+  background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 34%, transparent);
+}
+.default-app-option input[type="checkbox"] { width: .9375rem; height: .9375rem; accent-color: var(--accent); margin: 0; cursor: pointer; }
+.default-app-ext {
+  font: 600 .75rem/1 var(--ui-font); padding: .25rem .4375rem; border-radius: .4375rem;
+  background: var(--surface-2); color: var(--ink);
+}
+.default-app-option:has(input:checked) .default-app-ext { background: color-mix(in srgb, var(--accent) 18%, var(--surface)); }
+.default-app-label { display: grid; gap: .0625rem; min-width: 0; }
+.default-app-label strong { display: flex; align-items: center; gap: .4375rem; font-size: .8125rem; font-weight: 500; }
+.default-app-label small { color: var(--subtle); font-size: .6875rem; }
+/* Widened names (an app's own display name can be long) elide instead of stretching the row;
+   the component repeats the full text in `title`. */
+.default-app-badge { flex: none; max-width: 11rem; overflow: hidden; text-overflow: ellipsis; font-size: .6875rem; padding: .1875rem .5rem; border-radius: 999px; white-space: nowrap; }
+.default-app-badge.is-quany { color: var(--accent-ink); background: var(--accent-soft); }
+.default-app-badge.is-other { color: var(--muted); background: var(--surface-2); }
+.default-app-badge.is-none { color: var(--subtle); background: var(--surface); border: .0625rem solid var(--line); }
+.default-app-note {
+  margin: 0; padding: .5rem .75rem; border-radius: .625rem; font-size: .75rem; line-height: 1.6;
+  color: var(--muted); background: var(--surface-2); border: .0625rem solid var(--line);
+}
+.default-app-note.is-done {
+  color: var(--accent-ink); background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.default-app-dialog footer {
+  flex: none; border-top: .0625rem solid var(--line); padding: .75rem 1rem; display: grid; gap: .625rem;
+}
+.default-app-suppress {
+  display: grid; grid-template-columns: auto 1fr; align-items: center; gap: .5rem .4375rem;
+  font-size: .75rem; color: var(--muted); cursor: pointer;
+}
+.default-app-suppress small { grid-column: 2; color: var(--subtle); font-size: .6875rem; }
+.default-app-suppress input { width: .875rem; height: .875rem; accent-color: var(--accent); margin: 0; }
+.default-app-actions { display: flex; justify-content: flex-end; gap: .5rem; }
