@@ -43,23 +43,30 @@ export interface EditorMenuContext {
   notify(message: string): void;
 }
 
+function isActiveMenuTarget(ctx: EditorMenuContext): boolean {
+  return !ctx.editor.disposed()
+    && ctx.editor.activeTabId === ctx.tabId
+    && ctx.editor.activeDocId === ctx.docId;
+}
+
 /** Copy, cut and paste, all through the clipboard API so the menu and the keys behave alike. */
 function clipboardAction(view: EditorView, kind: "copy" | "cut" | "paste", ctx: EditorMenuContext): () => void {
   return () => {
     if (kind === "paste") {
       void navigator.clipboard.readText().then(text => {
+        if (!text || !isActiveMenuTarget(ctx) || view.state.readOnly) return;
         const { from, to } = view.state.selection.main;
-        if (!text || view.state.readOnly) return;
         view.dispatch({ changes: { from, to, insert: text }, userEvent: "input.paste" });
       }).catch(error => ctx.notify(String(error)));
       return;
     }
     const { from, to } = view.state.selection.main;
     if (from === to) return;
-    void navigator.clipboard.writeText(view.state.doc.sliceString(from, to)).then(() => {
-      if (kind === "cut" && !view.state.readOnly) {
-        view.dispatch({ changes: { from, to }, userEvent: "delete.cut" });
-      }
+    const selected = view.state.doc.sliceString(from, to);
+    void navigator.clipboard.writeText(selected).then(() => {
+      if (kind !== "cut" || !isActiveMenuTarget(ctx) || view.state.readOnly) return;
+      if (to > view.state.doc.length || view.state.doc.sliceString(from, to) !== selected) return;
+      view.dispatch({ changes: { from, to }, userEvent: "delete.cut" });
     }).catch(error => ctx.notify(String(error)));
   };
 }
@@ -73,9 +80,10 @@ function clipboardAction(view: EditorView, kind: "copy" | "cut" | "paste", ctx: 
 function cleanPasteAction(view: EditorView, ctx: EditorMenuContext): () => void {
   return () => {
     void navigator.clipboard.readText().then(raw => {
-      const { from, to } = view.state.selection.main;
+      if (!isActiveMenuTarget(ctx) || view.state.readOnly) return;
       const text = cleanPastedText(raw);
-      if (!text || view.state.readOnly) return;
+      if (!text) return;
+      const { from, to } = view.state.selection.main;
       view.dispatch({ changes: { from, to, insert: text }, userEvent: "input.paste" });
     }).catch(error => ctx.notify(String(error)));
   };
@@ -86,6 +94,7 @@ function transformRow(view: EditorView, label: string, transform: (text: string)
   return {
     label,
     run: () => {
+      if (!isActiveMenuTarget(ctx)) return;
       if (!formatSelection(view, transform)) ctx.notify(t("选区没有可改的地方", "Nothing to change in the selection"));
     },
   };
@@ -175,7 +184,11 @@ function caretRows(ctx: EditorMenuContext): MenuRow[] {
     if (fold) {
       rows.push({
         label: fold === "folded" ? t("展开本节", "Expand this section") : t("折叠本节", "Collapse this section"),
-        run: () => { toggleHeadingFoldAt(view, state.doc.lineAt(pos).number); },
+        run: () => {
+          if (!isActiveMenuTarget(ctx)) return;
+          const live = view.state;
+          toggleHeadingFoldAt(view, live.doc.lineAt(Math.min(pos, live.doc.length)).number);
+        },
       }, null);
     }
   }
@@ -195,7 +208,14 @@ function caretRows(ctx: EditorMenuContext): MenuRow[] {
     },
     { label: readOnly ? t("查找", "Find") : t("查找与替换", "Find and replace"), shortcut: "Ctrl+F", run: () => ctx.openFind(false) },
     { label: t("版本快照", "Snapshots"), run: () => ctx.openSnapshots() },
-    { label: t("全选", "Select all"), shortcut: "Ctrl+A", run: () => view.dispatch({ selection: { anchor: 0, head: state.doc.length } }) },
+    {
+      label: t("全选", "Select all"),
+      shortcut: "Ctrl+A",
+      run: () => {
+        if (!isActiveMenuTarget(ctx)) return;
+        view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } });
+      },
+    },
   );
   return rows;
 }

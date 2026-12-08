@@ -7,7 +7,7 @@
  * them. A `TabSession` stays a plain mutable struct: a viewport's editor state and chrome
  * metadata, with no protocol queue of its own.
  */
-import { ChangeSet, type EditorState, type Extension, type StateEffect, type Text } from "@codemirror/state";
+import { ChangeDesc, ChangeSet, type EditorState, type Extension, type StateEffect, type Text } from "@codemirror/state";
 import type { EditorView, ViewUpdate } from "@codemirror/view";
 import type {
   ChangeOrigin, DocId, DocPatched, DocReloaded, DocumentData, DocumentSummary, ExternalConflict,
@@ -69,6 +69,16 @@ export interface TabSession {
   markdownMode?: MarkdownEditMode;
 }
 
+/** Local refresh that landed before its `doc-patched` / `doc-reloaded` notification arrived. */
+export interface MissedRefresh {
+  fromVersion: number;
+  toVersion: number;
+  savedBody: Text;
+  localPending: ChangeSet;
+  tail: ChangeSet;
+  patches: { display: ChangeSet; docBefore: Text; meta: RemoteMeta }[];
+}
+
 /** The document-synchronisation state of one viewport, owned by `DocumentSyncController`. */
 export interface SyncState {
   docVersion: number;
@@ -80,6 +90,7 @@ export interface SyncState {
   /** Serialises every stage/save/reconcile task of one viewport. */
   work: Promise<void>;
   timer: number | undefined;
+  missedRefresh: MissedRefresh | null;
 }
 
 export function createSyncState(data: DocumentData, doc: Text, remote: Remote[]): SyncState {
@@ -88,9 +99,10 @@ export function createSyncState(data: DocumentData, doc: Text, remote: Remote[])
     savedBody: doc,
     pending: ChangeSet.empty(doc.length),
     sending: null,
-    incoming: remote,
+    incoming: [...remote],
     work: Promise.resolve(),
     timer: undefined,
+    missedRefresh: null,
   };
 }
 
@@ -127,7 +139,13 @@ export interface EditorPort {
   addHold(docId: DocId): void;
   externalConflict(conflict: ExternalConflict): void;
   clearConflict(docId: DocId): void;
-  trackRemote(session: TabSession, changes: ChangeSet, doc: Text, meta?: RemoteMeta): void;
+  trackRemote(session: TabSession, changes: ChangeSet, doc: Text, meta?: RemoteMeta, docBefore?: Text): void;
+  promoteRemoteMeta(session: TabSession, meta: RemoteMeta): void;
+  replayMissedRemote(
+    session: TabSession,
+    patches: readonly { display: ChangeSet; docBefore: Text; meta: RemoteMeta }[],
+    tail: ChangeSet,
+  ): void;
   shiftRemote(session: TabSession, update: ViewUpdate): void;
   stopRemoteTimers(session: TabSession): void;
   /** Cancel a pending reading-place bookmark; the exit freeze replaces it with a flush. */

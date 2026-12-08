@@ -31,6 +31,8 @@ export interface MarkdownPort {
   alive(session: TabSession): boolean;
   /** True when a pasted image may be written beside the document. */
   writable(session: TabSession): boolean;
+  /** True while `session` is still the visible, writable viewport for an async paste. */
+  canPaste(session: TabSession): boolean;
   report(error: unknown, docId: DocId | null): void;
 }
 
@@ -79,7 +81,7 @@ export class MarkdownHost {
     if (!engine || !event.clipboardData) return;
     if (engine.clipboardImageFiles(event).length) {
       void engine.pasteClipboardImage(this.port.view, event, session.docId, this.port.writable(session),
-        error => this.port.report(error, session.docId));
+        error => this.port.report(error, session.docId), () => this.port.canPaste(session));
       return;
     }
     engine.pasteClipboardLink(this.port.view, event);

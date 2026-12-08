@@ -40,7 +40,7 @@ export type KeyEventLike = Pick<KeyboardEvent, "code" | "key" | "ctrlKey" | "alt
  * print command, which the window claims because WebView2's own print preview is suppressed.
  */
 const reserved = new Set([
-  "F3", "F5", "F12", "Alt+F4", "Ctrl+R", "Ctrl+Shift+R", "Ctrl+A", "Ctrl+C", "Ctrl+V", "Ctrl+X",
+  "F3", "F5", "F7", "F12", "Alt+F4", "Ctrl+R", "Ctrl+Shift+R", "Ctrl+A", "Ctrl+C", "Ctrl+V", "Ctrl+X",
   "Ctrl+Z", "Ctrl+Shift+Z", "Ctrl+Y", "Ctrl+Backspace", "Ctrl+Delete", "Ctrl+Shift+V", "Ctrl+P",
   ...Array.from({ length: 7 }, (_, n) => "Ctrl+" + n),
   "Ctrl+Shift+0",

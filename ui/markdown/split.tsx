@@ -50,10 +50,6 @@ function fractionOf(node: HTMLElement) {
   return span > 0 ? node.scrollTop / span : 0;
 }
 
-function scrollToFraction(node: HTMLElement, fraction: number) {
-  node.scrollTop = Math.max(0, Math.min(1, fraction)) * scrollSpan(node);
-}
-
 export interface MarkdownSplitProps {
   editor: TabPool;
   docId: DocId | null;
@@ -126,7 +122,10 @@ export function MarkdownSplit({ editor, docId }: MarkdownSplitProps) {
   const alignFromEditor = useCallback(() => {
     const preview = pane.current;
     if (!preview) return;
-    scrollToFraction(preview, fractionOf(editor.view.scrollDOM));
+    const target = Math.max(0, Math.min(1, fractionOf(editor.view.scrollDOM))) * scrollSpan(preview);
+    if (Math.abs(preview.scrollTop - target) < 1) return;
+    take("editor");
+    preview.scrollTop = target;
   }, [editor]);
 
   const handleRendered = useCallback(() => {

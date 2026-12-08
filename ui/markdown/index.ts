@@ -71,6 +71,7 @@ export async function pasteClipboardImage(
   docId: DocId | null,
   canWrite: boolean,
   report: (error: unknown) => void,
+  stillValid?: () => boolean,
 ): Promise<boolean> {
   const files = clipboardImageFiles(event);
   if (!files.length) return false;
@@ -82,13 +83,18 @@ export async function pasteClipboardImage(
   try {
     const references: string[] = [];
     for (const file of files) {
-      references.push(`![](${await ipc.saveDocumentImage(docId, await toBytes(file))})`);
+      const ref = await ipc.saveDocumentImage(docId, await toBytes(file));
+      if (stillValid && !stillValid()) return true;
+      references.push(`![](${ref})`);
     }
+    if (view.state.readOnly || (stillValid && !stillValid())) return true;
+    const text = references.join("\n");
     const { from, to } = view.state.selection.main;
     view.dispatch({
-      changes: { from, to, insert: references.join("\n") },
-      selection: { anchor: from + references.join("\n").length },
+      changes: { from, to, insert: text },
+      selection: { anchor: from + text.length },
       scrollIntoView: true,
+      userEvent: "input.paste",
     });
   } catch (error) {
     report(error);

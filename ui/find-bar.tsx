@@ -7,12 +7,14 @@ import { locale, t } from "./i18n";
 
 export interface FindRequest { replace: boolean; sequence: number }
 
-export function FindBar({ view, request, close, subscribeBody }: {
+export function FindBar({ view, request, close, subscribeBody, subscribeMeta }: {
   view: EditorView;
   request: FindRequest;
   close: () => void;
   /** Body listener of the editor, so the match count follows the document without re-rendering `App`. */
   subscribeBody: (listener: () => void) => () => void;
+  /** Meta listener of the editor, so toggling read-only updates Replace controls immediately. */
+  subscribeMeta?: (listener: () => void) => () => void;
 }) {
   const find = useMemo(() => new FindSession(view), [view]);
   const [query, setQuery] = useState("");
@@ -21,6 +23,8 @@ export function FindBar({ view, request, close, subscribeBody }: {
   const [expanded, setExpanded] = useState(request.replace);
   const [count, setCount] = useState<number | null>(0);
   const [invalid, setInvalid] = useState(false);
+  const [timedOut, setTimedOut] = useState(false);
+  const [truncated, setTruncated] = useState(false);
   const field = useRef<HTMLInputElement>(null);
   const replacement = useRef<HTMLInputElement>(null);
   /**
@@ -30,8 +34,10 @@ export function FindBar({ view, request, close, subscribeBody }: {
    * the text the user just changed.
    */
   const [docTick, setDocTick] = useState(0);
+  const [, setMetaTick] = useState(0);
   const bumpDoc = () => setDocTick(tick => tick + 1);
   useEffect(() => subscribeBody(bumpDoc), [subscribeBody]);
+  useEffect(() => subscribeMeta?.(() => setMetaTick(tick => tick + 1)), [subscribeMeta]);
 
   useLayoutEffect(() => {
     setExpanded(request.replace);
@@ -42,11 +48,13 @@ export function FindBar({ view, request, close, subscribeBody }: {
   }, [request, view]);
 
   useEffect(() => {
-    if (!query) { setCount(0); setInvalid(false); return; }
+    if (!query) { setCount(0); setInvalid(false); setTimedOut(false); setTruncated(false); return; }
     setCount(null);
     const timer = window.setTimeout(() => {
       setCount(find.count(query, regex));
       setInvalid(regex && find.regexInvalid);
+      setTimedOut(regex && find.regexTimedOut);
+      setTruncated(regex && find.regexTruncated);
     }, 150);
     return () => clearTimeout(timer);
   }, [query, regex, find, docTick]);
@@ -61,6 +69,13 @@ export function FindBar({ view, request, close, subscribeBody }: {
     return () => window.removeEventListener("keydown", onKey);
   }, [find, query, regex]);
 
+  const countLabel = !query ? ""
+    : invalid ? t("正则无效", "Invalid regex")
+    : timedOut ? t("匹配超时", "Regex timed out")
+    : truncated ? t("超过 100,000 处", "100,000+ matches")
+    : count === null ? "…"
+    : count.toLocaleString(locale) + t(" 处", " matches");
+
   return (
     <section className="findbar" aria-label={t("查找和替换", "Find and replace")} data-chrome>
       <div className="find-row">
@@ -72,9 +87,7 @@ export function FindBar({ view, request, close, subscribeBody }: {
             event.preventDefault();
             find.move(query, event.shiftKey, regex);
           }} />
-        <span className="find-count" aria-live="polite">{query
-          ? invalid ? t("正则无效", "Invalid regex") : count === null ? "…" : count.toLocaleString(locale) + t(" 处", " matches")
-          : ""}</span>
+        <span className="find-count" aria-live="polite">{countLabel}</span>
         <button type="button" className={"icon-button regex-toggle" + (regex ? " selected" : "")} aria-pressed={regex}
           title={t("使用正则表达式（.*）", "Use regular expression (.*)")}
           aria-label={t("使用正则表达式", "Use regular expression")}
@@ -94,8 +107,8 @@ export function FindBar({ view, request, close, subscribeBody }: {
             find.replace(query, value, false, regex);
             bumpDoc();
           }} />
-        <button type="button" disabled={view.state.readOnly || !query} onClick={() => { find.replace(query, value, false, regex); bumpDoc(); }}>{t("替换", "Replace")}</button>
-        <button type="button" disabled={view.state.readOnly || !query} onClick={() => { find.replace(query, value, true, regex); bumpDoc(); }}>{t("全部替换", "Replace all")}</button>
+        <button type="button" disabled={view.state.readOnly || !query || invalid || timedOut} onClick={() => { find.replace(query, value, false, regex); bumpDoc(); }}>{t("替换", "Replace")}</button>
+        <button type="button" disabled={view.state.readOnly || !query || invalid || timedOut || truncated} onClick={() => { find.replace(query, value, true, regex); bumpDoc(); }}>{t("全部替换", "Replace all")}</button>
       </div>}
     </section>
   );
