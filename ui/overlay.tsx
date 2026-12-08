@@ -3,7 +3,7 @@ import { useLayoutEffect, useRef, type ReactNode } from "react";
 
 export function Overlay({ label, variant, close, children }: {
   label: string;
-  variant: "spotlight" | "danger";
+  variant: "spotlight" | "danger" | "dialog";
   close(): void;
   children: ReactNode;
 }) {

@@ -1,5 +1,5 @@
 
-import { EllipsisVertical, File, FileText, Folder, FolderOpen, Pin, Plus, X } from "lucide-react";
+import { CircleAlert, EllipsisVertical, File, FileText, Folder, FolderOpen, Pin, Plus, X } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useFloatingPosition } from "./floating-position";
 import { stripExtension, type DocumentExtension } from "./formats";
@@ -26,6 +26,9 @@ interface Props {
   tabs: TabLabel[];
   active: TabId | null;
   pinned: boolean;
+  /** The title-bar reminder that Windows does not open TXT/MD with QuanY yet. */
+  showDefaultAppHint?: boolean;
+  openDefaultApp?: () => void;
   /** The folder this window is bound to, or `null` for a single-file window. */
   folder: string | null;
   /** The navigation hub is on screen. */
@@ -277,6 +280,10 @@ export const Titlebar = memo(function Titlebar(props: Props) {
           aria-label={t("新建草稿", "New draft")} onClick={props.create}><Plus /></button>
       </div>
       <div className="title-actions">
+        {props.showDefaultAppHint && <button className="icon-button default-app-hint" type="button"
+          title={t("设为 TXT / MD 默认打开方式", "Set as default app for TXT / MD")}
+          aria-label={t("设为 TXT / MD 默认打开方式", "Set as default app for TXT / MD")}
+          onClick={props.openDefaultApp}><CircleAlert /></button>}
         <button className={"icon-button pin-button" + (props.pinned ? " selected" : "")} type="button"
           title={props.pinned ? t("取消置顶", "Unpin window") : t("窗口置顶", "Pin window")}
           aria-label={t("窗口置顶", "Pin window")} aria-pressed={props.pinned}

@@ -156,8 +156,9 @@ fn main() {
         .on_window_event(windows::lifecycle::on_window_event)
         .invoke_handler(tauri::generate_handler![
             runtime::runtime_info,
-            association::register_txt_handler,
             association::open_default_apps,
+            association::get_default_app_status,
+            association::apply_default_apps,
             standby::standby_settings,
             standby::set_autostart,
             updater::check_update,

@@ -41,6 +41,13 @@
 }
 .settings-row > span { display: grid; gap: .25rem; flex: 1 1 10rem; min-width: 0; }
 .settings-row > div { flex: none; max-width: 100%; }
+/* The default-app row carries a status line above its button: two extension names plus their
+   current handlers do not fit beside the label at the narrow widths this window is used at. */
+.settings-row:has(.default-app-summary) > div { display: grid; justify-items: end; gap: .375rem; }
+.default-app-summary {
+  color: var(--muted); font-size: .71875rem; line-height: 1.45;
+  text-align: right; overflow-wrap: anywhere;
+}
 .settings-row strong { font-size: .8125rem; font-weight: 500; }
 .settings-row small, .settings-help { margin: 0; color: var(--muted); font-size: .71875rem; line-height: 1.45; }
 .settings-help { padding: .5rem 0; }

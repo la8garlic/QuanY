@@ -339,6 +339,7 @@ fn initialize(db: &mut Connection, db_path: &Path, default_folder: &Path) -> Res
         ("close_to_tray", serde_json::json!(true)),
         ("silent_empty_draft", serde_json::json!(true)),
         ("margin_outline", serde_json::json!(true)),
+        ("suppress_default_app_hint", serde_json::json!(false)),
         ("recent_documents", serde_json::json!([])),
     ] {
         tx.execute(

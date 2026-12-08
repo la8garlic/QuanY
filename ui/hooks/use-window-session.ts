@@ -246,21 +246,17 @@ export function useWindowSession({ host, pool, preferences, dropPaths, overlays,
     };
   }, [currentPrefs, dropPaths, host, jumpInReader, metadata, receiveLayout, receivePrefs, refreshInventory, report, resolveTargets, syncPref]);
 
-  // The host paints the first frame as soon as a body is mounted; the txt handler is registered
-  // once, right after it, so a cold start never blocks the window.
+  // The host paints the first frame as soon as a body is mounted. Nothing is written to the
+  // registry here: file associations belong to the user, and only the dialog may change them.
   const bodyMounted = layout !== null && editor?.activeTabId === layout.active_tab;
   useLayoutEffect(() => {
-    if (!capabilities || !bodyMounted || firstFrameSent) return;
+    if (!bodyMounted || firstFrameSent) return;
     const frame = window.setTimeout(() => {
       setFirstFrameSent(true);
-      void ipc.windowFirstFrame().then(() => {
-        if (capabilities.file_association) {
-          window.setTimeout(() => { void ipc.registerTxtHandler().catch(report); }, 0);
-        }
-      }).catch(report);
+      void ipc.windowFirstFrame().catch(report);
     }, 0);
     return () => clearTimeout(frame);
-  }, [bodyMounted, capabilities, firstFrameSent, report]);
+  }, [bodyMounted, firstFrameSent, report]);
 
   return {
     /** The live pool: safe to read from any handler, even before the next render. */

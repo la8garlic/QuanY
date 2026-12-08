@@ -2,9 +2,9 @@
  * The window's overlay stack.
  *
  * Every transient surface — the navigation hub, folder search, snapshots, layouts, find bar,
- * menu, UTF-8 confirmation, delete confirmation, rename field, word-count popover and the
- * reading view — used to be eight loose `useState` hooks in `App`, with a ten-branch
- * `if/else if` chain deciding what Escape closes first. They live here together so the
+ * menu, UTF-8 confirmation, delete confirmation, the default-app dialog, rename field, word-count
+ * popover and the reading view — used to be eight loose `useState` hooks in `App`, with a
+ * ten-branch `if/else if` chain deciding what Escape closes first. They live here together so the
  * mutual exclusion and that priority chain have exactly one definition.
  */
 import { useCallback, useRef, useState } from "react";
@@ -38,6 +38,7 @@ export function useOverlayStack() {
   const [menu, setMenu] = useState<Menu | null>(null);
   const [convert, setConvert] = useState<DocId | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteFileTarget | null>(null);
+  const [defaultAppOpen, setDefaultAppOpen] = useState(false);
   const [renaming, setRenaming] = useState<TabId | null>(null);
   const [statsOpen, setStatsOpen] = useState(false);
   const [reading, setReading] = useState(false);
@@ -64,6 +65,12 @@ export function useOverlayStack() {
     setDeleteTarget(null);
     requestAnimationFrame(() => fallbacks.current.focusEditor());
   }, []);
+  const openDefaultApp = useCallback(() => setDefaultAppOpen(true), []);
+  /** Same hand-back as `closeDelete`: the caret returns to the editor, never to the title bar. */
+  const closeDefaultApp = useCallback(() => {
+    setDefaultAppOpen(false);
+    requestAnimationFrame(() => fallbacks.current.focusEditor());
+  }, []);
   const beginRename = useCallback((tabId: TabId) => setRenaming(tabId), []);
   const cancelRename = useCallback(() => setRenaming(null), []);
   const toggleStats = useCallback(() => setStatsOpen(value => !value), []);
@@ -86,6 +93,10 @@ export function useOverlayStack() {
    * the layout panel swallows it; everything else unwinds from the topmost surface down.
    */
   const escape = useCallback((): boolean => {
+    // The dialog is its own modal and closes on its own cancel event; consuming Escape here keeps
+    // a second handler from closing the find bar underneath it, and hands the caret back on the
+    // path where the browser did not run that cancel handler at all.
+    if (defaultAppOpen) { closeDefaultApp(); return true; }
     if (menu) { setMenu(null); return true; }
     if (convert !== null) { setConvert(null); return true; }
     if (renaming !== null) { setRenaming(null); return true; }
@@ -98,7 +109,7 @@ export function useOverlayStack() {
     // no overlay is open and leaving the reading view is what the key should do.
     if (reading) { fallbacks.current.exitReading(); return true; }
     return false;
-  }, [closeControl, menu, convert, renaming, control, find, statsOpen, reading]);
+  }, [closeControl, closeDefaultApp, menu, convert, renaming, control, find, statsOpen, reading, defaultAppOpen]);
 
   return {
     control, openControl, closeControl,
@@ -106,6 +117,7 @@ export function useOverlayStack() {
     menu, openMenu, closeMenu,
     convert, openConvert, closeConvert,
     deleteTarget, openDelete, closeDelete,
+    defaultAppOpen, openDefaultApp, closeDefaultApp,
     renaming, beginRename, cancelRename,
     statsOpen, toggleStats, closeStats,
     reading, setReading,

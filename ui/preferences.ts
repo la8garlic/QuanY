@@ -44,6 +44,8 @@ export interface Preferences {
   restore_session: boolean;
   close_to_tray: boolean;
   silent_empty_draft: boolean;
+  /** 顶部栏「设为默认打开方式」感叹号已被用户永久隐藏。 */
+  suppress_default_app_hint: boolean;
   default_folder: string | null;
   recent_documents: DocId[];
   shortcuts: Shortcuts;
@@ -58,6 +60,7 @@ export const defaultPrefs: Preferences = {
   md_edit_mode: "live",
   autosave_ms: 650, inherit_folder: true, language: "zh",
   restore_session: true, close_to_tray: true, silent_empty_draft: true,
+  suppress_default_app_hint: false,
   default_folder: null, recent_documents: [], shortcuts: defaultShortcuts,
 };
 
@@ -118,6 +121,7 @@ export function updatePreference(prefs: Preferences, key: string, value: Json): 
     case "restore_session":
     case "close_to_tray":
     case "silent_empty_draft":
+    case "suppress_default_app_hint":
       return typeof value === "boolean" ? { ...prefs, [key]: value } : prefs;
     case "default_folder": return typeof value === "string" ? { ...prefs, default_folder: value } : prefs;
     case "shortcuts": return { ...prefs, shortcuts: readShortcuts(value) };

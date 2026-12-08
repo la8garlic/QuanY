@@ -1,10 +1,10 @@
 /**
- * Windows & files: what the app does when a window closes, where new files land, and how the
- * file association is set up.
+ * Windows & files: what the app does when a window closes, where new files land, and the current
+ * default app for each extension.
  */
 import { FolderOpen } from "lucide-react";
 import { t } from "../i18n";
-import { ipc, type RuntimeInfo } from "../ipc";
+import { ipc, type DefaultAppStatus, type ExtensionDefaultStatus, type RuntimeInfo } from "../ipc";
 import { Options, Row, Switch, type SectionProps } from "./controls";
 
 export interface WindowsProps extends SectionProps {
@@ -13,15 +13,31 @@ export interface WindowsProps extends SectionProps {
   folder: string;
   setFolder(value: string): void;
   run(action: () => Promise<unknown>, block?: boolean): void;
+  /** What Windows opens `.txt` and `.md` with today, or `null` while the first read runs. */
+  association: DefaultAppStatus | null;
+  /** Open the default-app dialog; the settings window owns its own copy of that state. */
+  openDefaultApp(): void;
 }
 
-export function WindowsSection({ prefs, change, busy, info, folder, setFolder, run }: WindowsProps) {
+/** `.txt：已是泉涌 · .md：未设置` — one line the row can carry without opening the dialog. */
+function associationSummary(status: DefaultAppStatus | null) {
+  const one = (entry: ExtensionDefaultStatus | undefined) => {
+    if (!entry) return t("检测中", "Checking");
+    if (entry.is_quany) return t("已是泉涌", "QuanY");
+    return entry.current_app ? t("当前：", "Currently ") + entry.current_app : t("未设置", "Not set");
+  };
+  return status
+    ? t(".txt：", ".txt: ") + one(status.txt) + " · " + t(".md：", ".md: ") + one(status.md)
+    : t("正在读取…", "Reading…");
+}
+
+export function WindowsSection({ prefs, change, busy, folder, setFolder, run, association, openDefaultApp }: WindowsProps) {
   const restore = t("启动时恢复窗口会话", "Restore window sessions at startup");
   const tray = t("关闭最后一个编辑窗时在托盘待命", "Keep the app in the tray when closing the last editor");
   const scratch = t("空草稿关闭后无痕消失", "Discard empty drafts when closed");
   const inherit = t("拆窗继承当前文件夹", "Inherit the current folder when detaching");
   const autosave = t("停笔自动保存间隔", "Autosave delay");
-  const needsInstall = t("仅安装版可用。", "Available in the installed edition.");
+  const summary = associationSummary(association);
 
   return <>
     <Row label={restore}><Switch label={restore} checked={prefs.restore_session} select={value => change("restore_session", value)} /></Row>
@@ -45,10 +61,12 @@ export function WindowsSection({ prefs, change, busy, info, folder, setFolder, r
       choices={[[650, t("0.65 秒", "0.65 s")], [2000, t("2 秒", "2 s")], [5000, t("5 秒", "5 s")]]}
       select={value => change("autosave_ms", value)} /></Row>
     <Row label={t("默认打开方式（TXT / MD）", "Default app (TXT / MD)")}
-      help={info && !info.capabilities.file_association ? needsInstall
-        : t("在 Windows 默认应用中可分别将 .txt 和 .md 设为由泉涌打开。", "Choose QuanY separately for .txt and .md in Windows Default apps.")}>
-      <button className="panel-button" type="button" disabled={!info?.capabilities.file_association || busy}
-        onClick={() => run(ipc.openDefaultApps)}>{t("在 Windows 中设置", "Choose in Windows")}</button>
+      help={t("在 Windows 默认应用中可分别将 .txt 和 .md 设为由泉涌打开。",
+        "Choose QuanY separately for .txt and .md in Windows Default apps.")}>
+      <span className="default-app-summary">{summary}</span>
+      <button className="panel-button" type="button" disabled={busy} onClick={openDefaultApp}>
+        {t("设置默认打开方式", "Choose default app")}
+      </button>
     </Row>
   </>;
 }
