@@ -234,13 +234,14 @@ fn main() {
                 app.state::<bridge::Bridge>().shutdown();
             }
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-                if !app
-                    .state::<windows::lifecycle::Coordinator>()
-                    .exit_allowed()
-                {
+                let coordinator = app.state::<windows::lifecycle::Coordinator>();
+                if !coordinator.exit_allowed() {
+                    // This also covers the `code: None` request Windows sends when the last
+                    // window is destroyed mid-drain: preventing it keeps the message loop alive
+                    // until every WebView2 controller has been released.
                     api.prevent_exit();
                     // Closing the final editor keeps the tray process available.
-                    if code.is_some() {
+                    if code.is_some() && !coordinator.is_exiting() {
                         standby::signal(app, "quit");
                     }
                 }

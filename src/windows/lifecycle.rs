@@ -1,6 +1,5 @@
 use super::{
-    is_main_editor, is_outline_window, on_main, session, WindowManager, WindowSession, SETTINGS,
-    TOOL_OUTLINE,
+    is_main_editor, is_outline_window, on_main, session, WindowManager, WindowSession, TOOL_OUTLINE,
 };
 use crate::{
     error::Result,
@@ -11,19 +10,104 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Mutex, MutexGuard,
+        atomic::{AtomicU64, AtomicU8, Ordering},
+        Arc, Mutex, MutexGuard,
     },
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, EventTarget, Manager};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
+
+/// Which stage of shutting down the process is in.
+///
+/// `Idle` is normal operation. `Draining` starts once every unsaved edit is on disk and the
+/// windows are being torn down, so no new window may register, become editable or start a flush.
+/// `Allowed` is set only after all of them reported `Destroyed`, which is the single moment the
+/// runtime may leave its message loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum ExitPhase {
+    Idle = 0,
+    Draining = 1,
+    Allowed = 2,
+}
+
+impl ExitPhase {
+    fn load(phase: u8) -> Self {
+        match phase {
+            x if x == Self::Draining as u8 => Self::Draining,
+            x if x == Self::Allowed as u8 => Self::Allowed,
+            _ => Self::Idle,
+        }
+    }
+}
+
+/// The windows still expected to report `Destroyed`, plus the wake-up once the set empties.
+///
+/// It lives behind an `Arc` so awaiting the drain never borrows `AppHandle` state across an
+/// `await` point and a finished exit can be inspected from any thread.
+#[derive(Default)]
+struct ExitDrain {
+    phase: AtomicU8,
+    pending: Mutex<HashSet<String>>,
+    drained: Notify,
+}
+
+impl ExitDrain {
+    fn phase(&self) -> ExitPhase {
+        ExitPhase::load(self.phase.load(Ordering::Acquire))
+    }
+
+    /// Freeze the coordinator and remember which windows must be counted; `true` means the caller
+    /// has to wait for `Destroyed` events, `false` means there was nothing to destroy.
+    fn begin(&self, labels: impl IntoIterator<Item = String>) -> bool {
+        let waiting = {
+            let mut pending = self.pending.lock().expect("exit drain lock poisoned");
+            pending.clear();
+            pending.extend(labels);
+            !pending.is_empty()
+        };
+        self.phase
+            .store(ExitPhase::Draining as u8, Ordering::Release);
+        waiting
+    }
+
+    fn note_destroyed(&self, label: &str) {
+        let emptied = {
+            let mut pending = self.pending.lock().expect("exit drain lock poisoned");
+            pending.remove(label);
+            pending.is_empty()
+        };
+        if emptied {
+            self.drained.notify_waiters();
+        }
+    }
+
+    async fn wait_until_drained(&self) {
+        loop {
+            // Register the wake-up *before* re-reading the set: a `Destroyed` arriving between
+            // the two would otherwise be lost and the wait would hang until the timeout.
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let empty = self
+                .pending
+                .lock()
+                .expect("exit drain lock poisoned")
+                .is_empty();
+            if empty {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Coordinator {
     next_request: AtomicU64,
     round: Mutex<Option<Round>>,
-    exit_allowed: AtomicBool,
+    exit: Arc<ExitDrain>,
 }
 
 struct Round {
@@ -70,6 +154,12 @@ impl Drop for FlushGuard {
             .round
             .lock()
             .expect("flush coordinator lock poisoned");
+        if coordinator.is_exiting() {
+            // The windows are already being destroyed: waking them with a flush event would only
+            // try to deliver to WebViews that are gone and print a pointless error per window.
+            *round = None;
+            return;
+        }
         for id in &self.windows {
             if let Err(error) = self.app.emit_to(
                 EventTarget::webview_window(id),
@@ -89,7 +179,7 @@ impl Drop for FlushGuard {
 impl Coordinator {
     fn idle_round(&self) -> Result<MutexGuard<'_, Option<Round>>> {
         let round = self.round.lock().expect("flush coordinator lock poisoned");
-        if round.is_some() || self.exit_allowed() {
+        if round.is_some() || self.is_exiting() {
             return Err("Window changes are paused while QuanY saves its session".into());
         }
         Ok(round)
@@ -101,7 +191,7 @@ impl Coordinator {
 
     pub(super) fn register_ready(&self, manager: &WindowManager, id: &str) -> Result<()> {
         let round = self.round.lock().expect("flush coordinator lock poisoned");
-        if self.exit_allowed()
+        if self.is_exiting()
             || round
                 .as_ref()
                 .is_some_and(|round| round.agent_targets.is_none())
@@ -114,7 +204,7 @@ impl Coordinator {
 
     pub fn ensure_editable(&self, window_id: &str, doc_id: i64) -> Result<()> {
         let round = self.round.lock().expect("flush coordinator lock poisoned");
-        if self.exit_allowed()
+        if self.is_exiting()
             || round.as_ref().is_some_and(|round| {
                 !round.pending.contains(window_id)
                     && round.agent_targets.as_ref().is_none_or(|(target, owners)| {
@@ -127,8 +217,37 @@ impl Coordinator {
         Ok(())
     }
 
+    /// True from the moment the windows start being destroyed until the process is gone, which is
+    /// what every "may I still open/flush a window?" check has to ask.
+    pub fn is_exiting(&self) -> bool {
+        self.exit.phase() != ExitPhase::Idle
+    }
+
+    /// True only once every window reported `Destroyed`; the message loop may then be left.
     pub fn exit_allowed(&self) -> bool {
-        self.exit_allowed.load(Ordering::Acquire)
+        self.exit.phase() == ExitPhase::Allowed
+    }
+
+    /// Enter the draining stage and record the windows whose `Destroyed` the caller will wait for.
+    /// Returns whether there is anything to wait for.
+    pub fn begin_exit_drain(&self, labels: impl IntoIterator<Item = String>) -> bool {
+        self.exit.begin(labels)
+    }
+
+    pub fn note_window_destroyed(&self, label: &str) {
+        self.exit.note_destroyed(label);
+    }
+
+    /// Resolve once every window recorded by [`Self::begin_exit_drain`] has reported `Destroyed`.
+    /// The caller bounds this with a timeout so a lost event can never keep the process alive.
+    pub async fn wait_windows_destroyed(&self) {
+        self.exit.wait_until_drained().await;
+    }
+
+    pub fn allow_exit(&self) {
+        self.exit
+            .phase
+            .store(ExitPhase::Allowed as u8, Ordering::Release);
     }
 
     pub fn acknowledge(&self, window_id: &str, result: FlushResult) -> Result<()> {
@@ -344,20 +463,45 @@ async fn prepare(app: &AppHandle, reason: FlushReason) -> std::result::Result<Fl
 pub async fn exit(app: AppHandle) -> std::result::Result<(), String> {
     on_main(&app, super::guard_burst_on_last_window).await?;
     let _guard = prepare(&app, FlushReason::Exit).await?;
+    // Everything below runs after the last edit, the last geometry and the WAL are on disk, so a
+    // failure to tear one window down must never stop the others: the process is leaving either
+    // way. `super::close_window` is deliberately not used — it would delete the session rows the
+    // next start restores from.
+    //
+    // The window list is snapshotted first: closing a webview removes its entry from
+    // `webview_windows()` immediately, so iterating it while tearing down would skip half of them.
+    let draining = on_main(&app, |app| {
+        let windows: Vec<_> = app.webview_windows().into_values().collect();
+        let coordinator = app.state::<Coordinator>();
+        let draining =
+            coordinator.begin_exit_drain(windows.iter().map(|window| window.label().to_owned()));
+        // Stage one: hide, then close the WebView2 controller while its parent HWND is still
+        // alive, which is what runs `RevokeDragDrop` and `ICoreWebView2Controller::Close()`.
+        for window in &windows {
+            let _ = window.hide();
+            let _ = AsRef::<tauri::Webview>::as_ref(window).close();
+        }
+        // Stage two: destroy the native windows. Each one posts its own deferred destroy message,
+        // so they are only really gone once their `Destroyed` events come back.
+        for window in &windows {
+            let _ = window.destroy();
+        }
+        Ok(draining)
+    })
+    .await?;
+    if draining {
+        let coordinator = app.state::<Coordinator>();
+        if tokio::time::timeout(Duration::from_secs(2), coordinator.wait_windows_destroyed())
+            .await
+            .is_err()
+        {
+            eprintln!("Timed out waiting for QuanY windows to finish destroying");
+        }
+        // Let the message queue pump whatever the runtime posted behind the last `WM_DESTROY`.
+        on_main(&app, |_| Ok(())).await?;
+    }
     let result = on_main(&app, |app| {
-        // The outline panel is transient, so a real exit tears it down explicitly instead of
-        // relying on the window manager.
-        for (label, window) in app.webview_windows() {
-            if label == TOOL_OUTLINE {
-                window.destroy()?;
-            }
-        }
-        if let Some(window) = app.get_webview_window(SETTINGS) {
-            window.destroy()?;
-        }
-        app.state::<Coordinator>()
-            .exit_allowed
-            .store(true, Ordering::Release);
+        app.state::<Coordinator>().allow_exit();
         app.exit(0);
         Ok(())
     })
@@ -385,6 +529,21 @@ pub async fn install_update(
 pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     let id = window.label().to_owned();
     let app = window.app_handle().clone();
+    // While the process is leaving, every event is reduced to the one thing exit still needs:
+    // counting `Destroyed`. Everything else would either write to SQLite again (focus raises the
+    // z-order), reschedule geometry, or wake a WebView that is already closed — all of it after
+    // the WAL checkpoint and after the layout was saved.
+    let coordinator = app.state::<Coordinator>();
+    if coordinator.is_exiting() {
+        match event {
+            tauri::WindowEvent::Destroyed => coordinator.note_window_destroyed(&id),
+            tauri::WindowEvent::CloseRequested { api, .. } if !coordinator.exit_allowed() => {
+                api.prevent_close();
+            }
+            _ => (),
+        }
+        return;
+    }
     if is_outline_window(&id) {
         on_outline_event(&app, event);
         return;
@@ -480,7 +639,87 @@ fn on_outline_event(app: &AppHandle, event: &tauri::WindowEvent) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::SETTINGS;
     use super::*;
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::Arc,
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    /// A waker that does nothing, so the drain future can be polled without a Tokio runtime: it
+    /// only needs the notification to flip the future's own state to woken.
+    struct CountingWake;
+
+    impl Wake for CountingWake {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+        let waker = Waker::from(Arc::new(CountingWake));
+        let mut context = Context::from_waker(&waker);
+        future.poll(&mut context)
+    }
+
+    #[test]
+    fn exit_starts_idle_and_only_allows_exit_after_the_drain() -> Result<()> {
+        let coordinator = Coordinator::default();
+        assert!(!coordinator.is_exiting());
+        assert!(!coordinator.exit_allowed());
+        assert!(coordinator.ensure_idle().is_ok());
+        assert!(coordinator.ensure_editable("editor-1", 7).is_ok());
+
+        assert!(coordinator.begin_exit_drain(["editor-1".into(), "editor-2".into()]));
+        assert!(coordinator.is_exiting());
+        assert!(!coordinator.exit_allowed());
+        // Nothing may open, register or start editing while the windows are going away.
+        assert!(coordinator.ensure_idle().is_err());
+        assert!(coordinator.ensure_editable("editor-1", 7).is_err());
+
+        coordinator.note_window_destroyed("editor-1");
+        coordinator.note_window_destroyed("editor-2");
+        // Counting `Destroyed` is not the same thing as being allowed to leave.
+        assert!(coordinator.is_exiting());
+        assert!(!coordinator.exit_allowed());
+
+        coordinator.allow_exit();
+        assert!(coordinator.is_exiting());
+        assert!(coordinator.exit_allowed());
+        assert!(coordinator.ensure_idle().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn draining_wait_resolves_only_once_every_window_is_destroyed() -> Result<()> {
+        let coordinator = Coordinator::default();
+        assert!(coordinator.begin_exit_drain(["editor-1".into(), "editor-2".into()]));
+
+        let mut waiting = std::pin::pin!(coordinator.wait_windows_destroyed());
+        assert!(poll_once(waiting.as_mut()).is_pending());
+
+        coordinator.note_window_destroyed("editor-1");
+        // One window left: the wait must still be blocked instead of waking on every removal.
+        assert!(poll_once(waiting.as_mut()).is_pending());
+
+        // Repeating a removal is harmless: the label is simply no longer pending.
+        coordinator.note_window_destroyed("editor-1");
+        assert!(poll_once(waiting.as_mut()).is_pending());
+
+        coordinator.note_window_destroyed("editor-2");
+        assert!(matches!(poll_once(waiting.as_mut()), Poll::Ready(())));
+        Ok(())
+    }
+
+    #[test]
+    fn drain_with_no_windows_never_blocks() -> Result<()> {
+        let coordinator = Coordinator::default();
+        assert!(!coordinator.begin_exit_drain(std::iter::empty()));
+        assert!(coordinator.is_exiting());
+        let mut waiting = std::pin::pin!(coordinator.wait_windows_destroyed());
+        assert!(poll_once(waiting.as_mut()).is_ready());
+        Ok(())
+    }
 
     #[test]
     fn agent_document_flush_serialises_its_document_and_targets_one_window() -> Result<()> {
