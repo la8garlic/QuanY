@@ -59,17 +59,25 @@ export class SessionCache {
     const remote: Remote[] = [];
     const promise = this.tail.then(async () => {
       await this.makeRoom();
+      const already = this.views.get(tabId);
+      if (already) return already;
       const tab = this.port.layout()?.tabs.find(entry => entry.tab_id === tabId);
       if (!tab) throw new Error(t("标签已关闭。", "That tab is no longer open."));
       const data = await ipc.readDocument(tab.doc_id);
+      const loadedDuringRead = this.views.get(tabId);
+      if (loadedDuringRead) return loadedDuringRead;
       // A clone or a read-only toggle may have landed while the body was in flight.
       const latest = this.port.layout()?.tabs.find(entry => entry.tab_id === tabId) ?? tab;
       // Each viewport opens at its own remembered place, not at the document default.
       const place = { ...data, place: latest.place };
       const session = this.port.build(tabId, place, latest.read_only);
       if (this.port.layout()?.tabs.some(entry => entry.tab_id === tabId) && !this.port.dead()) {
+        // Leave `loading` before entering `views` and drain `remote` so concurrent `patched`
+        // notifications cannot enqueue the same patch into both lists during `loaded()`.
+        this.loading.delete(tabId);
+        const queued = remote.splice(0);
         this.views.set(tabId, session);
-        this.port.attach(session, place, remote);
+        this.port.attach(session, place, queued);
         await this.port.loaded(session, data);
       }
       return session;

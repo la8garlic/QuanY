@@ -50,10 +50,10 @@ function buildIndex(doc: Text, format: DocumentExtension): HeadingIndex {
   for (let index = 0; index < ordered.length; index++) {
     const heading = ordered[index]!;
     headings.set(heading.line, { level: heading.level, from: heading.from, to: heading.to });
-    // The body runs up to the next heading that is not deeper, or to the end of the document.
+    // The body runs up to the newline before the next heading that is not deeper, or to the end of the document.
     let end = doc.length;
     for (let next = index + 1; next < ordered.length; next++) {
-      if (ordered[next]!.level <= heading.level) { end = ordered[next]!.from; break; }
+      if (ordered[next]!.level <= heading.level) { end = ordered[next]!.from - 1; break; }
     }
     ends.set(heading.line, end);
   }
@@ -84,27 +84,37 @@ function headingFoldRange(state: EditorState, lineNo: number): { from: number; t
   return { from: heading.to, to: end };
 }
 
+function findFoldOnLine(state: EditorState, lineNo: number): { from: number; to: number } | null {
+  if (lineNo < 1 || lineNo > state.doc.lines) return null;
+  const line = state.doc.line(lineNo);
+  let found: { from: number; to: number } | null = null;
+  foldedRanges(state).between(line.from, line.to, (from, to) => {
+    if (!found && from >= line.from && from <= line.to) found = { from, to };
+  });
+  return found;
+}
+
 /** Whether the line is a heading that could be collapsed, and whether it currently is. */
 export function headingFoldStateAt(state: EditorState, lineNo: number): "foldable" | "folded" | null {
+  if (findFoldOnLine(state, lineNo)) return "folded";
   const range = headingFoldRange(state, lineNo);
-  if (!range) return null;
-  let folded = false;
-  foldedRanges(state).between(range.from, range.to, (from, to) => {
-    if (from === range.from && to === range.to) folded = true;
-  });
-  return folded ? "folded" : "foldable";
+  return range ? "foldable" : null;
 }
 
 /** Collapse or expand the section that starts on `lineNo`; `false` when there is nothing to do. */
 export function toggleHeadingFoldAt(view: EditorView, lineNo: number): boolean {
+  const existing = findFoldOnLine(view.state, lineNo);
+  if (existing) {
+    view.dispatch({
+      effects: unfoldEffect.of(existing),
+      annotations: Transaction.addToHistory.of(false),
+    });
+    return true;
+  }
   const range = headingFoldRange(view.state, lineNo);
   if (!range) return false;
-  let existing: { from: number; to: number } | null = null;
-  foldedRanges(view.state).between(range.from, range.to, (from, to) => {
-    if (!existing && from === range.from && to === range.to) existing = { from, to };
-  });
   view.dispatch({
-    effects: existing ? unfoldEffect.of(existing) : foldEffect.of(range),
+    effects: foldEffect.of(range),
     // Folding is a view change, never an edit: it must not reach the undo history or the host.
     annotations: Transaction.addToHistory.of(false),
   });

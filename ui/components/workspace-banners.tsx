@@ -145,7 +145,7 @@ export function RemotePill({ changes, editor, tabId, docId, readOnly, compare, r
         <button type="button" className="remote-step" title={t("对比改动", "Compare changes")}
           aria-label={t("对比改动", "Compare changes")}
           onClick={compare}><Diff /></button>
-        {!readOnly && changes.snapshotSeq !== null && (
+        {!readOnly && changes.canRevert && (
           <button type="button" className="remote-step" title={t("撤回这次修改", "Revert this edit")}
             aria-label={t("撤回这次修改", "Revert this edit")}
             onClick={() => run(() => editor.revertRemoteChanges(tabId), docId)}><Undo /></button>

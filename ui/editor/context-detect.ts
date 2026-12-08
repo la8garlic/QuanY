@@ -16,11 +16,28 @@ import type { DocumentExtension } from "../formats";
  */
 const bareUrl = /https?:\/\/[^\s)>"'\]）】」]+/;
 
-/** The URL node a Markdown tree gives us, when the pointer is inside one. */
+function normalizeHttpUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  const unwrapped = trimmed.startsWith("<") && trimmed.endsWith(">") ? trimmed.slice(1, -1).trim() : trimmed;
+  if (!/^https?:\/\//i.test(unwrapped)) return null;
+  try {
+    const parsed = new URL(unwrapped);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? unwrapped : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The URL node or enclosing Markdown `Link` in the Lezer tree, when the pointer is inside one. */
 function urlFromTree(state: EditorState, pos: number): string | null {
   let node = syntaxTree(state).resolveInner(pos, 1);
-  while (node.parent) {
-    if (node.name === "URL") return state.doc.sliceString(node.from, node.to);
+  while (node) {
+    if (node.name === "URL") return normalizeHttpUrl(state.doc.sliceString(node.from, node.to));
+    if (node.name === "Link") {
+      const urlNode = node.getChild("URL");
+      return urlNode ? normalizeHttpUrl(state.doc.sliceString(urlNode.from, urlNode.to)) : null;
+    }
+    if (!node.parent) break;
     node = node.parent;
   }
   return null;
@@ -29,20 +46,23 @@ function urlFromTree(state: EditorState, pos: number): string | null {
 /**
  * The link under `pos`, or `null` when there is none.
  *
- * `.md` asks the Lezer tree first so an autolink and a `[text](url)` target resolve to exactly
- * the span the renderer would have made clickable; both formats then fall back to scanning the
- * line for a bare URL that covers the offset.
+ * `.md` asks the Lezer tree first so an autolink and a `[text](url)` target (including clicking
+ * `[text]`) resolve to exactly the span the renderer would have made clickable; both formats then
+ * fall back to scanning the line for a bare `http(s)` URL that covers the offset.
  */
 export function detectUrlAt(state: EditorState, pos: number, format: DocumentExtension): string | null {
   if (pos < 0 || pos > state.doc.length) return null;
   if (format === "md") {
-    const fromTree = urlFromTree(state, pos) ?? urlFromTree(state, Math.max(0, pos - 1));
+    const fromTree = urlFromTree(state, pos) ?? (pos > 0 ? urlFromTree(state, pos - 1) : null);
     if (fromTree) return fromTree;
   }
   const line = state.doc.lineAt(pos);
   for (const match of line.text.matchAll(new RegExp(bareUrl, "g"))) {
     const from = line.from + match.index;
-    if (pos >= from && pos <= from + match[0].length) return match[0];
+    if (pos >= from && pos <= from + match[0].length) {
+      const valid = normalizeHttpUrl(match[0]);
+      if (valid) return valid;
+    }
   }
   return null;
 }

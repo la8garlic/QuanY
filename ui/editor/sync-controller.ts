@@ -30,16 +30,26 @@ function toEdits(changes: ChangeSet) {
 export class DocumentSyncController {
   private readonly states = new Map<TabId, SyncState>();
   private readonly locks = new Map<TabId, number>();
-  private freezeRequest: { id: number; doc: DocId | null } | null = null;
+  private readonly activeFlushes = new Map<number, DocId | null>();
 
   constructor(private readonly port: EditorPort) {}
 
   /** Every viewport is frozen for a window-wide action (exit, merge, update). */
-  get frozen() { return this.freezeRequest?.doc === null; }
+  get frozen() {
+    for (const doc of this.activeFlushes.values()) {
+      if (doc === null) return true;
+    }
+    return false;
+  }
 
   frozenTab(tabId: TabId) {
+    if (this.frozen) return true;
     const session = this.port.sessionOf(tabId);
-    return this.frozen || (session !== undefined && this.freezeRequest?.doc === session.docId);
+    if (!session) return false;
+    for (const doc of this.activeFlushes.values()) {
+      if (doc === null || doc === session.docId) return true;
+    }
+    return false;
   }
 
   isLocked(tabId: TabId) { return this.locks.has(tabId); }
@@ -70,6 +80,7 @@ export class DocumentSyncController {
     const wasClean = state.pending.empty;
     state.pending = state.pending.compose(update.changes);
     if (state.sending) state.sending.tail = state.sending.tail.compose(update.changes);
+    if (state.missedRefresh) state.missedRefresh.tail = state.missedRefresh.tail.compose(update.changes);
     this.port.shiftRemote(session, update);
     this.schedule(session);
     if (wasClean !== state.pending.empty) this.port.structureChanged();
@@ -128,11 +139,13 @@ export class DocumentSyncController {
 
   private async stage(session: TabSession) {
     const state = this.states.get(session.tabId);
-    if (!state) return;
+    if (!state || !this.port.exists(session)) return;
     let conflicts = 0;
     for (;;) {
+      if (!this.port.exists(session)) return;
       if (!state.sending) {
         await this.reconcile(session);
+        if (!this.port.exists(session)) return;
         const changes = state.pending;
         if (changes.empty) return;
         state.sending = {
@@ -147,6 +160,7 @@ export class DocumentSyncController {
           doc_id: session.docId, tab_id: session.tabId, base_version: batch.baseVersion, token: batch.token,
           utf16_length: batch.changes.length, edits: toEdits(batch.changes), place: this.port.place(session),
         }, this.port.hasHold(session.docId));
+        if (!this.port.exists(session)) return;
         state.savedBody = batch.changes.apply(state.savedBody);
         state.pending = batch.tail;
         state.docVersion = result.doc_version;
@@ -160,8 +174,10 @@ export class DocumentSyncController {
         const conflict = errorText(error).includes("Document version conflict");
         state.sending = null;
         if (!conflict) throw error;
+        if (!this.port.exists(session)) return;
         if (++conflicts > 4) throw error;
         await this.reconcile(session);
+        if (!this.port.exists(session)) return;
         if (state.docVersion === batch.baseVersion) await this.refresh(session);
       }
     }
@@ -187,10 +203,12 @@ export class DocumentSyncController {
     state.timer = undefined;
     await this.queue(session, async () => {
       await this.stage(session);
+      if (!this.port.exists(session)) return;
       if (publish) await this.writeBack(session, destination, automatic);
+      if (!this.port.exists(session)) return;
       await ipc.bookmarkTab(tabId, this.port.place(session));
     });
-    if (!publish && session.summary.path && session.summary.pending) this.schedule(session);
+    if (!publish && this.port.exists(session) && session.summary.path && session.summary.pending) this.schedule(session);
   }
 
   /** Stage every viewport of a document, then publish the document once. */
@@ -211,10 +229,11 @@ export class DocumentSyncController {
 
   private async writeBack(session: TabSession, destination: string | null, automatic: boolean) {
     const state = this.states.get(session.tabId);
-    if (!state) return;
+    if (!state || !this.port.exists(session)) return;
     if (destination === null && (this.port.hasConflict(session.docId) || !session.summary.path || !session.summary.pending)) return;
     const version = state.docVersion;
     const saved = await ipc.publish(session.docId, destination, automatic);
+    if (!this.port.exists(session)) return;
     if (version === state.docVersion) this.port.updateMetadata(saved);
     if (destination !== null && !saved.pending) this.port.clearConflict(session.docId);
   }
@@ -232,6 +251,7 @@ export class DocumentSyncController {
     this.locks.set(tabId, (this.locks.get(tabId) ?? 0) + 1);
     const current = this.port.sessionOf(tabId);
     if (current) this.port.configure(current);
+    this.port.structureChanged();
     try {
       return await action();
     } finally {
@@ -240,6 +260,7 @@ export class DocumentSyncController {
       else this.locks.delete(tabId);
       const session = this.port.sessionOf(tabId);
       if (session) this.port.configure(session);
+      this.port.structureChanged();
     }
   }
 
@@ -250,6 +271,7 @@ export class DocumentSyncController {
     for (const session of this.port.sessions()) {
       if (session.docId === docId) this.port.configure(session);
     }
+    this.port.structureChanged();
     try {
       return await action();
     } finally {
@@ -260,12 +282,13 @@ export class DocumentSyncController {
         const session = this.port.sessionOf(tabId);
         if (session) this.port.configure(session);
       }
+      this.port.structureChanged();
     }
   }
 
   async prepareExit(request: FlushRequest) {
     const agent = request.reason === "agent-document";
-    this.freezeRequest = { id: request.request_id, doc: agent ? request.doc_id : null };
+    this.activeFlushes.set(request.request_id, agent ? request.doc_id : null);
     if (!agent || this.port.activeId() === request.doc_id) this.port.clearBookmarkTimer();
     const targets = [...this.port.sessions()].filter(session =>
       request.reason !== "agent-document" || session.docId === request.doc_id);
@@ -283,12 +306,13 @@ export class DocumentSyncController {
   }
 
   finishExit(requestId: number) {
-    if (this.freezeRequest?.id !== requestId) return;
-    const target = this.freezeRequest.doc;
-    this.freezeRequest = null;
+    if (!this.activeFlushes.has(requestId)) return;
+    const target = this.activeFlushes.get(requestId)!;
+    this.activeFlushes.delete(requestId);
     for (const session of this.port.sessions()) {
       if (target !== null && session.docId !== target) continue;
       this.port.configure(session);
+      if (this.frozenTab(session.tabId)) continue;
       const state = this.states.get(session.tabId);
       if (state && (!state.pending.empty || (session.summary.path && session.summary.pending))) this.schedule(session);
     }
@@ -298,12 +322,14 @@ export class DocumentSyncController {
   private applyRemote(session: TabSession, changes: ChangeSet, version: number, meta: RemoteMeta = localMeta) {
     const state = this.states.get(session.tabId);
     if (!state) return;
+    const docBefore = this.docOf(session);
     const local = state.pending;
     // Place the committed remote changes first, then rebase unsent edits onto that version.
     const display = changes.map(local, true);
     state.pending = local.map(changes);
     state.savedBody = changes.apply(state.savedBody);
     state.docVersion = version;
+    if (state.missedRefresh) state.missedRefresh.tail = state.missedRefresh.tail.compose(display);
     const transaction = {
       changes: display,
       annotations: [remoteSync.of(true), Transaction.addToHistory.of(false)],
@@ -345,7 +371,7 @@ export class DocumentSyncController {
         : Math.min(session.editorState.selection.main.head, doc.length);
       session.viewLine = doc.lineAt(anchor).number;
     }
-    this.port.trackRemote(session, display, this.docOf(session), meta);
+    this.port.trackRemote(session, display, this.docOf(session), meta, docBefore);
     if (local.empty !== state.pending.empty) this.port.structureChanged();
   }
 
@@ -355,8 +381,9 @@ export class DocumentSyncController {
 
   private async refresh(session: TabSession, meta: RemoteMeta = localMeta) {
     const state = this.states.get(session.tabId);
-    if (!state) return;
+    if (!state || !this.port.exists(session)) return;
     const current = await ipc.readDocument(session.docId);
+    if (!this.port.exists(session)) return;
     if (current.doc_version < state.docVersion) return;
     const external = current.external_version !== null && current.external_version > state.docVersion;
     const body = Text.of(current.body.split("\n"));
@@ -365,12 +392,14 @@ export class DocumentSyncController {
       state.pending = snapshotDiff(body, session.editorState.doc);
       state.savedBody = body;
       state.docVersion = current.doc_version;
+      state.missedRefresh = null;
       this.port.addHold(session.docId);
       this.port.externalConflict({ doc_id: session.docId, path: current.summary.path!, disk_modified: null, missing: false });
       void this.save(session.tabId, null, false).catch(error => this.port.report(error, session.docId));
     } else {
       const changes = snapshotDiff(state.savedBody, body);
       if (external) {
+        const docBefore = this.docOf(session);
         const place = this.port.place(session);
         const transaction = {
           changes,
@@ -380,6 +409,7 @@ export class DocumentSyncController {
         state.savedBody = body;
         state.pending = ChangeSet.empty(body.length);
         state.docVersion = current.doc_version;
+        state.missedRefresh = null;
         session.scrollSnapshot = null;
         if (session.scrollPos !== null) session.scrollPos = Math.min(session.scrollPos, body.length);
         if (this.port.shown() === session) {
@@ -397,28 +427,92 @@ export class DocumentSyncController {
           }
         } else session.editorState = session.editorState.update(transaction).state;
         if (!changes.empty) {
-          this.port.trackRemote(session, changes, this.docOf(session), meta);
+          this.port.trackRemote(session, changes, this.docOf(session), meta, docBefore);
         }
-      } else this.applyRemote(session, changes, current.doc_version, meta);
+      } else {
+        const fromVersion = state.docVersion;
+        const prevSavedBody = state.savedBody;
+        const localPending = state.pending;
+        this.applyRemote(session, changes, current.doc_version, meta);
+        if (meta.origin === "viewport" && current.doc_version > fromVersion) {
+          state.missedRefresh = {
+            fromVersion,
+            toVersion: current.doc_version,
+            savedBody: prevSavedBody,
+            localPending,
+            tail: ChangeSet.empty(this.docOf(session).length),
+            patches: [],
+          };
+        } else {
+          state.missedRefresh = null;
+        }
+      }
     }
     this.port.updateMetadata(current.summary);
   }
 
   async reconcile(session: TabSession) {
     const state = this.states.get(session.tabId);
-    if (!state || state.sending) return;
+    if (!state || state.sending || !this.port.exists(session)) return;
     while (state.incoming.length) {
+      if (!this.port.exists(session)) return;
       const next = state.incoming[0]!;
       const version = next.record.doc_version;
-      if (version > state.docVersion) {
-        const meta = remoteMeta(next);
-        if (next.kind === "patch" && version === state.docVersion + 1) {
-          const { edits, pending, modified } = next.record;
-          this.applyRemote(session, ChangeSet.of(edits, state.savedBody.length), version, meta);
-          this.port.updateMetadata({ ...session.summary, pending, modified });
-        } else await this.refresh(session, meta);
+      try {
+        if (version > state.docVersion) {
+          const meta = remoteMeta(next);
+          if (next.kind === "patch" && version === state.docVersion + 1) {
+            const { edits, pending, modified } = next.record;
+            let changes: ChangeSet | null = null;
+            try {
+              changes = ChangeSet.of(edits, state.savedBody.length);
+            } catch {
+              changes = null;
+            }
+            if (changes) {
+              this.applyRemote(session, changes, version, meta);
+              this.port.updateMetadata({ ...session.summary, pending, modified });
+            } else {
+              await this.refresh(session, meta);
+            }
+          } else {
+            await this.refresh(session, meta);
+          }
+        } else if (state.missedRefresh && version > state.missedRefresh.fromVersion && version <= state.missedRefresh.toVersion) {
+          const meta = remoteMeta(next);
+          const missed = state.missedRefresh;
+          if (next.kind === "patch" && version === missed.fromVersion + 1) {
+            let patchChanges: ChangeSet | null = null;
+            try {
+              patchChanges = ChangeSet.of(next.record.edits, missed.savedBody.length);
+            } catch {
+              patchChanges = null;
+            }
+            if (patchChanges) {
+              const display = patchChanges.map(missed.localPending, true);
+              const docBefore = missed.localPending.apply(missed.savedBody);
+              missed.savedBody = patchChanges.apply(missed.savedBody);
+              missed.localPending = missed.localPending.map(patchChanges);
+              missed.fromVersion = version;
+              if (meta.origin !== "viewport") missed.patches.push({ display, docBefore, meta });
+              if (missed.fromVersion >= missed.toVersion) {
+                if (missed.patches.length > 0) {
+                  this.port.replayMissedRemote(session, missed.patches, missed.tail);
+                }
+                state.missedRefresh = null;
+              }
+            } else {
+              if (meta.origin !== "viewport") this.port.promoteRemoteMeta(session, meta);
+              state.missedRefresh = null;
+            }
+          } else {
+            if (meta.origin !== "viewport") this.port.promoteRemoteMeta(session, meta);
+            state.missedRefresh = null;
+          }
+        }
+      } finally {
+        state.incoming.shift();
       }
-      state.incoming.shift();
     }
   }
 }

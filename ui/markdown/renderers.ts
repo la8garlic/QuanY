@@ -230,18 +230,21 @@ function asArray(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
 
-/** Option keys that turn a chart into an HTML/CSS injection or a clickable redirect. */
-const UNSAFE_OPTION_KEYS = new Set(["formatter", "extraCssText", "link", "sublink"]);
+/** Option keys that turn a chart into an HTML/CSS injection, DOM mount or clickable redirect. */
+const UNSAFE_OPTION_KEYS = new Set([
+  "formatter", "extraCssText", "link", "sublink", "content", "renderMode",
+  "className", "appendTo", "appendToBody", "media", "baseOption",
+]);
 /** Keys that must never be copied: walking them is how prototype pollution gets in. */
 const PROTOTYPE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 /**
  * Deep-copy an option parsed from an untrusted `.md` block, dropping every key that can reach
- * the DOM. ECharts renders `tooltip.formatter` through `innerHTML` and `tooltip.extraCssText`
- * through `style.cssText`, and `title.link` / `title.sublink` turn a chart into a redirect, so a
- * crafted document could otherwise paint a full-window overlay over the editor.
+ * the DOM or rewrite the base/media tree. ECharts renders `tooltip.formatter` / `content`
+ * through `innerHTML`, `extraCssText` / `className` / `appendTo` into the DOM, and
+ * `title.link` / `sublink` into redirects, so a crafted document could otherwise escape the canvas.
  */
-function sanitizeEChartsOption(value: unknown): unknown {
+export function sanitizeEChartsOption(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sanitizeEChartsOption);
   if (value === null || typeof value !== "object") return value;
   const clean: Record<string, unknown> = {};
@@ -256,7 +259,8 @@ function sanitizeEChartsOption(value: unknown): unknown {
  * Translate the simplified `{ type, title, labels/x, series|datasets }` shape that AI tools
  * tend to emit into a full ECharts option with smooth curves and a hover tooltip.
  */
-export function simpleChartToOption(input: SimpleChart, theme: string): Record<string, unknown> {
+export function simpleChartToOption(rawInput: SimpleChart, theme: string): Record<string, unknown> {
+  const input = sanitizeEChartsOption(rawInput) as SimpleChart;
   const colors = palette(theme);
   const palette8 = chartColors();
   const type = input.type === "bar" || input.type === "pie" || input.type === "scatter" ? input.type : "line";
@@ -395,9 +399,15 @@ export function mountChart(container: HTMLElement, lang: ChartLang, code: string
     try {
       const parsed: unknown = JSON.parse(next);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("expected a JSON object");
-      option = lang === "chart"
-        ? simpleChartToOption(parsed as SimpleChart, nextTheme)
-        : themeEChartsOption(parsed as Record<string, unknown>, nextTheme);
+      if (lang === "chart") {
+        const built = sanitizeEChartsOption(simpleChartToOption(parsed as SimpleChart, nextTheme)) as Record<string, unknown>;
+        if (built.tooltip && typeof built.tooltip === "object" && !Array.isArray(built.tooltip)) {
+          (built.tooltip as Record<string, unknown>).renderMode = "richText";
+        }
+        option = built;
+      } else {
+        option = themeEChartsOption(parsed as Record<string, unknown>, nextTheme);
+      }
     } catch (error) {
       fail("图表配置解析失败：" + String(error instanceof Error ? error.message : error));
       return;
