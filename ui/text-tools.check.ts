@@ -211,3 +211,26 @@ test("normalizeTypographyAndPunctuation and formatChineseProse protect links, UR
   const prose = formatChineseProse("```js\r\nconst a='中文test';\r\n```\r\n𠮷test", { spaceCjkLatin: true });
   assert.equal(prose, "```js\nconst a='中文test';\n```\n𠮷 test");
 });
+
+test("text-tools handles bracketed URLs, non-ASCII URL paths, escaped backticks, and inline-opened math blocks", () => {
+  assert.equal(
+    normalizeTypographyAndPunctuation("[https://example.com](assets/图1,测试.png)"),
+    "[https://example.com](assets/图1,测试.png)",
+  );
+  assert.equal(
+    normalizeTypographyAndPunctuation("见https://zh.wikipedia.org/wiki/泉涌,测试 和 https://example.com/文档1.md"),
+    "见https://zh.wikipedia.org/wiki/泉涌,测试 和 https://example.com/文档1.md",
+  );
+  assert.equal(
+    formatChineseProse("看 \\`中文test\\` 结束", { spaceCjkLatin: true }),
+    "看 \\`中文 test\\` 结束",
+  );
+  assert.equal(
+    cleanPastedText("看 \\`正文\u200B噪声\\` 结束"),
+    "看 \\`正文噪声\\` 结束",
+  );
+  assert.equal(
+    normalizeTypographyAndPunctuation("$$x = 1,\n中文, y = 2$$"),
+    "$$x = 1,\n中文, y = 2$$",
+  );
+});

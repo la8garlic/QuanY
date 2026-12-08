@@ -66,7 +66,7 @@ export function FontPicker({ label, value, fallbackLabel, groups, loading, selec
 
   useEffect(() => {
     setCursor(hasQuery && entries.length > 1 ? 1 : 0);
-  }, [hasQuery, entries.length]);
+  }, [query, hasQuery, entries.length]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -122,7 +122,8 @@ export function FontPicker({ label, value, fallbackLabel, groups, loading, selec
       setCursor(Math.min(entries.length - 1, activeCursor + 1));
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
-      setCursor(Math.max(0, activeCursor - 1));
+      const minCursor = hasQuery && entries.length > 1 ? 1 : 0;
+      setCursor(Math.max(minCursor, activeCursor - 1));
     } else if (event.key === "Enter") {
       event.preventDefault();
       const entry = entries[activeCursor];
@@ -132,7 +133,10 @@ export function FontPicker({ label, value, fallbackLabel, groups, loading, selec
 
   return <>
     <button type="button" ref={trigger} className="panel-button font-picker-trigger" aria-haspopup="listbox"
-      aria-expanded={open} aria-label={label} onClick={() => setOpen(shown => !shown)}>
+      aria-expanded={open} aria-label={label} onClick={() => setOpen(shown => {
+        if (shown) setQuery("");
+        return !shown;
+      })}>
       <span style={value ? { fontFamily: cssFamily(value) } : undefined}>
         {current ? displayName(current) : value || fallbackLabel}
       </span>
@@ -146,11 +150,13 @@ export function FontPicker({ label, value, fallbackLabel, groups, loading, selec
             onChange={event => setQuery(event.currentTarget.value)} />
         </div>
         <div className="font-picker-list" role="listbox" aria-label={label}>
-          {entries.map((entry, index) => <Fragment key={entry.key + "|" + index}>
+          {entries.map((entry, index) => {
+            const isActive = index === activeCursor && !(hasQuery && entry.key === "");
+            return <Fragment key={entry.key + "|" + index}>
             {entry.heading && <div className="font-picker-group">{entry.heading}</div>}
             <button type="button" role="option" aria-selected={entry.key === value}
-              className={index === activeCursor ? "font-picker-row active" : "font-picker-row"}
-              ref={index === activeCursor ? active : undefined}
+              className={isActive ? "font-picker-row active" : "font-picker-row"}
+              ref={isActive ? active : undefined}
               onMouseEnter={() => setCursor(index)} onClick={() => choose(entry.key)}>
               <span style={entry.font ? { fontFamily: cssFamily(entry.font.family) } : undefined}>
                 {entry.font ? entry.font.label : fallbackLabel}
@@ -158,7 +164,8 @@ export function FontPicker({ label, value, fallbackLabel, groups, loading, selec
               {entry.font && entry.font.label !== entry.font.family && <small>{entry.font.family}</small>}
               {entry.key === value && <Check />}
             </button>
-          </Fragment>)}
+          </Fragment>;
+          })}
           {entries.length <= 1 && <p className="overlay-empty">{loading
             ? t("正在读取本机字体…", "Reading installed fonts…")
             : t("没有匹配的字体", "No matching fonts")}</p>}

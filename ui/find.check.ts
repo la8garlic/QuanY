@@ -104,10 +104,6 @@ test("100k match cap sets regexTruncated only at 100,001+ and refuses silent wra
   assert.equal(h.text(), many);
 
   // Single-step replace when cursor is past the 100,000th match must not wrap to matches[0].
-  h.state();
-  const hPast = makeFindView(many, 5000);
-  // Move cursor to offset 100_002 (past the 100,000th match).
-  (hPast as { find: InstanceType<typeof FindSession> }).find.count("a", true);
   const pastView = {
     state: EditorState.create({ doc: many, selection: { anchor: 100_002 } }),
     dispatch(spec: Record<string, unknown>) {

@@ -35,16 +35,20 @@ function findMarkdownLinkTargetEnd(line: string, start: number): number {
   return -1;
 }
 
+const URL_STOP_NON_ASCII = /[\u3000-\u303f\uff00-\uffef\u2018-\u201f]/;
+
 function findProtectedUrlEnd(line: string, start: number): number {
   const scheme = /^https?:\/\//i.exec(line.slice(start));
   if (!scheme) return -1;
   let i = start + scheme[0].length;
   let parenDepth = 0;
+  let inPath = false;
   while (i < line.length) {
-    const code = line.charCodeAt(i);
-    if (code <= 0x20 || code > 0x7e) break;
     const ch = line[i]!;
-    if (ch === "<" || ch === ">" || ch === "\"" || ch === "'" || ch === "`") break;
+    const code = line.charCodeAt(i);
+    if (code <= 0x20 || ch === "<" || ch === ">" || ch === "\"" || ch === "'" || ch === "`" || ch === "[" || ch === "]") break;
+    if (code > 0x7e && (!inPath || URL_STOP_NON_ASCII.test(ch))) break;
+    if (ch === "/" || ch === "?" || ch === "#") inPath = true;
     if (ch === "(") parenDepth++;
     else if (ch === ")") {
       if (parenDepth === 0) break;
@@ -54,6 +58,15 @@ function findProtectedUrlEnd(line: string, start: number): number {
   }
   while (i > start + scheme[0].length && /[.,;:!?]/.test(line[i - 1]!)) i--;
   return i > start + scheme[0].length ? i : -1;
+}
+
+function opensMathBlock(line: string): boolean {
+  const trimmed = line.trim();
+  return trimmed.startsWith("$$") && !trimmed.slice(2).includes("$$");
+}
+
+function closesMathBlock(line: string): boolean {
+  return line.includes("$$");
 }
 
 function isEscapedAt(line: string, pos: number): boolean {
@@ -71,7 +84,7 @@ function mapProtectedSegments(
   let plainStart = 0;
   let i = 0;
   while (i < line.length) {
-    if (line[i] === "`") {
+    if (line[i] === "`" && !isEscapedAt(line, i)) {
       let ticks = 1;
       while (i + ticks < line.length && line[i + ticks] === "`") ticks++;
       const closeEnd = findClosingBackticks(line, i + ticks, ticks);
@@ -160,7 +173,7 @@ export function formatChineseProse(text: string, options: ChineseProseOptions = 
       continue;
     }
     if (inMathBlock) {
-      if (/^\s*\$\$\s*$/.test(raw)) inMathBlock = false;
+      if (closesMathBlock(raw)) inMathBlock = false;
       result.push(raw);
       continue;
     }
@@ -171,7 +184,7 @@ export function formatChineseProse(text: string, options: ChineseProseOptions = 
       result.push(raw);
       continue;
     }
-    if (/^\s*\$\$\s*$/.test(raw)) {
+    if (opensMathBlock(raw)) {
       flush();
       inMathBlock = true;
       result.push(raw);
@@ -242,6 +255,11 @@ function cleanInlineCodeLine(
       break;
     }
     if (nextTick > i) out += rawLine.slice(i, nextTick).replace(invisible, "");
+    if (isEscapedAt(rawLine, nextTick)) {
+      out += "`";
+      i = nextTick + 1;
+      continue;
+    }
     let count = 1;
     while (nextTick + count < rawLine.length && rawLine[nextTick + count] === "`") count++;
     const closeEnd = findClosingBackticks(rawLine, nextTick + count, count);
@@ -422,7 +440,7 @@ export function normalizeTypographyAndPunctuation(text: string) {
       return rawLine;
     }
     if (inMathBlock) {
-      if (/^\s*\$\$\s*$/.test(rawLine)) inMathBlock = false;
+      if (closesMathBlock(rawLine)) inMathBlock = false;
       return rawLine;
     }
     const opened = openFence(rawLine);
@@ -430,7 +448,7 @@ export function normalizeTypographyAndPunctuation(text: string) {
       fence = opened;
       return rawLine;
     }
-    if (/^\s*\$\$\s*$/.test(rawLine)) {
+    if (opensMathBlock(rawLine)) {
       inMathBlock = true;
       return rawLine;
     }
