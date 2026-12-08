@@ -20,7 +20,7 @@ Dependabot alerts, secret scanning, push protection and private vulnerability re
 
 - `npm run dev` uses Vite at `127.0.0.1:5173` and the separate `cn.quany.writer.dev` identifier. Data lives under `.quany-dev\data`, or in `QuanY-DevData` beside the executable outside a checkout. Global shortcuts start unassigned.
 - `npm run build:portable` writes `release/portable/QuanY.exe`. Each executable directory has its own instance lock and a sibling `QuanY-Data` containing SQLite, `webview` and the default `drafts` folder.
-- `npm run build:installer` writes `release/installer/QuanY-Setup.exe`. The installed edition uses `%LOCALAPPDATA%\cn.quany.writer` and migrates the legacy directory before creating the main window. A full NSIS uninstall cleans up the installed edition's sign-in startup and TXT registrations.
+- `npm run build:installer` writes `release/installer/QuanY-Setup.exe`, bundling `bin\quany.exe` (the Agent CLI and built-in MCP server). The installed edition uses `%LOCALAPPDATA%\cn.quany.writer` and migrates the legacy directory before creating the main window. NSIS appends `$INSTDIR\bin` to the user `PATH` on install, and a full uninstall cleans up that `PATH` entry, sign-in startup and `.txt` / `.md` file association registrations.
 - `--workspace <directory>` takes precedence. It keeps SQLite and `webview` in the supplied directory and uses its `文本` folder for new manuscripts.
 - `npm run distribute` writes `release/distribution/QuanY-Setup.exe`, `QuanY.exe` and `SHA256SUMS.txt`. NSIS marks the executable in a staging directory. CI uploads the same artifact names for offline signing.
 

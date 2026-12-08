@@ -1,51 +1,107 @@
+<div align="center">
 
-# QuanY (泉涌)
+<img src="assets/quany.png" width="88" height="88" alt="QuanY (泉涌)" />
 
-[简体中文](README.md) · [Download Windows x64 installer](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) · [Portable](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe) · [User guide](docs/guide.en.md)
+# QuanY · 泉涌
 
-QuanY is a Windows plain-text editor with English and Simplified Chinese interfaces. Manuscripts are saved as TXT files. Drafts, snapshots and window sessions stay in the local library.
+**A fast, focused TXT & Markdown editor and reader for Windows**
+<br />
+<sub>Synced Multi-Window Cloning · Human–AI Review · Bidirectional Data Pipelines · Built-in MCP Server · Engineered for Speed</sub>
 
-![QuanY’s paper editor and floating command palette](docs/images/main-window.png)
+<br />
 
-## Getting started
+[![Release](https://img.shields.io/badge/release-v3.0.0-9e4c33?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-2c2926?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
+[![Windows CI](https://img.shields.io/github/actions/workflow/status/la8garlic/QuanY/windows.yml?branch=main&label=Windows%20x64&style=flat-square)](https://github.com/la8garlic/QuanY/actions/workflows/windows.yml)
+[![License](https://img.shields.io/badge/license-AGPL--3.0%20%7C%20Commercial-4e6e58?style=flat-square)](LICENSE)
 
-1. Run `QuanY-Setup.exe` to install for your Windows account, or run the portable `QuanY.exe` directly.
-2. Press **Ctrl+T** for a new draft and **F2** to name it and save to disk, or **Ctrl+O** to open an existing TXT.
-3. Press **Ctrl+K** (or click the folder icon at the top left) for folders and commands. Bind a folder to browse its subfolders; without one you see open files, drafts and recently used documents.
-4. Press **Ctrl+B** to toggle the standalone outline window, and **Ctrl+,** for appearance, default save folder, shortcuts and tray behavior.
+[**Download Installer**](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) ·
+[**Portable**](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe) ·
+[**User Guide**](docs/guide.en.md) ·
+[**CLI Docs**](docs/cli.en.md) ·
+[**MCP Setup**](docs/mcp.en.md) ·
+[**v3.0.0 Notes**](docs/releases/v3.0.0.en.md) ·
+[**简体中文**](README.md)
 
-QuanY targets Windows x64 and uses the [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+<br />
 
-| Task | Controls |
-| --- | --- |
-| Write side by side | Drag a tab out of the title bar to move it into a new window, or onto another window’s title bar to merge |
-| Find and navigate | Press Ctrl+K for files and commands, type `>` for commands, `@` for headings, or `:line` to jump |
-| Search text | Press Ctrl+F for the current document or Ctrl+Shift+F for the bound folder |
-| Right-click the text | With no selection: paste, paste without formatting, clone to a new window here, read-only reading, find and snapshots. With a selection: the clipboard (including paste without formatting), Format / Chinese typography, direct find and external pipes. A read-only view drops every writing row |
-| Standalone outline window | Press Ctrl+B to toggle it; it names the document it follows, the paper-edge outline ruler in the main window steps aside, and the outline follows whichever editor window gains focus |
-| Edit older files | QuanY detects UTF-8, UTF-8 BOM, BOM-marked UTF-16 and GB18030 including GBK, with UTF-8 conversion in the status bar |
-| Compare and restore | Open Snapshots from the palette to compare lines or restore an earlier version |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/main-window.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/main-window-light.png" />
+  <img src="docs/images/main-window.png" alt="QuanY v3.0.0 main editor window (adapts to light and dark themes)" width="100%" />
+</picture>
 
-## Building and contributing
+<sub>Markdown Live Preview · Chrome-style tabs · Syntax highlighting & KaTeX math · Visual-line caret guide · Paper-edge outline ruler · External status slot</sub>
 
-Install Node.js, the Rust MSVC toolchain, Visual Studio C++ Build Tools and the Windows SDK. See the contribution guide for versions.
+</div>
+
+---
+
+## Highlights
+
+- **Native TXT & Markdown editing and reading**: Manuscripts live in your own folders as standard `.txt` and `.md` files, with drafts and snapshots in local SQLite. `.txt` carries zero rendering overhead; `.md` offers Live Preview, Split View and Pure Reading View (**Ctrl+E**) with on-demand syntax highlighting, KaTeX math, Mermaid and ECharts, screenshot pasting into `assets/`, URL-over-selection linking, clean paste (**Ctrl+Shift+V**), section folding, Chinese typography tools and lossless UTF-8 / UTF-16 / GB18030 support.
+- **Multi-window cloning & fast navigation**: Detach and merge Chrome-style tabs freely, or clone one document into multiple synced windows with independent scroll, read-only state and undo stacks. Save and restore whole arrangements via **Window Layout Snapshots**; use **Ctrl+K** for files, commands, headings and `:line` jumps, **Ctrl+Shift+F** for folder search, and **Ctrl+B** for the standalone outline window that tracks the active editor.
+- **Human–AI review & bidirectional pipelines**: External edits apply as minimal diffs with pre-edit snapshots, warm amber review pills (step-through, Compare and one-click Revert) and `base_version` concurrency checks. Ships with a zero-dependency **MCP server** (`quany mcp`), full **Agent CLI** (`quany`), privacy-safe NDJSON event stream (`watch`, metadata only) with status bar slots (`status-slot`, see [`examples/typing-speed.py`](examples/typing-speed.py)), plus local `pipes.json` external pipes.
+- **Performance & visual craft**: Editor core decoupled from the React shell to cut typing repaints; tree-cached outlines and search counts; hash-cached, lazy-loaded math and diagrams; incremental long-document patching, fast pure-LF decoding, deduplicated folder/font scans, non-blocking Win32 window calls, `#![forbid(unsafe_code)]` and `unwrap_used = "deny"`. Includes 4 built-in themes (Midnight, Rice paper, Warm mist, Sage paper), hot-reloaded JSON themes, three-zone installed fonts, typewriter scrolling and a 4-mode visual-line caret guide.
+
+<div align="center">
+  <img src="docs/images/markdown-split.png" alt="QuanY Markdown Split View with live Mermaid diagram and GFM table" width="100%" />
+  <br />
+  <sub>Rice paper theme · Markdown Split View · Live Mermaid flowchart & GFM table</sub>
+</div>
+
+---
+
+## Built-in MCP & CLI
+
+The installer adds `quany` to your user `PATH` — no Node or Python runtime required to connect **Claude Desktop, Cursor, Claude Code or Codex** (12 tools, 7 resources, review-only by default without touching disk; see the [MCP setup guide](docs/mcp.en.md) and [CLI docs](docs/cli.en.md)):
+
+```json
+{
+  "mcpServers": {
+    "quany": {
+      "command": "quany",
+      "args": ["mcp", "--source", "claude-code"]
+    }
+  }
+}
+```
+
+---
+
+## Download & Build
+
+| Edition | Download | Details |
+| --- | --- | --- |
+| **Windows Installer** | [QuanY-Setup.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) | Per-user install (no admin rights), includes `quany` CLI, `.txt`/`.md` Default apps registration, tray sign-in startup and offline-signed updates |
+| **Portable Single-File** | [QuanY.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe) | Zero registry writes; stores all data in sibling `QuanY-Data`, ready to move anywhere |
+
+> Targets **Windows x64** with [WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Before upgrading from v2.x, save unlinked drafts to disk; first launch automatically creates a standalone `VACUUM INTO` backup at `quany.sqlite3.v1.bak`.
+
+<details>
+<summary><strong>Keyboard shortcuts & building from source (click to expand)</strong></summary>
+
+| Shortcut | Action | Shortcut | Action |
+| --- | --- | --- | --- |
+| `Ctrl+T` / `F2` | New draft / Rename & save | `Ctrl+K` | Folders & commands (`>` / `@` / `:line`) |
+| `Ctrl+O` / `Ctrl+N` | Open TXT·MD / New window | `Ctrl+B` / `Ctrl+E` | Standalone outline / Pure reading view |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save / Save as | `Ctrl+F` / `Ctrl+Shift+F` | Find in file / Search bound folder |
+| `Ctrl+W` / `Ctrl+Shift+T` | Close tab / Reopen closed | `Alt+1–9` / `Alt+← →` | Switch tab / Prev & next file in folder |
+| `Ctrl+Shift+V` | Paste without formatting | `Ctrl+1–6` / `Ctrl+0` / `Ctrl+Enter` | Markdown headings / body / task toggle |
+| `F11` | Focus fullscreen | `Ctrl+,` | Settings |
+
+Building requires 64-bit Node.js, Rust MSVC, VS 2022 C++ Build Tools and the Windows SDK (see [Contributing](CONTRIBUTING.en.md)). Artifacts are written to `release/distribution/`:
 
 ```powershell
 npm ci
 npm run distribute
 ```
 
-The installer, portable executable and `SHA256SUMS.txt` are written to `release/distribution/`. Open **Settings → About & updates** for the data folder, updates, and third-party notices.
+</details>
 
-- [User guide and backups](docs/guide.en.md)
-- [Contributing](CONTRIBUTING.en.md) · [Code of conduct](CODE_OF_CONDUCT.en.md)
-- [Report a vulnerability privately](SECURITY.en.md) · [Repository and release operations](docs/maintaining.en.md)
-- [Release history](https://github.com/la8garlic/QuanY/releases)
+---
 
-[Agent CLI guide](docs/cli.en.md) · [MCP setup guide](docs/mcp.en.md)
+## Documentation & Licensing
 
-## Licensing
-
-QuanY source code is dual-licensed under [AGPL-3.0-only](LICENSE) and a commercial license. Personal and open-source use is free. Contact the author, la8garlic, for a commercial license for proprietary software integration or closed-source redistribution.
-
-Brand and trademark rights are reserved for the names "泉涌" and "QuanY" and the application and document icons under `assets/`. JSON theme templates and built-in color palettes in `themes/` use the [MIT License](themes/LICENSE). See [NOTICE](NOTICE).
+- **Docs**: [User guide & backups](docs/guide.en.md) · [Custom JSON themes](docs/themes.en.md) · [Agent CLI](docs/cli.en.md) · [MCP setup](docs/mcp.en.md) · [v3.0.0 release notes](docs/releases/v3.0.0.en.md) · [Contributing](CONTRIBUTING.en.md) · [Maintaining & releases](docs/maintaining.en.md) · [Security](SECURITY.en.md) · [Code of conduct](CODE_OF_CONDUCT.en.md)
+- **License**: Dual-licensed under **[AGPL-3.0-only](LICENSE)** and a **commercial license** (free for personal and open-source use; contact la8garlic for proprietary integration or closed-source redistribution). Brand and trademark rights are reserved for "泉涌", "QuanY" and `assets/` icons; `themes/` palettes and templates use the [MIT License](themes/LICENSE). See [NOTICE](NOTICE).

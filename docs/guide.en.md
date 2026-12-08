@@ -1,24 +1,39 @@
-
 # User guide
 
 [简体中文](guide.zh-CN.md) · [Home](../README.en.md)
 
 ## Install and launch
 
-Download [QuanY-Setup.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) for a per-user installation or run the portable [QuanY.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe). To check a download, compare `Get-FileHash .\QuanY-Setup.exe -Algorithm SHA256` with `SHA256SUMS.txt` from the same release.
+Download [QuanY-Setup.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) for a per-user installation or run the single-file portable [QuanY.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe). To verify a download, compare `Get-FileHash .\QuanY-Setup.exe -Algorithm SHA256` with `SHA256SUMS.txt` from the same release. The installer also places the `quany` CLI at `bin\quany.exe` inside the installation folder and appends that `bin` folder to your user `PATH` (see the [CLI guide](cli.en.md) and [MCP setup guide](mcp.en.md)).
 
-In the installed edition, choose **Settings → Windows & files → Default TXT app** to open Windows settings and associate `.txt` with **泉涌 QuanY**. Opening individual TXT files from Explorer routes them to a standalone editor window. Dropping a file opens a tab. Dropping a folder can bind an empty editor, or open a new editor window bound to that folder.
+In the installed edition, choose **Settings → Windows & files → Default app (TXT / MD)** to open Windows Default apps and associate `.txt` and `.md` separately with **泉涌 QuanY**. Opening individual TXT or Markdown files from Explorer routes them to a standalone editor window. Dropping a file opens a tab. Dropping a folder can bind an empty editor, or open a new editor window bound to that folder.
 
 ## Tabs, windows and navigation
 
 - Press **Ctrl+T** to open a draft. Press **F2** or double-click a tab to rename it in place. A linked document takes its tab label from the filename.
-- Drag a tab to reorder it, out of the title bar to move it into a new window, or onto another title bar to merge. Use the pin to keep a window on top and **Ctrl+Shift+T** to reopen a closed tab or window.
+- Chrome-style tabs: drag a tab to reorder it, out of the title bar to move it into a new window, or onto another title bar to merge. Use the pin to keep a window on top and **Ctrl+Shift+T** to reopen a closed tab or window.
 - Press **Ctrl+K**, or click the folder icon at the top left, for **Folders and commands**. With a folder bound, files are grouped by their real directories and you can create files and subfolders there; without one, the list shows open files, drafts and recently used documents. A file that is open elsewhere can be focused directly, and the row-end **New window** chip opens it in a standard new editor window; the file context menu also offers **Open in a new read-only window**.
 - **Standalone outline window**: press **Ctrl+B** to toggle it. It is the only external tool window in the application. It follows whichever editor window has focus and always names the document it follows under its title bar, so switching between editor windows swaps the outline immediately and a background window never overwrites it with an empty one. While it is open the paper-edge outline ruler in the main window steps aside. The ruler itself can be switched off under **Appearance & layout**.
 - Choose read-only reading from a tab’s context menu. Press Space to page down and Shift+Space to page up.
 - **Several views of one document**: choose **Clone to a new window (synced)** from a tab’s context menu, or **Clone to a new window here** in the editor context menu, to immediately open a standard mergeable editor window landed at that exact position without dragging. Each view keeps its own scroll position, read-only state and undo history. When one document is open in several views, its tab shows the line that view is on (such as `L2964`), follows the scroll position once the caret is elsewhere, and the status bar shows how many views are synced.
-- **Changes from other windows and agents**: when another window or an external agent or CLI tool (see the [CLI guide](cli.en.md)) edits the same document, the changed lines flash briefly and keep a thin marker in the left margin. When the changes are off screen or in more than one place, a review pill appears in the lower right; step through the changes with it and press **Esc** to dismiss it. Agent edits use a warm amber tone, and the pill’s **Compare** button opens version snapshots while **Revert** puts those lines back exactly.
+- **Changes from other windows and agents**: when another window or an external agent, CLI or MCP tool (see the [CLI guide](cli.en.md) and [MCP setup guide](mcp.en.md)) edits the same document, the changed lines flash briefly and keep a thin marker in the left margin. When the changes are off screen or in more than one place, a review pill appears in the lower right; step through the changes with it and press **Esc** to dismiss it. Agent edits are highlighted in warm amber, and the pill’s **Compare** button opens version snapshots while **Revert** puts those lines back exactly.
 - **Window layout snapshots and raising the group**: open **Window layout snapshots…** from **⋯** to name and save the position, tabs and reading place of every editor window, then restore or delete a saved layout in one step. **Show all editor windows** brings every editor window to the front together.
+
+## Markdown writing and reading
+
+QuanY supports both `.txt` and `.md` natively, with distinct document icons and format badges. `.txt` stays clean and lightweight; when a scratch draft contains Markdown headings, fenced code, display math or tables, saving suggests `.md` automatically.
+
+- **Three views**:
+  - **Live preview** (default): renders formatting, math and diagrams as you write, revealing raw syntax on the line holding the caret.
+  - **Split view**: places subtly dimmed Markdown source on the left beside a live preview on the right, with a draggable / keyboard-adjustable 30%–70% divider (remembered across sessions) and bidirectional fractional scroll sync. Switch between Live preview and Split view in **Settings → Appearance & layout** or via **Ctrl+K**.
+  - **Pure reading view (Ctrl+E)**: distraction-free rendered reading with an image lightbox and one-click code copy; double-click blank paper or press **Ctrl+E** again to return to editing.
+- **On-demand code, math and diagrams**: GFM tables and task lists, syntax-highlighted code blocks (highlight.js), inline and block math (KaTeX), Mermaid diagrams (`securityLevel: "strict"`), and ECharts or simplified `chart` blocks (automatically adapting to light/dark themes and JSON theme reloads, with unsafe DOM/redirect keys stripped). Heavy engines load only on demand and cache rendered output by content hash, adding zero overhead to `.txt` or plain-prose `.md`.
+- **Pasting images and links**: paste PNG, JPEG or WebP screenshots into a saved `.md` file to save them under a sibling `assets/` directory and insert `![](assets/…)`. Paste an `http(s)` URL over a selected single-line phrase to turn it into `[phrase](url)`. Local image resolution is strictly confined to the document’s directory.
+- **Pair wrapping and Markdown editing ergonomics**:
+  - Both `.txt` and `.md` support select-and-type wrapping for brackets and CJK quotes (`(`, `[`, `「`, `《`, etc.). `.md` adds `*`, `_`, `` ` `` and `~` (press twice to double-wrap, e.g. `*word*` → `**word**`).
+  - **Smart Enter**: continues lists, tasks and blockquotes; pressing Enter on an empty item exits the list. **Shift+Enter** always inserts a plain line break.
+  - **Tab / Shift+Tab**: indents and outdents lists, quotes and multi-line selections without moving focus out of the editor.
+  - **Headings and tasks**: **Ctrl+1–6** set or toggle heading levels, **Ctrl+0** clears a heading back to body text, and **Ctrl+Enter** toggles a task checkbox.
 
 ## The editor’s right-click menu
 
@@ -78,13 +93,18 @@ A version snapshot is taken before the run. When the tool answers, only the mini
 | --- | --- |
 | Ctrl+K | Folders and commands; an empty field browses the folder or the open documents |
 | Ctrl+B | Toggle the standalone outline window |
+| Ctrl+E | Toggle Markdown pure reading view and editing |
 | Ctrl+F / Ctrl+H | Find in the current document / show Replace |
 | Ctrl+Shift+F | Search the bound folder and jump from a hit to its file and line |
-| Ctrl+N / Ctrl+O | Open a standalone window / open a TXT |
+| Ctrl+T / F2 | New blank draft / rename current file |
+| Ctrl+N / Ctrl+O | Open a standalone window / open a TXT or MD file |
 | Ctrl+S / Ctrl+Shift+S | Save / Save as |
-| Ctrl+W / Alt+1–9 | Close a tab / switch tabs by position |
+| Ctrl+W / Ctrl+Shift+T | Close a tab / reopen last closed tab or window |
+| Alt+1–9 / Alt+← → | Switch tabs by position / previous or next file in folder |
+| Ctrl+Shift+V | Paste without formatting |
+| Ctrl+1–6 / Ctrl+0 / Ctrl+Enter | Markdown: heading level / back to body / toggle task checkbox |
 | Ctrl+wheel / Ctrl+± / Ctrl+Shift+0 | Adjust text size / reset text size |
-| Ctrl+, | Settings |
+| F11 / Ctrl+, | Focus fullscreen / Settings |
 
 Type directly in **Folders and commands** to search across files, drafts and commands. Start with `>` for commands — an empty `>` lists only the everyday ones rather than every installed theme — or `@` for headings in the current document. Enter `:320` to jump to line 320. Use the arrow keys to select a result, Enter to run it, and Esc to close. Folder search skips individual files over 20 MB and shows up to 200 matching lines.
 
@@ -92,9 +112,9 @@ Open **Snapshots** from **⋯** or **Folders and commands** to create a snapshot
 
 To permanently delete a file, choose **Permanently delete current file…**, verify its path and choose **Continue**, then type `DELETE` and confirm. This removes the disk file, recovery text and snapshots.
 
-## Saving, encoding and data folders
+## Saving, encoding, data folders and upgrading
 
-Draft edits are stored in local SQLite. Naming a draft or choosing a save path writes it to a TXT file. In a folder window, naming a draft saves it inside the bound folder. Standalone windows use the configured default folder. Linked files are saved after 0.65, 2 or 5 seconds of inactivity, depending on the setting.
+Draft edits are stored in local SQLite. Naming a draft or choosing a save path writes it to a `.txt` or `.md` file. In a folder window, naming a draft saves it inside the bound folder. Standalone windows use the configured default folder. Linked files are saved after 0.65, 2 or 5 seconds of inactivity, depending on the setting.
 
 QuanY detects UTF-8, UTF-8 BOM, BOM-marked UTF-16 LE/BE and GB18030, including GBK and GB2312. Saving preserves encoding and mixed line endings. Use the encoding badge to convert to UTF-8 without a BOM. If another program changes a linked file, QuanY preserves the recovery text and offers Save as.
 
@@ -105,15 +125,17 @@ QuanY detects UTF-8, UTF-8 BOM, BOM-marked UTF-16 LE/BE and GB18030, including G
 | Development | `.quany-dev\data` in the checkout or `QuanY-DevData` beside the executable elsewhere | `drafts` inside the data folder |
 | Workspace | The folder passed to `--workspace <directory>` | `文本` inside the workspace |
 
-Before upgrading from v1, save temporary drafts as TXT files in the old app and copy any sticky notes you want to keep into TXT files. Choose **Save and exit** from the tray, then back up the old data folder and any TXT files saved elsewhere. v2 uses a separate `quany.sqlite3` library. Use the previous version to view the old library's settings, sessions, drafts and sticky notes. Saved TXT files open directly in v2.
+**Upgrading to v3.0.0 (SQLite schema v3)**:
 
-To back up v2, choose **Save and exit** from the tray, then copy the data folder and any TXT files saved elsewhere. Move `QuanY.exe` with the entire `QuanY-Data` folder to relocate the portable edition.
+- **From v2.x**: before upgrading, save any unlinked temporary drafts to `.txt` or `.md` files and choose **Save and exit** from the tray. When v3.0.0 opens an older `quany.sqlite3`, it automatically writes a full standalone backup via `VACUUM INTO` beside the database (for example `quany.sqlite3.v1.bak`, never overwriting an existing backup) before rebuilding the library at schema v3. Saved `.txt` and `.md` files on disk are untouched and open directly. Opening a library from a newer schema with an older QuanY build is safely refused without writing anything.
+- **From v1.x**: save temporary drafts and any sticky notes you want to keep as TXT files in v1, exit and back up the old directory, then open those TXT files directly in v3.0.0.
+- **Backing up and moving**: choose **Save and exit** from the tray, then copy the data folder and any `.txt` / `.md` files saved elsewhere. Move `QuanY.exe` together with the entire `QuanY-Data` folder to relocate the portable edition.
 
 ## Settings, tray and updates
 
-- **Appearance & layout** controls language, paper, interface / writing / code typefaces, text size, line spacing, paragraph spacing, text width, line wrapping and the paper-edge outline ruler. Custom JSON themes are described in the [theme guide](themes.zh-CN.md) (Chinese). **Typewriter scrolling** keeps the caret line centred; **Caret line guide** offers off, dashed rule, margin ticks and line wash, marks only the visual wrapped line holding the caret, and stays faint in the unfocused window when two views sit side by side. Both can also be toggled from **Folders and commands**.
-- **Windows & files** controls session restore, the last editor’s close behavior, empty drafts, folder inheritance and the default save folder.
-- **Shortcuts & tray** lets you record editor bindings and the global shortcut, and lists the built-in fixed shortcuts for reference. Esc cancels recording, and conflicts leave the earlier binding in place. The installed edition also supports Windows sign-in startup.
+- **Appearance & layout** controls language, interface size, paper themes and custom JSON themes (see the [theme guide](themes.en.md)), separate installed fonts for interface / writing / code plus the writing preset, text size, line spacing, paragraph spacing, text width, default Markdown editing mode (Live preview / Split view), line wrapping, paper-edge outline ruler, typewriter scrolling and the 4-mode caret line guide (off, dashed rule, margin ticks, line wash — marking only the visual wrapped line holding the caret and staying faint in the unfocused window during side-by-side reference).
+- **Windows & files** controls session restore, keeping the app in the tray when closing the last editor, discarding empty drafts, folder inheritance on detach, default save folder, autosave delay and **Default app (TXT / MD)**.
+- **Shortcuts & tray** lets you record the global summon hotkey and rebindable editor shortcuts, and lists built-in fixed shortcuts for reference. Esc cancels recording, and conflicts leave the earlier binding in place. The installed edition also supports starting in the tray at Windows sign-in.
 - **About & updates** shows the version, edition and data folder, with buttons to open the folder and view third-party notices. The installed edition checks for updates on demand, verifies the downloaded package offline, and saves all windows before starting NSIS. Other editions open the release page.
 
 When reporting a problem, include your app and Windows versions, reproduction steps, and what happens with a blank sample. Redact filenames, account paths and manuscript contents from screenshots.

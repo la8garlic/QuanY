@@ -1,6 +1,6 @@
 # QuanY agent CLI
 
-[简体中文](cli.zh-CN.md) · [MCP setup guide](mcp.en.md)
+[简体中文](cli.zh-CN.md) · [MCP setup guide](mcp.en.md) · [User guide](guide.en.md) · [Home](../README.en.md)
 
 The Windows installer adds bin\quany.exe beneath the installation directory and appends that bin directory to the current user's PATH. Open a new terminal to use quany. A development build via cargo build -p quany-cli --release produces target\release\quany-cli.exe.
 
@@ -13,7 +13,7 @@ Global options: --json prints machine-readable results, --workspace DIR selects 
 | status | Show app version, runtime mode, library directory, and the active window and document. |
 | list | List windows and document tabs with doc_id, doc_version, pending, read_only, and conflict. |
 | read | Read the active document by default, or use --active, --doc ID, or --path FILE. --lines RANGE reads a slice and --number or -n adds a gutter. |
-| open PATH... | Open TXT files or folders. Use --line N for a 1-based line, and optionally --new-window, --read-only, or --create. |
+| open PATH... | Open TXT / Markdown files or folders. Use --line N for a 1-based line, and optionally --new-window, --read-only, or --create. |
 | draft | Create a scratch document with --text TEXT, --file FILE, or --stdin. Optionally use --new-window. |
 | write | Choose --active or --doc ID, supply --base-version V, and select one body source. --publish attempts to save to the linked file. --source ID labels the author of the edit. |
 | patch | Apply incremental edits on top of --base-version V with one JSON edit array on --stdin or --file. Edits the active document by default, or use --active or --doc ID. Optionally --source ID, --dry-run, and --publish. |

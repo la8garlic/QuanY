@@ -18,7 +18,10 @@ $env:RUSTUP_TOOLCHAIN = "1.100.0"
 npm ci
 cargo fmt --check
 npm run build:ui
-cargo clippy --release --locked --features custom-protocol -- -D warnings
+npm run test:ui
+cargo clippy --workspace --release --locked --features custom-protocol -- -D warnings
+cargo test --workspace --locked --features custom-protocol
+cargo build -p quany-cli --release --locked
 npm run build:portable
 .\release\portable\QuanY.exe --workspace "$env:TEMP\quany-contributor"
 ```
@@ -27,7 +30,7 @@ npm run build:portable
 
 ## Code and review
 
-`ui/` contains the React interface, editor behaviour and command calls. `src/` implements persistence, file conflict handling and Windows integration. Explain which entry point needs any new IPC or window permission. For changes to persistence, describe behaviour on retries, existing libraries and external file changes.
+`ui/` contains the React interface, CodeMirror editor, Markdown rendering and command calls. `src/` implements SQLite persistence, file watching, external pipes, the agent bridge, window sessions and Windows integration. `crates/quany-protocol/` defines the bridge wire protocol, and `crates/quany-cli/` implements the Agent CLI and built-in zero-dependency stdio MCP server. Explain which entry point needs any new IPC, bridge command or window permission. For changes to persistence, describe behaviour on retries, library migration backups and external file changes.
 
 Keep each PR focused and include verification commands and their results. Redacted light and dark screenshots help with UI changes. Commit lockfile updates alongside dependency changes and check distribution notices when adding a dependency. Maintainers squash-merge once the Windows check passes and review conversations are resolved.
 
