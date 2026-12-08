@@ -10,7 +10,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/release-v3.0.0-9e4c33?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
+[![Release](https://img.shields.io/badge/release-v3.1.0-9e4c33?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-2c2926?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
 [![Windows CI](https://img.shields.io/github/actions/workflow/status/la8garlic/QuanY/windows.yml?branch=main&label=Windows%20x64&style=flat-square)](https://github.com/la8garlic/QuanY/actions/workflows/windows.yml)
 [![License](https://img.shields.io/badge/license-AGPL--3.0%20%7C%20Commercial-4e6e58?style=flat-square)](LICENSE)
@@ -20,7 +20,7 @@
 [**User Guide**](docs/guide.en.md) ·
 [**CLI Docs**](docs/cli.en.md) ·
 [**MCP Setup**](docs/mcp.en.md) ·
-[**v3.0.0 Notes**](docs/releases/v3.0.0.en.md) ·
+[**v3.1.0 Notes**](docs/releases/v3.1.0.en.md) ·
 [**简体中文**](README.md)
 
 <br />
@@ -28,7 +28,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/main-window.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/main-window-light.png" />
-  <img src="docs/images/main-window.png" alt="QuanY v3.0.0 main editor window (adapts to light and dark themes)" width="100%" />
+  <img src="docs/images/main-window.png" alt="QuanY v3.1 main editor window (adapts to light and dark themes)" width="100%" />
 </picture>
 
 <sub>Markdown Live Preview · Chrome-style tabs · Syntax highlighting & KaTeX math · Visual-line caret guide · Paper-edge outline ruler · External status slot</sub>
@@ -103,5 +103,5 @@ npm run distribute
 
 ## Documentation & Licensing
 
-- **Docs**: [User guide & backups](docs/guide.en.md) · [Custom JSON themes](docs/themes.en.md) · [Agent CLI](docs/cli.en.md) · [MCP setup](docs/mcp.en.md) · [v3.0.0 release notes](docs/releases/v3.0.0.en.md) · [Contributing](CONTRIBUTING.en.md) · [Maintaining & releases](docs/maintaining.en.md) · [Security](SECURITY.en.md) · [Code of conduct](CODE_OF_CONDUCT.en.md)
+- **Docs**: [User guide & backups](docs/guide.en.md) · [Custom JSON themes](docs/themes.en.md) · [Agent CLI](docs/cli.en.md) · [MCP setup](docs/mcp.en.md) · [v3.1.0 release notes](docs/releases/v3.1.0.en.md) · [Contributing](CONTRIBUTING.en.md) · [Maintaining & releases](docs/maintaining.en.md) · [Security](SECURITY.en.md) · [Code of conduct](CODE_OF_CONDUCT.en.md)
 - **License**: Dual-licensed under **[AGPL-3.0-only](LICENSE)** and a **commercial license** (free for personal and open-source use; contact la8garlic for proprietary integration or closed-source redistribution). Brand and trademark rights are reserved for "泉涌", "QuanY" and `assets/` icons; `themes/` palettes and templates use the [MIT License](themes/LICENSE). See [NOTICE](NOTICE).
