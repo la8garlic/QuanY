@@ -45,7 +45,7 @@ export function useHotkeys(options: HotkeyOptions) {
     const { layout, currentPrefs, overlays, actions, pool, host, zoom, toggleFocusMode, openAdjacent, activate } = committed.current;
     if (event.isComposing || event.defaultPrevented || !layout) return;
     const key = event.key.toLowerCase();
-    if (overlays.deleteTarget) {
+    if (overlays.deleteTarget || overlays.defaultAppOpen) {
       if (isBrowserFallback(physicalChord(event))) event.preventDefault();
       return;
     }

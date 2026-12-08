@@ -93,10 +93,9 @@ export function useOverlayStack() {
    * the layout panel swallows it; everything else unwinds from the topmost surface down.
    */
   const escape = useCallback((): boolean => {
-    // The dialog is its own modal and closes on its own cancel event; consuming Escape here keeps
-    // a second handler from closing the find bar underneath it, and hands the caret back on the
-    // path where the browser did not run that cancel handler at all.
-    if (defaultAppOpen) { closeDefaultApp(); return true; }
+    // The default-app dialog is not handled here: `use-hotkeys` swallows the key while it is open
+    // and the native `<dialog>` cancel event runs its own `dismiss`, which is also the only place
+    // the "don't remind me" preference is persisted. Escaping in two places would skip that write.
     if (menu) { setMenu(null); return true; }
     if (convert !== null) { setConvert(null); return true; }
     if (renaming !== null) { setRenaming(null); return true; }
@@ -109,7 +108,7 @@ export function useOverlayStack() {
     // no overlay is open and leaving the reading view is what the key should do.
     if (reading) { fallbacks.current.exitReading(); return true; }
     return false;
-  }, [closeControl, closeDefaultApp, menu, convert, renaming, control, find, statsOpen, reading, defaultAppOpen]);
+  }, [closeControl, menu, convert, renaming, control, find, statsOpen, reading]);
 
   return {
     control, openControl, closeControl,

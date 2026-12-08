@@ -108,11 +108,12 @@ fn inspect_default_apps_for(current_exe: &Path) -> DefaultAppStatus {
     }
 }
 
-/// The user's explicit pick. Win11 24H2 stores it under `UserChoiceLatest` and keeps the older
-/// `UserChoice` for compatibility, so both are consulted before any class default.
+/// The user's explicit pick. Win11 24H2 nests the pick one level deeper — the *key* is
+/// `UserChoiceLatest\ProgId` and the value inside it is still named `ProgId` — while older builds
+/// write the value straight under `UserChoice`. Both are consulted before any class default.
 fn user_choice_prog_id(extension: &str) -> Option<String> {
     let user = RegKey::predef(HKEY_CURRENT_USER);
-    ["UserChoiceLatest", "UserChoice"]
+    [r"UserChoiceLatest\ProgId", "UserChoice"]
         .into_iter()
         .find_map(|key| {
             let path = format!(r"{FILE_EXTS}\{extension}\{key}");
@@ -151,30 +152,68 @@ fn open_command(prog_id: &str) -> Option<String> {
 }
 
 /// Human-readable name, the same sources Explorer's "Open with" list uses, in that order.
-/// Each source is optional: a missing `ApplicationName` must fall through, not end the search.
+/// Each source is optional: a missing or unusable `ApplicationName` must fall through, not end the
+/// search — which is why every source is run through [`sanitize_app_name`] before it is returned.
 fn app_display_name(prog_id: &str) -> Option<String> {
     let user = RegKey::predef(HKEY_CURRENT_USER);
     let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
     let application = format!(r"{CLASSES}\{prog_id}\Application");
     let class = format!(r"{CLASSES}\{prog_id}");
-    if let Some(name) = reg_string(&user, &application, "ApplicationName")
-        .and_then(|name| non_empty(&name))
-        .or_else(|| {
-            reg_string(&machine, &application, "ApplicationName").and_then(|name| non_empty(&name))
-        })
+    if let Some(name) =
+        application_name(&user, &application).or_else(|| application_name(&machine, &application))
     {
         return Some(name);
     }
-    if let Some(name) = reg_default(&user, &class)
-        .and_then(|name| non_empty(&name))
-        .or_else(|| reg_default(&machine, &class).and_then(|name| non_empty(&name)))
-    {
+    if let Some(name) = class_name(&user, &class).or_else(|| class_name(&machine, &class)) {
         return Some(name);
     }
     let exe = command_executable(&open_command(prog_id)?)?;
     Path::new(&exe)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
+}
+
+fn application_name(root: &RegKey, path: &str) -> Option<String> {
+    reg_string(root, path, "ApplicationName").and_then(|name| sanitize_app_name(&name))
+}
+
+fn class_name(root: &RegKey, path: &str) -> Option<String> {
+    reg_default(root, path).and_then(|name| sanitize_app_name(&name))
+}
+
+/// Turn a registry display string into something that fits in a badge.
+///
+/// Windows often stores an indirect reference instead of a name: `@%SystemRoot%\system32\notepad.exe,-469`
+/// for an icon resource, or `@{Microsoft.WindowsNotepad_11.0.0.0_x64__8wekyb3d8bbwe?ms-resource://…}`
+/// for an MSIX package. Printing that raw is unreadable, so the reference is reduced to its
+/// meaningful part (the program's file stem, or the package's short id); `None` means "useless —
+/// let the caller fall back to the next source".
+fn sanitize_app_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let Some(reference) = trimmed.strip_prefix('@') else {
+        return non_empty(trimmed);
+    };
+    // `@{Package?ms-resource://…}`: the query tail and braces are plumbing, not a name.
+    let reference = reference
+        .strip_prefix('{')
+        .and_then(|inner| inner.split('?').next())
+        .unwrap_or(reference)
+        .trim();
+    // `@…\foo.exe,-123`: the trailing number is an icon index.
+    let reference = reference.split(',').next().unwrap_or(reference).trim();
+    if reference.is_empty() {
+        return None;
+    }
+    let lower = reference.to_ascii_lowercase();
+    if let Some(index) = lower.find(".exe") {
+        let path = Path::new(&reference[..index + ".exe".len()]);
+        return path
+            .file_stem()
+            .and_then(|stem| non_empty(&stem.to_string_lossy()));
+    }
+    // An MSIX package id: `Publisher.Package_<version>_<arch>__<hash>` keeps only `Package`.
+    let package = reference.split('_').next().unwrap_or(reference);
+    non_empty(package.strip_prefix("Microsoft.").unwrap_or(package))
 }
 
 /// The executable inside a `shell\open\command` string.
@@ -228,7 +267,9 @@ fn default_value(key: &RegKey) -> Option<String> {
 }
 
 fn reg_string(root: &RegKey, path: &str, name: &str) -> Option<String> {
-    root.open_subkey(path).ok().and_then(|key| read_string(&key, name))
+    root.open_subkey(path)
+        .ok()
+        .and_then(|key| read_string(&key, name))
 }
 
 fn reg_default(root: &RegKey, path: &str) -> Option<String> {
@@ -363,8 +404,8 @@ fn register_extensions(txt: bool, md: bool) -> io::Result<()> {
 /// Ask the Settings app to show QuanY's own default-apps page. The file type → app decision stays
 /// with the user; this only saves them from hunting through the whole list.
 fn open_windows_settings() -> io::Result<()> {
-    let mut settings =
-        tauri::Url::parse("ms-settings:defaultapps").map_err(|error| io::Error::other(error.to_string()))?;
+    let mut settings = tauri::Url::parse("ms-settings:defaultapps")
+        .map_err(|error| io::Error::other(error.to_string()))?;
     // The app name is Chinese, so it must be percent-encoded rather than spliced in.
     settings
         .query_pairs_mut()
@@ -396,19 +437,14 @@ pub async fn apply_default_apps(
 ) -> Result<ApplyDefaultAppResult, String> {
     crate::windows::require_app_window(&window)?;
     if !txt && !md {
-        return Err(tr(
-            "请至少选择一个扩展名。",
-            "Select at least one extension.",
-        )
-        .into());
+        return Err(tr("请至少选择一个扩展名。", "Select at least one extension.").into());
     }
     tauri::async_runtime::spawn_blocking(move || -> io::Result<ApplyDefaultAppResult> {
         register_extensions(txt, md)?;
         let status = inspect_default_apps()?;
         // The registry cannot decide the final answer — the user does — so when a freshly
         // registered extension still is not ours, take them straight to the Settings page.
-        let opened_windows_settings =
-            (txt && !status.txt.is_quany) || (md && !status.md.is_quany);
+        let opened_windows_settings = (txt && !status.txt.is_quany) || (md && !status.md.is_quany);
         if opened_windows_settings {
             open_windows_settings()?;
         }
@@ -447,7 +483,10 @@ mod tests {
             command_executable(r#""C:\Program Files\QuanY\QuanY.exe" "%1""#).as_deref(),
             Some(r"C:\Program Files\QuanY\QuanY.exe")
         );
-        assert_eq!(command_executable(r#""C:\QuanY.exe""#).as_deref(), Some(r"C:\QuanY.exe"));
+        assert_eq!(
+            command_executable(r#""C:\QuanY.exe""#).as_deref(),
+            Some(r"C:\QuanY.exe")
+        );
     }
 
     #[test]
@@ -490,6 +529,39 @@ mod tests {
         assert_eq!(prog_id_for(".md"), Some("QuanY.Markdown"));
         assert_eq!(prog_id_for(".docx"), None);
         assert_eq!(prog_id_for(""), None);
+    }
+
+    #[test]
+    fn plain_display_names_survive_trimmed() {
+        assert_eq!(sanitize_app_name("  记事本  ").as_deref(), Some("记事本"));
+        assert_eq!(sanitize_app_name("Notepad").as_deref(), Some("Notepad"));
+        assert_eq!(sanitize_app_name("   "), None);
+        assert_eq!(sanitize_app_name(""), None);
+    }
+
+    #[test]
+    fn icon_resource_strings_become_the_program_stem() {
+        assert_eq!(
+            sanitize_app_name(r"@%SystemRoot%\system32\notepad.exe,-469").as_deref(),
+            Some("notepad")
+        );
+        assert_eq!(
+            sanitize_app_name(r"@C:\Program Files\QuanY\QuanY.exe,-101").as_deref(),
+            Some("QuanY")
+        );
+    }
+
+    #[test]
+    fn package_resource_strings_become_the_short_package_id() {
+        assert_eq!(
+            sanitize_app_name(
+                "@{Microsoft.WindowsNotepad_11.0.0.0_x64__8wekyb3d8bbwe?ms-resource://Microsoft.WindowsNotepad/Resources/AppName}"
+            )
+            .as_deref(),
+            Some("WindowsNotepad")
+        );
+        assert_eq!(sanitize_app_name("@{?}"), None);
+        assert_eq!(sanitize_app_name("@"), None);
     }
 
     /// Reads the live registry, so it asserts shape and internal consistency only.

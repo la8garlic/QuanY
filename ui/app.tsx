@@ -584,7 +584,6 @@ export function App() {
         {overlays.defaultAppOpen && <DefaultAppDialog
           status={defaultAppStatus}
           suppressHint={prefs.suppress_default_app_hint}
-          source="topbar"
           onRefresh={refreshDefaultAppStatus}
           onSetSuppressHint={suppress => changePreference("suppress_default_app_hint", suppress)}
           onApply={async (txt, md) => {

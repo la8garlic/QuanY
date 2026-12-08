@@ -229,7 +229,9 @@
 .default-app-label { display: grid; gap: .0625rem; min-width: 0; }
 .default-app-label strong { display: flex; align-items: center; gap: .4375rem; font-size: .8125rem; font-weight: 500; }
 .default-app-label small { color: var(--subtle); font-size: .6875rem; }
-.default-app-badge { flex: none; font-size: .6875rem; padding: .1875rem .5rem; border-radius: 999px; white-space: nowrap; }
+/* Widened names (an app's own display name can be long) elide instead of stretching the row;
+   the component repeats the full text in `title`. */
+.default-app-badge { flex: none; max-width: 11rem; overflow: hidden; text-overflow: ellipsis; font-size: .6875rem; padding: .1875rem .5rem; border-radius: 999px; white-space: nowrap; }
 .default-app-badge.is-quany { color: var(--accent-ink); background: var(--accent-soft); }
 .default-app-badge.is-other { color: var(--muted); background: var(--surface-2); }
 .default-app-badge.is-none { color: var(--subtle); background: var(--surface); border: .0625rem solid var(--line); }

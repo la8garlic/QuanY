@@ -50,13 +50,16 @@ export function Settings() {
   const [defaultAppOpen, setDefaultAppOpen] = useState(false);
   /** Mirrors the editor window: one in-flight read, and a mount flag so a late answer is dropped. */
   const associationReading = useRef(false);
+  const associationAlive = useRef(true);
 
   /** Read-only, exactly like the editor window: only the dialog's confirm writes the registry. */
   const refreshAssociation = useCallback(async () => {
     if (associationReading.current) return;
     associationReading.current = true;
     try {
-      setAssociation(await ipc.getDefaultAppStatus());
+      const value = await ipc.getDefaultAppStatus();
+      // The window may be gone by the time the registry answers; writing state then warns React.
+      if (associationAlive.current) setAssociation(value);
     } catch {
       // A failed read keeps the last answer so the row's summary never flickers.
     } finally {
@@ -67,12 +70,12 @@ export function Settings() {
   // The settings window is often left open while the user fixes the binding in Windows, so it
   // refreshes on focus exactly like the editor does.
   useEffect(() => {
-    let alive = true;
-    const read = () => { if (alive) void refreshAssociation(); };
+    associationAlive.current = true;
+    const read = () => { void refreshAssociation(); };
     read();
     window.addEventListener("focus", read);
     return () => {
-      alive = false;
+      associationAlive.current = false;
       window.removeEventListener("focus", read);
     };
   }, [refreshAssociation]);
@@ -239,7 +242,6 @@ export function Settings() {
       {defaultAppOpen && <DefaultAppDialog
         status={association}
         suppressHint={prefs.suppress_default_app_hint}
-        source="settings"
         onRefresh={refreshAssociation}
         onSetSuppressHint={suppress => change("suppress_default_app_hint", suppress)}
         onApply={async (txt, md) => {
