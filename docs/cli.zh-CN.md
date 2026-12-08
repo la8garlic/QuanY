@@ -1,6 +1,6 @@
 # 泉涌 Agent CLI
 
-[English](cli.en.md) · [MCP 接入说明](mcp.zh-CN.md)
+[English](cli.en.md) · [MCP 接入说明](mcp.zh-CN.md) · [使用指南](guide.zh-CN.md) · [返回首页](../README.md)
 
 Windows 安装版将 CLI 安装到安装目录的 bin\quany.exe，并加入当前用户的 PATH。安装后打开一个新的终端即可使用 quany。开发构建使用 cargo build -p quany-cli --release，产物为 target\release\quany-cli.exe。
 
@@ -13,7 +13,7 @@ CLI 优先连接同级或上一级目录的便携稿本，再查安装版。显�
 | status | 返回运行版本、运行形态、稿本目录、活跃窗口与文档摘要。 |
 | list | 列出窗口与标签。标签包含 doc_id、doc_version、pending、read_only 和 conflict。 |
 | read | 默认读取活跃文档，也可用 --active、--doc ID 或 --path FILE。--lines RANGE 分段读，--number 或 -n 加行号。 |
-| open PATH... | 打开 TXT 或文件夹。--line N 从 1 开始，另支持 --new-window、--read-only 和 --create。 |
+| open PATH... | 打开 TXT / Markdown 文件或文件夹。--line N 从 1 开始，另支持 --new-window、--read-only 和 --create。 |
 | draft | 用 --text TEXT、--file FILE 或 --stdin 提供正文。可选 --new-window。 |
 | write | 选择 --active 或 --doc ID，传入 --base-version V 和一种正文来源。--publish 会尝试同步到已关联的磁盘文件。--source ID 会标记改稿来源。 |
 | patch | 在 --base-version V 的基础上做增量修改，--stdin 或 --file 传入 JSON 编辑数组。默认改活跃文档，也可用 --active 或 --doc ID。可选 --source ID、--dry-run 与 --publish。 |

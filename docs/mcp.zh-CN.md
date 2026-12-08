@@ -1,6 +1,6 @@
 # 泉涌 MCP 接入说明
 
-[English](mcp.en.md) · [CLI 使用说明](cli.zh-CN.md)
+[English](mcp.en.md) · [CLI 使用说明](cli.zh-CN.md) · [使用指南](guide.zh-CN.md) · [返回首页](../README.md)
 
 `quany mcp` 在 CLI 同一个二进制里启动一个 stdio MCP Server，不需要额外的 Node、Python 或独立服务进程。它把泉涌的窗口、文档、大纲、修订快照和改稿能力，按 MCP（Model Context Protocol）的 Tool 与 Resource 两种形式暴露给支持该协议的客户端。
 
@@ -37,7 +37,7 @@ stdout 只输出 JSON-RPC 帧，日志与诊断一律走 stderr，因此任何�
 
 ## 客户端配置示例
 
-以下示例假定安装版路径为 `C:\Program Files\QuanY\bin\quany.exe`，稿本目录为 `D:\稿本`。请按实际安装位置替换。
+Windows 安装版会自动将 `bin\quany.exe` 加入当前用户的 `PATH`，因此大多数客户端可直接写 `"command": "quany"`；若客户端未继承最新的用户 `PATH`，请改为实际安装路径（用户级默认安装位于 `%LOCALAPPDATA%\泉涌\bin\quany.exe`，写进 JSON 时请展开为完整绝对路径，如 `C:\Users\<用户名>\AppData\Local\泉涌\bin\quany.exe`）。以下示例假定稿本目录为 `D:\稿本`，如仅使用默认安装版稿本也可省略 `--workspace`。
 
 ### Claude Desktop
 
@@ -47,7 +47,7 @@ stdout 只输出 JSON-RPC 帧，日志与诊断一律走 stderr，因此任何�
 {
   "mcpServers": {
     "quany": {
-      "command": "C:\\Program Files\\QuanY\\bin\\quany.exe",
+      "command": "quany",
       "args": ["mcp", "--workspace", "D:\\稿本", "--source", "claude-desktop"]
     }
   }
@@ -62,7 +62,7 @@ stdout 只输出 JSON-RPC 帧，日志与诊断一律走 stderr，因此任何�
 {
   "mcpServers": {
     "quany": {
-      "command": "C:\\Program Files\\QuanY\\bin\\quany.exe",
+      "command": "quany",
       "args": ["mcp", "--workspace", "D:\\稿本", "--source", "cursor"]
     }
   }
@@ -74,7 +74,7 @@ stdout 只输出 JSON-RPC 帧，日志与诊断一律走 stderr，因此任何�
 命令行注册：
 
 ```bash
-claude mcp add quany -- "C:\Program Files\QuanY\bin\quany.exe" mcp --workspace "D:\稿本" --source claude-code
+claude mcp add quany -- quany mcp --workspace "D:\稿本" --source claude-code
 ```
 
 等价的 `.mcp.json`：
@@ -83,7 +83,7 @@ claude mcp add quany -- "C:\Program Files\QuanY\bin\quany.exe" mcp --workspace "
 {
   "mcpServers": {
     "quany": {
-      "command": "C:\\Program Files\\QuanY\\bin\\quany.exe",
+      "command": "quany",
       "args": ["mcp", "--workspace", "D:\\稿本", "--source", "claude-code"]
     }
   }
@@ -138,7 +138,7 @@ claude mcp add quany -- "C:\Program Files\QuanY\bin\quany.exe" mcp --workspace "
 
 | Tool | 说明 | 关键参数 |
 | --- | --- | --- |
-| `publish_document` | 把待发布正文写回其关联的磁盘文件。这是唯一会改变磁盘字节的工具。 | `doc_id`（默认活跃文档） |
+| `publish_document` | 把待发布正文写回其关联的磁盘文件。这是唯一会真正写入磁盘文件的工具。 | `doc_id`（默认活跃文档） |
 
 ## 7 个 Resource URI
 

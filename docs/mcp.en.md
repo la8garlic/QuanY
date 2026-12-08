@@ -1,6 +1,6 @@
 # QuanY MCP setup guide
 
-[简体中文](mcp.zh-CN.md) · [CLI guide](cli.en.md)
+[简体中文](mcp.zh-CN.md) · [CLI guide](cli.en.md) · [User guide](guide.en.md) · [Home](../README.en.md)
 
 `quany mcp` starts a stdio MCP server inside the same binary as the CLI. No extra Node, Python, or standalone service process is involved. It exposes QuanY's windows, documents, outlines, revision snapshots and editing ability to any client that speaks MCP (Model Context Protocol), through both Tools and Resources.
 
@@ -37,7 +37,7 @@ The `QUANY_DATA_DIR` environment variable is equivalent to `--workspace`, and `Q
 
 ## Client configuration
 
-The examples assume the installed binary is `C:\Program Files\QuanY\bin\quany.exe` and the library is `D:\library`. Replace them with your real paths.
+The Windows per-user installer adds `bin\quany.exe` to your user `PATH`, so most clients can simply invoke `"command": "quany"`. If a GUI client does not inherit the updated user `PATH`, use the full installed path instead (by default `%LOCALAPPDATA%\泉涌\bin\quany.exe`, expanded to an absolute path such as `C:\Users\<username>\AppData\Local\泉涌\bin\quany.exe`). The examples below assume a library at `D:\library`; omit `--workspace` if you only use the default installed library.
 
 ### Claude Desktop
 
@@ -47,7 +47,7 @@ The file is `claude_desktop_config.json` (on Windows, under `%APPDATA%\Claude\`)
 {
   "mcpServers": {
     "quany": {
-      "command": "C:\\Program Files\\QuanY\\bin\\quany.exe",
+      "command": "quany",
       "args": ["mcp", "--workspace", "D:\\library", "--source", "claude-desktop"]
     }
   }
@@ -62,7 +62,7 @@ The file is `.cursor/mcp.json` in the project:
 {
   "mcpServers": {
     "quany": {
-      "command": "C:\\Program Files\\QuanY\\bin\\quany.exe",
+      "command": "quany",
       "args": ["mcp", "--workspace", "D:\\library", "--source", "cursor"]
     }
   }
@@ -74,7 +74,7 @@ The file is `.cursor/mcp.json` in the project:
 Register from the command line:
 
 ```bash
-claude mcp add quany -- "C:\Program Files\QuanY\bin\quany.exe" mcp --workspace "D:\library" --source claude-code
+claude mcp add quany -- quany mcp --workspace "D:\library" --source claude-code
 ```
 
 The equivalent `.mcp.json`:
@@ -83,7 +83,7 @@ The equivalent `.mcp.json`:
 {
   "mcpServers": {
     "quany": {
-      "command": "C:\\Program Files\\QuanY\\bin\\quany.exe",
+      "command": "quany",
       "args": ["mcp", "--workspace", "D:\\library", "--source", "claude-code"]
     }
   }
@@ -138,7 +138,7 @@ Tool names are literal; call them exactly as written. Every write needs `base_ve
 
 | Tool | Purpose | Key arguments |
 | --- | --- | --- |
-| `publish_document` | Write a pending body back to its linked disk file. The only tool that changes bytes on disk. | `doc_id` (defaults to the active document) |
+| `publish_document` | Write a pending body back to its linked disk file. The only tool that writes changes to disk. | `doc_id` (defaults to the active document) |
 
 ## The 7 resource URIs
 

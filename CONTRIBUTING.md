@@ -18,7 +18,10 @@ $env:RUSTUP_TOOLCHAIN = "1.100.0"
 npm ci
 cargo fmt --check
 npm run build:ui
-cargo clippy --release --locked --features custom-protocol -- -D warnings
+npm run test:ui
+cargo clippy --workspace --release --locked --features custom-protocol -- -D warnings
+cargo test --workspace --locked --features custom-protocol
+cargo build -p quany-cli --release --locked
 npm run build:portable
 .\release\portable\QuanY.exe --workspace "$env:TEMP\quany-contributor"
 ```
@@ -27,7 +30,7 @@ npm run build:portable
 
 ## 代码与评审
 
-`ui/` 负责 React、编辑体验与命令调用，`src/` 实现存储、文件冲突处理和 Windows 集成。新增 IPC 或窗口权限时，请说明调用入口及它访问的资源。与数据相关的更改需说明重试、旧数据和文件冲突的表现。
+`ui/` 负责 React、CodeMirror 编辑器、Markdown 渲染与命令调用；`src/` 实现 SQLite 存储、文档监听、外部管道、桥接服务、窗口会话与 Windows 集成；`crates/quany-protocol/` 定义桥接通信协议；`crates/quany-cli/` 实现 Agent CLI 与内置零依赖 stdio MCP Server。新增 IPC、桥接指令或窗口权限时，请说明调用入口及它访问的资源。与数据相关的更改需说明重试、旧稿本迁移备份与文件冲突的表现。
 
 每个 PR 集中解决一件事，附上实际执行的命令和结果；界面改动可附已脱敏的深浅主题截图。依赖变更同步更新对应锁文件，新增打包依赖时核对第三方声明。维护者在 Windows 检查通过且评审讨论解决后 squash 合并。
 

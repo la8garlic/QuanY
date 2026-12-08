@@ -371,7 +371,7 @@ export function App() {
       id: tab.tab_id, docId: tab.doc_id,
       name: doc?.name ?? (doc?.is_draft ? t("未命名草稿", "Untitled draft") : t("正在读取…", "Loading…")),
       path: doc?.path ?? null, draft: doc?.is_draft ?? false,
-      format: doc ? editor?.getFormat(doc.id) ?? documentExtension(doc.path) : null,
+      format: doc ? (doc.is_draft ? editor?.getFormat(doc.id) ?? "txt" : documentExtension(doc.path)) : null,
       dirty: Boolean(doc?.pending || editor?.dirty(tab.tab_id)), readOnly: tab.read_only,
       viewHint: line === null ? undefined : "L" + line,
     };
