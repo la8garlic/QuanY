@@ -183,6 +183,17 @@
 .toc-item.level-5 { padding-left: 2.875rem; font-size: .71875rem; color: var(--subtle); }
 .toc-item.level-6 { padding-left: 3.375rem; font-size: .71875rem; color: var(--subtle); }
 
+/* Inline Markdown inside a title: a heading may legitimately be `**3. 经脉**`, so the row shows
+   the emphasis instead of its asterisks. Only weight, slant and ink change, never the row height. */
+.toc-item strong { font-weight: 700; color: var(--ink); }
+.toc-item.current strong { color: inherit; }
+.toc-item em { font-style: italic; }
+.toc-item del { text-decoration: line-through; opacity: .72; }
+.toc-item code {
+  padding: 0 .25em; border-radius: .25em; background: var(--hover);
+  font-family: var(--code-font); font-size: .88em;
+}
+
 /* Which document the standalone outline window is following, above its list. */
 .outline-doc-bar {
   display: flex; align-items: center; gap: .375rem; flex: none;

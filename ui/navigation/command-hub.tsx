@@ -16,6 +16,7 @@ import { Overlay } from "../overlay";
 import type { PaletteCommand } from "../commands/registry";
 import type { ActiveBody } from "../tabs";
 import { FolderTree, type FolderTreeProps, type TreeFile, type TreeRow } from "./folder-tree";
+import { plainOutlineTitle } from "./outline-markdown";
 import type { OutlineState } from "./use-outline";
 
 type Kind = "command" | "file" | "outline" | "line";
@@ -112,7 +113,7 @@ export function CommandHub(props: CommandHubProps) {
     }
     const candidates: Item[] = prefix === ">" ? commandItems
       : prefix === "@" ? outline.items.map((item): Item => ({
-        id: "outline:" + item.pos, kind: "outline", title: item.title,
+        id: "outline:" + item.pos, kind: "outline", title: plainOutlineTitle(item.title),
         detail: t("第 " + item.line + " 行", "Line " + item.line),
         run: () => { close(); props.jump(item); },
       }))

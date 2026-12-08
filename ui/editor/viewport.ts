@@ -100,6 +100,9 @@ export function preferenceDelta(previous: Preferences, next: Preferences) {
   const relabel = next.language !== previous.language;
   const delay = next.autosave_ms !== previous.autosave_ms;
   const layout = previous.caret_guide !== next.caret_guide || next.ui_scale !== previous.ui_scale
+    // Typewriter centring only exists as a compartment swap, but flipping it changes where the
+    // caret should rest, and CodeMirror only re-reads that on the next measure.
+    || previous.typewriter !== next.typewriter
     || next.text_size !== previous.text_size || next.font !== previous.font || next.leading !== previous.leading
     || next.width !== previous.width || next.paragraph_spacing !== previous.paragraph_spacing || next.wrap !== previous.wrap
     // The three zones are plain CSS variables, but CodeMirror caches line metrics.

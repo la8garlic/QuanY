@@ -45,16 +45,14 @@
   background: var(--line);
 }
 
-/* Hidden syntax markers. Collapsed to zero width rather than removed so the caret and
-   selection offsets keep matching the untouched source. */
-.writing .md-mark-hidden {
-  display: inline-block;
-  width: 0;
-  height: 0;
-  overflow: hidden;
-  font-size: 0;
-  line-height: 0;
-  vertical-align: baseline;
+/* Revealed Markdown syntax markers on the active token: quietly dimmed so they stay readable
+   without competing with the formatted text or changing line height. */
+.writing .md-mark-active {
+  color: var(--subtle);
+  opacity: .68;
+  font-weight: 400;
+  font-style: normal;
+  text-decoration: none;
 }
 
 /* ---------- Live Preview: inline spans ---------- */
@@ -72,22 +70,29 @@
   font-variant-ligatures: contextual;
 }
 .writing .md-link { color: var(--accent); text-decoration: underline; text-decoration-color: var(--border); text-underline-offset: .18em; }
-.writing .md-url-hidden { display: none; }
 
 /* ---------- Live Preview: widgets ---------- */
 
+/* Direct children of `.cm-content` MUST NEVER use vertical margin: CodeMirror's `heightMap`
+   measures `getBoundingClientRect().height` which ignores CSS margins, so any vertical margin
+   accumulates click-target drift on every line below it. Always use padding on the widget shell. */
 .writing .md-widget {
   display: block;
-  margin: .55em 0;
+  margin: 0;
+  padding: .5em 0;
   user-select: none;
   cursor: pointer;
+}
+.writing .md-widget-block {
+  padding: .55em 0;
 }
 .writing .md-widget-inline {
   display: inline-block;
   margin: 0 .1em;
+  padding: 0;
   vertical-align: middle;
 }
-.writing .md-math-block { text-align: center; overflow-x: auto; padding: .2em 0; }
+.writing .md-math-block { text-align: center; overflow-x: auto; padding: .55em 0; }
 .writing .md-math-inline { display: inline-block; }
 .writing .md-math-error, .md-render-error {
   display: block;
@@ -134,14 +139,15 @@
 .writing .md-task.checked { background: var(--accent-soft); border-color: var(--accent); }
 .writing .md-task svg { width: .78em; height: .78em; stroke-width: 2.6; }
 
+/* Code block card rendered inside `.md-widget-block` (which owns vertical padding; margin stays 0). */
 .writing .md-codeblock {
   display: block;
-  margin: .6em 0;
+  margin: 0;
   border: 1px solid var(--line);
   border-radius: .6rem;
   background: var(--chrome);
   overflow: hidden;
-  cursor: pointer;
+  cursor: text;
 }
 .writing .md-codeblock-bar {
   display: flex;
@@ -153,6 +159,7 @@
   color: var(--subtle);
   font: .72rem var(--ui-font);
   letter-spacing: .02em;
+  cursor: pointer;
 }
 .writing .md-codeblock pre {
   margin: 0;
@@ -173,7 +180,7 @@
 
 .writing .md-chart-card {
   display: block;
-  margin: .7em 0;
+  margin: 0;
   border: 1px solid var(--line);
   border-radius: .6rem;
   background: var(--canvas);
@@ -206,12 +213,14 @@
   z-index: 2;
   display: flex;
   justify-content: flex-end;
+  gap: .35rem;
   padding: .5rem .75rem;
   background: linear-gradient(var(--canvas) 72%, transparent);
   pointer-events: none;
 }
 .md-reader-toolbar button { pointer-events: auto; }
-.md-reader-exit {
+.md-reader-exit,
+.md-reader-outline {
   display: inline-flex;
   align-items: center;
   gap: .3rem;
@@ -222,14 +231,32 @@
   color: var(--muted);
   font-size: .78rem;
 }
-.md-reader-exit:hover { color: var(--ink); background: var(--hover); }
-.md-reader-exit svg { width: .85rem; height: .85rem; }
+.md-reader-exit:hover,
+.md-reader-outline:hover { color: var(--ink); background: var(--hover); }
+.md-reader-exit svg,
+.md-reader-outline svg { width: .85rem; height: .85rem; }
 .md-reader-exit kbd { color: var(--subtle); font: .68rem var(--ui-font); }
+/* The toggle stays lit while the standalone outline window is on screen. */
+.md-reader-outline.on { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+
+/* One soft wash over the heading a jump landed on, scoped to the reader so it never overrides
+   the editor's own `jump-flash` keyframes in `navigation.css`. */
+@keyframes md-jump-flash {
+  from { background-color: color-mix(in srgb, var(--accent) 22%, transparent); }
+  to { background-color: transparent; }
+}
+.md-reader-sheet .md-jump-flash { animation: md-jump-flash 850ms ease-out forwards; border-radius: 4px; }
+@media (prefers-reduced-motion: reduce) {
+  .md-reader-sheet .md-jump-flash { animation: none; }
+}
 
 .md-reader-sheet {
   width: min(var(--sheet-max), calc(100% - 2 * var(--gutter)));
   margin-inline: auto;
-  padding: 8px 0 96px;
+  /* Half a viewport of paper below the last line, so a heading near the end can still be scrolled
+     up to the comfortable reading position instead of sticking to the bottom edge. Printing
+     flattens this back to `0`. */
+  padding: 8px 0 max(96px, 50vh);
   color: var(--ink);
   font: var(--text-size)/var(--leading) var(--writing-font);
   letter-spacing: .014em;
@@ -335,7 +362,7 @@
 .md-copy svg { width: .8rem; height: .8rem; }
 
 .md-table-scroll { margin: .9em 0; min-width: 0; max-width: 100%; overflow-x: auto; }
-.writing .md-table-scroll { margin: .6em 0; cursor: pointer; }
+.writing .md-table-scroll { margin: 0; cursor: pointer; }
 .md-table-scroll table {
   width: 100%;
   border-collapse: separate;
@@ -489,7 +516,7 @@
   --hl-deletion: #f48771;
 }
 
-/* Shared by the Live Preview card (.md-codeblock) and the reader view (.md-code), so both
+/* Shared by Live Preview code cards (.md-codeblock) and the reader view (.md-code), so both
    surfaces colour a block identically. */
 :is(.md-codeblock, .md-code) .hljs-comment,
 :is(.md-codeblock, .md-code) .hljs-quote { color: var(--hl-comment); font-style: italic; }
@@ -620,7 +647,7 @@
   scrollbar-width: thin;
   scrollbar-color: var(--border) transparent;
 }
-.md-split-preview .md-reader-sheet { padding: 26px 0 72px; width: min(var(--sheet-max), calc(100% - 32px)); }
+.md-split-preview .md-reader-sheet { padding: 26px 0 max(72px, 50vh); width: min(var(--sheet-max), calc(100% - 32px)); }
 @media (max-width: 900px) {
   .md-split-preview .md-reader-sheet { padding-top: 18px; }
 }

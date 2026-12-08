@@ -9,6 +9,12 @@ import type { CaretGuide } from "./preferences";
 import type { Place } from "./ipc";
 
 export const remoteSync = Annotation.define<boolean>();
+/**
+ * A transaction the application issued to move the caret — an outline jump, a search hit, a
+ * restored layout. It must not trigger the typewriter centring, which would fight the very scroll
+ * the jump just asked for.
+ */
+export const programmaticJump = Annotation.define<boolean>();
 const wrapping = new Compartment(), access = new Compartment(), labels = new Compartment(), spacing = new Compartment();
 const typewriter = new Compartment(), caretGuide = new Compartment(), folding = new Compartment();
 /** Holds the Markdown live preview for `.md` tabs and stays empty (`[]`) for `.txt`. */
@@ -51,25 +57,57 @@ export function page(view: EditorView, backwards: boolean) {
   return true;
 }
 
-/** Keeps the caret near the 45% line while typing. Wheel scrolling never triggers an update, so manual reading stays free. */
-const typewriterScroll = EditorView.updateListener.of(update => {
-  if (!update.selectionSet && !update.docChanged) return;
-  if (!update.view.hasFocus) return;
-  // While an IME is composing, scrolling the page would drag the candidate window away from
-  // the caret; the caret is not really moving yet, so nothing is scrolled.
-  if (update.view.composing) return;
-  if (update.transactions.length && update.transactions.every(transaction => transaction.annotation(remoteSync))) return;
-  update.view.requestMeasure({
-    read: view => view.coordsAtPos(view.state.selection.main.head),
-    write: (coords, view) => {
-      if (!coords) return;
-      const scroller = view.scrollDOM;
+/**
+ * Keep the caret near the 45% line while typing.
+ *
+ * Four things must never move the page: an unfocused window, an IME session in progress (the
+ * candidate window is anchored to the caret), a transaction the app issued itself, and a pointer
+ * selection — dragging to select or clicking to place the caret should not yank the document.
+ * Wheel scrolling never produces an update at all, so reading stays free.
+ */
+function centerCaret(view: EditorView) {
+  if (!view.hasFocus || view.composing) return;
+  const main = view.state.selection.main;
+  // A non-empty drag selection must not jump the page to its head.
+  if (!main.empty) return;
+  view.requestMeasure({
+    read: current => {
+      const head = current.state.selection.main;
+      return current.coordsAtPos(head.head, head.assoc || 1);
+    },
+    write: (coords, current) => {
+      if (!coords || !current.hasFocus || current.composing) return;
+      const scroller = current.scrollDOM;
       const box = scroller.getBoundingClientRect();
-      const offset = (coords.top + coords.bottom) / 2 - (box.top + box.height * 0.45);
-      if (Math.abs(offset) > 24) scroller.scrollTop += offset;
+      if (box.height <= 0) return;
+      const targetY = box.top + box.height * 0.45;
+      const offset = (coords.top + coords.bottom) / 2 - targetY;
+      // Below a line's worth of drift the correction would be a visible twitch on every keystroke.
+      if (Math.abs(offset) > 16) scroller.scrollTop = Math.max(0, scroller.scrollTop + offset);
     },
   });
-});
+}
+
+const typewriterScroll: Extension = [
+  EditorView.updateListener.of(update => {
+    if (!update.selectionSet && !update.docChanged) return;
+    if (!update.view.hasFocus || update.view.composing) return;
+    if (update.transactions.length && update.transactions.every(transaction =>
+      transaction.annotation(remoteSync) || transaction.annotation(programmaticJump))) return;
+    // A click or a drag repositions the caret on purpose; centring it would move the page under
+    // the pointer. Keyboard input, Enter and arrow keys still centre.
+    if (!update.docChanged && update.transactions.some(transaction => transaction.isUserEvent("select.pointer"))) return;
+    centerCaret(update.view);
+  }),
+  // An IME commits its text on `compositionend`, after `composing` has already gone false, so the
+  // update listener skips it. Centring on the next frame is what actually follows a Chinese word.
+  EditorView.domEventHandlers({
+    compositionend: (_event, view) => {
+      requestAnimationFrame(() => centerCaret(view));
+      return false;
+    },
+  }),
+];
 
 const keys = keymap.of([
   { key: "Space", run: view => page(view, false), shift: view => page(view, true) },

@@ -6,7 +6,7 @@
  * too: it is opened from that strip and shares its metric, and splitting them would mean passing
  * the same five props through `App` for no gain.
  */
-import { BookOpen, Columns2, LockKeyhole, PencilLine, X } from "lucide-react";
+import { AlignVerticalJustifyCenter, BookOpen, Columns2, LockKeyhole, PencilLine, X } from "lucide-react";
 import { Fragment, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { DocumentExtension } from "../formats";
 import { encodingName, locale, t } from "../i18n";
@@ -103,6 +103,8 @@ export interface StatusBarProps {
   /** Live preview (Typora) or source beside a live preview. */
   mdEditMode: MarkdownEditMode;
   reading: boolean;
+  /** Whether the typewriter keeps the caret near the middle of the page. */
+  typewriter: boolean;
   dirty: boolean;
   /** How many viewports show the same document, across every window. */
   syncCount: number;
@@ -112,6 +114,7 @@ export interface StatusBarProps {
   statsOpen: boolean;
   onToggleReading(): void;
   onToggleMdMode(): void;
+  onToggleTypewriter(): void;
   onResumeEditing(tabId: TabId): void;
   onConvert(docId: DocId): void;
   onToggleDraftFormat(docId: DocId): void;
@@ -121,6 +124,9 @@ export interface StatusBarProps {
 export function StatusBar(props: StatusBarProps) {
   const { editor, active, metric, activeFormat, markdownActive, reading, dirty, syncCount, pathLabel } = props;
   const showEncoding = active !== null && active.summary.encoding !== "utf-8";
+  // Typewriter centring is a writing aid, so it only earns a slot while writing: the reading view
+  // has no caret to centre and no document needs the chip before one is open.
+  const showTypewriter = !reading && active !== null;
   return (
     <footer className="statusbar" data-chrome>
       <div className="status-left">
@@ -138,6 +144,10 @@ export function StatusBar(props: StatusBarProps) {
           title={t(`切换阅读视图与源码编辑（${props.toggleReadingHint}）`, `Toggle the reading view and source editing (${props.toggleReadingHint})`)}
           onClick={props.onToggleReading}>{reading ? <PencilLine /> : <BookOpen />}
           {reading ? t("编辑源码", "Edit source") : t("阅读视图", "Reading view")}</button>}
+        {showTypewriter && <button type="button" className={"status-chip typewriter" + (props.typewriter ? " on" : "")}
+          aria-pressed={props.typewriter}
+          title={t("切换打字机居中滚动（滚轮翻看自由）", "Toggle typewriter centring (the wheel still scrolls freely)")}
+          onClick={props.onToggleTypewriter}><AlignVerticalJustifyCenter />{t("打字机", "Typewriter")}</button>}
         {active?.readOnly && <button type="button" className="status-chip locked" title={t("点击恢复编辑", "Click to resume editing")}
           onClick={() => props.onResumeEditing(active.tabId)}><LockKeyhole />{t("只读阅读", "Read only")}</button>}
         {syncCount > 1 && <span className="sync-chip">· {syncCount}{t(" 视口同步", " views synced")}</span>}

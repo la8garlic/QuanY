@@ -17,7 +17,10 @@
 .writing .cm-content {
   flex: 0 0 auto; min-width: 0; min-height: 100%;
   width: min(var(--sheet-max), calc(100% - 2 * var(--gutter)));
-  margin-inline: auto; padding: 31px 0 68px;
+  /* Half a viewport of paper past the end: without it the last few headings cannot be scrolled up
+     to the golden reading position, and typewriter centring is clamped to the bottom edge.
+     `print.css` flattens this to `0`. */
+  margin-inline: auto; padding: 31px 0 max(68px, 50vh);
   caret-color: var(--accent); user-select: text;
 }
 .writing .cm-content:not(.cm-lineWrapping) {

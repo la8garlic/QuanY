@@ -10,11 +10,13 @@
  */
 import DOMPurify from "dompurify";
 import { markdownLanguage } from "@codemirror/lang-markdown";
-import { marked } from "marked";
+import { marked, type Tokens } from "marked";
 import { useEffect, useRef, useState, type MouseEventHandler, type ReactNode, type RefObject, type UIEventHandler } from "react";
 import type { DocId } from "../ipc";
 import { ipc } from "../ipc";
+import { markdownHeading } from "../formats";
 import { t } from "../i18n";
+import { closesFence, openFence, type Fence } from "../markdown-syntax";
 import { mathSpans } from "./math";
 import { highlightCode } from "./highlight";
 import { ICONS, copyText, currentTheme, iconButton, mountChart, renderMath, renderMermaid, watchTheme, type ChartLang } from "./renderers";
@@ -49,7 +51,14 @@ function sanitize(html: string) {
 /** Fenced blocks we render ourselves. Everything else falls through to marked. */
 const RICH_LANGS = new Set(["mermaid", "echarts", "chart"]);
 
-type Segment = { kind: "markdown"; text: string } | { kind: "rich"; text: string; lang: string };
+type Segment = { kind: "markdown"; text: string; startLine: number } | { kind: "rich"; text: string; lang: string };
+
+/** 1-based source line of `offset`, so each slice knows the lines its headings really sit on. */
+function lineAt(source: string, offset: number) {
+  let line = 1;
+  for (let at = source.indexOf("\n"); at >= 0 && at < offset; at = source.indexOf("\n", at + 1)) line++;
+  return line;
+}
 
 function splitRichBlocks(source: string): Segment[] {
   const result: Segment[] = [];
@@ -61,13 +70,14 @@ function splitRichBlocks(source: string): Segment[] {
     if (!info) continue;
     const lang = source.slice(info.from, info.to).trim().split(/\s+/, 1)[0]!.toLowerCase();
     if (!RICH_LANGS.has(lang)) continue;
-    result.push({ kind: "markdown", text: source.slice(copied, node.from) });
+    // Unclosed rich fences must not swallow the rest of the page into a broken chart.
+    if (node.getChildren("CodeMark").length < 2) continue;
+    result.push({ kind: "markdown", text: source.slice(copied, node.from), startLine: lineAt(source, copied) });
     const lines = source.slice(node.from, node.to).split("\n");
-    const closingFence = node.getChildren("CodeMark").length > 1;
-    result.push({ kind: "rich", lang, text: lines.slice(1, closingFence ? -1 : undefined).join("\n") });
+    result.push({ kind: "rich", lang, text: lines.slice(1, -1).join("\n") });
     copied = node.to;
   }
-  result.push({ kind: "markdown", text: source.slice(copied) });
+  result.push({ kind: "markdown", text: source.slice(copied), startLine: lineAt(source, copied) });
   return result;
 }
 
@@ -149,9 +159,33 @@ function restoreMath(fragment: DocumentFragment, slots: MathSlot[]) {
   return fragment;
 }
 
-export function renderMarkdown(source: string) {
+/** The renderer instance type, so the overridden `heading` keeps its `this.parser` access typed. */
+type MarkedRenderer = InstanceType<typeof marked.Renderer>;
+
+export function renderMarkdown(source: string, startLine = 1) {
+  const atxLines = atxHeadingLines(source, startLine);
   const { source: guarded, slots } = extractMath(source);
-  const html = marked.parse(guarded, { async: false, gfm: true, breaks: false }) as string;
+  const tokens = marked.lexer(guarded, { gfm: true, breaks: false });
+  const headingLines = new WeakMap<object, number>();
+  // Only the top level is walked: `> # 标题` and a heading inside a list are nested tokens, and
+  // letting them claim a line would push every later heading one slot out of step.
+  for (const token of tokens) {
+    if (token.type !== "heading") continue;
+    // The very rule the scan used decides which tokens own a scanned line, so an ATX heading and
+    // a Setext heading (`===` / `---`, which has no line to claim) can never drift out of step.
+    if (!markdownHeading(token.raw.split("\n", 1)[0]!)) continue;
+    const line = atxLines.shift();
+    if (line !== undefined) headingLines.set(token, line);
+  }
+  const renderer = new marked.Renderer();
+  renderer.heading = function (this: MarkedRenderer, token: Tokens.Heading) {
+    const line = headingLines.get(token);
+    // A private-use marker survives marked and DOMPurify as text; `restoreHeadingLines` turns it
+    // into `data-source-line` afterwards, which keeps `ALLOW_DATA_ATTR` off.
+    const marker = line === undefined ? "" : "\u0001md-hl-" + line + "\u0001";
+    return "<h" + token.depth + ">" + marker + this.parser.parseInline(token.tokens) + "</h" + token.depth + ">\n";
+  };
+  const html = marked.parser(tokens, { renderer, gfm: true, breaks: false });
   const cleaned = sanitize(html);
   for (const image of cleaned.querySelectorAll("img")) {
     const source = image.getAttribute("src");
@@ -160,7 +194,48 @@ export function renderMarkdown(source: string) {
       image.dataset.mdSrc = source;
     }
   }
+  restoreHeadingLines(cleaned);
   return restoreMath(cleaned, slots);
+}
+
+/**
+ * Every top-level ATX heading line of one slice, in order.
+ *
+ * Run on the raw slice, before `extractMath` folds a multi-line `$$…$$` block into one token, so
+ * the numbers stay the lines the caret and the outline count. Fenced code is skipped because a
+ * `#` inside a fence is a comment, not a heading.
+ */
+function atxHeadingLines(source: string, startLine: number) {
+  const lines: number[] = [];
+  let line = startLine;
+  let fence: Fence | null = null;
+  for (const raw of source.split("\n")) {
+    if (fence) {
+      if (closesFence(raw, fence)) fence = null;
+    } else {
+      fence = openFence(raw);
+      if (!fence && markdownHeading(raw)) lines.push(line);
+    }
+    line++;
+  }
+  return lines;
+}
+
+const HEADING_LINE = /\u0001md-hl-(\d+)\u0001/;
+
+/** Move each heading's marker out of its text and onto the element, as `data-source-line`. */
+function restoreHeadingLines(fragment: DocumentFragment) {
+  for (const heading of fragment.querySelectorAll<HTMLElement>("h1,h2,h3,h4,h5,h6")) {
+    const walker = document.createTreeWalker(heading, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = node as Text;
+      const match = HEADING_LINE.exec(text.data);
+      if (!match) continue;
+      heading.dataset.sourceLine = match[1]!;
+      text.data = text.data.replace(HEADING_LINE, "");
+      break;
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ DOM post-processing */
@@ -430,7 +505,7 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
       live.current = handles;
       for (const segment of splitRichBlocks(body)) {
         if (segment.kind === "markdown") {
-          const holder = renderMarkdown(segment.text);
+          const holder = renderMarkdown(segment.text, segment.startLine);
           decorateCodeBlocks(holder);
           decorateTaskLists(holder);
           decorateTables(holder);

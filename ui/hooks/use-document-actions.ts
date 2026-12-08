@@ -18,7 +18,8 @@ import { t } from "../i18n";
 import type { Preferences } from "../preferences";
 import { formatChineseProse } from "../text-tools";
 import type { TabPool } from "../tabs";
-import { moveToLine } from "../editor/reveal";
+import { jumpReaderToLine } from "../markdown/reader-nav";
+import { moveToLine, placeCaret } from "../editor/reveal";
 import type { TreeFile } from "../navigation/folder-tree";
 import type { OverlayStack } from "./use-overlay-stack";
 
@@ -30,6 +31,8 @@ export interface DocumentActionOptions {
   windowState: { readonly current: WindowSession | null };
   currentPrefs: { readonly current: Preferences };
   overlays: OverlayStack;
+  /** True while the reading view covers the editor, so a jump scrolls the page instead. */
+  readingRef: { readonly current: boolean };
   focus(tabId: TabId): void;
   receiveLayout(snapshot: WindowSession): void;
   jumpTarget: { current: { id: TabId; line: number } | null };
@@ -42,7 +45,7 @@ export interface DocumentActionOptions {
 }
 
 export function useDocumentActions(options: DocumentActionOptions) {
-  const { pool, layout, windows, documents, windowState, currentPrefs, overlays, focus, receiveLayout, jumpTarget, run, notify, noticeCleared, dropPaths } = options;
+  const { pool, layout, windows, documents, windowState, currentPrefs, overlays, readingRef, focus, receiveLayout, jumpTarget, run, notify, noticeCleared, dropPaths } = options;
 
   function activate(tabId: TabId) {
     if (pool.current!.frozen) return;
@@ -217,17 +220,34 @@ export function useDocumentActions(options: DocumentActionOptions) {
     if (skipped) notify(t("已跳过不支持的文件", "Unsupported files skipped") + " · " + skipped);
   };
 
+  /**
+   * Go to a line.
+   *
+   * In the reading view the editor is covered, so scrolling it would look like nothing happened:
+   * the page is scrolled instead and the caret is parked on the line silently, which is where the
+   * reader will be when they press Ctrl+E to go back.
+   */
   function goto(line: number) {
     const current = pool.current!;
     const visible = current.active;
-    if (visible) requestAnimationFrame(() => moveToLine(current, visible.tabId, line));
+    if (!visible) return;
+    if (readingRef.current && jumpReaderToLine(line, true)) {
+      placeCaret(current, visible.tabId, line);
+      return;
+    }
+    requestAnimationFrame(() => moveToLine(current, visible.tabId, line));
   }
 
   /** Glide to a heading and wash its line once, so the eye finds where it landed. */
   function jump(item: OutlineItem) {
     const current = pool.current!;
     const visible = current.active;
-    if (visible) moveToLine(current, visible.tabId, item.line);
+    if (!visible) return;
+    if (readingRef.current && jumpReaderToLine(item.line, true)) {
+      placeCaret(current, visible.tabId, item.line);
+      return;
+    }
+    moveToLine(current, visible.tabId, item.line);
   }
 
   async function openHit(hit: SearchHit) {

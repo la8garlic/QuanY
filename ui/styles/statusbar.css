@@ -21,6 +21,8 @@
 .status-chip svg { width: .75rem; height: .75rem; }
 .word-count { padding: .0625rem .375rem; border-radius: .625rem; font-variant-numeric: tabular-nums; }
 .word-count:hover, .word-count[aria-expanded="true"] { background: var(--hover); color: var(--ink); }
+/* Typewriter centring is a mode, so an on chip reads like the reading-view chip: accent on soft. */
+.status-chip.typewriter.on { background: var(--accent-soft); color: var(--accent); }
 @media (max-width: 420px) {
   .status-path { display: none; }
 }
