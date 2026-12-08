@@ -93,7 +93,7 @@ struct LiveBridge {
 
 impl BridgeClient for LiveBridge {
     fn call(&self, command: AgentCommand) -> Result<Value, Failure> {
-        connection::request(self.workspace.clone(), self.dev, self.timeout, command)
+        connection::request_bounded(self.workspace.clone(), self.dev, self.timeout, command)
     }
 }
 
@@ -102,6 +102,7 @@ pub(crate) struct Session {
     /// Slug used as `source` on writes and as the status-slot owner.
     pub(crate) source: String,
     pub(crate) options: McpOptions,
+    pub(crate) initialized: bool,
 }
 
 const INSTRUCTIONS: &str = "这是本机写作软件 QuanY（泉涌）的编辑接口。\
@@ -194,7 +195,11 @@ pub(crate) fn serve_io<R: BufRead, W: Write, C: BridgeClient>(
         Some(explicit) => explicit.clone(),
         None => "mcp-client".to_string(),
     };
-    let mut session = Session { source, options };
+    let mut session = Session {
+        source,
+        options,
+        initialized: false,
+    };
     let mut buffer = Vec::new();
     loop {
         buffer.clear();
@@ -309,14 +314,17 @@ fn initialize(params: &Value, session: &mut Session) -> Value {
     } else {
         "2025-03-26"
     };
-    // An explicit `--source` is the operator's decision and always wins.
-    if session.options.source.is_none() {
-        let name = params
-            .get("clientInfo")
-            .and_then(|info| info.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        session.source = sanitize_source(name);
+    if !session.initialized {
+        session.initialized = true;
+        // An explicit `--source` is the operator's decision and always wins.
+        if session.options.source.is_none() {
+            let name = params
+                .get("clientInfo")
+                .and_then(|info| info.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            session.source = sanitize_source(name);
+        }
     }
     json!({
         "protocolVersion": version,

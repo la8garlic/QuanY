@@ -602,16 +602,36 @@ pub fn is_document_writable(
     Ok(!read_only)
 }
 
-/// Whether a document is writable *somewhere*: true while it has no viewport at all, or while at
-/// least one of its viewports is editable. Used by the agent bridge, which has no window of its
-/// own and writes on behalf of the author.
-pub fn is_document_open_writable(db: &Connection, doc_id: i64) -> rusqlite::Result<bool> {
+/// Open/writability state of a document across active editor viewports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenAccess {
+    Writable,
+    ReadOnly,
+    NotOpen,
+}
+
+/// Inspect whether a document has at least one open editable viewport, only read-only viewports,
+/// or no open viewport at all. Closed historical documents (`tabs == 0`) return [`OpenAccess::NotOpen`]
+/// so agent writes/publishes cannot silently mutate unopened records.
+pub fn check_open_writable(db: &Connection, doc_id: i64) -> rusqlite::Result<OpenAccess> {
     let (tabs, all_read_only): (u32, bool) = db.query_row(
         "SELECT count(*),coalesce(min(read_only),0) FROM window_tabs WHERE doc_id=?1",
         [doc_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    Ok(tabs == 0 || !all_read_only)
+    Ok(if tabs == 0 {
+        OpenAccess::NotOpen
+    } else if all_read_only {
+        OpenAccess::ReadOnly
+    } else {
+        OpenAccess::Writable
+    })
+}
+
+/// Whether a document is currently open and writable in at least one viewport.
+#[cfg(test)]
+pub fn is_document_open_writable(db: &Connection, doc_id: i64) -> rusqlite::Result<bool> {
+    Ok(check_open_writable(db, doc_id)? == OpenAccess::Writable)
 }
 
 #[cfg(test)]
@@ -625,14 +645,15 @@ mod tests {
         Ok((dir, library))
     }
 
-    /// The same document may back several viewports; only "every one of them read-only" may
-    /// refuse a write, and an unopened document stays writable.
+    /// The same document may back several viewports; only at least one editable viewport grants a
+    /// write, while closed historical documents (`tabs == 0`) and all-read-only documents refuse.
     #[test]
     fn a_document_stays_writable_while_one_viewport_is_editable() -> Result<()> {
         let (_dir, library) = seeded()?;
         library.access(|Session { db, .. }| {
             let id = insert_scratch(db)?;
-            assert!(is_document_open_writable(db, id)?);
+            assert!(!is_document_open_writable(db, id)?);
+            assert_eq!(check_open_writable(db, id)?, OpenAccess::NotOpen);
             db.execute(
                 "INSERT INTO windows(id,active_tab,z_order) VALUES('editor-1',NULL,0)",
                 [],
@@ -643,6 +664,7 @@ mod tests {
             )?;
             let read_only_tab = db.last_insert_rowid();
             assert!(!is_document_open_writable(db, id)?);
+            assert_eq!(check_open_writable(db, id)?, OpenAccess::ReadOnly);
             assert!(!is_document_writable(db, "editor-1", id)?);
             assert!(!is_tab_writable(db, read_only_tab, "editor-1", id)?);
 
@@ -651,6 +673,7 @@ mod tests {
                 [id],
             )?;
             assert!(is_document_open_writable(db, id)?);
+            assert_eq!(check_open_writable(db, id)?, OpenAccess::Writable);
             assert!(is_document_writable(db, "editor-1", id)?);
             // A window that does not show the document at all never grants a write.
             assert!(!is_document_writable(db, "editor-2", id)?);

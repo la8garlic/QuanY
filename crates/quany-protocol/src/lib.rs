@@ -62,6 +62,10 @@ pub enum AgentCommand {
         new_window: bool,
         read_only: bool,
         create: bool,
+        /// When true (set by MCP), the bridge restricts `paths` to currently bound workspace
+        /// folders and rejects UNC paths and symlink/junction reparse points.
+        #[serde(default, skip_serializing_if = "is_false")]
+        confined: bool,
     },
     Draft {
         new_window: bool,
@@ -150,7 +154,7 @@ pub enum AgentCommand {
 /// either think in lines (what a human reads in a file) or in the UTF-16 offsets CodeMirror already
 /// uses internally.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum PatchEdit {
     /// 1-based line range edit.
     /// - `end_line == start_line - 1` + `insert: Some(text)` inserts before `start_line`
@@ -763,6 +767,50 @@ mod tests {
             AgentCommand::Publish {
                 target: Target::Doc(11),
             }
+        ));
+    }
+
+    #[test]
+    fn patch_edit_rejects_unknown_fields_and_open_confined_defaults_false() {
+        // Common agent hallucination: `text` instead of `insert` must fail rather than defaulting
+        // `insert` to `None` and deleting the line.
+        assert!(
+            serde_json::from_str::<PatchEdit>(r#"{"start_line":5,"end_line":5,"text":"foo"}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<PatchEdit>(r#"{"from":0,"to":0,"insert":"x","extra":1}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<PatchEdit>(
+            r#"{"start_line":5,"end_line":5,"insert":"foo","extra":true}"#
+        )
+        .is_err());
+
+        let legacy_open: Request = serde_json::from_str(
+            r#"{"token":"t","method":"open","params":{"paths":["a.txt"],"line":null,"new_window":false,"read_only":false,"create":false}}"#,
+        )
+        .expect("legacy open parses");
+        assert!(matches!(
+            legacy_open.command,
+            AgentCommand::Open {
+                confined: false,
+                ..
+            }
+        ));
+        let confined_wire = request(AgentCommand::Open {
+            paths: vec![PathBuf::from("a.txt")],
+            line: None,
+            new_window: false,
+            read_only: false,
+            create: false,
+            confined: true,
+        });
+        assert!(confined_wire.contains(r#""confined":true"#));
+        let round: Request = serde_json::from_str(&confined_wire).expect("confined open parses");
+        assert!(matches!(
+            round.command,
+            AgentCommand::Open { confined: true, .. }
         ));
     }
 }

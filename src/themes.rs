@@ -238,6 +238,7 @@ fn check_tokens(
 }
 
 fn parse(source: &str) -> Result<Parsed, String> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let file: ThemeFile =
         serde_json::from_str(source).map_err(|error| format!("invalid JSON: {error}"))?;
     if file.schema_version != Some(SCHEMA_VERSION) {
@@ -490,14 +491,24 @@ fn template_stem(base_id: &str) -> String {
     stem
 }
 
+fn template_label(prefix: &str, base: &str) -> String {
+    let combined = format!("{prefix}{base}");
+    combined
+        .chars()
+        .take(64)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 fn template_json(base: &ResolvedTheme, id: &str, extends_id: &str) -> String {
     let mut out = String::from("{\n");
     out.push_str(&format!("  \"schema_version\": {SCHEMA_VERSION},\n"));
     out.push_str(&format!("  \"id\": {},\n", json_string(id)));
     out.push_str(&format!(
         "  \"name\": {{ \"zh\": {}, \"en\": {} }},\n",
-        json_string(&format!("自定义 · {}", base.name.zh)),
-        json_string(&format!("Custom · {}", base.name.en))
+        json_string(&template_label("自定义 · ", &base.name.zh)),
+        json_string(&template_label("Custom · ", &base.name.en))
     ));
     out.push_str(&format!("  \"mode\": {},\n", json_string(&base.mode)));
     out.push_str(&format!("  \"extends\": {},\n", json_string(extends_id)));
@@ -1046,5 +1057,47 @@ mod tests {
             .map(|theme| theme.id.as_str())
             .collect();
         assert_eq!(ids.len(), 3, "three exports must yield three unique ids");
+    }
+
+    #[test]
+    fn utf8_bom_theme_files_load_and_chained_exports_truncate_names() {
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+        write(
+            dir.path(),
+            "bom.json",
+            "\u{feff}{\"schema_version\":1,\"id\":\"bom-theme\",\"name\":\"BOM\",\"mode\":\"light\"}",
+        );
+        let listing = load(dir.path());
+        assert!(listing.issues.is_empty(), "{:?}", listing.issues);
+        assert!(listing.themes.iter().any(|theme| theme.id == "bom-theme"));
+
+        // Chaining exports starting from a 64-char name keeps every exported name <= 64 chars
+        // and loadable without violating clean_label.
+        let mut current = builtin("paper");
+        current.name = ThemeName {
+            zh: "甲".repeat(64),
+            en: "A".repeat(64),
+        };
+        for step in 0..5 {
+            let exported_path =
+                export_template(dir.path(), &current).unwrap_or_else(|error| panic!("{error}"));
+            let stem = exported_path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let listing = load(dir.path());
+            assert!(
+                listing.issues.is_empty(),
+                "step {step} issues: {:?}",
+                listing.issues
+            );
+            current = listing
+                .themes
+                .into_iter()
+                .find(|theme| theme.id == stem)
+                .unwrap_or_else(|| panic!("step {step} missing"));
+            assert!(current.name.zh.chars().count() <= 64);
+            assert!(current.name.en.chars().count() <= 64);
+        }
     }
 }

@@ -93,7 +93,11 @@ struct Registry {
 
 /// Registry of plain-text status bar slots owned by external processes.
 #[derive(Default)]
-pub struct StatusSlots(Mutex<Registry>);
+pub struct StatusSlots {
+    registry: Mutex<Registry>,
+    /// Serialises emissions so out-of-order `StatusChanged` frames can never leave stale text.
+    emit_lock: Mutex<()>,
+}
 
 impl StatusSlots {
     pub fn new() -> Self {
@@ -120,8 +124,9 @@ impl StatusSlots {
     ) -> Result<Vec<StatusSlotItem>, Failure> {
         let mut registry = self.lock();
         let Registry { slots, .. } = &mut *registry;
+        let validated = validate_write(source, text, ttl_secs)?;
         prune(slots);
-        write(slots, source, text, ttl_secs)?;
+        apply_write(slots, source, validated)?;
         Ok(snapshot(slots))
     }
 
@@ -133,10 +138,12 @@ impl StatusSlots {
         text: Option<&str>,
         ttl_secs: Option<u64>,
     ) -> Result<Vec<StatusSlotItem>, Failure> {
+        let _emit_guard = self.lock_emit();
         let mut registry = self.lock();
         let Registry { slots, timers } = &mut *registry;
+        let validated = validate_write(source, text, ttl_secs)?;
         prune(slots);
-        let stored = write(slots, source, text, ttl_secs)?;
+        let stored = apply_write(slots, source, validated)?;
         let items = snapshot(slots);
         // Whatever this source had pending is now wrong: its expiry has just moved, or its slot
         // is gone altogether. `abort` is a synchronous, non-blocking call, so it is safe under
@@ -160,7 +167,13 @@ impl StatusSlots {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {
-        self.0
+        self.registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_emit(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.emit_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -170,6 +183,7 @@ impl StatusSlots {
 /// reaper never wakes the frontend for nothing.
 fn prune_and_emit(app: &AppHandle) {
     let slots = app.state::<StatusSlots>();
+    let _emit_guard = slots.lock_emit();
     let mut registry = slots.lock();
     let Registry { slots, timers } = &mut *registry;
     let changed = prune(slots);
@@ -215,14 +229,16 @@ fn snapshot(slots: &BTreeMap<String, Entry>) -> Vec<StatusSlotItem> {
         })
         .collect()
 }
-/// Apply one write. Returns the expiry instant when a slot was stored, `None` when the
-/// call cleared one.
-fn write(
-    slots: &mut BTreeMap<String, Entry>,
+enum ValidatedWrite {
+    Clear,
+    Set { text: String, ttl_secs: u64 },
+}
+
+fn validate_write(
     source: &str,
     text: Option<&str>,
     ttl_secs: Option<u64>,
-) -> Result<Option<Instant>, Failure> {
+) -> Result<ValidatedWrite, Failure> {
     if !valid_source(source) {
         return Err(Failure::new(
             "invalid_request",
@@ -231,10 +247,7 @@ fn write(
     }
     let text = match text.map(sanitize) {
         Some(text) if !text.is_empty() => text,
-        _ => {
-            slots.remove(source);
-            return Ok(None);
-        }
+        _ => return Ok(ValidatedWrite::Clear),
     };
     if text.chars().count() > MAX_TEXT {
         return Err(Failure::new(
@@ -249,13 +262,30 @@ fn write(
             format!("ttl_secs must be between 1 and {MAX_TTL}"),
         ));
     }
+    Ok(ValidatedWrite::Set {
+        text,
+        ttl_secs: ttl,
+    })
+}
+
+/// Apply one validated write. Returns the expiry instant when a slot was stored, `None` when the
+/// call cleared one.
+fn apply_write(
+    slots: &mut BTreeMap<String, Entry>,
+    source: &str,
+    validated: ValidatedWrite,
+) -> Result<Option<Instant>, Failure> {
+    let ValidatedWrite::Set { text, ttl_secs } = validated else {
+        slots.remove(source);
+        return Ok(None);
+    };
     if slots.len() >= MAX_SLOTS && !slots.contains_key(source) {
         return Err(Failure::new(
             "invalid_request",
             format!("At most {MAX_SLOTS} status slot sources may be active"),
         ));
     }
-    let expires_at = Instant::now() + Duration::from_secs(ttl);
+    let expires_at = Instant::now() + Duration::from_secs(ttl_secs);
     slots.insert(source.to_owned(), Entry { text, expires_at });
     Ok(Some(expires_at))
 }
@@ -520,9 +550,20 @@ mod tests {
     fn a_rejected_write_leaves_the_registry_untouched() {
         let slots = StatusSlots::new();
         slots.apply("a", Some("kept"), Some(30)).expect("set");
+        slots.apply("expired", Some("gone"), Some(30)).expect("set");
+        slots
+            .lock()
+            .slots
+            .get_mut("expired")
+            .expect("expired")
+            .expires_at = Instant::now() - Duration::from_secs(1);
         assert!(slots
             .apply("a", Some(&"字".repeat(MAX_TEXT + 1)), Some(30))
             .is_err());
+        assert!(slots.apply("Bad Source", Some("x"), Some(30)).is_err());
+        assert!(slots.apply("a", Some("x"), Some(0)).is_err());
+        // Invalid requests must not prune expired entries silently before rejecting.
+        assert!(slots.lock().slots.contains_key("expired"));
         assert_eq!(slots.list()[0].text, "kept");
     }
 

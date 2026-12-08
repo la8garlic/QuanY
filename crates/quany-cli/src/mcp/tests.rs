@@ -754,3 +754,212 @@ fn search_reports_numeric_skipped_large_and_rejects_bad_arguments() {
     assert_eq!(out[3]["error"]["code"].as_i64(), Some(-32602));
     assert_eq!(bridge.calls.borrow().len(), 1);
 }
+
+#[test]
+fn repeated_initialize_cannot_overwrite_session_source() {
+    let bridge = MockBridge::new().with(json!({"doc_id": 1, "doc_version": 2}));
+    let out = frames(
+        &input(&[
+            request(
+                1,
+                "initialize",
+                json!({"protocolVersion": "2025-03-26", "clientInfo": {"name": "First Agent"}}),
+            ),
+            request(
+                2,
+                "initialize",
+                json!({"protocolVersion": "2025-03-26", "clientInfo": {"name": "Second Agent"}}),
+            ),
+            request(
+                3,
+                "tools/call",
+                json!({
+                    "name": "patch_document",
+                    "arguments": {"base_version": 1, "edits": [{"from": 0, "to": 0, "insert": "x"}]},
+                }),
+            ),
+        ]),
+        options(),
+        &bridge,
+    );
+    assert_eq!(out.len(), 3);
+    assert!(matches!(
+        bridge.calls.borrow()[0],
+        AgentCommand::Patch { source: Some(ref source), .. } if source == "first-agent"
+    ));
+}
+
+#[test]
+fn unknown_tool_keys_and_unknown_patch_edit_keys_are_rejected() {
+    let bridge = MockBridge::new();
+    let mut opts = options();
+    opts.allow_publish = true;
+    let out = frames(
+        &input(&[
+            request(
+                1,
+                "tools/call",
+                json!({"name": "publish_document", "arguments": {"path": "other.txt"}}),
+            ),
+            request(
+                2,
+                "tools/call",
+                json!({"name": "get_workspace_overview", "arguments": {"extra": true}}),
+            ),
+            request(
+                3,
+                "tools/call",
+                json!({
+                    "name": "patch_document",
+                    "arguments": {
+                        "base_version": 1,
+                        "edits": [{"start_line": 5, "end_line": 5, "text": "foo"}],
+                    }
+                }),
+            ),
+        ]),
+        opts,
+        &bridge,
+    );
+    assert_eq!(out.len(), 3);
+    for frame in &out {
+        assert_eq!(frame["error"]["code"].as_i64(), Some(-32602));
+    }
+    assert!(bridge.calls.borrow().is_empty());
+}
+
+#[test]
+fn every_tool_schema_forbids_additional_properties_and_matches_runtime_whitelist() {
+    let mut opts = options();
+    opts.allow_publish = true;
+    let defs = super::tools::definitions(&opts);
+    assert_eq!(defs.len(), 12);
+    for def in defs {
+        let name = def["name"].as_str().expect("tool name");
+        let schema = &def["inputSchema"];
+        assert_eq!(
+            schema["additionalProperties"].as_bool(),
+            Some(false),
+            "{name} schema must set additionalProperties: false"
+        );
+        let props: Vec<&str> = schema["properties"]
+            .as_object()
+            .expect("properties")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let allowed = super::tools::allowed_keys(name);
+        assert_eq!(props.len(), allowed.len(), "{name} key count mismatch");
+        for prop in props {
+            assert!(allowed.contains(&prop), "{name} missing {prop}");
+        }
+    }
+}
+
+#[test]
+fn publish_document_reports_error_when_published_is_false() {
+    let bridge = MockBridge::new().with(json!({
+        "doc_id": 4,
+        "doc_version": 2,
+        "path": "C:\\notes\\a.txt",
+        "pending": true,
+        "published": false,
+    }));
+    let mut opts = options();
+    opts.allow_publish = true;
+    let out = frames(
+        &single(request(
+            1,
+            "tools/call",
+            json!({"name": "publish_document", "arguments": {"doc_id": 4}}),
+        )),
+        opts,
+        &bridge,
+    );
+    assert_eq!(out[0]["result"]["isError"].as_bool(), Some(true));
+    let text = text_of(&out[0]);
+    assert!(text.contains("冲突"), "{text}");
+}
+
+#[test]
+fn open_or_focus_enforces_create_permission_unc_ban_and_confined_flag() {
+    let bridge = MockBridge::new().with(json!({"opened": [1]}));
+    let out = frames(
+        &input(&[
+            request(
+                1,
+                "tools/call",
+                json!({"name": "open_or_focus", "arguments": {"paths": ["a.txt"], "create": true}}),
+            ),
+            request(
+                2,
+                "tools/call",
+                json!({"name": "open_or_focus", "arguments": {"paths": ["\\\\server\\share\\a.txt"]}}),
+            ),
+            request(
+                3,
+                "tools/call",
+                json!({"name": "open_or_focus", "arguments": {"paths": ["a.txt"]}}),
+            ),
+        ]),
+        options(),
+        &bridge,
+    );
+    assert_eq!(out[0]["result"]["isError"].as_bool(), Some(true));
+    assert!(text_of(&out[0]).contains("--allow-publish"));
+    assert_eq!(out[1]["result"]["isError"].as_bool(), Some(true));
+    assert!(text_of(&out[1]).contains("UNC"));
+    assert_eq!(out[2]["result"]["isError"].as_bool(), Some(false));
+    let calls = bridge.calls.borrow();
+    assert_eq!(calls.len(), 1);
+    assert!(matches!(
+        calls[0],
+        AgentCommand::Open {
+            confined: true,
+            create: false,
+            ..
+        }
+    ));
+
+    let bridge = MockBridge::new().with(json!({"opened": [1]}));
+    let mut opts = options();
+    opts.allow_publish = true;
+    let out = frames(
+        &single(request(
+            1,
+            "tools/call",
+            json!({"name": "open_or_focus", "arguments": {"paths": ["a.txt"], "create": true}}),
+        )),
+        opts,
+        &bridge,
+    );
+    assert_eq!(out[0]["result"]["isError"].as_bool(), Some(false));
+    assert!(matches!(
+        bridge.calls.borrow()[0],
+        AgentCommand::Open {
+            confined: true,
+            create: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn body_too_large_message_covers_reads_without_write_only_advice() {
+    let bridge = MockBridge::new().with_failure(Failure::new(
+        "body_too_large",
+        "Document exceeds the 4 MiB agent body limit",
+    ));
+    let out = frames(
+        &single(request(
+            1,
+            "tools/call",
+            json!({"name": "read_document", "arguments": {}}),
+        )),
+        options(),
+        &bridge,
+    );
+    let text = text_of(&out[0]);
+    assert!(text.contains("start_line"), "{text}");
+    assert!(!text.contains("请拆小后再写。"), "{text}");
+}

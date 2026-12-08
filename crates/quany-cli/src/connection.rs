@@ -150,6 +150,18 @@ fn profiles(
     }
 
     let mut profiles = Vec::new();
+    let dev_launch = repo
+        .filter(|_| dev)
+        .map(|repo| {
+            let index = profiles.len();
+            profiles.push(Profile {
+                mode: Mode::Dev,
+                data: repo.join(".quany-dev/data"),
+                gui: dev_gui,
+            });
+            index
+        })
+        .filter(|&index| profiles[index].gui.is_some());
     let mut portable_launch = None;
     for dir in std::iter::once(bin).chain(parent) {
         let data = dir.join("QuanY-Data");
@@ -176,18 +188,6 @@ fn profiles(
                 mode: Mode::Installed,
                 data: local.join(INSTALLED_ID),
                 gui: installed_gui,
-            });
-            index
-        })
-        .filter(|&index| profiles[index].gui.is_some());
-    let dev_launch = repo
-        .filter(|_| dev)
-        .map(|repo| {
-            let index = profiles.len();
-            profiles.push(Profile {
-                mode: Mode::Dev,
-                data: repo.join(".quany-dev/data"),
-                gui: dev_gui,
             });
             index
         })
@@ -253,7 +253,7 @@ fn connect(
         (Err(error), _) | (_, Err(error)) if error.kind() == io::ErrorKind::NotFound => false,
         (Err(error), _) | (_, Err(error)) => return Err(io_error(error)),
     };
-    if info.mode != profile.mode.name() || !same_dir {
+    if (!explicit && info.mode != profile.mode.name()) || !same_dir {
         return Ok(None);
     }
     if !info
@@ -415,6 +415,29 @@ pub fn request(
         }
         pause(started, limit)?;
     }
+}
+
+/// Run [`request`] on a worker thread and enforce `limit` across both connection discovery and
+/// the request/response pipe I/O, so a hung bridge can never block CLI or MCP callers forever.
+pub fn request_bounded(
+    workspace: Option<PathBuf>,
+    dev: bool,
+    limit: Duration,
+    command: AgentCommand,
+) -> Result<Value, Failure> {
+    let (send, receive) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("quany-request".into())
+        .spawn(move || {
+            let _ = send.send(request(workspace, dev, limit, command));
+        })
+        .map_err(io_error)?;
+    receive.recv_timeout(limit).map_err(|error| match error {
+        mpsc::RecvTimeoutError::Timeout => Failure::new("timeout", "Timed out waiting for QuanY"),
+        mpsc::RecvTimeoutError::Disconnected => {
+            Failure::new("io_error", "QuanY request worker stopped")
+        }
+    })?
 }
 
 /// A live event stream. Unlike [`request`], subscribing never starts the GUI: a watcher has
@@ -585,5 +608,83 @@ mod tests {
             r#"--background --workspace "C:\notes\c++""#
         );
         assert_eq!(format_launch_args(None), "--background");
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path =
+                env::temp_dir().join(format!("quany-cli-test-{tag}-{}-{seq}", std::process::id()));
+            fs::create_dir_all(&path).expect("create test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn dev_mode_precedes_portable_and_installed_when_inside_repo() {
+        let repo = TestDir::new("dev-precedence");
+        fs::create_dir(repo.path().join(".git")).expect(".git");
+        fs::write(repo.path().join("Cargo.toml"), "").expect("Cargo.toml");
+        fs::write(repo.path().join("tauri.conf.json"), "{}").expect("tauri.conf.json");
+        fs::create_dir_all(repo.path().join("ui")).expect("ui");
+        fs::write(repo.path().join("ui/index.html"), "").expect("ui/index.html");
+
+        let cli = Path::new(r"C:\install\bin\quany.exe");
+        let local = PathBuf::from(r"C:\LocalAppData");
+        let discovery = profiles(None, true, repo.path(), cli, Some(local));
+        assert_eq!(discovery.profiles[0].mode, Mode::Dev);
+        assert_eq!(
+            discovery.profiles[0].data,
+            repo.path().join(".quany-dev/data")
+        );
+        assert!(discovery.profiles[1..]
+            .iter()
+            .all(|profile| profile.mode != Mode::Dev));
+    }
+
+    #[test]
+    fn explicit_workspace_matches_manifest_regardless_of_instance_mode() {
+        let dir = TestDir::new("explicit-ws");
+        let canon = fs::canonicalize(dir.path()).expect("canonicalize");
+        for mode in ["portable", "installed", "dev", "workspace"] {
+            let manifest = Manifest {
+                protocol_version: VERSION,
+                app_version: "3.0.0".into(),
+                pid: 1,
+                mode: mode.into(),
+                data_dir: canon.clone(),
+                pipe: format!("{PIPE_PREFIX}0123456789abcdef"),
+                token: "a".repeat(64),
+            };
+            fs::write(
+                dir.path().join(MANIFEST),
+                serde_json::to_vec(&manifest).expect("serialize"),
+            )
+            .expect("write manifest");
+            let profile = Profile {
+                mode: Mode::Workspace,
+                data: dir.path().to_path_buf(),
+                gui: None,
+            };
+            // Should pass the mode/data_dir check and reach pipe open (which returns NotFound -> Ok(None)).
+            let result = connect(&profile, Instant::now(), Duration::from_millis(50), true);
+            assert!(
+                result.is_ok(),
+                "explicit workspace should accept mode={mode}: {result:?}"
+            );
+        }
     }
 }

@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex, MutexGuard,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, EventTarget, Manager};
 use tokio::sync::{mpsc, Notify};
@@ -107,6 +107,8 @@ impl ExitDrain {
 pub struct Coordinator {
     next_request: AtomicU64,
     round: Mutex<Option<Round>>,
+    idle_notify: Notify,
+    checkpointed: AtomicBool,
     exit: Arc<ExitDrain>,
 }
 
@@ -158,6 +160,7 @@ impl Drop for FlushGuard {
             // The windows are already being destroyed: waking them with a flush event would only
             // try to deliver to WebViews that are gone and print a pointless error per window.
             *round = None;
+            coordinator.idle_notify.notify_waiters();
             return;
         }
         for id in &self.windows {
@@ -173,6 +176,7 @@ impl Drop for FlushGuard {
             }
         }
         *round = None;
+        coordinator.idle_notify.notify_waiters();
     }
 }
 
@@ -223,6 +227,20 @@ impl Coordinator {
         self.exit.phase() != ExitPhase::Idle
     }
 
+    /// True once WAL has been checkpointed and disabled for exit/update, or once draining starts.
+    /// Any late async SQLite write must abort when this returns `true`.
+    pub fn writes_blocked(&self) -> bool {
+        self.is_exiting() || self.checkpointed.load(Ordering::Acquire)
+    }
+
+    pub fn mark_checkpointed(&self) {
+        self.checkpointed.store(true, Ordering::Release);
+    }
+
+    pub fn clear_checkpointed(&self) {
+        self.checkpointed.store(false, Ordering::Release);
+    }
+
     /// True only once every window reported `Destroyed`; the message loop may then be left.
     pub fn exit_allowed(&self) -> bool {
         self.exit.phase() == ExitPhase::Allowed
@@ -231,11 +249,51 @@ impl Coordinator {
     /// Enter the draining stage and record the windows whose `Destroyed` the caller will wait for.
     /// Returns whether there is anything to wait for.
     pub fn begin_exit_drain(&self, labels: impl IntoIterator<Item = String>) -> bool {
-        self.exit.begin(labels)
+        let waiting = self.exit.begin(labels);
+        self.idle_notify.notify_waiters();
+        waiting
     }
 
     pub fn note_window_destroyed(&self, label: &str) {
         self.exit.note_destroyed(label);
+    }
+
+    /// Unblock an active flush round if a window is destroyed/crashed before acknowledging, so
+    /// `flush()` cannot stall for the full 20s timeout.
+    pub fn cancel_pending_window(&self, window_id: &str) {
+        let mut round = self.round.lock().expect("flush coordinator lock poisoned");
+        if let Some(round) = round.as_mut() {
+            if round.pending.remove(window_id) {
+                let _ = round.send.send(Ok(()));
+            }
+        }
+    }
+
+    /// Wait up to `timeout` for the active flush round to finish, aborting immediately on exit.
+    pub async fn wait_idle(&self, timeout: Duration) -> std::result::Result<(), String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_exiting() {
+                return Err("Window changes are paused while QuanY saves its session".into());
+            }
+            let busy = {
+                let round = self.round.lock().expect("flush coordinator lock poisoned");
+                round.is_some()
+            };
+            if !busy {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err("Window changes are paused while QuanY saves its session".into());
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return Err("Window changes are paused while QuanY saves its session".into());
+            }
+        }
     }
 
     /// Resolve once every window recorded by [`Self::begin_exit_drain`] has reported `Destroyed`.
@@ -267,11 +325,18 @@ impl Coordinator {
     }
 }
 
-async fn flush(
+const AGENT_FLUSH_WAIT: Duration = Duration::from_secs(5);
+
+enum FlushAttemptError {
+    Busy(String),
+    Failed(String),
+}
+
+async fn try_flush(
     app: &AppHandle,
     reason: FlushReason,
     only: Option<String>,
-) -> std::result::Result<FlushGuard, String> {
+) -> std::result::Result<FlushGuard, FlushAttemptError> {
     let (guard, mut receive) = on_main(app, move |app| {
         let coordinator = app.state::<Coordinator>();
         coordinator.ensure_idle()?;
@@ -321,7 +386,14 @@ async fn flush(
         }
         Ok((guard, receive))
     })
-    .await?;
+    .await
+    .map_err(|message| {
+        if message == "Window changes are paused while QuanY saves its session" {
+            FlushAttemptError::Busy(message)
+        } else {
+            FlushAttemptError::Failed(message)
+        }
+    })?;
     tokio::time::timeout(Duration::from_secs(20), async {
         for _ in &guard.windows {
             receive
@@ -332,15 +404,46 @@ async fn flush(
         Ok::<_, String>(())
     })
     .await
-    .map_err(|_| "Timed out waiting for editor windows to flush".to_owned())??;
+    .map_err(|_| {
+        FlushAttemptError::Failed("Timed out waiting for editor windows to flush".to_owned())
+    })?
+    .map_err(FlushAttemptError::Failed)?;
     Ok(guard)
+}
+
+async fn flush(
+    app: &AppHandle,
+    reason: FlushReason,
+    only: Option<String>,
+) -> std::result::Result<FlushGuard, String> {
+    try_flush(app, reason, only)
+        .await
+        .map_err(|error| match error {
+            FlushAttemptError::Busy(message) | FlushAttemptError::Failed(message) => message,
+        })
 }
 
 pub async fn flush_document(
     app: &AppHandle,
     doc_id: i64,
 ) -> std::result::Result<FlushGuard, String> {
-    flush(app, FlushReason::AgentDocument { doc_id }, None).await
+    let deadline = Instant::now() + AGENT_FLUSH_WAIT;
+    let coordinator = app.state::<Coordinator>();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        coordinator.wait_idle(remaining).await?;
+        match try_flush(app, FlushReason::AgentDocument { doc_id }, None).await {
+            Ok(guard) => return Ok(guard),
+            Err(FlushAttemptError::Busy(message)) => {
+                if coordinator.is_exiting()
+                    || deadline.saturating_duration_since(Instant::now()).is_zero()
+                {
+                    return Err(message);
+                }
+            }
+            Err(FlushAttemptError::Failed(message)) => return Err(message),
+        }
+    }
 }
 
 fn flush_targets(ready: &HashSet<String>, only: Option<&str>) -> Vec<String> {
@@ -373,10 +476,12 @@ enum CloseAction {
 }
 
 fn close_action(app: &AppHandle, id: &str) -> Result<CloseAction> {
-    for (other, window) in app.webview_windows() {
-        if other != id && is_main_editor(&other) && window.is_visible()? {
-            return Ok(CloseAction::Destroy);
-        }
+    if app
+        .webview_windows()
+        .keys()
+        .any(|other| other != id && is_main_editor(other))
+    {
+        return Ok(CloseAction::Destroy);
     }
     app.state::<Library>().access(|Session { db, .. }| {
         Ok(if crate::storage::pref::<bool>(db, "close_to_tray")? {
@@ -449,20 +554,24 @@ async fn prepare(app: &AppHandle, reason: FlushReason) -> std::result::Result<Fl
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let library = handle.state::<Library>();
+        let coordinator = handle.state::<Coordinator>();
         library
             .checkpoint_wal()
             .map_err(|error| error.to_string())?;
+        coordinator.mark_checkpointed();
         // The Windows installer can exit the process without dropping the SQLite connection.
-        library.set_wal(false).map_err(|error| error.to_string())
+        if let Err(error) = library.set_wal(false) {
+            coordinator.clear_checkpointed();
+            return Err(error.to_string());
+        }
+        Ok(())
     })
     .await
     .expect("WAL checkpoint worker aborted")?;
     Ok(guard)
 }
 
-pub async fn exit(app: AppHandle) -> std::result::Result<(), String> {
-    on_main(&app, super::guard_burst_on_last_window).await?;
-    let guard = prepare(&app, FlushReason::Exit).await?;
+async fn exit_after_prepare(app: &AppHandle, guard: FlushGuard) -> std::result::Result<(), String> {
     // Everything below runs after the last edit, the last geometry and the WAL are on disk, so a
     // failure to tear one window down must never stop the others: the process is leaving either
     // way. `super::close_window` is deliberately not used — it would delete the session rows the
@@ -470,7 +579,7 @@ pub async fn exit(app: AppHandle) -> std::result::Result<(), String> {
     //
     // The window list is snapshotted first: closing a webview removes its entry from
     // `webview_windows()` immediately, so iterating it while tearing down would skip half of them.
-    let draining = on_main(&app, |app| {
+    let draining = on_main(app, |app| {
         let windows: Vec<_> = app.webview_windows().into_values().collect();
         let coordinator = app.state::<Coordinator>();
         let draining =
@@ -498,17 +607,24 @@ pub async fn exit(app: AppHandle) -> std::result::Result<(), String> {
             eprintln!("Timed out waiting for QuanY windows to finish destroying");
         }
         // Let the message queue pump whatever the runtime posted behind the last `WM_DESTROY`.
-        on_main(&app, |_| Ok(())).await?;
+        on_main(app, |_| Ok(())).await?;
     }
     drop(guard);
-    let result = on_main(&app, |app| {
+    on_main(app, |app| {
         app.state::<Coordinator>().allow_exit();
         app.exit(0);
         Ok(())
     })
-    .await;
+    .await
+}
+
+pub async fn exit(app: AppHandle) -> std::result::Result<(), String> {
+    on_main(&app, super::guard_burst_on_last_window).await?;
+    let guard = prepare(&app, FlushReason::Exit).await?;
+    let result = exit_after_prepare(&app, guard).await;
     if result.is_err() {
         let _ = app.state::<Library>().set_wal(true);
+        app.state::<Coordinator>().clear_checkpointed();
     }
     result
 }
@@ -518,11 +634,11 @@ pub async fn install_update(
     install: impl FnOnce() -> std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
     let _guard = prepare(app, FlushReason::Update).await?;
+    app.state::<crate::bridge::Bridge>().shutdown();
     let result = install();
     if result.is_err() {
-        app.state::<Library>()
-            .set_wal(true)
-            .map_err(|error| error.to_string())?;
+        let _ = app.state::<Library>().set_wal(true);
+        app.state::<Coordinator>().clear_checkpointed();
     }
     result
 }
@@ -537,7 +653,10 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     let coordinator = app.state::<Coordinator>();
     if coordinator.is_exiting() {
         match event {
-            tauri::WindowEvent::Destroyed => coordinator.note_window_destroyed(&id),
+            tauri::WindowEvent::Destroyed => {
+                coordinator.note_window_destroyed(&id);
+                coordinator.cancel_pending_window(&id);
+            }
             tauri::WindowEvent::CloseRequested { api, .. } if !coordinator.exit_allowed() => {
                 api.prevent_close();
             }
@@ -578,7 +697,13 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             let raise_app = app.clone();
             let raise_id = id.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(error) = with_library(raise_app, move |_, _, Session { db, .. }| {
+                if raise_app.state::<Coordinator>().writes_blocked() {
+                    return;
+                }
+                if let Err(error) = with_library(raise_app, move |app, _, Session { db, .. }| {
+                    if app.state::<Coordinator>().writes_blocked() {
+                        return Ok(());
+                    }
                     Ok(session::raise(db, &raise_id)?)
                 })
                 .await
@@ -607,6 +732,9 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
         // windows in the middle of a drag is exactly the jitter this avoids.
         tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
             super::schedule_geometry(&app, &id);
+        }
+        tauri::WindowEvent::Destroyed => {
+            coordinator.cancel_pending_window(&id);
         }
         _ => (),
     }
@@ -823,5 +951,81 @@ mod tests {
         )?;
         assert_eq!(receive.try_recv()?, Err("editor-1: stage failed".into()));
         Ok(())
+    }
+
+    #[test]
+    fn destroyed_window_unblocks_pending_flush_round() -> Result<()> {
+        let coordinator = Coordinator::default();
+        let (send, mut receive) = mpsc::unbounded_channel();
+        *coordinator.round.lock().expect("round") = Some(Round {
+            id: 9,
+            agent_targets: None,
+            pending: HashSet::from(["editor-1".into(), "editor-2".into()]),
+            send,
+        });
+        coordinator.cancel_pending_window("editor-1");
+        assert!(receive.try_recv()?.is_ok());
+        // Repeating or cancelling a non-pending window is a harmless no-op.
+        coordinator.cancel_pending_window("editor-1");
+        coordinator.cancel_pending_window("editor-99");
+        assert!(receive.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn wait_idle_wakes_on_release_and_aborts_immediately_on_exit() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio runtime");
+        runtime.block_on(async {
+            let coordinator = Arc::new(Coordinator::default());
+            assert!(coordinator
+                .wait_idle(Duration::from_millis(50))
+                .await
+                .is_ok());
+
+            let (send, _receive) = mpsc::unbounded_channel();
+            *coordinator.round.lock().expect("round") = Some(Round {
+                id: 1,
+                agent_targets: None,
+                pending: HashSet::from(["editor-1".into()]),
+                send,
+            });
+            assert!(coordinator
+                .wait_idle(Duration::from_millis(20))
+                .await
+                .is_err());
+
+            let waiter = {
+                let coordinator = coordinator.clone();
+                tokio::spawn(async move { coordinator.wait_idle(Duration::from_secs(2)).await })
+            };
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            *coordinator.round.lock().expect("round") = None;
+            coordinator.idle_notify.notify_waiters();
+            assert!(waiter.await.expect("join").is_ok());
+
+            let (send2, _receive2) = mpsc::unbounded_channel();
+            *coordinator.round.lock().expect("round") = Some(Round {
+                id: 2,
+                agent_targets: None,
+                pending: HashSet::from(["editor-1".into()]),
+                send: send2,
+            });
+            let exit_waiter = {
+                let coordinator = coordinator.clone();
+                tokio::spawn(async move { coordinator.wait_idle(Duration::from_secs(5)).await })
+            };
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            coordinator.begin_exit_drain(["editor-1".into()]);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), exit_waiter)
+                    .await
+                    .expect("wait_idle must abort immediately on exit")
+                    .expect("join")
+                    .is_err()
+            );
+        });
     }
 }

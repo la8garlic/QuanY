@@ -100,10 +100,11 @@ pub fn load_pipes(path: &Path) -> Vec<PipeConfig> {
         eprintln!("pipes.json is larger than {CONFIG_LIMIT} bytes; no external pipe is available");
         return Vec::new();
     }
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     if text.trim().is_empty() {
         return Vec::new();
     }
-    let rows = match serde_json::from_str::<serde_json::Value>(&text) {
+    let rows = match serde_json::from_str::<serde_json::Value>(text) {
         Ok(serde_json::Value::Array(rows)) => rows,
         Ok(_) => {
             eprintln!("pipes.json is not a JSON array; no external pipe is available");
@@ -230,6 +231,8 @@ async fn execute(config: &PipeConfig, input: String) -> Ipc<String> {
     let mut command = tokio::process::Command::new(&config.command);
     command
         .args(&config.args)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -259,26 +262,41 @@ async fn execute(config: &PipeConfig, input: String) -> Ipc<String> {
         let _ = stdin.write_all(input.as_bytes()).await;
         let _ = stdin.shutdown().await;
     });
-    let mut out =
-        tauri::async_runtime::spawn(async move { read_limited(&mut stdout, STDOUT_LIMIT).await });
-    let mut err =
-        tauri::async_runtime::spawn(async move { read_limited(&mut stderr, STDERR_LIMIT).await });
+    let out_buf = std::sync::Arc::new(std::sync::Mutex::new(ReadBuffer::default()));
+    let err_buf = std::sync::Arc::new(std::sync::Mutex::new(ReadBuffer::default()));
+    let out_shared = out_buf.clone();
+    let err_shared = err_buf.clone();
+    let mut out = tauri::async_runtime::spawn(async move {
+        read_limited_into(&mut stdout, STDOUT_LIMIT, out_shared).await;
+    });
+    let mut err = tauri::async_runtime::spawn(async move {
+        read_limited_into(&mut stderr, STDERR_LIMIT, err_shared).await;
+    });
 
     // The handles are awaited by reference so that a timeout leaves them ours to abort.
     let collected = tokio::time::timeout(Duration::from_millis(config.timeout_ms), async {
         let status = child.wait().await;
-        let out = (&mut out).await;
-        let err = (&mut err).await;
-        let _ = (&mut writer).await;
-        (status, out, err)
+        let _ = tokio::time::timeout(Duration::from_millis(100), &mut writer).await;
+        writer.abort();
+        // Give stdout/stderr a short grace period to drain after child exit; if a grandchild
+        // inherited the handles and keeps them open, abort without stalling until timeout_ms.
+        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+            let _ = (&mut out).await;
+            let _ = (&mut err).await;
+        })
+        .await;
+        out.abort();
+        err.abort();
+        status
     })
     .await;
-    let (status, out, err) = match collected {
-        Ok(collected) => collected,
+    let status = match collected {
+        Ok(status) => status,
         Err(_) => {
             // The timeout dropped the wait, so the child is still ours to stop, and so are
             // the three readers: without an explicit abort they would outlive the run.
             let _ = child.kill().await;
+            let _ = child.wait().await;
             writer.abort();
             out.abort();
             err.abort();
@@ -289,12 +307,15 @@ async fn execute(config: &PipeConfig, input: String) -> Ipc<String> {
         }
     };
     let status = status.map_err(|error| format!("The pipe {} failed: {error}", config.name))?;
-    let (out, out_truncated) =
-        join(out)?.map_err(|error| format!("Could not read the pipe output: {error}"))?;
-    // stderr is only ever shown inside an error message, so clipping it is harmless.
-    let (err, _err_truncated) =
-        join(err)?.map_err(|error| format!("Could not read the pipe errors: {error}"))?;
+    let (out, out_truncated, out_error) = out_buf.lock().expect("pipe stdout buffer").take();
+    let (err, _err_truncated, err_error) = err_buf.lock().expect("pipe stderr buffer").take();
+    if let Some(error) = out_error {
+        return Err(format!("Could not read the pipe output: {error}"));
+    }
     if !status.success() {
+        if let Some(error) = err_error {
+            return Err(format!("Could not read the pipe errors: {error}"));
+        }
         return Err(failure(&config.name, status.code(), &err));
     }
     if out_truncated {
@@ -304,37 +325,79 @@ async fn execute(config: &PipeConfig, input: String) -> Ipc<String> {
             config.name
         ));
     }
-    let text = String::from_utf8(out)
-        .map_err(|_| format!("The pipe {} did not write valid UTF-8", config.name))?;
+    decode_output(&config.name, &out)
+}
+
+fn decode_output(name: &str, out: &[u8]) -> Ipc<String> {
+    let text = std::str::from_utf8(out)
+        .map_err(|_| format!("The pipe {name} did not write valid UTF-8"))?;
     if text.contains('\0') {
-        return Err(format!("The pipe {} wrote a NUL byte", config.name));
+        return Err(format!("The pipe {name} wrote a NUL byte"));
     }
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
-fn join(
-    joined: std::result::Result<std::io::Result<(Vec<u8>, bool)>, tauri::Error>,
-) -> Ipc<std::io::Result<(Vec<u8>, bool)>> {
-    joined.map_err(|error| error.to_string())
+#[derive(Default)]
+struct ReadBuffer {
+    bytes: Vec<u8>,
+    truncated: bool,
+    error: Option<String>,
+}
+
+impl ReadBuffer {
+    fn take(&mut self) -> (Vec<u8>, bool, Option<String>) {
+        (
+            std::mem::take(&mut self.bytes),
+            self.truncated,
+            self.error.take(),
+        )
+    }
+}
+
+async fn read_limited_into<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+    shared: std::sync::Arc<std::sync::Mutex<ReadBuffer>>,
+) {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => return,
+            Ok(n) => {
+                let mut guard = shared.lock().expect("pipe read buffer poisoned");
+                let remaining = (limit + 1).saturating_sub(guard.bytes.len());
+                let take = n.min(remaining);
+                guard.bytes.extend_from_slice(&chunk[..take]);
+                if guard.bytes.len() > limit {
+                    guard.bytes.truncate(limit);
+                    guard.truncated = true;
+                    return;
+                }
+            }
+            Err(error) => {
+                shared.lock().expect("pipe read buffer poisoned").error = Some(error.to_string());
+                return;
+            }
+        }
+    }
 }
 
 /// Read at most `limit` bytes, so a runaway tool cannot pin memory for the whole run, and
 /// report whether it had more to say. A truncated stdout is an error for the caller, never
 /// a silently clipped replacement for the selection.
+#[cfg(test)]
 async fn read_limited<R: AsyncRead + Unpin>(
     reader: &mut R,
     limit: usize,
 ) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut buffer = Vec::new();
-    reader
-        .take((limit + 1) as u64)
-        .read_to_end(&mut buffer)
-        .await?;
-    let truncated = buffer.len() > limit;
-    if truncated {
-        buffer.truncate(limit);
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(ReadBuffer::default()));
+    read_limited_into(reader, limit, shared.clone()).await;
+    let (bytes, truncated, error) = shared.lock().expect("pipe read buffer poisoned").take();
+    if let Some(error) = error {
+        return Err(std::io::Error::other(error));
     }
-    Ok((buffer, truncated))
+    Ok((bytes, truncated))
 }
 
 /// Truncate to `limit` bytes without ever splitting a character.
@@ -566,6 +629,55 @@ mod tests {
                 .expect("a zero-limit read succeeds");
             assert!(bytes.is_empty());
             assert!(truncated, "any output at all exceeds a zero limit");
+        });
+    }
+
+    #[test]
+    fn utf8_bom_is_stripped_from_pipes_json_and_stdout() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = write(
+            &dir,
+            "\u{feff}[{\"id\":\"bom-pipe\",\"name\":\"BOM\",\"command\":\"python\"}]",
+        );
+        let pipes = load_pipes(&path);
+        assert_eq!(pipes.len(), 1);
+        assert_eq!(pipes[0].id, "bom-pipe");
+
+        let out = decode_output("bom-pipe", "\u{feff}第一行\r\n第二行".as_bytes())
+            .expect("stdout decodes cleanly");
+        assert_eq!(out, "第一行\n第二行");
+    }
+
+    #[test]
+    fn exiting_pipe_does_not_hang_if_a_grandchild_inherits_stdout() {
+        tauri::async_runtime::block_on(async {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let script = dir.path().join("grandchild.cmd");
+            fs::write(
+                &script,
+                "@echo off\r\nstart /b \"\" cmd /c \"ping -n 7 127.0.0.1 >nul\"\r\necho done\r\n",
+            )
+            .expect("write test batch script");
+            let config = PipeConfig {
+                id: "grandchild".into(),
+                name: "grandchild".into(),
+                command: "cmd".into(),
+                args: vec!["/c".into(), script.to_string_lossy().into_owned()],
+                timeout_ms: 10_000,
+                formats: vec!["txt".into()],
+            };
+            let started = std::time::Instant::now();
+            let result = execute(&config, String::new()).await;
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(200),
+                "expected grandchild to hold stdout open through grace period, took only {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "execute waited {elapsed:?} on inherited grandchild handles"
+            );
+            assert_eq!(result.expect("pipe succeeds").trim(), "done");
         });
     }
 }

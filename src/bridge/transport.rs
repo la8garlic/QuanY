@@ -47,7 +47,7 @@ pub(super) fn listener(pipe: &str, first: bool) -> io::Result<NamedPipeServer> {
 pub(super) async fn serve<F, Fut>(
     pipe: String,
     token: String,
-    mut server: NamedPipeServer,
+    server: NamedPipeServer,
     events: EventBus,
     dispatch: F,
 ) -> io::Result<()>
@@ -57,13 +57,33 @@ where
 {
     let connections = Arc::new(Semaphore::new(RPC_PERMITS));
     let subscribers = Arc::new(Semaphore::new(SUBSCRIBER_PERMITS));
+    let mut next_server = Some(server);
     loop {
-        server.connect().await?;
-        let connected = server;
-        server = listener(&pipe, false)?;
-        let Ok(permit) = connections.clone().try_acquire_owned() else {
-            continue;
+        // Acquire a slot before creating/accepting on the next pipe instance so when all permits
+        // are busy clients observe ERROR_PIPE_BUSY and retry instead of being accepted & dropped.
+        let Ok(permit) = connections.clone().acquire_owned().await else {
+            return Ok(());
         };
+        let server = match next_server.take() {
+            Some(existing) => existing,
+            None => match listener(&pipe, false) {
+                Ok(created) => created,
+                Err(error) => {
+                    eprintln!("QuanY agent bridge listener error: {error}");
+                    drop(permit);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+        };
+        if let Err(error) = server.connect().await {
+            eprintln!("QuanY agent bridge connect error: {error}");
+            drop(server);
+            drop(permit);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        }
+        let connected = server;
         let dispatch = dispatch.clone();
         let token = token.clone();
         let events = events.clone();
@@ -146,6 +166,7 @@ pub(super) async fn respond(
     mut stream: NamedPipeServer,
     result: std::result::Result<Value, Failure>,
 ) -> io::Result<()> {
+    let skip_drain = matches!(&result, Err(failure) if failure.error == "unauthorized");
     let response = match result {
         Ok(result) => Response::Ok { result },
         Err(error) => Response::Err { error },
@@ -161,6 +182,10 @@ pub(super) async fn respond(
     }
     bytes.push(b'\n');
     tokio::time::timeout(Duration::from_secs(5), stream.write_all(&bytes)).await??;
+    if skip_drain {
+        let _ = stream.flush().await;
+        return Ok(());
+    }
     // Keep the server handle alive until the client has consumed the response.
     let _ = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut [0])).await;
     Ok(())
@@ -186,9 +211,11 @@ pub(super) async fn stream_events(
         },
     )
     .await?;
+    let mut next_probe = tokio::time::Instant::now() + idle_probe;
     loop {
+        let remaining = next_probe.saturating_duration_since(tokio::time::Instant::now());
         // `timeout` rather than `select!` keeps this within the enabled tokio features.
-        let received = match tokio::time::timeout(idle_probe, receiver.recv()).await {
+        let received = match tokio::time::timeout(remaining, receiver.recv()).await {
             Ok(received) => received,
             Err(_) => {
                 // The client never sends frames, so a probe is only there to notice a closed
@@ -198,12 +225,18 @@ pub(super) async fn stream_events(
                 match stream.try_read(&mut probe) {
                     // The client hung up.
                     Ok(0) => return Ok(()),
-                    // Alive with nothing to say: carry on immediately.
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    // Alive with nothing to say: advance the deadline and carry on immediately.
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        next_probe = tokio::time::Instant::now() + idle_probe;
+                        continue;
+                    }
                     // The pipe itself is gone.
                     Err(_) => return Ok(()),
                     // A subscriber is not supposed to write; ignore whatever it sent.
-                    Ok(_) => continue,
+                    Ok(_) => {
+                        next_probe = tokio::time::Instant::now() + idle_probe;
+                        continue;
+                    }
                 }
             }
         };
@@ -213,12 +246,14 @@ pub(super) async fn stream_events(
                     topics.is_empty() || event.topic().is_some_and(|topic| topics.contains(&topic));
                 if wanted {
                     write_event(&mut stream, &event).await?;
+                    next_probe = tokio::time::Instant::now() + idle_probe;
                 }
             }
             // The subscriber fell behind and lost events. Report it and carry on; the
             // publisher is never blocked by a slow reader.
             Err(RecvError::Lagged(dropped)) => {
                 write_event(&mut stream, &BridgeEvent::Lagged { dropped }).await?;
+                next_probe = tokio::time::Instant::now() + idle_probe;
             }
             Err(RecvError::Closed) => return Ok(()),
         }

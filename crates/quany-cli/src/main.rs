@@ -12,7 +12,6 @@ use std::{
     io::{self, Read, Write},
     path::PathBuf,
     process::ExitCode,
-    sync::mpsc,
     time::Duration,
 };
 
@@ -197,10 +196,16 @@ fn body(input: Option<Input>) -> Result<String, Failure> {
     let read = |source: &mut dyn Read| {
         let mut bytes = Vec::new();
         source
-            .take(BODY_LIMIT as u64 + 1)
+            .take(BODY_LIMIT as u64 + 4)
             .read_to_end(&mut bytes)
             .map_err(io_failure)?;
-        String::from_utf8(bytes).map_err(|_| usage("Body must be UTF-8"))
+        let slice = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        if slice.len() > BODY_LIMIT {
+            return Err(usage("Body exceeds 4 MiB"));
+        }
+        std::str::from_utf8(slice)
+            .map(str::to_owned)
+            .map_err(|_| usage("Body must be UTF-8"))
     };
     let body = match input {
         Some(Input::Text(text)) => text,
@@ -225,7 +230,8 @@ fn patch_edits(source: &mut dyn Read) -> Result<Vec<PatchEdit>, Failure> {
     if bytes.len() > FRAME_LIMIT {
         return Err(usage("The edit array exceeds the bridge frame limit"));
     }
-    let edits: Vec<PatchEdit> = serde_json::from_slice(&bytes)
+    let slice = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let edits: Vec<PatchEdit> = serde_json::from_slice(slice)
         .map_err(|error| usage(format!("Expected a JSON array of patch edits: {error}")))?;
     if edits.is_empty() {
         return Err(usage("patch requires at least one edit"));
@@ -522,6 +528,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure>
                 new_window: options.new_window,
                 read_only: options.read_only,
                 create: options.create,
+                confined: false,
             })
         }
         Some("open") => return Err(usage("Open requires 1–64 paths")),
@@ -802,22 +809,7 @@ fn execute(
     dev: bool,
     timeout: Duration,
 ) -> Result<(), Failure> {
-    let (send, receive) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .spawn(move || {
-            let _ = send.send(connection::request(workspace, dev, timeout, command));
-        })
-        .map_err(io_failure)?;
-    let output = receive
-        .recv_timeout(timeout)
-        .map_err(|error| match error {
-            mpsc::RecvTimeoutError::Timeout => {
-                Failure::new("timeout", "Timed out waiting for QuanY")
-            }
-            mpsc::RecvTimeoutError::Disconnected => {
-                Failure::new("io_error", "QuanY request worker stopped")
-            }
-        })??;
+    let output = connection::request_bounded(workspace, dev, timeout, command)?;
     match mode {
         Output::Raw => write_body(stdout, &output),
         Output::Numbered => write_numbered(stdout, &output),
@@ -1599,5 +1591,32 @@ mod tests {
         assert!(!json_requested(&argv(&["search", "--", "-json"])));
         assert!(json_requested(&argv(&["--json", "status"])));
         assert!(json_requested(&argv(&["read", "-n", "--json"])));
+    }
+
+    #[test]
+    fn utf8_bom_is_stripped_when_reading_patch_and_body_files() -> Result<(), Failure> {
+        let mut bom_patch =
+            b"\xEF\xBB\xBF[{\"start_line\":1,\"end_line\":1,\"insert\":\"x\"}]".as_slice();
+        let edits = patch_edits(&mut bom_patch)?;
+        assert_eq!(
+            edits,
+            vec![PatchEdit::Lines {
+                start_line: 1,
+                end_line: 1,
+                insert: Some("x".into()),
+            }]
+        );
+
+        let file_path = env::temp_dir().join(format!("quany-cli-bom-{}.txt", std::process::id()));
+        std::fs::write(&file_path, b"\xEF\xBB\xBF\xE6\xAD\xA3\xE6\x96\x87").map_err(io_failure)?;
+        let loaded = body(Some(Input::File(file_path.clone())));
+        let _ = std::fs::remove_file(&file_path);
+        assert_eq!(loaded?, "正文");
+        // Inline `--text` preserves its exact string.
+        assert_eq!(
+            body(Some(Input::Text("\u{feff}正文".into())))?,
+            "\u{feff}正文"
+        );
+        Ok(())
     }
 }
