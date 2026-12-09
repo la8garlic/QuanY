@@ -13,7 +13,8 @@ import { markdownLanguage } from "@codemirror/lang-markdown";
 import { marked, type Tokens } from "marked";
 import { useEffect, useRef, useState, type MouseEventHandler, type ReactNode, type RefObject, type UIEventHandler } from "react";
 import type { DocId } from "../ipc";
-import { ipc } from "../ipc";
+import { assetDocument, ipc, OPEN_DOCUMENT_EVENT } from "../ipc";
+import { normalizeHeading, parseRelativeLink } from "../editor/context-detect";
 import { markdownHeading } from "../formats";
 import { t } from "../i18n";
 import { closesFence, openFence, type Fence } from "../markdown-syntax";
@@ -510,10 +511,17 @@ function openLightbox(content: HTMLElement, onClose: () => void) {
 
 interface Live { dispose(): void }
 
+/**
+ * Resolve one image reference to a `data:` URL.
+ *
+ * A scratch draft is built without a document id, so the visible document is the fallback: its
+ * pasted screenshots live in the host's per-document sandbox and must still render.
+ */
 export function imageSource(docId: DocId | null, src: string) {
   if (/^(data:|https?:)/i.test(src)) return Promise.resolve(src);
-  if (docId === null) return Promise.resolve(null);
-  return ipc.readDocumentAsset(docId, safeDecodeURIComponent(src).replace(/^\.\//, "")).catch(() => null);
+  const id = docId ?? assetDocument();
+  if (id === null) return Promise.resolve(null);
+  return ipc.readDocumentAsset(id, safeDecodeURIComponent(src).replace(/^\.\//, "")).catch(() => null);
 }
 
 export function hydrateInline(root: HTMLElement, docId: DocId | null, cancelled: () => boolean,
@@ -680,6 +688,22 @@ function missingImage(label: string) {
   return span;
 }
 
+/* ------------------------------------------------------------------ in-page links */
+
+/** The heading `heading` names, matched on its normalised text, or `null`. */
+function findHeading(root: HTMLElement, heading: string): HTMLElement | null {
+  const target = normalizeHeading(heading);
+  if (!target) return null;
+  let loose: HTMLElement | null = null;
+  for (const node of root.querySelectorAll<HTMLElement>("h1,h2,h3,h4,h5,h6")) {
+    const title = normalizeHeading(node.textContent ?? "");
+    if (!title) continue;
+    if (title === target) return node;
+    if (loose === null && title.toLowerCase() === target.toLowerCase()) loose = node;
+  }
+  return loose;
+}
+
 /* ------------------------------------------------------------------ component */
 
 export interface MarkdownPreviewProps {
@@ -807,9 +831,35 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
     onScroll?.(event);
   };
 
+  /**
+   * A click on a link inside the rendered page.
+   *
+   * `#anchor` scrolls this page to the heading it names — marked emits no heading ids, so the
+   * match is made on the heading text. A relative `.md` / `.txt` link is handed to the editor
+   * shell through a window event, so QuanY opens it in a tab instead of a blank browser window.
+   * Everything else (an `http(s)` address, a footnote back-reference) keeps its default.
+   */
+  const handleClick: MouseEventHandler<HTMLDivElement> = event => {
+    const anchor = (event.target as Element | null)?.closest("a");
+    const href = anchor?.getAttribute("href") ?? "";
+    if (!anchor || !href) return;
+    if (href.startsWith("#md-fn")) return;
+    if (href.startsWith("#")) {
+      event.preventDefault();
+      const heading = safeDecodeURIComponent(href.slice(1)).trim();
+      const sheet = host.current ?? event.currentTarget;
+      findHeading(sheet, heading)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+    const relative = parseRelativeLink(href);
+    if (!relative) return;
+    event.preventDefault();
+    window.dispatchEvent(new CustomEvent(OPEN_DOCUMENT_EVENT, { detail: relative }));
+  };
+
   return (
     <div className={"md-preview" + (className ? " " + className : "")} ref={attach}
-      onScroll={handleScroll} onDoubleClick={onDoubleClick}>
+      onScroll={handleScroll} onClick={handleClick} onDoubleClick={onDoubleClick}>
       {children}
       <article className="md-reader-sheet" ref={host} />
     </div>

@@ -141,6 +141,18 @@ pub fn validate(key: &str, value: &Value) -> Result<()> {
                 ));
             }
         }
+        // A daily goal is a non-negative count; `0` is the documented "no goal" value, and the
+        // ceiling keeps a typo from turning the status bar into a five-digit progress bar.
+        "daily_word_goal" => {
+            let goal = value
+                .as_u64()
+                .ok_or_else(|| Error::message("Daily word goal must be a non-negative integer"))?;
+            if goal > 500_000 {
+                return Err(Error::message(
+                    "Daily word goal must be between 0 and 500000",
+                ));
+            }
+        }
         _ => (),
     }
     Ok(())
@@ -206,6 +218,17 @@ mod tests {
             assert!(validate("md_edit_mode", &json!(mode)).is_err(), "{mode:?}");
         }
         assert!(validate("md_edit_mode", &json!(1)).is_err());
+    }
+
+    #[test]
+    fn the_daily_word_goal_stays_a_bounded_count() {
+        assert!(validate("daily_word_goal", &json!(0)).is_ok());
+        assert!(validate("daily_word_goal", &json!(2000)).is_ok());
+        assert!(validate("daily_word_goal", &json!(500_000)).is_ok());
+        assert!(validate("daily_word_goal", &json!(500_001)).is_err());
+        assert!(validate("daily_word_goal", &json!(-1)).is_err());
+        assert!(validate("daily_word_goal", &json!("2000")).is_err());
+        assert!(validate("daily_word_goal", &json!(2.5)).is_err());
     }
 
     #[test]

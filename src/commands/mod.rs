@@ -37,15 +37,16 @@ pub use appearance::{
     export_theme_template, list_system_fonts, list_themes, open_themes_dir, reload_themes,
 };
 pub use assets::{
-    export_html_file, open_data_dir, open_document_location, read_document_asset,
-    save_document_image,
+    delete_unused_assets, export_html_file, list_unused_assets, open_data_dir,
+    open_document_location, read_document_asset, save_document_image,
 };
 pub use documents::{
     adjacent_document, bookmark_tab, classify_dropped_paths, convert_document_utf8,
     create_revision, delete_document_permanently, follow_document_path, list_documents,
-    list_revisions, open_document, open_existing_document, overwrite_document_to_disk,
-    publish_document, publish_named_draft, read_document, read_document_disk_body, read_revision,
-    reload_document_from_disk, rename_document_file, stage_document, update_revision_meta,
+    list_revisions, open_document, open_existing_document, open_relative_document,
+    overwrite_document_to_disk, publish_document, publish_named_draft, read_document,
+    read_document_disk_body, read_revision, reload_document_from_disk, rename_document_file,
+    stage_document, update_revision_meta,
 };
 pub use pipe::{
     create_pipes_template, inspect_external_pipes, list_external_pipes, open_pipes_config_dir,

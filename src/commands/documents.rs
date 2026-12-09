@@ -2,7 +2,7 @@
 //! classification, revisions, and the tab-level read-only gate.
 use super::Ipc;
 use crate::{
-    archive,
+    archive, chunks,
     db::documents as docs,
     error::{Error, Result},
     events::emit::{
@@ -12,8 +12,10 @@ use crate::{
     files,
     folders::{self},
     format,
+    language::tr,
     storage::{self, Document, DocumentSummary, Place, Session, StageDocument},
     text::Text,
+    tracking::TrackedFiles,
     windows::{
         self, lifecycle,
         session::{self, WindowSession},
@@ -136,9 +138,58 @@ pub async fn publish_document(
 ) -> Ipc<DocumentSummary> {
     windows::require_editor(&window)?;
     with_library(app, move |app, _, Session { db, tracked }| {
-        publish_with_events(app, db, tracked, doc_id, destination.as_deref(), automatic)
+        let was_draft = storage::document_summary(db, doc_id)?.is_draft;
+        let summary =
+            publish_with_events(app, db, tracked, doc_id, destination.as_deref(), automatic)?;
+        if was_draft && !summary.is_draft {
+            adopt_scratch_assets(app, db, tracked, doc_id, &summary)?;
+        }
+        Ok(summary)
     })
     .await
+}
+
+/// Move a freshly named draft's pasted screenshots beside its new file.
+///
+/// A screenshot that would collide with a different image in the target folder is stored under a
+/// numbered name, and every body reference is rewritten in one step so no `![](assets/…)` can
+/// ever point at the wrong picture.
+fn adopt_scratch_assets(
+    app: &AppHandle,
+    db: &mut rusqlite::Connection,
+    tracked: &mut TrackedFiles,
+    doc_id: i64,
+    summary: &DocumentSummary,
+) -> Result<()> {
+    let Some(path) = summary.path.as_deref() else {
+        return Ok(());
+    };
+    let Some(directory) = Path::new(path).parent() else {
+        return Ok(());
+    };
+    let root = app
+        .state::<crate::runtime::RuntimeProfile>()
+        .data_dir
+        .clone();
+    let renames = files::adopt_scratch_assets(&root, doc_id, directory)?;
+    if renames.is_empty() {
+        return Ok(());
+    }
+    let mut body = chunks::read_body(db, doc_id)?;
+    let mut changed = false;
+    for (old, new) in &renames {
+        let from = format!("assets/{old}");
+        if body.contains(&from) {
+            body = body.replace(&from, &format!("assets/{new}"));
+            changed = true;
+        }
+    }
+    if changed {
+        chunks::replace_body(db, doc_id, &body)?;
+        // Put the rewritten references on disk too, with the document's own encoding.
+        files::publish(db, tracked, doc_id, None)?;
+    }
+    Ok(())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -262,6 +313,12 @@ pub async fn delete_document_permanently(
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         let affected = session::recipients(db, doc_id)?;
         files::delete_document_permanently(db, tracked, doc_id, &expected_path)?;
+        // Any screenshot pasted while the document was a scratch draft goes with it.
+        let root = app
+            .state::<crate::runtime::RuntimeProfile>()
+            .data_dir
+            .clone();
+        let _ = files::remove_scratch_assets(&root, doc_id);
 
         windows::history::forget_document(db, doc_id);
         app.emit("document-deleted", doc_id)?;
@@ -317,6 +374,52 @@ pub async fn open_existing_document(
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         tracked.track_best_effort(db, doc_id)?;
         windows::attach_document(app, db, &id, doc_id, read_only)
+    })
+    .await
+}
+
+/// Open the document a relative link points at, inside this window.
+///
+/// The link is resolved against the folder of the linking document and must still be inside the
+/// window's workspace root; a window with no bound folder may only reach that folder and the
+/// folders below it. `..`, drive letters, UNC paths, symlinks and junctions are refused before a
+/// single byte is read, and only `.md` / `.txt` files can be reached. The opened document's id is
+/// returned so the caller can land on a heading inside it.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn open_relative_document(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    relative_path: String,
+) -> Ipc<i64> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    with_library(app, move |app, _, state| {
+        let layout = session::require(&state.db, &id)?;
+        layout.tab_position(doc_id)?;
+        let base = match state.tracked.save_path(&state.db, doc_id)? {
+            Some(path) => path
+                .parent()
+                .map(Path::to_path_buf)
+                .ok_or("The document has no parent directory")?,
+            // A scratch document has no folder yet: the workspace root is the only honest base.
+            None => layout.folder.clone().ok_or(crate::language::tr(
+                "请先保存草稿或绑定工作区，再打开链接。",
+                "Save this draft or bind a workspace folder before following a link.",
+            ))?,
+        };
+        let target = files::resolve_relative_link(&base, layout.folder.as_deref(), &relative_path)?;
+        edit_window(app, state, &id, &target, false)?;
+        session::require(&state.db, &id)?
+            .active_doc
+            .ok_or_else(|| {
+                tr(
+                    "无法激活目标文档。",
+                    "The linked document could not be activated.",
+                )
+                .to_owned()
+            })
+            .map_err(Into::into)
     })
     .await
 }
@@ -385,6 +488,7 @@ pub async fn publish_named_draft(
             }
         };
         let summary = files::publish(db, tracked, doc_id, Some(&folder.join(name)))?;
+        adopt_scratch_assets(app, db, tracked, doc_id, &summary)?;
         emit_metadata(app, db, &summary)?;
         Ok(summary)
     })

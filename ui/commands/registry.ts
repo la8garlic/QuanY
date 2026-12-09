@@ -70,6 +70,8 @@ export interface CommandContext {
   /** The shortcut-bound actions, already closed over the current window state. */
   actions: Record<ShortcutAction, () => void>;
   run(action: () => Promise<unknown>, docId?: DocId | null): void;
+  /** A short, non-blocking confirmation shown at the bottom of the window. */
+  notify(message: string): void;
   openControl(next: WorkspaceControl): void;
   openFolder(): void;
   changePreference<K extends keyof Preferences>(key: K, value: Preferences[K]): Promise<void>;
@@ -315,6 +317,29 @@ export function buildCommands(ctx: CommandContext): AppCommand[] {
       title: t("在资源管理器中显示", "Show in Explorer"),
       enabled: Boolean(activeSummary?.path),
       run: () => ctx.run(() => ipc.reveal(activeId!), activeId),
+    },
+    {
+      id: "clean-unused-assets",
+      title: t("清理未引用图片…", "Clean unused images…"),
+      keywords: "assets images orphan unused cleanup 图片 未引用 孤儿 清理",
+      // Only a linked Markdown document has an `assets/` folder of its own.
+      enabled: Boolean(activeSummary?.path) && activeSummary!.path!.toLowerCase().endsWith(".md"),
+      run: () => ctx.run(async () => {
+        const names = await ipc.listUnusedAssets(activeId!);
+        if (!names.length) {
+          ctx.notify(t("没有未引用的图片", "No unused images"));
+          return;
+        }
+        // Show exactly what would go before anything is unlinked; the reader has to say yes.
+        const shown = names.slice(0, 12).join("\n") + (names.length > 12 ? "\n…" : "");
+        const confirmed = window.confirm(t(
+          `将删除 ${names.length} 张未被任何 .md 引用的图片：\n\n${shown}\n\n确定删除？`,
+          `Delete ${names.length} image(s) no .md file references?\n\n${shown}`,
+        ));
+        if (!confirmed) return;
+        const removed = await ipc.deleteUnusedAssets(activeId!, names);
+        ctx.notify(t(`已清理 ${removed} 张未引用图片`, `Removed ${removed} unused image(s)`));
+      }, activeId),
     },
     {
       id: "delete",

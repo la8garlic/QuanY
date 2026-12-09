@@ -385,6 +385,8 @@ fn initialize(db: &mut Connection, db_path: &Path, default_folder: &Path) -> Res
         ("silent_empty_draft", serde_json::json!(true)),
         ("margin_outline", serde_json::json!(true)),
         ("suppress_default_app_hint", serde_json::json!(false)),
+        // Off by default: a daily goal is opt-in, and `0` means "no goal at all".
+        ("daily_word_goal", serde_json::json!(0)),
         ("recent_documents", serde_json::json!([])),
     ] {
         tx.execute(

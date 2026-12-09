@@ -285,6 +285,31 @@ declare global {
 const { invoke, Channel } = window.__TAURI__.core;
 export const desktop = window.__TAURI__.webviewWindow.getCurrentWebviewWindow();
 
+/**
+ * The document images resolve against when the caller was not given one.
+ *
+ * A scratch draft has no folder on disk, so the Markdown engine is built without a document id;
+ * the screenshots it pasted live in the host's per-document sandbox instead, and the editor shell
+ * keeps this pointer on the visible document so those images can still be read back.
+ */
+let activeAssetDocument: DocId | null = null;
+
+export function setAssetDocument(docId: DocId | null) {
+  activeAssetDocument = docId;
+}
+
+export function assetDocument(): DocId | null {
+  return activeAssetDocument;
+}
+
+/**
+ * Window event a rendered page raises when the reader clicks a relative document link.
+ *
+ * The page cannot open a tab itself, and the shell must never import the Markdown engine just to
+ * listen, so the two meet on this one DOM event carrying `{ path, anchor }`.
+ */
+export const OPEN_DOCUMENT_EVENT = "quany:open-document";
+
 export function listen<K extends keyof Events>(event: K, receive: (payload: Events[K]) => void) {
   return desktop.listen<Events[K]>(event, ({ payload }) => receive(payload));
 }
@@ -385,6 +410,18 @@ export const ipc = {
   readDocumentAsset: (doc_id: DocId, relative_path: string) => invoke<string>("read_document_asset", { doc_id, relative_path }),
   /** Store a pasted screenshot beside the document and return its `assets/<name>` reference. */
   saveDocumentImage: (doc_id: DocId, bytes: number[]) => invoke<string>("save_document_image", { doc_id, bytes }),
+  /** Open a document an in-text relative link points at; the answer is its document id. */
+  openRelativeDocument: (doc_id: DocId, relative_path: string) =>
+    invoke<DocId>("open_relative_document", {
+      doc_id,
+      // `./ch02.md` is how a sibling link is usually written; the host wants the bare path.
+      relative_path: relative_path.replace(/^\.[\\/]/, ""),
+    }),
+  /** Images in the document's `assets/` folder that no Markdown body there mentions. */
+  listUnusedAssets: (doc_id: DocId) => invoke<string[]>("list_unused_assets", { doc_id }),
+  /** Delete the given unused images; every name must be a bare file name. */
+  deleteUnusedAssets: (doc_id: DocId, names: string[]) =>
+    invoke<number>("delete_unused_assets", { doc_id, names }),
   /** Ask for a path and write a standalone HTML page there; `null` when the dialog was cancelled. */
   exportHtmlFile: (suggested_name: string, html: string) =>
     invoke<string | null>("export_html_file", { suggested_name, html }),

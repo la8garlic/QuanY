@@ -12,7 +12,7 @@ import { snapshotDiff } from "../diff";
 import { documentExtension, type DocumentExtension } from "../formats";
 import { t } from "../i18n";
 import {
-  ipc, type DocId, type DocPatched, type DocReloaded, type DocumentData, type DocumentSummary, type ExternalConflict,
+  desktop, ipc, type DocId, type DocPatched, type DocReloaded, type DocumentData, type DocumentSummary, type ExternalConflict,
   type FlushRequest, type Place, type TabId, type WindowSession,
 } from "../ipc";
 import type { Preferences } from "../preferences";
@@ -21,8 +21,10 @@ import { manuscriptStats } from "../statistics";
 import { cleanPastedText } from "../text-tools";
 import { remoteSync, writingConfiguration, writingState } from "../writing";
 import { ConflictStore } from "./conflict-store";
+import { detectLinkTargetAt, findAnchorLine, type LinkTarget } from "./context-detect";
 import { EditorPump } from "./editor-pump";
 import { MarkdownHost } from "./markdown-host";
+import { moveToLine } from "./reveal";
 import { RemoteReviewTracker, type RemoteChangesSummary } from "./remote-review";
 import { emptyPlace, noMarkdown, type EditorPort, type Remote, type RemoteMeta, type TabSession } from "./session";
 import { SessionCache } from "./session-cache";
@@ -123,6 +125,8 @@ export class TabPool implements EditorPort {
     // Capture phase, so the clean paste claims Ctrl+Shift+V before CodeMirror's own keymap and
     // before the window-level shortcut dispatcher ever see the key.
     this.view.contentDOM.addEventListener("keydown", this.onKeyDown, true);
+    // Ctrl+click opens a link where the pointer is; it never moves the caret first.
+    this.view.contentDOM.addEventListener("click", this.onLinkClick, true);
   }
 
   /* -------------------------------------------------------------- editor port */
@@ -335,18 +339,75 @@ export class TabPool implements EditorPort {
   /** Reconcile the Markdown extension of one viewport after metadata changed. */
   private refreshMarkdown(session: TabSession) { this.markdown.refresh(session); }
 
-  /** True when the reader may write beside this viewport's document right now. */
+  /**
+   * True when the reader may write beside this viewport's document right now.
+   *
+   * A scratch draft counts: its pasted screenshots are stored in the host's per-document sandbox
+   * and moved next to the file the moment it is named.
+   */
   private writable(session: TabSession) {
     return !session.readOnly && !this.isFrozenTab(session.tabId)
-      && !this.sync.isLocked(session.tabId) && session.summary.path !== null;
+      && !this.sync.isLocked(session.tabId);
   }
 
-  /** A pasted screenshot becomes `![](…)` beside a linked, writable `.md`. */
+  /** A pasted screenshot becomes `![](…)` beside a writable `.md`; a draft keeps it in its sandbox. */
   private readonly onPaste = (event: ClipboardEvent) => {
     const session = this.visible;
     if (!session || this.getFormat(session.docId) !== "md") return;
     this.markdown.paste(event, session);
   };
+
+  /**
+   * Ctrl+click follows the link under the pointer, in a `.md` viewport only.
+   *
+   * The three destinations are the three things a reader means: a browser for an address, a
+   * scroll for an in-page `#heading`, and another QuanY tab for a relative document — never a
+   * blank external window. A plain-text manuscript has no link syntax, so it is left alone.
+   */
+  private readonly onLinkClick = (event: MouseEvent) => {
+    if (!event.ctrlKey || event.button !== 0) return;
+    const session = this.visible;
+    if (!session || this.getFormat(session.docId) !== "md") return;
+    const pos = this.view.posAtCoords({ x: event.clientX, y: event.clientY });
+    if (pos === null) return;
+    const target = detectLinkTargetAt(this.view.state, pos, "md");
+    if (!target) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.openLinkTarget(target, session.docId);
+  };
+
+  /** Follow one classified link. */
+  openLinkTarget(target: LinkTarget, docId: DocId) {
+    if (target.kind === "external") {
+      void ipc.openExternalUrl(target.url).catch(error => this.onError(error, docId));
+      return;
+    }
+    if (target.kind === "anchor") {
+      this.jumpToHeading(target.heading);
+      return;
+    }
+    void (async () => {
+      const opened = await ipc.openRelativeDocument(docId, target.path);
+      if (!target.anchor) return;
+      const data = await ipc.readDocument(opened);
+      const line = findAnchorLine(data.body, target.anchor);
+      if (line === null) return;
+      await ipc.jumpWindowLine(desktop.label, opened, line);
+    })().catch(error => this.onError(error, docId));
+  }
+
+  /** Scroll this viewport to the heading an `#anchor` names and flash the line. */
+  private jumpToHeading(heading: string) {
+    const tabId = this.visible?.tabId;
+    if (tabId === undefined) return;
+    const line = findAnchorLine(this.view.state.doc.toString(), heading);
+    if (line === null) {
+      this.onError(new Error(t("本文没有该标题。", "This document has no such heading.")), this.visible?.docId ?? null);
+      return;
+    }
+    moveToLine(this, tabId, line);
+  }
 
   /**
    * Ctrl+Shift+V pastes without the source's formatting noise.
@@ -584,6 +645,7 @@ export class TabPool implements EditorPort {
     this.view.scrollDOM.removeEventListener("scroll", this.pump.onScroll);
     this.view.contentDOM.removeEventListener("paste", this.onPaste, true);
     this.view.contentDOM.removeEventListener("keydown", this.onKeyDown, true);
+    this.view.contentDOM.removeEventListener("click", this.onLinkClick, true);
     this.view.destroy();
   }
 }

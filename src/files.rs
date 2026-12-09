@@ -1088,6 +1088,291 @@ pub fn save_document_image(base_dir: &Path, bytes: &[u8]) -> Result<String> {
     Err(tr("无法保存图片。", "The image could not be saved.").into())
 }
 
+/* ------------------------------------------------------------- scratch assets */
+
+/// Where a scratch document keeps the screenshots pasted before it had a file:
+/// `<data_dir>/scratch-assets/<doc_id>`.
+pub fn scratch_asset_dir(data_dir: &Path, doc_id: i64) -> PathBuf {
+    data_dir.join("scratch-assets").join(doc_id.to_string())
+}
+
+fn prepare_scratch_dir(base: &Path) -> Result<()> {
+    fs::create_dir_all(base)?;
+    let metadata = fs::symlink_metadata(base)?;
+    if crate::folders::is_disallowed_reparse_point_with_meta(base, &metadata)? {
+        return Err(tr(
+            "图片暂存目录是链接，已拒绝写入。",
+            "The image scratch folder is a link; writing into it was refused.",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Store a pasted screenshot for a document that has no file on disk yet.
+pub fn save_scratch_image(data_dir: &Path, doc_id: i64, bytes: &[u8]) -> Result<String> {
+    let base = scratch_asset_dir(data_dir, doc_id);
+    prepare_scratch_dir(&base)?;
+    save_document_image(&base, bytes)
+}
+
+/// Read one scratch screenshot back; the same sandbox rules as a linked document apply.
+pub fn read_scratch_asset(data_dir: &Path, doc_id: i64, relative: &str) -> Result<String> {
+    read_document_asset(&scratch_asset_dir(data_dir, doc_id), relative)
+}
+
+/// Remove the scratch folder of a document, and its parent when it is left empty.
+///
+/// A junction or symlink squatting on that path is unlinked itself, never traversed, so the
+/// cleanup can never delete anything outside the data directory.
+pub fn remove_scratch_assets(data_dir: &Path, doc_id: i64) -> Result<()> {
+    let base = scratch_asset_dir(data_dir, doc_id);
+    let Ok(metadata) = fs::symlink_metadata(&base) else {
+        return Ok(());
+    };
+    if crate::folders::is_disallowed_reparse_point_with_meta(&base, &metadata)? {
+        let _ = fs::remove_dir(&base);
+        return Ok(());
+    }
+    fs::remove_dir_all(&base)?;
+    if let Some(parent) = base.parent() {
+        // Only succeeds while the folder is empty, which is exactly the intent.
+        let _ = fs::remove_dir(parent);
+    }
+    Ok(())
+}
+
+/// One plain image file name: no separators, no `..`, and a whitelisted extension.
+fn is_asset_file_name(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    let path = Path::new(name);
+    let mut components = path.components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        return false;
+    }
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| asset_mime(extension).is_some())
+}
+
+fn numbered_asset_name(name: &str, attempt: u32) -> String {
+    let path = Path::new(name);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("image");
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("png");
+    format!("{stem}-{attempt}.{extension}")
+}
+
+/// Every image in `<dir>/assets` that no Markdown body in `dir` mentions.
+///
+/// The test is deliberately conservative: a name that appears anywhere in any body counts as
+/// referenced, so a shared stem (`img-1.png` inside `img-10.png`) can only ever keep a file,
+/// never delete one that is still in use.
+pub fn unused_assets(dir: &Path, bodies: &[String]) -> Result<Vec<String>> {
+    let assets = dir.join("assets");
+    if !assets.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&assets)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_asset_file_name(&name) {
+            continue;
+        }
+        names.push(name);
+    }
+    names.sort();
+    Ok(names
+        .into_iter()
+        .filter(|name| !bodies.iter().any(|body| body.contains(name.as_str())))
+        .collect())
+}
+
+/// Delete plain image names below `<dir>/assets`. Every name is validated before any unlink, so
+/// a rejected name can never leave the folder half-cleaned.
+pub fn delete_assets(dir: &Path, names: &[String]) -> Result<usize> {
+    for name in names {
+        if !is_asset_file_name(name) {
+            return Err(tr("图片文件名无效。", "Invalid image file name.").into());
+        }
+    }
+    let assets = dir.join("assets");
+    if !assets.is_dir() {
+        return Ok(0);
+    }
+    let assets = dunce::canonicalize(&assets)?;
+    let mut removed = 0;
+    for name in names {
+        let path = assets.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        fs::remove_file(&path)?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+/// Move the screenshots of a scratch document into `<target_dir>/assets` on first save.
+///
+/// Every copy is read back before its source is unlinked, a name already taken by different
+/// bytes gets a numbered suffix (and is reported, so the caller can rewrite the references),
+/// and an identical file already sitting there is simply adopted.
+pub fn adopt_scratch_assets(
+    data_dir: &Path,
+    doc_id: i64,
+    target_dir: &Path,
+) -> Result<Vec<(String, String)>> {
+    let source = scratch_asset_dir(data_dir, doc_id).join("assets");
+    if !source.is_dir() {
+        remove_scratch_assets(data_dir, doc_id)?;
+        return Ok(Vec::new());
+    }
+    let target = dunce::canonicalize(target_dir)?;
+    let destination = target.join("assets");
+    if let Ok(metadata) = fs::symlink_metadata(&destination) {
+        if crate::folders::is_disallowed_reparse_point_with_meta(&destination, &metadata)? {
+            return Err(tr(
+                "目标图片目录是链接，已拒绝写入。",
+                "The target image folder is a link; the move was refused.",
+            )
+            .into());
+        }
+    }
+    fs::create_dir_all(&destination)?;
+    let mut renames = Vec::new();
+    for entry in fs::read_dir(&source)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_asset_file_name(&name) {
+            continue;
+        }
+        let bytes = fs::read(entry.path())?;
+        let mut chosen = Some(name.clone());
+        let mut attempt = 1u32;
+        while let Some(candidate_name) = chosen.clone() {
+            let candidate = destination.join(&candidate_name);
+            if !candidate.try_exists()? {
+                break;
+            }
+            if fs::read(&candidate).is_ok_and(|existing| existing == bytes) {
+                // The very same image is already there: adopt it and drop the scratch copy.
+                chosen = None;
+                break;
+            }
+            attempt = attempt.saturating_add(1);
+            chosen = (attempt <= 32).then(|| numbered_asset_name(&name, attempt));
+            if chosen.is_none() {
+                return Err(tr(
+                    "目标图片目录中同名文件过多。",
+                    "Too many files with that name in the target image folder.",
+                )
+                .into());
+            }
+        }
+        let Some(chosen) = chosen else {
+            fs::remove_file(entry.path())?;
+            continue;
+        };
+        let path = destination.join(&chosen);
+        fs::write(&path, &bytes)?;
+        if fs::read(&path)? != bytes {
+            return Err(tr(
+                "迁入图片校验失败，已保留暂存副本。",
+                "The copied image failed verification; the scratch copy was kept.",
+            )
+            .into());
+        }
+        fs::remove_file(entry.path())?;
+        if chosen != name {
+            renames.push((name, chosen));
+        }
+    }
+    remove_scratch_assets(data_dir, doc_id)?;
+    Ok(renames)
+}
+
+/// Resolve a relative document link against `base`, confined to `scope`.
+///
+/// `./ch02.md` and `.\\ch02.md` are the usual way to write a sibling link, so the leading current
+/// directory is dropped before the components are checked. Everything else — `..`, a drive
+/// letter, an absolute or UNC path, a symlink, a non-document extension, or a target that leaves
+/// `scope` — is refused before a single byte is read.
+pub fn resolve_relative_link(base: &Path, scope: Option<&Path>, relative: &str) -> Result<PathBuf> {
+    let raw = relative.trim();
+    let raw = raw
+        .strip_prefix("./")
+        .or_else(|| raw.strip_prefix(".\\"))
+        .unwrap_or(raw);
+    let relative = Path::new(raw);
+    ensure_no_reparse_points(base, relative)?;
+    let target = crate::folders::path_in_folder(base, relative)?;
+    let extension = target
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(extension.as_deref(), Some("md" | "txt")) {
+        return Err(tr(
+            "只能打开 .md 或 .txt 链接。",
+            "Only .md and .txt links can be opened.",
+        )
+        .into());
+    }
+    if let Some(scope) = scope {
+        let scope = dunce::canonicalize(scope)?;
+        if !crate::folders::same_path_ci(&target, &scope)
+            && !crate::folders::is_within(&target, &scope)
+        {
+            return Err(tr(
+                "链接指向工作区之外的文件。",
+                "The link points outside the workspace folder.",
+            )
+            .into());
+        }
+    }
+    Ok(target)
+}
+
+/// Refuse a symlink or junction anywhere between `base` and `relative`, before canonicalisation
+/// could silently follow it out of the allowed folder.
+pub fn ensure_no_reparse_points(base: &Path, relative: &Path) -> Result<()> {
+    let mut cursor = dunce::canonicalize(base)?;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(tr("路径无效。", "Invalid path.").into());
+        };
+        cursor.push(name);
+        if let Ok(metadata) = fs::symlink_metadata(&cursor) {
+            if crate::folders::is_disallowed_reparse_point_with_meta(&cursor, &metadata)? {
+                return Err(tr(
+                    "符号链接和目录联接不能在此打开。",
+                    "Symlinks and junctions cannot be opened here.",
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1967,5 +2252,168 @@ mod external_tests {
             assert_eq!(fs::read(&path)?, b"mine after reload");
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod scratch_asset_tests {
+    use super::*;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+
+    #[test]
+    fn scratch_images_are_sandboxed_per_document() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("data");
+        fs::create_dir(&data)?;
+
+        let reference = save_scratch_image(&data, 7, PNG)?;
+        assert!(reference.starts_with("assets/img-") && reference.ends_with(".png"));
+        assert!(read_scratch_asset(&data, 7, &reference)?.starts_with("data:image/png;base64,"));
+        // Another document's sandbox is a different folder entirely.
+        assert!(read_scratch_asset(&data, 8, &reference).is_err());
+        for relative in [
+            "../scratch-assets/7/assets/x.png",
+            "..\\x.png",
+            "assets/../../escape.png",
+            "C://Windows//win.png",
+            "/etc/a.png",
+            "\\\\server\\share\\a.png",
+        ] {
+            assert!(
+                read_scratch_asset(&data, 7, relative).is_err(),
+                "{relative:?} must be refused"
+            );
+        }
+        assert!(save_scratch_image(&data, 7, b"not an image").is_err());
+
+        remove_scratch_assets(&data, 7)?;
+        assert!(!scratch_asset_dir(&data, 7).exists());
+        // Removing something that was never there is a no-op, not an error.
+        remove_scratch_assets(&data, 7)?;
+        Ok(())
+    }
+
+    /// A relative link may only reach a document inside the folder it was written in, and only
+    /// `.md` / `.txt`; everything else is refused before the path is even opened.
+    #[test]
+    fn relative_links_stay_inside_their_folder_and_stay_documents() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let book = root.path().join("book");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(book.join("sub"))?;
+        fs::create_dir(&outside)?;
+        fs::write(book.join("ch02.md"), "# 二")?;
+        fs::write(book.join("sub").join("a.txt"), "a")?;
+        fs::write(book.join("run.exe"), "bin")?;
+        fs::write(outside.join("secret.md"), "# secret")?;
+
+        let sibling = resolve_relative_link(&book, Some(&book), "./ch02.md")?;
+        assert_eq!(sibling, dunce::canonicalize(book.join("ch02.md"))?);
+        let nested = resolve_relative_link(&book, Some(book.as_path()), "sub/a.txt")?;
+        assert_eq!(nested, dunce::canonicalize(book.join("sub").join("a.txt"))?);
+        // `.\` is the same sibling link written by a Windows-minded author.
+        assert_eq!(
+            resolve_relative_link(&book, None, ".\\ch02.md")?,
+            dunce::canonicalize(book.join("ch02.md"))?
+        );
+
+        for relative in [
+            "../outside/secret.md",
+            "..\\outside\\secret.md",
+            "C:////Windows////win.ini",
+            "/etc/passwd.md",
+            "\\\\server\\share\\a.md",
+            "run.exe",
+            "ch02",
+            "",
+        ] {
+            assert!(
+                resolve_relative_link(&book, Some(&book), relative).is_err(),
+                "{relative:?} must be refused"
+            );
+        }
+        // Even a legitimate target is refused when the scope is a narrower, different folder.
+        assert!(resolve_relative_link(&book, Some(&outside), "./ch02.md").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn adopting_scratch_images_never_overwrites_a_different_file() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("data");
+        let target = root.path().join("book");
+        fs::create_dir_all(&data)?;
+        fs::create_dir_all(target.join("assets"))?;
+
+        let reference = save_scratch_image(&data, 3, PNG)?;
+        let name = reference.trim_start_matches("assets/").to_owned();
+        let taken = b"\x89PNG\r\n\x1a\nanother image";
+        fs::write(target.join("assets").join(&name), taken)?;
+
+        let renames = adopt_scratch_assets(&data, 3, &target)?;
+        assert_eq!(renames.len(), 1);
+        let (old, new) = renames[0].clone();
+        assert_eq!(old, name);
+        assert_eq!(new, numbered_asset_name(&name, 2));
+        assert_eq!(fs::read(target.join("assets").join(&new))?, PNG);
+        assert_eq!(fs::read(target.join("assets").join(&name))?, taken);
+        assert!(!scratch_asset_dir(&data, 3).exists());
+
+        // The identical image is adopted under its own name, with no rename to report.
+        let again = save_scratch_image(&data, 4, PNG)?;
+        let again_name = again.trim_start_matches("assets/").to_owned();
+        fs::write(target.join("assets").join(&again_name), PNG)?;
+        assert!(adopt_scratch_assets(&data, 4, &target)?.is_empty());
+        assert_eq!(fs::read(target.join("assets").join(&again_name))?, PNG);
+        assert!(!scratch_asset_dir(&data, 4).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn unused_images_are_found_without_touching_a_shared_one() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("book");
+        fs::create_dir_all(dir.join("assets"))?;
+        for name in ["used.png", "shared.png", "orphan.png"] {
+            fs::write(dir.join("assets").join(name), PNG)?;
+        }
+        fs::write(dir.join("assets").join("notes.txt"), "text")?;
+
+        let bodies = vec![
+            "chapter one ![](assets/used.png)".to_owned(),
+            "another chapter ![](assets/shared.png)".to_owned(),
+        ];
+        assert_eq!(unused_assets(&dir, &bodies)?, vec!["orphan.png".to_owned()]);
+        assert_eq!(
+            unused_assets(&dir, &[])?,
+            vec![
+                "orphan.png".to_owned(),
+                "shared.png".to_owned(),
+                "used.png".to_owned()
+            ]
+        );
+        assert!(unused_assets(&root.path().join("missing"), &[])?.is_empty());
+
+        for bad in [
+            "../orphan.png",
+            "sub/orphan.png",
+            "..\\orphan.png",
+            "orphan.exe",
+            "..",
+            "",
+            "assets/orphan.png",
+        ] {
+            assert!(
+                delete_assets(&dir, &[bad.to_owned()]).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        assert!(dir.join("assets").join("orphan.png").exists());
+        assert_eq!(delete_assets(&dir, &["orphan.png".to_owned()])?, 1);
+        assert!(!dir.join("assets").join("orphan.png").exists());
+        assert!(dir.join("assets").join("used.png").is_file());
+        assert!(dir.join("assets").join("shared.png").is_file());
+        Ok(())
     }
 }

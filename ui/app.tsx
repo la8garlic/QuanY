@@ -14,11 +14,12 @@ import { useOverlayStack } from "./hooks/use-overlay-stack";
 import { usePrintExpand } from "./hooks/use-print-expand";
 import { useReadingView } from "./hooks/use-reading-view";
 import { useWindowSession } from "./hooks/use-window-session";
+import { findAnchorLine } from "./editor/context-detect";
 import { editorContextMenu } from "./editor/editor-context-menu";
 import { refreshPipes, runSelectionPipe } from "./editor/pipe-runner";
 import { documentExtension, fileName, stripExtension } from "./formats";
 import { errorText, locale, t } from "./i18n";
-import { desktop, ipc, type DefaultAppStatus, type DocId, type TabId } from "./ipc";
+import { desktop, ipc, OPEN_DOCUMENT_EVENT, setAssetDocument, type DefaultAppStatus, type DocId, type TabId } from "./ipc";
 import { buildTreeRows, type TreeRow } from "./navigation/folder-tree";
 import { MarginOutline } from "./navigation/margin-outline";
 import { useOutline, usePublishOutline, type OutlineState } from "./navigation/use-outline";
@@ -197,6 +198,9 @@ export function App() {
   // A scroll position belongs to one document and one visit: a new tab, or leaving the reader,
   // must not leave a stale heading lit in the outline or published to the outline window.
   useEffect(() => { setReaderLine(null); }, [activeId, overlays.reading]);
+  // A draft's screenshots live in the host's sandbox, so images resolve against whatever document
+  // is visible rather than only against a file that already exists on disk.
+  useEffect(() => { setAssetDocument(activeId); }, [activeId]);
 
   const canMerge = windows.some(window => window.id !== desktop.label);
   /** The reminder only exists while something is actually wrong, and only until it is dismissed. */
@@ -209,6 +213,35 @@ export function App() {
   );
   const syncCount = active ? currentWindows.reduce((total, window) =>
     total + window.tabs.filter(tab => tab.doc_id === active.docId).length, 0) : 0;
+
+  /**
+   * Follow a relative document link clicked in the reading view or the split preview.
+   *
+   * The page raises a window event instead of importing the IPC layer, so a `.txt`-only window
+   * still never loads the Markdown engine. The newest handler is kept in a ref, so the listener
+   * is registered once and never goes stale.
+   */
+  const followLink = useRef<(path: string, anchor: string | null) => void>(() => {});
+  followLink.current = (path, anchor) => {
+    if (activeId === null || !editor) return;
+    run(async () => {
+      const opened = await ipc.openRelativeDocument(activeId, path);
+      if (!anchor) return;
+      const data = await ipc.readDocument(opened);
+      const line = findAnchorLine(data.body, anchor);
+      if (line === null) return;
+      await ipc.jumpWindowLine(desktop.label, opened, line);
+    }, activeId);
+  };
+  useEffect(() => {
+    const receive = (event: Event) => {
+      const detail = (event as CustomEvent<{ path?: unknown; anchor?: unknown }>).detail;
+      if (!detail || typeof detail.path !== "string") return;
+      followLink.current(detail.path, typeof detail.anchor === "string" ? detail.anchor : null);
+    };
+    window.addEventListener(OPEN_DOCUMENT_EVENT, receive);
+    return () => window.removeEventListener(OPEN_DOCUMENT_EVENT, receive);
+  }, []);
 
   /* ----------------------------------------------------------- window chrome */
 
@@ -310,6 +343,7 @@ export function App() {
       openFind: replace => overlays.openFind(replace),
       openSnapshots: () => overlays.openControl("snapshots"),
       openFolderSearch,
+      openLinkTarget: target => editor.openLinkTarget(target, docId),
       // Open a standard mergeable editor window landed right on the clicked offset.
       cloneToWindowAt: at => run(async () => {
         await pool.current!.save(tabId, null, false);
@@ -328,8 +362,11 @@ export function App() {
     }, x, y)));
   }
 
-  /** The document id images resolve against: a draft has no folder on disk. */
-  const assetDocId = active && !active.summary.is_draft ? active.docId : null;
+  /**
+   * The document id images resolve against. A draft keeps its screenshots in the host's sandbox,
+   * so it is just as valid a target as a file on disk.
+   */
+  const assetDocId = active ? active.docId : null;
 
   /**
    * Print. A Markdown page is rendered into the hidden print sheet first, so paper carries the
@@ -399,7 +436,7 @@ export function App() {
   const commandContext: CommandContext = {
     layout: layout!, windows, prefs, activeId, activeTabId, activeTab, activeSummary,
     reading: overlays.reading, markdownActive, canMerge, outlineOpen, actions, run,
-    openControl: overlays.openControl, openFolder, changePreference, chooseFontPreset,
+    openControl: overlays.openControl, openFolder, changePreference, chooseFontPreset, notify,
     toggleFocusMode, openElsewhere, readOnly, checkpoint, openAdjacent, formatProse,
     detach, openConvert: overlays.openConvert, openDelete: overlays.openDelete,
     toggleReading: reading.toggle,
@@ -548,13 +585,13 @@ export function App() {
         <div id="md-print-sheet" aria-hidden="true" />
         {splitMode && active && editor && (
           <Suspense fallback={null}>
-            <MarkdownSplit key={active.tabId} editor={editor} docId={active.summary.is_draft ? null : active.docId} />
+            <MarkdownSplit key={active.tabId} editor={editor} docId={active.docId} />
           </Suspense>
         )}
         {layout && !layout.tabs.length && <button className="empty-editor" data-chrome type="button" onClick={create}><FileText />{t("新建草稿", "New draft")}</button>}
         {overlays.reading && markdownActive && active && (
           <Suspense fallback={null}>
-            <MarkdownReader key={active.tabId} body={readerBody} docId={active.summary.is_draft ? null : active.docId} scrollFraction={reading.scroll.current}
+            <MarkdownReader key={active.tabId} body={readerBody} docId={active.docId} scrollFraction={reading.scroll.current}
               shortcut={prefs.shortcuts.toggleReading} outlineOpen={outlineOpen}
               onToggleOutline={() => openOutlinePanel(ipc.toggleOutlineWindow)}
               onActiveLineChange={setReaderLine}
@@ -598,7 +635,7 @@ export function App() {
             compare={() => { setDiskCompare(null); overlays.openControl("snapshots"); }} />
         )}
       </section>
-      {editor && <StatusBar editor={editor} active={active} metric={prefs.status_metric} activeFormat={activeFormat}
+      {editor && <StatusBar editor={editor} active={active} metric={prefs.status_metric} goal={prefs.daily_word_goal} activeFormat={activeFormat}
         markdownActive={markdownActive} mdEditMode={prefs.md_edit_mode} reading={overlays.reading} dirty={dirty}
         typewriter={prefs.typewriter}
         syncCount={syncCount} pathLabel={pathLabel}
@@ -608,6 +645,8 @@ export function App() {
         onConvert={overlays.openConvert} onToggleDraftFormat={docId => editor.toggleDraftFormat(docId)}
         onToggleStats={overlays.toggleStats} />}
       {overlays.statsOpen && editor && <StatsPopup editor={editor} metric={prefs.status_metric}
+        goal={prefs.daily_word_goal}
+        setGoal={next => run(() => changePreference("daily_word_goal", next))}
         chooseMetric={(next: StatusMetric) => run(() => changePreference("status_metric", next))} close={overlays.closeStats} />}
       {overlays.menu && <Popup menu={overlays.menu} close={overlays.closeMenu} />}
       <Suspense fallback={null}>

@@ -14,10 +14,17 @@ use crate::{
 };
 use std::io::Write;
 use std::path::Path;
-use tauri::{AppHandle, WebviewWindow};
+use tauri::{AppHandle, Manager, WebviewWindow};
 
 /// Upper bound on one exported page: a standalone document with inlined images stays far below.
 const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
+
+/// The data directory of this run; the scratch image sandbox lives under it.
+fn data_dir(app: &AppHandle) -> std::path::PathBuf {
+    app.state::<crate::runtime::RuntimeProfile>()
+        .data_dir
+        .clone()
+}
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn open_data_dir(
@@ -145,7 +152,8 @@ mod tests {
 }
 
 /// Markdown images are resolved against the folder of a document that is open in this window.
-/// The path never leaves that folder, so a crafted `.md` cannot read arbitrary files.
+/// The path never leaves that folder, so a crafted `.md` cannot read arbitrary files. A scratch
+/// document has no folder yet, so its images come from the per-document scratch sandbox instead.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn read_document_asset(
     app: AppHandle,
@@ -155,21 +163,26 @@ pub async fn read_document_asset(
 ) -> Ipc<String> {
     windows::require_editor(&window)?;
     let id = window.label().to_owned();
-    with_library(app, move |_, _, Session { db, tracked }| {
+    with_library(app, move |app, _, Session { db, tracked }| {
         session::require(db, &id)?.tab_position(doc_id)?;
-        let path = tracked
-            .save_path(db, doc_id)?
-            .ok_or("Save this scratch document first")?;
-        let base_dir = path
-            .parent()
-            .ok_or("The document has no parent directory")?
-            .to_owned();
-        files::read_document_asset(&base_dir, &relative_path)
+        match tracked.save_path(db, doc_id)? {
+            Some(path) => {
+                let base_dir = path
+                    .parent()
+                    .ok_or("The document has no parent directory")?
+                    .to_owned();
+                files::read_document_asset(&base_dir, &relative_path)
+            }
+            None => files::read_scratch_asset(&data_dir(app), doc_id, &relative_path),
+        }
     })
     .await
 }
 
-/// Store a pasted screenshot beside a linked, writable document and return `assets/<name>`.
+/// Store a pasted screenshot and return `assets/<name>`.
+///
+/// A linked document keeps its images beside its file; a scratch document keeps them in
+/// `<data_dir>/scratch-assets/<doc_id>` until it is named, when they are moved next to the file.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn save_document_image(
     app: AppHandle,
@@ -179,19 +192,169 @@ pub async fn save_document_image(
 ) -> Ipc<String> {
     windows::require_editor(&window)?;
     let id = window.label().to_owned();
-    with_library(app, move |_, _, Session { db, tracked }| {
+    with_library(app, move |app, _, Session { db, tracked }| {
         session::require(db, &id)?.tab_position(doc_id)?;
         if !documents::is_document_writable(db, &id, doc_id)? {
             return Err("Cannot add images to a read-only tab".into());
         }
-        let path = tracked
-            .save_path(db, doc_id)?
-            .ok_or("Save this scratch document first")?;
-        let base_dir = path
-            .parent()
-            .ok_or("The document has no parent directory")?
-            .to_owned();
-        files::save_document_image(&base_dir, &bytes)
+        match tracked.save_path(db, doc_id)? {
+            Some(path) => {
+                let base_dir = path
+                    .parent()
+                    .ok_or("The document has no parent directory")?
+                    .to_owned();
+                files::save_document_image(&base_dir, &bytes)
+            }
+            None => files::save_scratch_image(&data_dir(app), doc_id, &bytes),
+        }
     })
     .await
+}
+
+/// The folder of a linked document, proven to be a real `.md` file in this window.
+fn markdown_dir(
+    db: &rusqlite::Connection,
+    tracked: &mut crate::tracking::TrackedFiles,
+    window: &str,
+    doc_id: i64,
+) -> crate::error::Result<std::path::PathBuf> {
+    session::require(db, window)?.tab_position(doc_id)?;
+    let path = tracked
+        .save_path(db, doc_id)?
+        .ok_or("Save this scratch document first")?;
+    if !path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+    {
+        return Err("Images are only cleaned for Markdown documents".into());
+    }
+    path.parent()
+        .map(std::path::Path::to_path_buf)
+        .ok_or_else(|| "The document has no parent directory".into())
+}
+
+/// Every Markdown body in `dir`, preferring the library copy over the one on disk.
+///
+/// The library always holds the newest text — an unsaved paragraph may already reference a
+/// freshly pasted image — so a document with a row is read from there and only a `.md` no row
+/// knows about falls back to the file itself.
+fn markdown_bodies(db: &rusqlite::Connection, dir: &Path) -> crate::error::Result<Vec<String>> {
+    let mut bodies = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+        {
+            continue;
+        }
+        let canonical = dunce::canonicalize(&path)?;
+        let body = match documents::find_id_by_path(db, &canonical)? {
+            Some(id) => crate::chunks::read_body(db, id)?,
+            None => crate::text::Text::read(&std::fs::read(&path)?)?.body,
+        };
+        bodies.push(body);
+    }
+    Ok(bodies)
+}
+
+/// Image files in `<document folder>/assets` that no Markdown document in that folder mentions.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_unused_assets(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+) -> Ipc<Vec<String>> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    with_library(app, move |_, _, Session { db, tracked }| {
+        let dir = markdown_dir(db, tracked, &id, doc_id)?;
+        let bodies = markdown_bodies(db, &dir)?;
+        files::unused_assets(&dir, &bodies)
+    })
+    .await
+}
+
+/// Delete the given unused images; every name is a bare file name, checked before any unlink.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn delete_unused_assets(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    names: Vec<String>,
+) -> Ipc<usize> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    with_library(app, move |_, _, Session { db, tracked }| {
+        let dir = markdown_dir(db, tracked, &id, doc_id)?;
+        files::delete_assets(&dir, &names)
+    })
+    .await
+}
+
+#[cfg(test)]
+mod asset_cleanup_tests {
+    use super::*;
+    use crate::storage::{Library, Session};
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+
+    /// An image referenced only from the *library* copy of another chapter is still in use, so a
+    /// neighbour's unsaved paragraph must never turn a live screenshot into an orphan.
+    #[test]
+    fn unused_images_respect_every_markdown_body_in_the_folder() -> crate::error::Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path(), root.path(), false)?;
+        let chapter = root.path().join("ch01.md");
+        let neighbour = root.path().join("ch02.md");
+        std::fs::write(&chapter, "# 一\n\n![](assets/live.png)\n")?;
+        std::fs::write(&neighbour, "# 二\n")?;
+        std::fs::create_dir(root.path().join("assets"))?;
+        for name in ["live.png", "unused.png", "db-only.png"] {
+            std::fs::write(root.path().join("assets").join(name), PNG)?;
+        }
+
+        library.access(|Session { db, tracked }| {
+            let first = files::open_disk_file(db, tracked, &chapter)?.id;
+            let second = files::open_disk_file(db, tracked, &neighbour)?.id;
+            // An unsaved paragraph in the *other* chapter references one more image.
+            crate::storage::replace_content(db, second, "# 二\n\n![](assets/db-only.png)")?;
+
+            // A window with no session row in this test simply has no document to clean.
+            assert!(markdown_dir(db, tracked, "editor-1", first).is_err());
+
+            let bodies = markdown_bodies(db, root.path())?;
+            assert_eq!(bodies.len(), 2);
+            assert_eq!(
+                files::unused_assets(root.path(), &bodies)?,
+                vec!["unused.png".to_owned()]
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn delete_refuses_any_name_that_is_not_a_bare_image_file() -> crate::error::Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("assets"))?;
+        std::fs::write(root.path().join("assets").join("orphan.png"), PNG)?;
+        for bad in ["../orphan.png", "assets/orphan.png", "orphan.exe", ".."] {
+            assert!(
+                files::delete_assets(root.path(), &[bad.to_owned()]).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            files::delete_assets(root.path(), &["orphan.png".to_owned()])?,
+            1
+        );
+        assert!(!root.path().join("assets").join("orphan.png").exists());
+        Ok(())
+    }
 }

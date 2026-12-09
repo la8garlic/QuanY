@@ -17,27 +17,141 @@ import { detailedStats, type DetailedStats } from "../statistics";
 import type { TabPool } from "../tabs";
 import type { TabSession } from "../editor/session";
 
+/* ------------------------------------------------------------ daily progress */
+
+/**
+ * Words written today, kept in memory and mirrored into `localStorage` under the local date.
+ *
+ * The counter is a pure frontend convenience: it is never stored in the library, so no command,
+ * no schema and no database write is involved. Writes are coalesced, and a record from an earlier
+ * day is discarded the first time it is read, which is what makes the number reset at midnight.
+ */
+const DAILY_KEY = "quany.daily-words";
+/** How long a burst of typing may run before the record is written once. */
+const DAILY_WRITE_MS = 900;
+
+interface DailyRecord { date: string; words: number }
+
+function todayStamp(): string {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+}
+
+function readDaily(): DailyRecord {
+  const today = todayStamp();
+  try {
+    const raw = window.localStorage.getItem(DAILY_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { date?: unknown; words?: unknown };
+      if (parsed.date === today && typeof parsed.words === "number" && Number.isFinite(parsed.words)) {
+        return { date: today, words: Math.max(0, Math.round(parsed.words)) };
+      }
+    }
+  } catch {
+    // Private mode, or a record this build cannot read: start the day from zero.
+  }
+  return { date: today, words: 0 };
+}
+
+let daily = readDaily();
+let dailyWriteTimer: number | undefined;
+const dailyListeners = new Set<() => void>();
+
+function persistDailySoon() {
+  window.clearTimeout(dailyWriteTimer);
+  dailyWriteTimer = window.setTimeout(() => {
+    try { window.localStorage.setItem(DAILY_KEY, JSON.stringify(daily)); } catch { /* private mode */ }
+  }, DAILY_WRITE_MS);
+}
+
+/** The words written today; a stale record is dropped the moment the date changes. */
+function dailyWords(): number {
+  const today = todayStamp();
+  if (daily.date !== today) daily = { date: today, words: 0 };
+  return daily.words;
+}
+
+/** Record a net change of this session's own typing. */
+function recordDailyWords(delta: number) {
+  if (!delta) return;
+  const today = todayStamp();
+  const base = daily.date === today ? daily.words : 0;
+  const words = Math.max(0, base + delta);
+  if (words === base && daily.date === today) return;
+  daily = { date: today, words };
+  for (const listener of dailyListeners) listener();
+  persistDailySoon();
+}
+
+function subscribeDaily(listener: () => void) {
+  dailyListeners.add(listener);
+  return () => { dailyListeners.delete(listener); };
+}
+
+function useDailyWords() {
+  return useSyncExternalStore(subscribeDaily, dailyWords);
+}
+
+/** 0–100, never past a full bar, and only meaningful once a goal exists. */
+function goalPercent(words: number, goal: number) {
+  return goal > 0 ? Math.min(100, Math.round((words / goal) * 100)) : 0;
+}
+
 /** The live figure in the strip: words or non-space characters, depending on the preference. */
-function WordCount({ editor, metric, open, toggle }: {
-  editor: TabPool; metric: StatusMetric; open: boolean; toggle(): void;
+function WordCount({ editor, metric, goal, open, toggle }: {
+  editor: TabPool; metric: StatusMetric; goal: number; open: boolean; toggle(): void;
 }) {
   const stats = useSyncExternalStore(editor.subscribeStats, editor.getStats);
+  const today = useDailyWords();
+  /**
+   * The figure the previous render saw, with the document it came from. Only a change *within*
+   * one document is writing; switching tabs, loading a document or opening a window must never
+   * be mistaken for a thousand new words.
+   */
+  const seen = useRef<{ docId: DocId | null; count: number } | null>(null);
+  useEffect(() => {
+    if (!stats) return;
+    const docId = editor.activeDocId;
+    const previous = seen.current;
+    seen.current = { docId, count: stats.字数 };
+    if (!previous || previous.docId !== docId) return;
+    recordDailyWords(stats.字数 - previous.count);
+  }, [editor, stats]);
   if (!stats) return null;
   const words = metric === "words";
   const selected = words ? stats.选区词数 : stats.选区;
   const total = words ? stats.词数 : stats.字数;
-  return <button type="button" className="word-count" aria-expanded={open} aria-haspopup="dialog"
-    aria-label={t("字数统计", "Word count")} onClick={toggle}>
-    {selected > 0 ? selected.toLocaleString(locale) + " / " : ""}{total.toLocaleString(locale)}
-    {words ? t(" 字", " words") : t(" 字符", " chars")}
-  </button>;
+  const percent = goalPercent(today, goal);
+  return <>
+    <button type="button" className="word-count" aria-expanded={open} aria-haspopup="dialog"
+      aria-label={t("字数统计", "Word count")} onClick={toggle}>
+      {selected > 0 ? selected.toLocaleString(locale) + " / " : ""}{total.toLocaleString(locale)}
+      {words ? t(" 字", " words") : t(" 字符", " chars")}
+    </button>
+    {goal > 0 && <span className="goal-chip" title={t("今日写作目标进度", "Today's progress toward your daily goal")}>
+      · {t("今日", "today")} {percent}%
+    </span>}
+  </>;
 }
 
 /** The full breakdown, computed only while the popover is open. */
-export function StatsPopup({ editor, metric, chooseMetric, close }: {
-  editor: TabPool; metric: StatusMetric; chooseMetric(next: StatusMetric): void; close(): void;
+export function StatsPopup({ editor, metric, chooseMetric, goal, setGoal, close }: {
+  editor: TabPool; metric: StatusMetric; chooseMetric(next: StatusMetric): void;
+  goal: number; setGoal(next: number): void; close(): void;
 }) {
   const stats = useSyncExternalStore(editor.subscribeStats, editor.getStats);
+  const today = useDailyWords();
+  const [draft, setDraft] = useState(String(goal));
+  useEffect(() => { setDraft(String(goal)); }, [goal]);
+  /** Commit on blur or Enter: a number between 0 and 500 000, exactly like the host's guard. */
+  const commitGoal = () => {
+    const parsed = Number(draft.trim());
+    if (!Number.isFinite(parsed)) { setDraft(String(goal)); return; }
+    const next = Math.max(0, Math.min(500_000, Math.round(parsed)));
+    setDraft(String(next));
+    if (next !== goal) setGoal(next);
+  };
+  const percent = goalPercent(today, goal);
   // The breakdown walks the whole document, so it is computed when the popover opens and then
   // refreshed on a short delay — never on the typing path.
   const [detail, setDetail] = useState(() => {
@@ -83,6 +197,32 @@ export function StatsPopup({ editor, metric, chooseMetric, close }: {
           {detail.selection ? ` · ${t("选区约", "selection about")} ${detail.selection.readingMinutes} ${t("分钟", "min")}` : ""}
         </p>
       </>}
+      {/* One quiet row: the goal is opt-in, so it never takes more space than a single line. */}
+      <div className="goal-row" role="group" aria-label={t("今日写作目标", "Daily writing goal")}>
+        <span className="goal-label">{t("今日写作目标", "Daily writing goal")}</span>
+        <input className="goal-input" type="number" inputMode="numeric" min={0} max={500000} step={100}
+          value={draft} aria-label={t("今日写作目标（字）", "Daily word goal")}
+          onChange={event => setDraft(event.target.value)}
+          onBlur={commitGoal}
+          onKeyDown={event => {
+            if (event.key !== "Enter") return;
+            event.preventDefault();
+            commitGoal();
+          }} />
+        {[0, 1000, 2000, 5000].map(preset => (
+          <button type="button" key={preset} aria-pressed={goal === preset}
+            onClick={() => { setDraft(String(preset)); if (preset !== goal) setGoal(preset); }}>
+            {preset === 0 ? t("关闭", "Off") : preset.toLocaleString(locale)}
+          </button>
+        ))}
+      </div>
+      {goal > 0 && <>
+        <div className="goal-progress" role="progressbar" aria-valuemin={0} aria-valuemax={goal}
+          aria-valuenow={Math.min(today, goal)} aria-label={t("今日进度", "Today's progress")}>
+          <span style={{ width: percent + "%" }} />
+        </div>
+        <p className="goal-note">{today.toLocaleString(locale)} / {goal.toLocaleString(locale)} · {percent}%</p>
+      </>}
       <div className="stats-footer" role="group" aria-label={t("状态栏显示口径", "Status bar metric")}>
         <span>{t("状态栏显示", "Status bar shows")}</span>
         <button type="button" aria-pressed={metric === "words"} onClick={() => chooseMetric("words")}>{t("写作字数", "Words")}</button>
@@ -98,6 +238,8 @@ export interface StatusBarProps {
   /** The visible viewport, or `null` while it is still loading. */
   active: TabSession | null;
   metric: StatusMetric;
+  /** Today's writing goal in words; `0` means no goal and no extra chrome at all. */
+  goal: number;
   activeFormat: DocumentExtension;
   markdownActive: boolean;
   /** Live preview (Typora) or source beside a live preview. */
@@ -171,7 +313,7 @@ export function StatusBar(props: StatusBarProps) {
           onClick={() => props.onConvert(active!.docId)}>{encodingName(active!.summary.encoding)}</button>}
       </div>
       <ExternalStatus />
-      <WordCount editor={editor} metric={metric} open={props.statsOpen} toggle={props.onToggleStats} />
+      <WordCount editor={editor} metric={metric} goal={props.goal} open={props.statsOpen} toggle={props.onToggleStats} />
     </footer>
   );
 }
