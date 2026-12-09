@@ -163,7 +163,7 @@ mod tests {
     #[test]
     fn pinned_snapshots_are_never_trimmed_automatically() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             let id = insert_scratch(db)?;
             let mut pin_seq = 0;
@@ -201,7 +201,7 @@ mod tests {
     #[test]
     fn update_meta_renames_and_pins_without_touching_the_body() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             let id = insert_scratch(db)?;
             chunks::replace_body(db, id, "正文")?;
@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn empty_force_snapshot_still_records_a_row() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             let id = insert_scratch(db)?;
             checkpoint_with_meta(db, id, true, "agent:claude", "", false)?;
@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn milestone_with_identical_body_is_recorded_when_metadata_differs() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             let id = insert_scratch(db)?;
             chunks::replace_body(db, id, "同文稿")?;
@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn pinned_snapshots_do_not_consume_unpinned_retention_quota() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             let id = insert_scratch(db)?;
             for index in 0..RETENTION {

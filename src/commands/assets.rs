@@ -385,7 +385,7 @@ mod asset_cleanup_tests {
     #[test]
     fn unused_images_respect_every_markdown_body_in_the_folder() -> crate::error::Result<()> {
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         let chapter = root.path().join("ch01.md");
         let neighbour = root.path().join("ch02.md");
         std::fs::write(&chapter, "# 一\n\n![](assets/live.png)\n")?;

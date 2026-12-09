@@ -638,7 +638,7 @@ mod tests {
             )?;
         }
 
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         assert!(
             dir.path().join("quany.sqlite3.v3.bak").is_file(),
             "a v3 library is copied aside before it is altered"
