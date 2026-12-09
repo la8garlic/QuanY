@@ -127,7 +127,8 @@ export function LegacyCleanup(props: LegacyCleanupProps) {
   const items = report?.items ?? [];
   const selectedItems = items.filter(item => selected.has(item.id));
   const runningCount = new Set(selectedItems.flatMap(item => item.running_pids)).size;
-  const exeCount = selectedItems.filter(item => item.exe_path).length;
+  const exeCount = selectedItems.filter(item => item.exe_path && item.kind !== "broken_reference").length;
+  const brokenRefCount = selectedItems.filter(item => item.kind === "broken_reference").length;
   const dataCount = selectedItems.filter(item => item.kind === "orphan_data" || deleteData.has(item.id)).length;
   const failures = results.filter(result => !result.ok).length;
 
@@ -155,13 +156,19 @@ export function LegacyCleanup(props: LegacyCleanupProps) {
     {report && (report.autostart.legacy_entries.length > 0 || report.association_stale_refs.length > 0) && <div className="legacy-alert">
       <strong>{t("注册表中的旧引用", "Stale registry references")}</strong>
       {report.autostart.legacy_entries.length > 0 && <ul className="legacy-list">
-        {report.autostart.legacy_entries.map(entry => <li key={entry.source + entry.location}>
-          <div className="legacy-tags">
-            <span>{t("旧自启项", "Old startup entry")}</span>
-            <span>{entry.name}</span>
-          </div>
-          <code title={entry.location}>{entry.location}</code>
-        </li>)}
+        {report.autostart.legacy_entries.map(entry => {
+          const target = entry.executable ?? entry.command;
+          return <li key={`${entry.source}:${entry.location}:${entry.name}`}>
+            <div className="legacy-tags">
+              <span>{t("旧自启项", "Old startup entry")}</span>
+              <span>{entry.name}</span>
+              <span className={entry.executable_exists ? "ok" : "stale"}>
+                {entry.executable_exists ? t("文件仍存在", "File still exists") : t("路径已失效", "Path is missing")}
+              </span>
+            </div>
+            {target && <code title={target}>{target}</code>}
+          </li>;
+        })}
       </ul>}
       {report.association_stale_refs.length > 0 && <ul className="legacy-list">
         {report.association_stale_refs.map(ref => <li key={ref.registry_key}>
@@ -170,12 +177,12 @@ export function LegacyCleanup(props: LegacyCleanupProps) {
         </li>)}
       </ul>}
       <div className="legacy-actions">
-        <button className="panel-button" type="button" disabled={busy} onClick={clearStartup}>
+        {report.autostart.legacy_entries.length > 0 && <button className="panel-button" type="button" disabled={busy} onClick={clearStartup}>
           {t("清理旧自启项", "Remove old startup entries")}
-        </button>
-        <button className="panel-button" type="button" disabled={busy} onClick={repairAssociations}>
+        </button>}
+        {report.association_stale_refs.length > 0 && <button className="panel-button" type="button" disabled={busy} onClick={repairAssociations}>
           {t("修复文件关联", "Repair file associations")}
-        </button>
+        </button>}
       </div>
       {info && !info.capabilities.file_association && <p className="settings-help">
         {t("非安装版只会移除失效注册项。", "A non-installed copy only removes the broken registry keys.")}
@@ -213,12 +220,15 @@ export function LegacyCleanup(props: LegacyCleanupProps) {
                 <div className="legacy-tags">
                   <span>{kindLabel(item.kind)}</span>
                   {item.version && <span>v{item.version}</span>}
-                  {item.running_pids.length > 0 && <span className="running">{t("运行中", "Running")}</span>}
+                  {item.exe_size_bytes !== null && <span>{formatSize(item.exe_size_bytes)}</span>}
+                  {item.running_pids.length > 0 && <span className="running">
+                    {t("运行中", "Running") + " · PID " + item.running_pids.join(", ")}
+                  </span>}
                 </div>
                 {path && <div className="legacy-path">
                   <code title={path}>{path}</code>
-                  <button className="panel-button" type="button" disabled={busy}
-                    onClick={() => run(() => ipc.revealLegacyPath(path))}>{t("查看位置", "Show in Explorer")}</button>
+                  {item.kind !== "broken_reference" && <button className="panel-button" type="button" disabled={busy}
+                    onClick={() => run(() => ipc.revealLegacyPath(path))}>{t("查看位置", "Show in Explorer")}</button>}
                 </div>}
                 {(item.sources.length > 0 || item.registry_refs.length > 0) && <div className="legacy-tags">
                   {item.sources.map(source => <small key={source}>{source}</small>)}
@@ -252,6 +262,7 @@ export function LegacyCleanup(props: LegacyCleanupProps) {
               <li>{t("将关闭的旧进程：", "Old processes to close: ")}{runningCount}</li>
               <li>{t("将移入回收站的程序：", "Programs to move: ")}{exeCount}</li>
               <li>{t("QuanY-Data 目录：", "QuanY-Data folders: ")}{dataCount}</li>
+              {brokenRefCount > 0 && <li>{t("将清理的失效注册表引用：", "Broken registry references to remove: ")}{brokenRefCount}</li>}
             </ul>
             <div className="legacy-actions">
               <button className="panel-button" type="button" onClick={() => setConfirming(false)}>{t("取消", "Cancel")}</button>
@@ -265,10 +276,12 @@ export function LegacyCleanup(props: LegacyCleanupProps) {
       {results.map(result => <div className="legacy-result" key={result.id}>
         <span className={result.ok ? "ok" : "failed"}>{result.ok ? <CheckCircle2 /> : <CircleAlert />}</span>
         <div>
-          <strong>{result.trashed_paths[0] ?? result.id}</strong>
-          {result.ok
-            ? <span>{t("已移入回收站：", "Moved to the Recycle Bin: ")}{result.trashed_paths.join("、") || "—"}</span>
-            : <span className="failed">{result.error ?? t("操作失败", "Failed")}</span>}
+          <strong>{result.trashed_paths[0] ?? result.cleaned_registry_refs[0] ?? result.id}</strong>
+          {result.ok ? <>
+            {result.trashed_paths.length > 0 && <span>{t("已移入回收站：", "Moved to the Recycle Bin: ")}{result.trashed_paths.join("、")}</span>}
+            {result.cleaned_registry_refs.length > 0 && <span>{t("已清理注册表项：", "Cleaned registry entries: ")}{result.cleaned_registry_refs.join("、")}</span>}
+            {result.trashed_paths.length === 0 && result.cleaned_registry_refs.length === 0 && <span>{t("已完成（无残留文件）。", "Done (nothing left on disk).")}</span>}
+          </> : <span className="failed">{result.error ?? t("操作失败", "Failed")}</span>}
           {result.stopped_pids.length > 0 && <small>{t("已结束进程：", "Stopped processes: ")}{result.stopped_pids.join("、")}</small>}
         </div>
       </div>)}

@@ -760,7 +760,8 @@ pub async fn open_default_apps(
 }
 
 /// Find file-association registrations that name an executable other than this build, then either
-/// repoint them (installed edition) or delete them, and report whatever is still stale afterwards.
+/// repoint them (installed edition) or delete broken ones (non-installed editions), and report
+/// whatever is still stale afterwards.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn repair_stale_associations(
     window: WebviewWindow,
@@ -772,16 +773,42 @@ pub async fn repair_stale_associations(
     tauri::async_runtime::spawn_blocking(move || -> io::Result<Vec<AssociationResidual>> {
         let current_exe = env::current_exe()?;
         let mut cleaned: Vec<String> = Vec::new();
+        let mut removed_unparsed = false;
         for residual in inspect_association_residuals(&current_exe) {
-            let Some(executable) = residual.executable else {
-                continue;
-            };
-            let key = executable.to_lowercase();
-            if cleaned.contains(&key) {
+            // A non-installed build (dev/workspace) must never delete healthy associations that
+            // belong to a real installed copy still present on disk.
+            if !can_repoint && residual.executable_exists {
                 continue;
             }
-            cleaned.push(key);
-            clean_stale_associations_for_exe(Path::new(&executable), &current_exe, can_repoint)?;
+            match residual.executable {
+                Some(executable) => {
+                    let key = executable.to_lowercase();
+                    if cleaned.contains(&key) {
+                        continue;
+                    }
+                    cleaned.push(key);
+                    clean_stale_associations_for_exe(
+                        Path::new(&executable),
+                        &current_exe,
+                        can_repoint,
+                    )?;
+                }
+                None => {
+                    // Corrupted or unparseable value under a QuanY-owned registry path.
+                    if let Some(subkey) = residual.registry_key.strip_prefix(r"HKCU\") {
+                        if subkey.eq_ignore_ascii_case(&format!(r"{CAPABILITIES}\ApplicationIcon"))
+                        {
+                            delete_value(CAPABILITIES, "ApplicationIcon")?;
+                        } else if let Some(prefix) = subkey.strip_suffix(r"\shell\open\command") {
+                            delete_tree(prefix)?;
+                        }
+                        removed_unparsed = true;
+                    }
+                }
+            }
+        }
+        if removed_unparsed {
+            notify_shell()?;
         }
         Ok(inspect_association_residuals(&current_exe))
     })

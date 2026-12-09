@@ -171,8 +171,8 @@ fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-fn align4(value: usize) -> usize {
-    (value + 3) & !3
+fn align4_checked(value: usize) -> Option<usize> {
+    value.checked_add(3).map(|v| v & !3)
 }
 
 fn optional_header(bytes: &[u8]) -> Option<(usize, u16, usize)> {
@@ -327,19 +327,40 @@ fn version_block_at(bytes: &[u8], offset: usize, limit: usize) -> Option<Version
         return None;
     }
     let (key, after_key) = read_utf16z(bytes, offset.checked_add(6)?, end)?;
-    let value_offset = align4(after_key);
     let value_bytes = if value_type == 1 {
         value_length.checked_mul(2)?
     } else {
         value_length
     };
-    if value_offset.checked_add(value_bytes)? > end {
-        return None;
-    }
+    let (value, children) = if value_bytes == 0 {
+        let clamped = align4_checked(after_key)?.min(end);
+        ((clamped, 0), clamped)
+    } else {
+        let value_offset = align4_checked(after_key)?;
+        if value_offset > end {
+            return None;
+        }
+        let available = end - value_offset;
+        // Text string blocks (`wType == 1`) from some resource compilers include a trailing NUL
+        // in `wValueLength` that sits right at `end`; cap to the block slice rather than dropping it.
+        let actual_bytes = if value_type == 1 {
+            value_bytes.min(available)
+        } else {
+            if value_bytes > available {
+                return None;
+            }
+            value_bytes
+        };
+        let value_end = value_offset.checked_add(actual_bytes)?;
+        (
+            (value_offset, actual_bytes),
+            align4_checked(value_end)?.min(end),
+        )
+    };
     Some(VersionBlock {
         key,
-        value: (value_offset, value_bytes),
-        children: align4(value_offset.checked_add(value_bytes)?),
+        value,
+        children,
         end,
     })
 }
@@ -354,7 +375,12 @@ fn child_blocks(bytes: &[u8], start: usize, end: usize) -> Vec<VersionBlock> {
         if block.end <= offset {
             break;
         }
-        offset = block.end;
+        // In Windows PE `VS_VERSIONINFO`, `wLength` does not include inter-sibling DWORD padding,
+        // so the next sibling starts on the next 4-byte boundary after `block.end`.
+        let Some(next) = align4_checked(block.end) else {
+            break;
+        };
+        offset = next;
         blocks.push(block);
     }
     blocks
@@ -512,6 +538,11 @@ fn lies_within(parent: &Path, child: &Path) -> bool {
         || child
             .strip_prefix(&parent)
             .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'))
+}
+
+/// True when either path contains the other (or both point at the same location).
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    lies_within(left, right) || lies_within(right, left)
 }
 
 fn modified_secs(path: &Path) -> Option<u64> {
@@ -691,11 +722,12 @@ impl Scanner {
         }
     }
 
-    /// Never report the running build, its installation folder or the live data directory.
+    /// Never report the running build, its installation folder, the live data directory,
+    /// or any ancestor directory containing them.
     fn protected(&self, path: &Path) -> bool {
-        lies_within(&self.current_exe, path)
-            || lies_within(&self.current_dir, path)
-            || lies_within(&self.data_dir, path)
+        paths_overlap(&self.current_exe, path)
+            || paths_overlap(&self.current_dir, path)
+            || paths_overlap(&self.data_dir, path)
     }
 
     fn merge(
@@ -709,6 +741,10 @@ impl Scanner {
         let id = path_key(path);
         let kind = candidate_kind(path);
         let display = display_path(path);
+        let sibling_data = path
+            .parent()
+            .map(|parent| parent.join(DATA_FOLDER))
+            .filter(|folder| !self.protected(folder) && is_data_dir(folder));
         let entry = self
             .candidates
             .entry(id.clone())
@@ -740,10 +776,8 @@ impl Scanner {
         entry.modified_secs = modified_secs(path);
         if entry.data_dir.is_none() {
             // A copy found through the registry was never walked, so its library is read here.
-            if let Some(folder) = path.parent().map(|parent| parent.join(DATA_FOLDER)) {
-                if is_data_dir(&folder) {
-                    entry.data_dir = Some(inspect_data_dir(&folder));
-                }
+            if let Some(folder) = sibling_data {
+                entry.data_dir = Some(inspect_data_dir(&folder));
             }
         }
     }
@@ -999,6 +1033,7 @@ fn pids_for_executable(executable: &Path) -> Vec<u32> {
 }
 
 const STOP_PROCESSES: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
 $ids = @($env:QUANY_STOP_PIDS.Split(',') | Where-Object { $_ } | ForEach-Object { [int]$_ })
 foreach ($id in $ids) { $process = Get-Process -Id $id; if ($process) { [void]$process.CloseMainWindow() } }
 $deadline = (Get-Date).AddSeconds(2)
@@ -1018,6 +1053,7 @@ fn stop_processes(pids: &[u32]) -> io::Result<()> {
 
 /// The only deletion primitive in this module: the shell's own Recycle Bin API.
 const RECYCLE: &str = r#"$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
 Add-Type -AssemblyName Microsoft.VisualBasic
 $target = $env:QUANY_TRASH_TARGET
 if (Test-Path -LiteralPath $target -PathType Leaf) {
@@ -1179,7 +1215,9 @@ fn empty_status(current_exe: &Path) -> standby::AutostartStatus {
 
 fn protected_target(path: &Path, current_exe: &Path, data_dir: &Path) -> bool {
     let current_dir = current_exe.parent().unwrap_or(current_exe);
-    lies_within(current_exe, path) || lies_within(current_dir, path) || lies_within(data_dir, path)
+    paths_overlap(current_exe, path)
+        || paths_overlap(current_dir, path)
+        || paths_overlap(data_dir, path)
 }
 
 fn validate_target(
@@ -1620,5 +1658,86 @@ mod tests {
     fn fixed_versions_drop_a_zero_build_field() {
         assert_eq!(format_fixed_version(0x0002_0002, 0), "2.2.0");
         assert_eq!(format_fixed_version(0x0003_0002, 0x0001_0000), "3.2.1");
+    }
+
+    /// Mimic real `rc.exe` / `tauri-build` output: `wLength` does NOT include trailing inter-sibling
+    /// 4-byte padding, and empty strings like `LegalTrademarks = ""` end on a 2-byte boundary.
+    fn unpadded_string_block(key: &str, value: &str) -> Vec<u8> {
+        let mut buffer = vec![0u8; 6];
+        for unit in key.encode_utf16() {
+            buffer.extend_from_slice(&unit.to_le_bytes());
+        }
+        buffer.extend_from_slice(&0u16.to_le_bytes());
+        let value_units = if value.is_empty() {
+            0u16
+        } else {
+            pad_to_four(&mut buffer);
+            let units: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+            for unit in &units {
+                buffer.extend_from_slice(&unit.to_le_bytes());
+            }
+            u16::try_from(units.len()).expect("short fixture string")
+        };
+        let length = u16::try_from(buffer.len()).expect("fixture fits in a version block");
+        buffer[0..2].copy_from_slice(&length.to_le_bytes());
+        buffer[2..4].copy_from_slice(&value_units.to_le_bytes());
+        buffer[4..6].copy_from_slice(&1u16.to_le_bytes());
+        buffer
+    }
+
+    #[test]
+    fn real_rc_style_unpadded_version_blocks_and_empty_strings_parse() -> io::Result<()> {
+        let mut fixed = vec![0u8; 52];
+        put_u32(&mut fixed, 0, 0xFEEF04BD);
+        put_u32(&mut fixed, 8, 0x0003_0002);
+        put_u32(&mut fixed, 12, 0x0001_0000);
+        put_u32(&mut fixed, 16, 0x0003_0002);
+        put_u32(&mut fixed, 20, 0x0001_0000);
+
+        let mut strings = Vec::new();
+        for (key, value) in [
+            ("Comments", ""),
+            ("LegalTrademarks", ""), // 6 + 16*2 = 38 bytes (unpadded 2-byte boundary)
+            ("CompanyName", "la8garlic"), // odd char count => unpadded wLength
+            ("FileDescription", "泉涌"),
+            ("OriginalFilename", ""),
+            ("ProductName", "泉涌"),
+            ("ProductVersion", "3.2.1"),
+        ] {
+            pad_to_four(&mut strings);
+            strings.extend_from_slice(&unpadded_string_block(key, value));
+        }
+        let table = version_block("000004B0", &[], 1, 0, &strings);
+        let string_file_info = version_block("StringFileInfo", &[], 1, 0, &table);
+        let version_blob = version_block("VS_VERSION_INFO", &fixed, 0, 52, &string_file_info);
+
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("QuanY.exe");
+        fs::write(&exe, pe_fixture(2, &version_blob))?;
+        let info = read_executable(&exe)?.expect("real rc-style PE must be recognised");
+        assert_eq!(info.version.as_deref(), Some("3.2.1"));
+        Ok(())
+    }
+
+    #[test]
+    fn ancestor_directory_of_live_data_or_exe_is_also_protected() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ancestor = dir.path().join("QuanY-Data");
+        let live_data = ancestor.join("nested-live");
+        let current = ancestor.join("bin").join("QuanY.exe");
+        fs::create_dir_all(&live_data)?;
+        fs::create_dir_all(current.parent().expect("bin dir"))?;
+        fs::write(&current, b"MZ")?;
+        fs::write(ancestor.join("quany.sqlite3"), b"")?;
+
+        let target = LegacyCleanupTarget {
+            id: "ancestor".into(),
+            exe_path: None,
+            data_dir_path: Some(ancestor.display().to_string()),
+            delete_data_dir: true,
+            stop_running: false,
+        };
+        assert!(validate_target(&target, &current, &live_data).is_err());
+        Ok(())
     }
 }

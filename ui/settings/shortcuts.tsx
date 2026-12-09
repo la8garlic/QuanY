@@ -68,16 +68,20 @@ export function ShortcutsSection(props: ShortcutsProps) {
       <strong>{t("检测到旧启动项", "Older startup entries found")}</strong>
       <p className="settings-help">{t("这些项会在登录时启动旧版或已失效的泉涌。", "These start an older or missing copy of QuanY at sign-in.")}</p>
       <ul className="legacy-list">
-        {status.legacy_entries.map(entry => <li key={entry.source + entry.location}>
-          <div className="legacy-tags">
-            <span>{entry.source === "registry_run" ? t("注册表启动项", "Registry Run") : t("启动文件夹", "Startup folder")}</span>
-            <span>{entry.name}</span>
-            <span className={entry.executable_exists ? "ok" : "stale"}>
-              {entry.executable_exists ? t("文件仍存在", "File still exists") : t("路径已失效", "Path is missing")}
-            </span>
-          </div>
-          <code title={entry.location}>{entry.location}</code>
-        </li>)}
+        {status.legacy_entries.map(entry => {
+          const target = entry.executable ?? entry.command;
+          return <li key={`${entry.source}:${entry.location}:${entry.name}`}>
+            <div className="legacy-tags">
+              <span>{entry.source === "registry_run" ? t("注册表启动项", "Registry Run") : t("启动文件夹", "Startup folder")}</span>
+              <span>{entry.name}</span>
+              <span className={entry.executable_exists ? "ok" : "stale"}>
+                {entry.executable_exists ? t("文件仍存在", "File still exists") : t("路径已失效", "Path is missing")}
+              </span>
+            </div>
+            {target && <code title={target}>{target}</code>}
+            {entry.source === "startup_folder" && <small className="settings-help" title={entry.location}>{entry.location}</small>}
+          </li>;
+        })}
       </ul>
       <div className="legacy-actions">
         <button className="panel-button" type="button" disabled={!info?.capabilities.autostart || busy}

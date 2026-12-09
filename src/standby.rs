@@ -323,6 +323,9 @@ fn startup_folder_entries(current_exe: &Path) -> Vec<AutostartEntry> {
         Ok(shortcuts) => shortcuts,
         Err(_) => return Vec::new(),
     };
+    if shortcuts.is_empty() {
+        return Vec::new();
+    }
     // An unreadable shortcut still counts as a leftover; it just has no known target.
     let targets = shortcut_targets(&dir).map(target_map).unwrap_or_default();
     let mut entries = Vec::new();
@@ -475,11 +478,17 @@ fn take_over_autostart(current_exe: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Turn startup off unconditionally: a stale entry must be removable even when it is not ours.
-fn release_autostart() -> io::Result<()> {
+/// Turn startup off unconditionally: remove our own entry plus any leftover QuanY registrations.
+fn release_autostart(current_exe: &Path) -> io::Result<()> {
     for name in [VALUE, LEGACY_VALUE] {
         delete_registry_value(RUN, name)?;
         delete_registry_value(STARTUP_APPROVED_RUN, name)?;
+    }
+    for entry in registry_entries(current_exe)? {
+        delete_autostart_entry(&entry)?;
+    }
+    for entry in startup_folder_entries(current_exe) {
+        delete_autostart_entry(&entry)?;
     }
     Ok(())
 }
@@ -489,7 +498,7 @@ fn apply_autostart(enabled: bool) -> io::Result<AutostartStatus> {
     if enabled {
         take_over_autostart(&current_exe)?;
     } else {
-        release_autostart()?;
+        release_autostart(&current_exe)?;
     }
     inspect_autostart_for(&current_exe)
 }
