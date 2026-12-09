@@ -1,8 +1,9 @@
 
-import { Annotation, Compartment, EditorSelection, EditorState, StateEffect, StateField, type Extension, type Text, type TransactionSpec } from "@codemirror/state";
+import { Annotation, Compartment, EditorSelection, EditorState, StateEffect, StateField, type Extension, type Range, type Text, type TransactionSpec } from "@codemirror/state";
 import { history, historyKeymap, insertNewline, standardKeymap } from "@codemirror/commands";
 import { Decoration, EditorView, keymap, layer, placeholder, RectangleMarker, ViewPlugin, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 import { headingFoldExtension } from "./editor/heading-fold";
+import { findRanges } from "./find";
 import type { DocumentExtension } from "./formats";
 import { t } from "./i18n";
 import type { CaretGuide } from "./preferences";
@@ -357,6 +358,70 @@ const jumpFlashField = StateField.define<JumpFlash>({
 /** Registered once for every viewport: an empty field costs nothing until a jump happens. */
 export const jumpFlashFeedback: Extension = jumpFlashField;
 
+/* --------------------------------------------------------- find highlights */
+
+/** Everything the find bar has switched on; `null` clears every highlight. */
+export interface FindHighlight {
+  query: string;
+  regex: boolean;
+  caseSensitive: boolean;
+  wholeWord: boolean;
+  scope: { from: number; to: number } | null;
+}
+
+/** Sent by the find bar; `setFindHighlight.of(null)` drops every decoration in one transaction. */
+export const setFindHighlight = StateEffect.define<FindHighlight | null>();
+
+const findMatch = Decoration.mark({ class: "cm-find-match" });
+const findMatchActive = Decoration.mark({ class: "cm-find-match cm-find-match-active" });
+
+/**
+ * Marks the matches the viewport shows, and only those: the set is rebuilt from `visibleRanges`
+ * on every scroll, so a document with a hundred thousand hits still decorates a screenful. A
+ * match that is exactly the current selection is marked active, which is how the find bar says
+ * "you are here" without touching the selection itself.
+ */
+function findDecorations(view: EditorView, spec: FindHighlight | null): DecorationSet {
+  if (!spec || !spec.query) return Decoration.none;
+  const main = view.state.selection.main;
+  const ranges: Range<Decoration>[] = [];
+  let previous = -1;
+  for (const visible of view.visibleRanges) {
+    const matches = findRanges(view.state.doc, spec.query, {
+      regex: spec.regex, caseSensitive: spec.caseSensitive, wholeWord: spec.wholeWord, inSelection: spec.scope,
+    }, visible.from, visible.to);
+    for (const { from, to } of matches) {
+      // A zero-width match has nothing to paint, and adjacent viewports can repeat one hit.
+      if (from >= to || from === previous) continue;
+      previous = from;
+      ranges.push((from === main.from && to === main.to ? findMatchActive : findMatch).range(from, to));
+    }
+  }
+  return ranges.length ? Decoration.set(ranges, true) : Decoration.none;
+}
+
+const findHighlightField = StateField.define<FindHighlight | null>({
+  create: () => null,
+  update(value, transaction) {
+    for (const effect of transaction.effects) if (effect.is(setFindHighlight)) value = effect.value;
+    return value;
+  },
+});
+
+const findHighlightPlugin = ViewPlugin.fromClass(class {
+  decorations: DecorationSet;
+  constructor(view: EditorView) { this.decorations = findDecorations(view, view.state.field(findHighlightField)); }
+  update(update: ViewUpdate) {
+    const spec = update.state.field(findHighlightField);
+    if (spec === update.startState.field(findHighlightField)
+      && !update.docChanged && !update.viewportChanged && !update.selectionSet) return;
+    this.decorations = findDecorations(update.view, spec);
+  }
+}, { decorations: plugin => plugin.decorations });
+
+/** Registered once per editor: with no query set it holds no decorations and does no work. */
+export const findHighlightFeedback: Extension = [findHighlightField, findHighlightPlugin];
+
 let flashToken = 0;
 
 /** Wash the given document positions for one pulse. A disposed view is simply ignored. */
@@ -418,7 +483,7 @@ export function writingState(doc: string | Text, place: Place, readOnly: boolean
       caretGuide.of(caretGuideExtension(caretGuideMode)),
       folding.of(foldExtensionFor(format)),
       labels.of(labelRules()), access.of(readRules(readOnly)), wrapping.of(wrap ? EditorView.lineWrapping : []),
-      markdown.of(markdownExt), remoteChangeFeedback, jumpFlashFeedback,
+      markdown.of(markdownExt), remoteChangeFeedback, jumpFlashFeedback, findHighlightFeedback,
     ],
   });
 }

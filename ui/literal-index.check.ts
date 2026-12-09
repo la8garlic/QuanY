@@ -26,6 +26,16 @@ function offsets(body: string, query: string): number[] {
   return found;
 }
 
+/** Applies index edits to a plain string, so a replacement can be checked without CodeMirror. */
+function apply(body: string, edits: { from: number; to: number; insert: string }[]): string {
+  let out = "", at = 0;
+  for (const edit of edits) {
+    out += body.slice(at, edit.from) + edit.insert;
+    at = edit.to;
+  }
+  return out + body.slice(at);
+}
+
 /**
  * Asserts `nearest` in both directions against a plain scan, for every interesting edge:
  * the document bounds, each match and the gaps around it.
@@ -191,4 +201,78 @@ test("a sparse document exercises the anchor replay", () => {
     assert.equal(index.nearest(text, at, false), at);
     assert.equal(index.nearest(text, at + 1, true), at);
   }
+});
+
+/* ---------------------------------------------------------------- case folding */
+
+test("case is ignored by default and respected on request", () => {
+  const text = doc("ABC abc AbC\nabc");
+  assert.equal(new LiteralIndex("abc").count(text), 4);
+  assert.equal(new LiteralIndex("abc", false).count(text), 4);
+  assert.equal(new LiteralIndex("abc", true).count(text), 2);
+
+  // Offsets are those of the document, not of a lowercased copy.
+  assert.deepEqual(new LiteralIndex("abc").matchesIn(text, 0, text.length), [0, 4, 8, 12]);
+  assert.deepEqual(new LiteralIndex("abc", true).matchesIn(text, 0, text.length), [4, 12]);
+  assert.equal(new LiteralIndex("abc").nearest(text, 1, false), 4);
+  assert.equal(new LiteralIndex("abc").nearest(text, 1, true), 0);
+});
+
+test("a leaf whose lowercase changes length still reports document offsets", () => {
+  // "İ" lowercases to two UTF-16 units, so the folded copy of this leaf cannot be searched by
+  // offset; the index has to fall back to a case-insensitive regex on the original text.
+  const body = "İİİ abc ABC";
+  assert.notEqual(body.toLowerCase().length, body.length);
+  const text = doc(body);
+  const index = new LiteralIndex("abc");
+  assert.equal(index.count(text), 2);
+  assert.equal(index.nearest(text, 0, false), 4);
+  assert.equal(index.nearest(text, 5, true), 4);
+  assert.equal(index.nearest(text, 9, true), 8);
+  assert.equal(index.nearest(text, 9, false), 4);
+  assert.equal(apply(body, index.replacements(text, "x")), "İİİ x x");
+});
+
+test("a query whose own lowercase changes length is searched literally", () => {
+  const body = "İstanbul İzmir";
+  const index = new LiteralIndex("İ");
+  assert.equal(index.count(doc(body)), 2);
+  assert.deepEqual(index.matchesIn(doc(body), 0, body.length), [0, 9]);
+  assert.equal(index.nearest(doc(body), 1, false), 9);
+});
+
+/* ---------------------------------------------------------------- replacement */
+
+test("replace all rewrites every match of a case-insensitive query", () => {
+  const body = "Abc abc ABC";
+  const text = doc(body);
+  assert.equal(apply(body, new LiteralIndex("abc").replacements(text, "X")), "X X X");
+  assert.equal(apply(body, new LiteralIndex("abc", true).replacements(text, "X")), "Abc X ABC");
+  // Replacing a match with itself is a no-op only when the search is exact.
+  assert.deepEqual(new LiteralIndex("abc", true).replacements(text, "abc"), []);
+  assert.equal(apply(body, new LiteralIndex("abc").replacements(text, "abc")), "abc abc abc");
+});
+
+test("replace all keeps untouched text between far-apart matches", () => {
+  const body = "abc " + "x".repeat(600) + " abc";
+  const edits = new LiteralIndex("abc").replacements(doc(body), "Y");
+  assert.ok(edits.length >= 2, "far-apart matches must not be merged into one edit");
+  assert.equal(apply(body, edits), "Y " + "x".repeat(600) + " Y");
+});
+
+/* ---------------------------------------------------------------- ranges */
+
+test("matchesIn and rank only look at the requested range", () => {
+  const body = "abc\nxx abc\nabc";
+  const text = doc(body);
+  const index = new LiteralIndex("abc");
+  assert.deepEqual(index.matchesIn(text, 0, body.length), [0, 7, 11]);
+  assert.deepEqual(index.matchesIn(text, 4, body.length), [7, 11]);
+  assert.deepEqual(index.matchesIn(text, 0, 7), [0]);
+  // rank counts the matches that start before a position.
+  assert.equal(index.rank(text, 0), 0);
+  assert.equal(index.rank(text, 1), 1);
+  assert.equal(index.rank(text, 7), 1);
+  assert.equal(index.rank(text, 8), 2);
+  assert.equal(index.rank(text, body.length), 3);
 });

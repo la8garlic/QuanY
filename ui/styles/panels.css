@@ -11,13 +11,20 @@
 }
 @keyframes panel-in { from { opacity: 0; transform: translateY(-.25rem); } to { opacity: 1; transform: none; } }
 
-.findbar { z-index: var(--z-panel); top: .625rem; right: .75rem; position: absolute; width: min(21.5rem, calc(100% - 1.5rem)); max-height: calc(100% - 1.25rem); overflow: auto; padding: .375rem .5rem; border-radius: .875rem; animation: panel-in 120ms ease-out; }
+.findbar { z-index: var(--z-panel); top: .625rem; right: .75rem; position: absolute; width: min(24.5rem, calc(100% - 1.5rem)); max-height: calc(100% - 1.25rem); overflow: auto; padding: .375rem .5rem; border-radius: .875rem; animation: panel-in 120ms ease-out; }
 .find-row { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem; }
 .find-row input { border: 0; background: transparent; flex: 1 1 4rem; width: 0; min-width: 0; padding: .25rem .375rem; outline: none; }
 .find-row .icon-button { width: 1.625rem; height: 1.625rem; }
 .find-glyph { color: var(--subtle); width: .9375rem; height: .9375rem; margin-left: .25rem; }
 .find-count { color: var(--subtle); min-width: 1.75rem; text-align: right; font-size: .6875rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .find-row .regex-toggle { width: auto; min-width: 1.625rem; padding-inline: .375rem; border-radius: 999px; font: 600 .75rem var(--ui-font); letter-spacing: .02em; }
+/* The three find switches (Aa, ab, selection) are text chips, so they grow to their label. */
+.find-row .find-option {
+  width: auto; min-width: 1.625rem; padding-inline: .3125rem; border-radius: 999px;
+  font: 600 .6875rem var(--ui-font); letter-spacing: .01em; line-height: 1;
+}
+.find-row .find-option svg { width: .8125rem; height: .8125rem; }
+.find-row .find-option:disabled { opacity: .38; }
 
 .delete-file { display: flex; flex-direction: column; min-height: 0; max-height: calc(100dvh - 1rem); }
 .delete-file header, .delete-file footer { padding: .4375rem .875rem; }

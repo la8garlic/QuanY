@@ -19,6 +19,7 @@ function makeFindView(doc: string, budgetMs = 150) {
     state: () => state,
     text: () => state.doc.toString(),
     selection: () => [state.selection.main.from, state.selection.main.to],
+    select: (from: number, to = from) => view.dispatch({ selection: { anchor: from, head: to } }),
   };
 }
 
@@ -147,4 +148,95 @@ test("multiline regex forms and inline (?m) modifiers match native RegExp gum se
     const h = makeFindView(doc);
     assert.equal(h.find.count(pat, true), 0, `expected 0 matches for ${JSON.stringify(pat)}`);
   }
+});
+
+test("the case switch applies to literal and regex searches alike", () => {
+  const h = makeFindView("Abc abc ABC");
+  assert.equal(h.find.count("abc"), 3);
+  assert.equal(h.find.count("abc", { caseSensitive: true }), 1);
+  assert.equal(h.find.count("abc", { regex: true }), 3);
+  assert.equal(h.find.count("abc", { regex: true, caseSensitive: true }), 1);
+  assert.equal(h.find.count("ABC", { regex: true, caseSensitive: true }), 1);
+  // The old boolean argument still means "regex", case-insensitively.
+  assert.equal(h.find.count("abc", true), 3);
+});
+
+test("whole-word matching guards Latin edges and leaves CJK runs alone", () => {
+  const h = makeFindView("abc abcd xabc abc_def abc");
+  assert.equal(h.find.count("abc"), 5);
+  assert.equal(h.find.count("abc", { wholeWord: true }), 2);
+
+  // A CJK neighbour is a boundary for a Latin word…
+  const mixed = makeFindView("中文abc中文 abc");
+  assert.equal(mixed.find.count("abc", { wholeWord: true }), 2);
+  // …while a CJK query inside a CJK run is still found, because Chinese prose has no spaces.
+  const cjk = makeFindView("泉涌泉涌 a泉涌泉涌");
+  assert.equal(cjk.find.count("泉涌", { wholeWord: true }), 4);
+
+  // Regex mode applies the same guard.
+  const re = makeFindView("abc abcd xabc");
+  assert.equal(re.find.count("abc", { regex: true, wholeWord: true }), 1);
+
+  // Whole-word hits are navigable: the rejected ones must not become targets.
+  const nav = makeFindView("abcd abc");
+  nav.find.move("abc", false, { wholeWord: true });
+  assert.deepEqual(nav.selection(), [5, 8]);
+  nav.find.move("abc", false, { wholeWord: true });
+  assert.deepEqual(nav.selection(), [5, 8]);
+});
+
+test("a locked selection limits counting, jumping and replacing", () => {
+  // "one abc two abc three abc" — the scope covers the first two hits only.
+  const body = "one abc two abc three abc";
+  const scope = { from: 4, to: 15 };
+  const h = makeFindView(body);
+  assert.equal(h.find.count("abc", { inSelection: scope }), 2);
+  assert.equal(h.find.count("abc"), 3);
+
+  h.find.move("abc", false, { inSelection: scope });
+  assert.deepEqual(h.selection(), [4, 7]);
+  assert.deepEqual(h.find.currentIndex("abc", { inSelection: scope }), { current: 1, total: 2 });
+  h.find.move("abc", false, { inSelection: scope });
+  assert.deepEqual(h.selection(), [12, 15]);
+  // Wrapping stays inside the scope.
+  h.find.move("abc", false, { inSelection: scope });
+  assert.deepEqual(h.selection(), [4, 7]);
+
+  h.find.replace("abc", "X", false, { inSelection: scope });
+  assert.equal(h.text(), "one X two abc three abc");
+
+  const all = makeFindView(body);
+  all.find.replace("abc", "X", true, { inSelection: scope });
+  assert.equal(all.text(), "one X two X three abc");
+});
+
+test("currentIndex reports the 1-based position of the selection", () => {
+  const h = makeFindView("abc x abc y abc");
+  assert.deepEqual(h.find.currentIndex("abc"), { current: 0, total: 3 });
+  h.find.move("abc", false);
+  assert.deepEqual(h.selection(), [0, 3]);
+  assert.deepEqual(h.find.currentIndex("abc"), { current: 1, total: 3 });
+  h.find.move("abc", false);
+  assert.deepEqual(h.find.currentIndex("abc"), { current: 2, total: 3 });
+  // A selection that is not exactly one of the matches counts as none.
+  h.select(1, 4);
+  assert.deepEqual(h.find.currentIndex("abc"), { current: 0, total: 3 });
+  // Scoped searches answer through the match list instead of the index.
+  h.select(6, 9);
+  assert.deepEqual(h.find.currentIndex("abc", { inSelection: { from: 0, to: 20 } }), { current: 2, total: 3 });
+});
+
+test("visibleMatches clips to the viewport and caps the list", () => {
+  const body = "abc abc\nxx abc\nabc";
+  const h = makeFindView(body);
+  assert.deepEqual(h.find.visibleMatches("abc", {}, 0, 7), [{ from: 0, to: 3 }, { from: 4, to: 7 }]);
+  assert.deepEqual(h.find.visibleMatches("abc", {}, 8, 14), [{ from: 11, to: 14 }]);
+  assert.deepEqual(h.find.visibleMatches("abc", {}, 0, 7), [{ from: 0, to: 3 }, { from: 4, to: 7 }]);
+  // The scope narrows the viewport further.
+  assert.deepEqual(h.find.visibleMatches("abc", { inSelection: { from: 4, to: 20 } }, 0, 7), [{ from: 4, to: 7 }]);
+  assert.deepEqual(h.find.visibleMatches("", {}, 0, 20), []);
+
+  const dense = "abc ".repeat(2500);
+  const many = makeFindView(dense);
+  assert.equal(many.find.visibleMatches("abc", {}, 0, dense.length).length, 2000);
 });
