@@ -1,5 +1,5 @@
 use crate::{error::Result, tracking::TrackedFiles};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, TransactionBehavior};
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
@@ -42,7 +42,7 @@ pub use crate::db::snapshots::{
 pub use crate::db::{history::CLOSED_HISTORY_LIMIT, snapshots::AUTO_SNAPSHOT_LIMIT};
 
 impl Library {
-    pub fn open(dir: &Path, default_folder: &Path, portable: bool) -> Result<Self> {
+    pub fn open(dir: &Path, default_folder: &Path) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let writer = File::options()
             .create(true)
@@ -70,9 +70,6 @@ impl Library {
         db.execute_batch("PRAGMA synchronous=NORMAL;")?;
         db.set_transaction_behavior(TransactionBehavior::Immediate);
         initialize(&mut db, &db_path, default_folder)?;
-        if portable {
-            relocate_portable_paths(&mut db, dir)?;
-        }
         Ok(Self {
             session: Mutex::new(Session {
                 db,
@@ -351,91 +348,6 @@ fn initialize(db: &mut Connection, db_path: &Path, default_folder: &Path) -> Res
     Ok(())
 }
 
-fn relocate_portable_paths(db: &mut Connection, dir: &Path) -> Result<()> {
-    let tx = db.transaction()?;
-    let previous: Option<String> = tx
-        .query_row(
-            "SELECT value FROM prefs WHERE key='portable_location'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(previous) = previous {
-        let previous: String = serde_json::from_str(&previous)?;
-        let previous = Path::new(&previous);
-        if previous == dir {
-            tx.commit()?;
-            return Ok(());
-        }
-        for (table, column) in [("documents", "path"), ("windows", "folder")] {
-            let mut select = tx.prepare(&format!(
-                "SELECT rowid,{column} FROM {table} WHERE {column} IS NOT NULL"
-            ))?;
-            let paths = select
-                .query_map([], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut update =
-                tx.prepare(&format!("UPDATE {table} SET {column}=?1 WHERE rowid=?2"))?;
-            let mut has_collision = (table == "documents")
-                .then(|| {
-                    tx.prepare("SELECT EXISTS(SELECT 1 FROM documents WHERE path=?1 AND rowid<>?2)")
-                })
-                .transpose()?;
-            for (id, path) in paths {
-                if let Some(relative) = portable_relative_path(Path::new(&path), previous) {
-                    let rewritten = dir.join(relative);
-                    let target = rewritten.to_string_lossy();
-                    if let Some(check) = has_collision.as_mut() {
-                        let collides: bool =
-                            check.query_row(params![target, id], |row| row.get(0))?;
-                        if collides {
-                            eprintln!(
-                                "Warning: skipping portable path relocation for document {id} ({path} -> {target}): target path already exists in library"
-                            );
-                            continue;
-                        }
-                    }
-                    update.execute(params![target, id])?;
-                }
-            }
-        }
-        let folder: String = pref(&tx, "default_folder")?;
-        if let Some(relative) = portable_relative_path(Path::new(&folder), previous) {
-            set_pref(&tx, "default_folder", &dir.join(relative))?;
-        }
-    }
-    set_pref(&tx, "portable_location", &dir)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn portable_relative_path<'a>(path: &'a Path, previous: &Path) -> Option<&'a Path> {
-    let mut remaining = path.components();
-    for expected in previous.components() {
-        let actual = remaining.next()?;
-        let actual = actual.as_os_str().to_str().expect("SQLite paths are UTF-8");
-        let expected = expected
-            .as_os_str()
-            .to_str()
-            .expect("SQLite paths are UTF-8");
-        if actual.eq_ignore_ascii_case(expected) {
-            continue;
-        }
-        let mut expected = expected.chars();
-        if !actual.chars().all(|value| {
-            expected
-                .next()
-                .is_some_and(|expected| value.to_uppercase().eq(expected.to_uppercase()))
-        }) || expected.next().is_some()
-        {
-            return None;
-        }
-    }
-    Some(remaining.as_path())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,12 +356,11 @@ mod tests {
         chunks::{self, Edit},
         windows::session::{self, Geometry, WindowSession, WindowTab},
     };
-    use std::path::PathBuf;
 
     #[test]
     fn wal_checkpoint_truncates_and_shutdown_removes_sidecars() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), true)?;
+        let library = Library::open(dir.path(), dir.path())?;
         let db_path = dir.path().join("quany.sqlite3");
         let wal = dir.path().join("quany.sqlite3-wal");
         let shm = dir.path().join("quany.sqlite3-shm");
@@ -509,8 +420,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let legacy = dir.path().join("notes.sqlite3");
         fs::write(&legacy, b"original")?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
-        assert!(Library::open(dir.path(), dir.path(), false).is_err());
+        let library = Library::open(dir.path(), dir.path())?;
+        assert!(Library::open(dir.path(), dir.path()).is_err());
         assert_eq!(fs::read(legacy)?, b"original");
         assert!(dir.path().join("quany.sqlite3").is_file());
         library.access(|Session { db, .. }| {
@@ -550,7 +461,7 @@ mod tests {
                  PRAGMA user_version = 2;",
             )?;
         }
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?,
@@ -634,7 +545,7 @@ mod tests {
             )?;
         }
 
-        let error = Library::open(dir.path(), dir.path(), false)
+        let error = Library::open(dir.path(), dir.path())
             .err()
             .expect("a v99 library must be refused");
         let message = error.to_string();
@@ -666,7 +577,7 @@ mod tests {
             )?;
         }
 
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         let backup = dir.path().join("quany.sqlite3.v2.bak");
         assert!(backup.is_file(), "the v2 library must be backed up first");
 
@@ -692,7 +603,7 @@ mod tests {
     #[test]
     fn versions_conflicts_idempotency_and_utf16_edits() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             let doc_id = insert_scratch(db)?;
             let mut patch = StageDocument {
@@ -734,7 +645,7 @@ mod tests {
     #[test]
     fn clean_scratch_requires_empty_effective_body_and_no_window_reference() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             let id = insert_scratch(db)?;
             let mut editor = WindowSession::new("editor-1".into());
@@ -766,52 +677,9 @@ mod tests {
     }
 
     #[test]
-    fn relocates_paths_case_insensitively_without_affecting_external_files() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
-        library.access(|Session { db, .. }| {
-            set_pref(db, "portable_location", &r"C:\Étage\QuanY-Data")?;
-            set_pref(db, "default_folder", &r"c:\étage\quany-data\Drafts")?;
-            let mut window = WindowSession {
-                folder: Some(Path::new(r"c:\étage\QUANY-DATA\Workspace").into()),
-                ..WindowSession::new("editor-1".into())
-            };
-            session::save(db, &mut window)?;
-            for path in [
-                r"c:\étage\quany-data\Drafts\章.txt",
-                r"C:\Étage\QuanY-Data-old\章.txt",
-            ] {
-                db.execute(
-                    "INSERT INTO documents(path,body,modified) VALUES(?1,'',0)",
-                    [path],
-                )?;
-            }
-            let new_root = Path::new(r"D:\Portable\QuanY-Data");
-            relocate_portable_paths(db, new_root)?;
-            assert_eq!(
-                pref::<PathBuf>(db, "default_folder")?,
-                new_root.join("Drafts")
-            );
-            assert_eq!(
-                session::require(db, "editor-1")?.folder,
-                Some(new_root.join("Workspace"))
-            );
-            assert_eq!(
-                document_summary(db, 1)?.path.as_deref(),
-                new_root.join(r"Drafts\章.txt").to_str()
-            );
-            assert_eq!(
-                document_summary(db, 2)?.path.as_deref(),
-                Some(r"C:\Étage\QuanY-Data-old\章.txt")
-            );
-            Ok(())
-        })
-    }
-
-    #[test]
     fn saves_sessions_and_moves_tabs_with_folder_routing() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             let mut first = WindowSession::new("editor-1".into());
             first.folder = Some(Path::new(r"C:\写作").to_owned());
@@ -873,7 +741,7 @@ mod tests {
     #[test]
     fn sibling_viewports_keep_independent_places_and_stable_ids() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             let doc_id = insert_scratch(db)?;
             let mut layout = WindowSession::new("editor-1".into());
@@ -948,7 +816,7 @@ mod tests {
     #[test]
     fn a_new_viewport_opens_where_the_document_was_last_left() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             let doc_id = insert_scratch(db)?;
             let mut first = WindowSession::new("editor-1".into());
@@ -1001,7 +869,7 @@ mod tests {
     #[test]
     fn closing_one_viewport_leaves_its_sibling_alone() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             let doc_id = insert_scratch(db)?;
             let mut layout = WindowSession::new("editor-1".into());
@@ -1032,7 +900,7 @@ mod tests {
     fn closed_history_survives_a_restart_and_is_trimmed() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let doc_id = {
-            let library = Library::open(dir.path(), dir.path(), false)?;
+            let library = Library::open(dir.path(), dir.path())?;
             library.access(|Session { db, .. }| {
                 let doc_id = insert_scratch(db)?;
                 for index in 0..(CLOSED_HISTORY_LIMIT + 5) {
@@ -1041,7 +909,7 @@ mod tests {
                 Ok(doc_id)
             })?
         };
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             let entries = closed_history(db)?;
             assert_eq!(entries.len() as i64, CLOSED_HISTORY_LIMIT);
@@ -1059,7 +927,7 @@ mod tests {
     #[test]
     fn layout_snapshots_are_listed_restored_deleted_and_auto_trimmed() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             let mut layout = WindowSession::new("editor-1".into());
             layout.insert_tab(WindowTab::new(insert_scratch(db)?, false), 0);
@@ -1101,47 +969,6 @@ mod tests {
 
             delete_layout_snapshot(db, named)?;
             assert!(read_layout_snapshot(db, named)?.is_none());
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn relocate_portable_paths_skips_unique_path_collisions_instead_of_crashing() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
-        library.access(|Session { db, .. }| {
-            set_pref(db, "portable_location", &r"C:\USB\QuanY")?;
-            let new_root = Path::new(r"D:\Portable\QuanY");
-            // Both the pre-relocation row and a row already pointing at the new root exist.
-            db.execute(
-                "INSERT INTO documents(path,body,modified) VALUES(?1,'old copy',0)",
-                [r"C:\USB\QuanY\Drafts\章.txt"],
-            )?;
-            let old_id = db.last_insert_rowid();
-            db.execute(
-                "INSERT INTO documents(path,body,modified) VALUES(?1,'new copy',0)",
-                [new_root.join(r"Drafts\章.txt").to_string_lossy()],
-            )?;
-            let new_id = db.last_insert_rowid();
-            db.execute(
-                "INSERT INTO documents(path,body,modified) VALUES(?1,'other',0)",
-                [r"C:\USB\QuanY\Drafts\二.txt"],
-            )?;
-            let other_id = db.last_insert_rowid();
-
-            relocate_portable_paths(db, new_root)?;
-            assert_eq!(
-                document_summary(db, old_id)?.path.as_deref(),
-                Some(r"C:\USB\QuanY\Drafts\章.txt")
-            );
-            assert_eq!(
-                document_summary(db, new_id)?.path.as_deref(),
-                new_root.join(r"Drafts\章.txt").to_str()
-            );
-            assert_eq!(
-                document_summary(db, other_id)?.path.as_deref(),
-                new_root.join(r"Drafts\二.txt").to_str()
-            );
             Ok(())
         })
     }

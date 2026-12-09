@@ -19,10 +19,9 @@ Windows 工作流在 PR 和主分支运行，默认令牌只有读取源码权�
 ## 运行形态与构建
 
 - `npm run dev` 使用 `127.0.0.1:5173` 的 Vite 服务和独立标识 `cn.quany.writer.dev`，数据在 `.quany-dev\data`，仓库外回退到程序同级的 `QuanY-DevData`。开发版默认不注册全局热键。
-- `npm run build:portable` 将便携版输出到 `release/portable/QuanY.exe`。每个运行目录有独立的单实例锁和同级 `QuanY-Data`，其中存放 SQLite、`webview` 和默认 `drafts`。
 - `npm run build:installer` 输出 `release/installer/QuanY-Setup.exe`，并在安装目录内附带 `bin\quany.exe`（Agent CLI 与内置 MCP Server）。安装版使用 `%LOCALAPPDATA%\cn.quany.writer`，主窗口创建前迁移旧标识目录。NSIS 安装后将 `$INSTDIR\bin` 加入当前用户 `PATH`，完全卸载时清理该 `PATH` 项、安装版的登录启动以及 `.txt` / `.md` 文件关联注册项。
 - `--workspace <目录>` 优先选择独立稿本，显式隔离 SQLite 和 `webview`，并使用其中的 `文本` 作为默认新稿目录。
-- `npm run distribute` 生成 `release/distribution/QuanY-Setup.exe`、`QuanY.exe` 和 `SHA256SUMS.txt`。NSIS 在独立暂存目录写入安装版标记，CI 继续上传同名产物供离线签名。
+- `npm run distribute` 生成 `release/distribution/QuanY-Setup.exe` 和 `SHA256SUMS.txt`。NSIS 在独立暂存目录写入安装版标记，CI 继续上传同名产物供离线签名。
 
 ## 发布步骤
 
@@ -32,16 +31,16 @@ Windows 工作流在 PR 和主分支运行，默认令牌只有读取源码权�
 ```powershell
 gh run view RUN_ID --repo la8garlic/QuanY --json headSha,headBranch,event,conclusion,url
 gh run download RUN_ID --repo la8garlic/QuanY --name QuanY-windows-x64 --dir release-download
-Get-FileHash .\release-download\QuanY-Setup.exe, .\release-download\QuanY.exe -Algorithm SHA256
+Get-FileHash .\release-download\QuanY-Setup.exe -Algorithm SHA256
 ```
 
-3. 核对两份产物的 SHA-256、版本号、架构和程序内的许可证声明，以临时稿本抽查安装版与便携版的启动及保存。在本机使用离线保管的 Ed25519 私钥为 `QuanY-Setup.exe` 签名并生成 `latest.json`（绑定版本号防降级），再由维护者在上述 SHA 上创建带说明的 `vVERSION` 标签并推送：
+3. 核对产物的 SHA-256、版本号、架构和程序内的许可证声明，以临时稿本抽查安装版的启动及保存。在本机使用离线保管的 Ed25519 私钥为 `QuanY-Setup.exe` 签名并生成 `latest.json`（绑定版本号防降级），再由维护者在上述 SHA 上创建带说明的 `vVERSION` 标签并推送：
 
 ```powershell
 .\scripts\sign-release.ps1 -KeyPath "<离线私钥路径>\quany-updater.key" -SetupPath .\release-download\QuanY-Setup.exe
 ```
 
-4. 使用 `gh release create vVERSION --verify-tag --draft` 建草稿，在草稿中上传 `QuanY-Setup.exe`、`QuanY.exe`、`SHA256SUMS.txt` 和 `latest.json`，附上双语说明及 CI 运行链接。核对后发布。仓库启用不可变发行版，修正二进制或说明附件时应发布新版本。
-5. 从公开发行页重新下载 `QuanY-Setup.exe`、`QuanY.exe`、`SHA256SUMS.txt` 和 `latest.json`，核对散列值，使用 `gh release view vVERSION` 确认标签、附件和公开状态。GitHub 自动提供该标签的源代码归档。
+4. 使用 `gh release create vVERSION --verify-tag --draft` 建草稿，在草稿中上传 `QuanY-Setup.exe`、`SHA256SUMS.txt` 和 `latest.json`，附上双语说明及 CI 运行链接。核对后发布。仓库启用不可变发行版，修正二进制或说明附件时应发布新版本。
+5. 从公开发行页重新下载 `QuanY-Setup.exe`、`SHA256SUMS.txt` 和 `latest.json`，核对散列值，使用 `gh release view vVERSION` 确认标签、附件和公开状态。GitHub 自动提供该标签的源代码归档。
 
 [GitHub 规则集](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) · [Actions 安全](https://docs.github.com/en/actions/reference/security/secure-use) · [管理 Releases](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)

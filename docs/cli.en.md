@@ -4,7 +4,7 @@
 
 The Windows installer adds bin\quany.exe beneath the installation directory and appends that bin directory to the current user's PATH. Open a new terminal to use quany. A development build via cargo build -p quany-cli --release produces target\release\quany-cli.exe.
 
-Discovery checks for a portable library next to the CLI or one level above it, then checks the installed profile. --workspace DIR or QUANY_DATA_DIR selects only that library. From inside the repository, --dev or QUANY_ENV=dev also enables discovery of .quany-dev/data. --timeout MS defaults to 5000. open and draft can start the GUI on demand. Use --help or --version for terminal help or the build version.
+Discovery connects the installed profile; --workspace DIR or QUANY_DATA_DIR selects only that library. From inside the repository, --dev or QUANY_ENV=dev also enables discovery of .quany-dev/data. --timeout MS defaults to 5000. open and draft can start the GUI on demand. Use --help or --version for terminal help or the build version.
 
 Global options: --json prints machine-readable results, --workspace DIR selects a library, --timeout MS caps a single request, --dev enables repository discovery, and --help / -h and --version / -V answer without touching the bridge.
 

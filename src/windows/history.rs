@@ -604,7 +604,7 @@ mod tests {
     #[test]
     fn a_restored_layout_keeps_its_active_viewport_and_skips_deleted_documents() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             let first = storage::insert_scratch(db)?;
             let second = storage::insert_scratch(db)?;
@@ -669,7 +669,7 @@ mod tests {
     #[test]
     fn stale_close_history_entries_are_dropped_instead_of_wedging_reopen() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             let live_doc = storage::insert_scratch(db)?;
             let mut window = WindowSession::new("editor-1".into());
@@ -733,7 +733,7 @@ mod tests {
     #[test]
     fn a_reopened_window_remembers_which_viewport_was_active() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             let first = storage::insert_scratch(db)?;
             let second = storage::insert_scratch(db)?;

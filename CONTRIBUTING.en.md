@@ -22,8 +22,8 @@ npm run test:ui
 cargo clippy --workspace --release --locked --features custom-protocol -- -D warnings
 cargo test --workspace --locked --features custom-protocol
 cargo build -p quany-cli --release --locked
-npm run build:portable
-.\release\portable\QuanY.exe --workspace "$env:TEMP\quany-contributor"
+npm run build:installer
+cargo run -- --workspace "$env:TEMP\quany-contributor"
 ```
 
 `npm run dev` starts Vite and the development edition. SQLite, WebView2 preferences and new manuscripts live under `.quany-dev\data`. `--workspace` gives the application separate SQLite, text and WebView2 directories. Sign-in startup in the installed edition writes to the Windows user's registry, and global hotkeys belong to the desktop session. Use a dedicated Windows account or VM to exercise these features.

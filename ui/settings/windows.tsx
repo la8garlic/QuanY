@@ -31,13 +31,15 @@ function associationSummary(status: DefaultAppStatus | null) {
     : t("正在读取…", "Reading…");
 }
 
-export function WindowsSection({ prefs, change, busy, folder, setFolder, run, association, openDefaultApp }: WindowsProps) {
+export function WindowsSection({ prefs, change, busy, info, folder, setFolder, run, association, openDefaultApp }: WindowsProps) {
   const restore = t("启动时恢复窗口会话", "Restore window sessions at startup");
   const tray = t("关闭最后一个编辑窗时在托盘待命", "Keep the app in the tray when closing the last editor");
   const scratch = t("空草稿关闭后无痕消失", "Discard empty drafts when closed");
   const inherit = t("拆窗继承当前文件夹", "Inherit the current folder when detaching");
   const autosave = t("停笔自动保存间隔", "Autosave delay");
   const summary = associationSummary(association);
+  /** Only the per-user installer may write `HKCU` registration; a dev or workspace copy never can. */
+  const canAssociate = info?.capabilities.file_association ?? false;
 
   return <>
     <Row label={restore}><Switch label={restore} checked={prefs.restore_session} select={value => change("restore_session", value)} /></Row>
@@ -61,10 +63,12 @@ export function WindowsSection({ prefs, change, busy, folder, setFolder, run, as
       choices={[[650, t("0.65 秒", "0.65 s")], [2000, t("2 秒", "2 s")], [5000, t("5 秒", "5 s")]]}
       select={value => change("autosave_ms", value)} /></Row>
     <Row label={t("默认打开方式（TXT / MD）", "Default app (TXT / MD)")}
-      help={t("在 Windows 默认应用中可分别将 .txt 和 .md 设为由泉涌打开。",
-        "Choose QuanY separately for .txt and .md in Windows Default apps.")}>
+      help={info && !canAssociate
+        ? t("仅安装版支持写入系统默认打开方式。", "Only the installed edition can register Windows file associations.")
+        : t("在 Windows 默认应用中可分别将 .txt 和 .md 设为由泉涌打开。",
+          "Choose QuanY separately for .txt and .md in Windows Default apps.")}>
       <span className="default-app-summary">{summary}</span>
-      <button className="panel-button" type="button" disabled={busy} onClick={openDefaultApp}>
+      <button className="panel-button" type="button" disabled={busy || !canAssociate} onClick={openDefaultApp}>
         {t("设置默认打开方式", "Choose default app")}
       </button>
     </Row>

@@ -3,7 +3,7 @@ import { Info, Keyboard, Palette, PanelTop, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useCallback, useRef, useState, type KeyboardEvent } from "react";
 import "../styles/settings.css";
 import { errorText, t } from "../i18n";
-import { desktop, ipc, listen, type DefaultAppStatus, type RuntimeInfo, type StandbySettings, type SystemFont, type ThemeListing } from "../ipc";
+import { desktop, ipc, listen, type DefaultAppStatus, type LegacyScanReport, type RuntimeInfo, type StandbySettings, type SystemFont, type ThemeListing } from "../ipc";
 import { loadPreferences, usePreferences, type Preferences } from "../preferences";
 import { defaultShortcuts, isAssignable, physicalChord, shortcutActions, type ShortcutAction } from "../shortcuts";
 import { loadThemes, watchThemes } from "../themes";
@@ -48,6 +48,9 @@ export function Settings() {
   const [themeNotice, setThemeNotice] = useState("");
   const [association, setAssociation] = useState<DefaultAppStatus | null>(null);
   const [defaultAppOpen, setDefaultAppOpen] = useState(false);
+  /** The legacy sweep's result and its extra folders live here so a tab switch keeps them. */
+  const [legacyReport, setLegacyReport] = useState<LegacyScanReport | null>(null);
+  const [legacyDirs, setLegacyDirs] = useState<string[]>([]);
   /** Mirrors the editor window: one in-flight read, and a mount flag so a late answer is dropped. */
   const associationReading = useRef(false);
   const associationAlive = useRef(true);
@@ -232,9 +235,17 @@ export function Settings() {
                 association={association} openDefaultApp={() => setDefaultAppOpen(true)} />
               : section === "shortcuts" ? <ShortcutsSection prefs={prefs} change={changeTo} busy={busy} run={run}
                 info={info} standby={standby} setStandby={setStandby} recording={recording} record={record}
-                clearError={() => setError("")} resetKeys={resetKeys} />
+                clearError={() => setError("")} resetKeys={resetKeys} goToLegacyCleanup={() => setSection("about")} />
               : <AboutSection info={info} busy={busy} release={release} setRelease={setRelease}
-                showLicenses={showLicenses} licenses={licenses} notices={notices} run={run} />}
+                showLicenses={showLicenses} licenses={licenses} notices={notices} run={run}
+                legacy={{
+                  info, busy, run, report: legacyReport, setReport: setLegacyReport,
+                  dirs: legacyDirs, setDirs: setLegacyDirs,
+                  onChanged: () => {
+                    void ipc.standbySettings().then(setStandby).catch(() => {});
+                    void refreshAssociation();
+                  },
+                }} />}
           </div>
           {error && <p className="overlay-error" role="alert">{error}</p>}
         </section>

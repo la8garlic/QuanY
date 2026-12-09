@@ -29,7 +29,7 @@ Other startup options:
 | Option | Effect |
 | --- | --- |
 | `--source ID` | Labels the author of edits and the status slot. Must match `^[a-z0-9][a-z0-9_-]{0,31}$`. When omitted, the client's `clientInfo.name` is sanitized into that shape, falling back to `mcp-client`. |
-| `--workspace DIR` | Connect to that library only. Required for the portable build or when several libraries run at once. |
+| `--workspace DIR` | Connect to that library only. Required when several libraries run at once. |
 | `--dev` | Allow discovery of `.quany-dev/data` inside the repository. Development only. |
 | `--timeout MS` | Per-request bridge timeout, default 5000. Raise it for long folder searches. |
 
@@ -90,22 +90,22 @@ The equivalent `.mcp.json`:
 }
 ```
 
-### Portable build, read-only
+### Standalone workspace, read-only
 
-The portable build writes no registry entries and its paths move with the folder. When several libraries run at once, name the one you want with `--workspace`, and use `--read-only` to keep permissions minimal:
+A `--workspace` library travels with its folder and writes nothing to the installed data directory. When several libraries run at once, name the one you want with `--workspace`, and use `--read-only` to keep permissions minimal:
 
 ```json
 {
   "mcpServers": {
-    "quany-portable": {
+    "quany-workspace": {
       "command": "D:\\Tools\\QuanY\\quany.exe",
-      "args": ["mcp", "--workspace", "D:\\QuanY-library", "--read-only", "--source", "portable-readonly"]
+      "args": ["mcp", "--workspace", "D:\\QuanY-library", "--read-only", "--source", "workspace-readonly"]
     }
   }
 }
 ```
 
-Note: the MCP server lives inside `quany.exe`, not inside the portable `QuanY.exe`. With only the portable executable, take `bin\quany.exe` from the installer and place it beside the portable folder, or use the installed build.
+Note: the MCP server lives inside `bin\quany.exe` in the installation folder and ships with the installed edition. The single-file portable build is no longer distributed; use `--workspace` to point the CLI at an isolated library.
 
 ## The 12 tools
 
@@ -160,7 +160,7 @@ A client that prefers resources over tools can read the URIs below; the data mat
 
 | Symptom | Cause and fix |
 | --- | --- |
-| `not_running` | QuanY is not running, or the server is pointed at a different library. Start the app; with the portable build or several libraries, pass `--workspace` and confirm `status` shows the window. |
+| `not_running` | QuanY is not running, or the server is pointed at a different library. Start the app; with several libraries, pass `--workspace` and confirm `status` shows the window. |
 | `version_conflict` | The document changed after it was read (by a person or another agent). Call `read_document` again for the current `doc_version` and redo the edit against the new body; the error carries `current_version` and `base_version`. |
 | `read_only` | The target document is open read-only. Ask the user to reopen it writable, or work on another document. This is a document-level restriction, unrelated to the `--read-only` profile. |
 | `no_workspace_folder` | The current window has no bound workspace folder. Bind one in the app, then use `get_workspace_tree` or a folder search. |

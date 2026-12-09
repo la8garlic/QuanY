@@ -53,7 +53,7 @@ fn ok(response: Response) -> Value {
 #[test]
 fn agent_version_and_pending_body_survive_restart() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let library = Library::open(root.path(), root.path(), false)?;
+    let library = Library::open(root.path(), root.path())?;
     let id = library.access(|Session { db, .. }| {
         let id = storage::insert_scratch(db)?;
         assert_eq!(
@@ -65,7 +65,7 @@ fn agent_version_and_pending_body_survive_restart() -> Result<()> {
         Ok(id)
     })?;
     drop(library);
-    let library = Library::open(root.path(), root.path(), false)?;
+    let library = Library::open(root.path(), root.path())?;
     library.access(|Session { db, .. }| {
         let stale = write_body(db, id, 0, "stale")?.expect_err("stale version");
         assert_eq!(stale.current_version, Some(1));
@@ -79,7 +79,7 @@ fn agent_version_and_pending_body_survive_restart() -> Result<()> {
 fn local_pipe_authentication_and_document_exchange() -> Result<()> {
     let root = tempfile::tempdir()?;
     let directory = dunce::canonicalize(root.path())?;
-    let library = Arc::new(Library::open(&directory, &directory, false)?);
+    let library = Arc::new(Library::open(&directory, &directory)?);
     let manifest = Manifest {
         protocol_version: VERSION,
         app_version: "test".into(),
@@ -588,7 +588,7 @@ fn an_idle_subscriber_is_probed_without_blocking_and_still_gets_status_changes()
 
 /// A scratch document holding exactly `body`, already at version 1.
 fn seeded(root: &Path, body: &str) -> Result<(Library, i64)> {
-    let library = Library::open(root, root, false)?;
+    let library = Library::open(root, root)?;
     let id = library.access(|Session { db, .. }| {
         let id = storage::insert_scratch(db)?;
         write_body(db, id, 0, body)?.expect("seed write");
@@ -1311,7 +1311,7 @@ fn handler_logic_covers_patch_outline_search_revisions_publish_and_open_confinem
     fs::write(&note_path, "# 第一章\n正文 needle\n## 第二节")?;
     fs::write(&outside_path, "outside secret")?;
 
-    let library = Arc::new(Library::open(&data_dir, &ws, false)?);
+    let library = Arc::new(Library::open(&data_dir, &ws)?);
     let manifest = Manifest {
         protocol_version: VERSION,
         app_version: "test".into(),
