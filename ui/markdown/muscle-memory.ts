@@ -5,7 +5,9 @@
  *   2. smart Enter: lists, tasks and quotes continue; an empty item exits,
  *   3. Tab / Shift+Tab indent list and quote lines instead of moving focus,
  *   4. Ctrl+1…6 set or toggle a heading, Ctrl+0 clears it, Ctrl+Enter toggles a task box,
- *   5. most of this is bound above every other keymap, so CodeMirror's default never wins.
+ *   5. Ctrl+I / Ctrl+Shift+X / Ctrl+Shift+K / Alt+Ctrl+B / Ctrl+Shift+L apply italic,
+ *      strikethrough, inline code, bold and a link around the selection,
+ *   6. most of this is bound above every other keymap, so CodeMirror's default never wins.
  *
  * `.txt` never loads this module: it only gets `../editor/pair-wrap.ts`.
  */
@@ -15,9 +17,10 @@ import { EditorSelection, Prec, type EditorState, type Extension } from "@codemi
 import { EditorView, keymap, type KeyBinding } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { pairWrapExtension } from "../editor/pair-wrap";
+import { formatSelection } from "../text-tools";
 import {
-  clearHeadingLineChange, exitItemChange, headingLineChange, lineItem, LIST_INDENT,
-  toggleTaskChange, type LineChange,
+  clearHeadingLineChange, exitItemChange, headingLineChange, INLINE_FORMATS, lineItem, LIST_INDENT,
+  toggleTaskChange, type InlineFormat, type LineChange,
 } from "./muscle-rules";
 
 /** True inside a fenced or indented code block, where markdown shortcuts must stay quiet. */
@@ -166,6 +169,23 @@ function toggleTask(view: EditorView): boolean {
   return applyLineChanges(view, [{ line: line.number, change }]);
 }
 
+/* ------------------------------------------------------------------ inline formats */
+
+/**
+ * Wrap (or unwrap) the selection with one inline format.
+ *
+ * A read-only viewport, an empty selection and a caret inside a code block all hand the key back
+ * untouched, so `Mod-i` never swallows an ordinary keystroke where Markdown syntax is literal.
+ */
+function inlineFormat(format: InlineFormat) {
+  return (view: EditorView) => {
+    const { state } = view;
+    if (state.readOnly) return false;
+    if (inCode(state, state.selection.main.head)) return false;
+    return formatSelection(view, INLINE_FORMATS[format].transform);
+  };
+}
+
 /* ------------------------------------------------------------------ extension */
 
 const keys: readonly KeyBinding[] = [
@@ -176,6 +196,12 @@ const keys: readonly KeyBinding[] = [
   ...[1, 2, 3, 4, 5, 6].map(level => ({ key: "Mod-" + level, run: (view: EditorView) => toggleHeading(view, level) })),
   { key: "Mod-0", run: clearHeading },
   { key: "Mod-Enter", run: toggleTask },
+  // Inline formats. Ctrl+B stays the global outline window, so bold lives on Alt+B.
+  { key: INLINE_FORMATS.italic.key, run: inlineFormat("italic") },
+  { key: INLINE_FORMATS.strike.key, run: inlineFormat("strike") },
+  { key: INLINE_FORMATS.code.key, run: inlineFormat("code") },
+  { key: INLINE_FORMATS.bold.key, run: inlineFormat("bold") },
+  { key: INLINE_FORMATS.link.key, run: inlineFormat("link") },
 ];
 
 /** Pairs plus the high-priority keymap, mounted only in a `.md` viewport. */

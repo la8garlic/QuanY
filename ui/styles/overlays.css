@@ -56,6 +56,26 @@
 .remote-changes-pill.is-agent .remote-step { color: var(--draft); }
 .remote-changes-pill.is-agent .remote-step:hover { background: color-mix(in srgb, var(--draft) 14%, transparent); color: var(--draft); }
 .remote-changes-pill .icon-button { width: 1.5rem; height: 1.5rem; }
+/* An agent pill carries per-hunk actions, so it wraps into a compact block on a narrow window. */
+.remote-changes-pill.is-agent {
+  flex-wrap: wrap; row-gap: .125rem; column-gap: .1875rem;
+  max-width: min(38rem, calc(100% - 2rem)); border-radius: 1.125rem;
+  padding: .25rem .4375rem .25rem .8125rem;
+}
+.remote-changes-pill.is-agent .remote-step { min-width: auto; height: 1.375rem; border-radius: 999px; padding-inline: .4375rem; font-size: .6875rem; }
+/* The pending hunk as one dimmed line: original, an arrow, and what stands there now. */
+.remote-changes-pill .remote-hunk-preview {
+  display: inline-flex; align-items: baseline; gap: .1875rem; min-width: 0; max-width: 18rem;
+  padding: .0625rem .375rem; border-radius: .5rem; font-size: .6875rem; line-height: 1.4;
+  background: color-mix(in srgb, var(--draft) 10%, transparent); color: var(--muted);
+}
+.remote-hunk-preview del, .remote-hunk-preview ins {
+  max-width: 7.5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.remote-hunk-preview del { color: var(--muted); }
+.remote-hunk-preview ins { color: var(--ink); }
+.remote-hunk-preview > span:not([aria-hidden]) { color: var(--subtle); }
+.remote-hunk-preview > span[aria-hidden] { color: var(--subtle); }
 /* A save error owns the bottom edge of the workspace, so the pill steps above it instead. */
 .save-error ~ .remote-changes-pill { bottom: 4.5rem; }
 .popup {
@@ -183,6 +203,10 @@
   font-size: .71875rem; font-weight: 600; color: var(--muted); margin: .4375rem .375rem .25rem; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis;
 }
+/* The group heading keeps the same look with or without the replace checkbox in front of it. */
+.search-group { display: flex; align-items: center; gap: .375rem; padding-inline: .375rem; }
+.search-group > h3 { flex: 1; min-width: 0; margin-inline: 0; }
+.search-group > input[type="checkbox"] { flex: none; accent-color: var(--accent); width: .8125rem; height: .8125rem; }
 .search-hit {
   display: grid; grid-template-columns: 3.2em minmax(0, 1fr) auto; align-items: start; gap: .4375rem; width: 100%;
   text-align: left; padding: .375rem; border-radius: .4375rem; font-size: .75rem; line-height: 1.45;
@@ -193,6 +217,45 @@
 .search-snippet mark { background: var(--accent-soft); color: var(--accent); border-radius: .125rem; }
 .search-no-folder { min-height: 0; overflow: auto; padding: .5rem .875rem .875rem; }
 .search-footer { justify-content: flex-start; }
+
+/* ------------------------------------------------ search options, replace bar and report */
+
+/* One compact row under the query: case, regex, whole word, format, then the replace switch. */
+.search-options {
+  display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: .3125rem;
+  padding: .375rem .75rem; border-bottom: .0625rem solid var(--line);
+}
+.search-toggle {
+  flex: none; min-width: 1.75rem; min-height: 1.5rem; padding: .125rem .375rem; border-radius: .375rem;
+  background: var(--surface); color: var(--muted);
+  font: 600 .6875rem/1.4 var(--mono-font, ui-monospace), monospace;
+}
+.search-toggle:hover, .search-toggle[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-ink); }
+.search-ext { display: inline-flex; gap: .125rem; margin-left: .25rem; }
+.search-chip {
+  flex: none; min-height: 1.5rem; padding: .125rem .5rem; border-radius: 999px; white-space: nowrap;
+  background: var(--surface); color: var(--muted); font-size: .6875rem;
+}
+.search-chip:hover:not(:disabled), .search-chip[aria-pressed="true"], .search-chip.active {
+  background: var(--accent-soft); color: var(--accent-ink);
+}
+.search-replace {
+  display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: .375rem;
+  padding: .4375rem .75rem; border-bottom: .0625rem solid var(--line);
+}
+.search-replace > input {
+  flex: 1 1 12rem; min-width: 0; padding: .25rem .5rem; border-radius: .4375rem;
+  background: var(--surface); border: .0625rem solid var(--line); color: var(--ink); font-size: .8125rem;
+}
+.search-replace > input::placeholder { color: var(--subtle); }
+.search-confirm { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: center; gap: .375rem; }
+.search-confirm > p { flex: 1 1 12rem; margin: 0; font-size: .6875rem; color: var(--muted); }
+.search-report {
+  display: flex; flex: none; flex-wrap: wrap; gap: .375rem .75rem; margin: 0;
+  padding: .3125rem .75rem; font-size: .6875rem; color: var(--muted);
+  border-bottom: .0625rem solid var(--line);
+}
+.search-report-issues { color: var(--error); }
 
 /* ------------------------------------------------ default file associations dialog */
 

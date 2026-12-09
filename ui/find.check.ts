@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { EditorState } from "@codemirror/state";
 import "./test-hooks.mjs";
 
-const { FindSession, expandReplacement } = await import("./find.ts");
+const { FindSession, expandReplacement, findRanges } = await import("./find.ts");
 
 function makeFindView(doc: string, budgetMs = 150) {
   let state = EditorState.create({ doc });
@@ -19,6 +19,7 @@ function makeFindView(doc: string, budgetMs = 150) {
     state: () => state,
     text: () => state.doc.toString(),
     selection: () => [state.selection.main.from, state.selection.main.to],
+    select: (from: number, to = from) => view.dispatch({ selection: { anchor: from, head: to } }),
   };
 }
 
@@ -147,4 +148,173 @@ test("multiline regex forms and inline (?m) modifiers match native RegExp gum se
     const h = makeFindView(doc);
     assert.equal(h.find.count(pat, true), 0, `expected 0 matches for ${JSON.stringify(pat)}`);
   }
+});
+
+test("the case switch applies to literal and regex searches alike", () => {
+  const h = makeFindView("Abc abc ABC");
+  assert.equal(h.find.count("abc"), 3);
+  assert.equal(h.find.count("abc", { caseSensitive: true }), 1);
+  assert.equal(h.find.count("abc", { regex: true }), 3);
+  assert.equal(h.find.count("abc", { regex: true, caseSensitive: true }), 1);
+  assert.equal(h.find.count("ABC", { regex: true, caseSensitive: true }), 1);
+  // The old boolean argument still means "regex", case-insensitively.
+  assert.equal(h.find.count("abc", true), 3);
+});
+
+test("whole-word matching guards Latin edges and leaves CJK runs alone", () => {
+  const h = makeFindView("abc abcd xabc abc_def abc");
+  assert.equal(h.find.count("abc"), 5);
+  assert.equal(h.find.count("abc", { wholeWord: true }), 2);
+
+  // A CJK neighbour is a boundary for a Latin word…
+  const mixed = makeFindView("中文abc中文 abc");
+  assert.equal(mixed.find.count("abc", { wholeWord: true }), 2);
+  // …while a CJK query inside a CJK run is still found, because Chinese prose has no spaces.
+  const cjk = makeFindView("泉涌泉涌 a泉涌泉涌");
+  assert.equal(cjk.find.count("泉涌", { wholeWord: true }), 4);
+
+  // Regex mode applies the same guard.
+  const re = makeFindView("abc abcd xabc");
+  assert.equal(re.find.count("abc", { regex: true, wholeWord: true }), 1);
+
+  // Whole-word hits are navigable: the rejected ones must not become targets.
+  const nav = makeFindView("abcd abc");
+  nav.find.move("abc", false, { wholeWord: true });
+  assert.deepEqual(nav.selection(), [5, 8]);
+  nav.find.move("abc", false, { wholeWord: true });
+  assert.deepEqual(nav.selection(), [5, 8]);
+});
+
+test("a locked selection limits counting, jumping and replacing", () => {
+  // "one abc two abc three abc" — the scope covers the first two hits only.
+  const body = "one abc two abc three abc";
+  const scope = { from: 4, to: 15 };
+  const h = makeFindView(body);
+  assert.equal(h.find.count("abc", { inSelection: scope }), 2);
+  assert.equal(h.find.count("abc"), 3);
+
+  h.find.move("abc", false, { inSelection: scope });
+  assert.deepEqual(h.selection(), [4, 7]);
+  assert.deepEqual(h.find.currentIndex("abc", { inSelection: scope }), { current: 1, total: 2 });
+  h.find.move("abc", false, { inSelection: scope });
+  assert.deepEqual(h.selection(), [12, 15]);
+  // Wrapping stays inside the scope.
+  h.find.move("abc", false, { inSelection: scope });
+  assert.deepEqual(h.selection(), [4, 7]);
+
+  h.find.replace("abc", "X", false, { inSelection: scope });
+  assert.equal(h.text(), "one X two abc three abc");
+
+  const all = makeFindView(body);
+  all.find.replace("abc", "X", true, { inSelection: scope });
+  assert.equal(all.text(), "one X two X three abc");
+});
+
+test("currentIndex reports the 1-based position of the selection", () => {
+  const h = makeFindView("abc x abc y abc");
+  assert.deepEqual(h.find.currentIndex("abc"), { current: 0, total: 3 });
+  h.find.move("abc", false);
+  assert.deepEqual(h.selection(), [0, 3]);
+  assert.deepEqual(h.find.currentIndex("abc"), { current: 1, total: 3 });
+  h.find.move("abc", false);
+  assert.deepEqual(h.find.currentIndex("abc"), { current: 2, total: 3 });
+  // A selection that is not exactly one of the matches counts as none.
+  h.select(1, 4);
+  assert.deepEqual(h.find.currentIndex("abc"), { current: 0, total: 3 });
+  // Scoped searches answer through the match list instead of the index.
+  h.select(6, 9);
+  assert.deepEqual(h.find.currentIndex("abc", { inSelection: { from: 0, to: 20 } }), { current: 2, total: 3 });
+});
+
+test("visibleMatches clips to the viewport and caps the list", () => {
+  const body = "abc abc\nxx abc\nabc";
+  const h = makeFindView(body);
+  assert.deepEqual(h.find.visibleMatches("abc", {}, 0, 7), [{ from: 0, to: 3 }, { from: 4, to: 7 }]);
+  assert.deepEqual(h.find.visibleMatches("abc", {}, 8, 14), [{ from: 11, to: 14 }]);
+  assert.deepEqual(h.find.visibleMatches("abc", {}, 0, 7), [{ from: 0, to: 3 }, { from: 4, to: 7 }]);
+  // The scope narrows the viewport further.
+  assert.deepEqual(h.find.visibleMatches("abc", { inSelection: { from: 4, to: 20 } }, 0, 7), [{ from: 4, to: 7 }]);
+  assert.deepEqual(h.find.visibleMatches("", {}, 0, 20), []);
+
+  const dense = "abc ".repeat(2500);
+  const many = makeFindView(dense);
+  assert.equal(many.find.visibleMatches("abc", {}, 0, dense.length).length, 2000);
+});
+
+test("findRanges enforces its time budget on regex scans", () => {
+  const doc = makeFindView("abc ".repeat(200)).state().doc;
+  assert.deepEqual(findRanges(doc, "\\w+", { regex: true }, 0, doc.length, -1), []);
+  assert.equal(findRanges(doc, "\\w+", { regex: true }, 0, doc.length, 500).length, 200);
+});
+
+test("single-step replace adjusts locked selection scope before advancing", () => {
+  // Growing replacement shifts the second in-scope hit beyond the original scope.to (15).
+  const growLit = makeFindView("one abc two abc three abc");
+  growLit.select(4, 7);
+  growLit.find.replace("abc", "LONGWORD", false, { inSelection: { from: 4, to: 15 } });
+  assert.equal(growLit.text(), "one LONGWORD two abc three abc");
+  // Cursor should advance to the second hit ("abc" at [17, 20]), not skip past it.
+  assert.deepEqual(growLit.selection(), [17, 20]);
+
+  const growRe = makeFindView("one abc two abc three abc");
+  growRe.select(4, 7);
+  growRe.find.replace("a..", "LONGWORD", false, { regex: true, inSelection: { from: 4, to: 15 } });
+  assert.equal(growRe.text(), "one LONGWORD two abc three abc");
+  assert.deepEqual(growRe.selection(), [17, 20]);
+
+  // Shrinking replacement pulls an out-of-scope hit into the original scope.to (16);
+  // adjusted scope.to must exclude it.
+  const shrinkLit = makeFindView("one abcdef two abcdef");
+  shrinkLit.select(4, 10);
+  shrinkLit.find.replace("abcdef", "X", false, { inSelection: { from: 4, to: 14 } });
+  assert.equal(shrinkLit.text(), "one X two abcdef");
+  assert.deepEqual(shrinkLit.selection(), [5, 5]);
+
+  const shrinkRe = makeFindView("one abcdef two abcdef");
+  shrinkRe.select(4, 10);
+  shrinkRe.find.replace("a\\w+", "X", false, { regex: true, inSelection: { from: 4, to: 14 } });
+  assert.equal(shrinkRe.text(), "one X two abcdef");
+  assert.deepEqual(shrinkRe.selection(), [5, 5]);
+});
+
+test("literal backward search wraps to the last match when wholeWord or inSelection is active", () => {
+  const whole = makeFindView("abc mid abc tail xabc");
+  whole.find.move("abc", false, { wholeWord: true });
+  assert.deepEqual(whole.selection(), [0, 3]);
+  // Moving backwards from the first match must wrap to the last whole-word hit (8..11), not stay at 0..3.
+  whole.find.move("abc", true, { wholeWord: true });
+  assert.deepEqual(whole.selection(), [8, 11]);
+  whole.find.move("abc", true, { wholeWord: true });
+  assert.deepEqual(whole.selection(), [0, 3]);
+
+  const scoped = makeFindView("abc one abc two abc three abc");
+  const scope = { from: 4, to: 20 };
+  scoped.find.move("abc", false, { inSelection: scope });
+  assert.deepEqual(scoped.selection(), [8, 11]);
+  scoped.find.move("abc", true, { inSelection: scope });
+  assert.deepEqual(scoped.selection(), [16, 19]);
+});
+
+test("regex whole-word matches literal whole-word semantics for CJK and punctuation", () => {
+  const cjk = makeFindView("泉涌泉涌 a泉涌泉涌");
+  assert.equal(cjk.find.count("泉涌", { regex: true, wholeWord: true }), 4);
+
+  const mixed = makeFindView("中文abc中文 abc xabc");
+  assert.equal(mixed.find.count("abc", { regex: true, wholeWord: true }), 2);
+
+  const punct = makeFindView("foo!bar xfoo!bar");
+  assert.equal(punct.find.count("foo!", { wholeWord: true }), 1);
+  assert.equal(punct.find.count("foo!", { regex: true, wholeWord: true }), 1);
+
+  assert.equal(findRanges(cjk.state().doc, "泉涌", { regex: true, wholeWord: true }, 0, 20).length, 4);
+});
+
+test("currentIndex supports zero-width regex matches", () => {
+  const h = makeFindView("alpha\nbeta");
+  h.select(0, 0);
+  assert.deepEqual(h.find.currentIndex("^", { regex: true }), { current: 1, total: 2 });
+  h.select(6, 6);
+  assert.deepEqual(h.find.currentIndex("^", { regex: true }), { current: 2, total: 2 });
+  h.select(2, 2);
+  assert.deepEqual(h.find.currentIndex("^", { regex: true }), { current: 0, total: 2 });
 });

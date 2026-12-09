@@ -6,10 +6,13 @@
  * Every assertion goes through the same pure rules the editor uses, so a green run means the
  * behaviour in `muscle-rules.ts` really matches the written contract.
  */
-import {
-  clearHeadingLineChange, exitItemChange, headingLevel, headingLineChange,
-  linkFromSelection, lineItem, pairFor, toggleTaskChange, type LineChange,
-} from "./muscle-rules.ts";
+import "../test-hooks.mjs";
+
+const {
+  clearHeadingLineChange, exitItemChange, headingLevel, headingLineChange, INLINE_FORMATS,
+  inlineFormatChange, linkFromSelection, lineItem, pairFor, toggleTaskChange,
+} = await import("./muscle-rules.ts");
+type LineChange = import("./muscle-rules.ts").LineChange;
 
 let passed = 0;
 const failures: string[] = [];
@@ -112,6 +115,31 @@ equal("Ctrl+Enter upgrades a plain bullet", apply("- 待办", toggleTaskChange("
 equal("Ctrl+Enter accepts upper-case X", apply("* [X] 完成", toggleTaskChange("* [X] 完成")), "* [ ] 完成");
 check("Ctrl+Enter on prose is not consumed", toggleTaskChange("正文") === null);
 check("Ctrl+Enter on a quote is not consumed", toggleTaskChange("> 待办") === null);
+
+/* ---------------------------------------------------------------- inline formats */
+
+equal("Ctrl+I wraps italic", inlineFormatChange("text", "italic"), "*text*");
+equal("Ctrl+I again unwraps italic", inlineFormatChange("*text*", "italic"), "text");
+equal("Ctrl+Shift+X wraps strikethrough", inlineFormatChange("text", "strike"), "~~text~~");
+equal("Ctrl+Shift+X again unwraps strikethrough", inlineFormatChange("~~text~~", "strike"), "text");
+equal("Ctrl+Shift+K wraps inline code", inlineFormatChange("text", "code"), "`text`");
+equal("Ctrl+Shift+K again unwraps inline code", inlineFormatChange("`text`", "code"), "text");
+equal("Ctrl+Alt+B wraps bold", inlineFormatChange("text", "bold"), "**text**");
+equal("Ctrl+Alt+B again unwraps bold", inlineFormatChange("**text**", "bold"), "text");
+equal("Ctrl+Shift+L wraps a link", inlineFormatChange("text", "link"), "[text](url)");
+equal("Ctrl+Shift+L on an existing link unwraps it", inlineFormatChange("[text](https://a.example)", "link"), "text");
+equal("Ctrl+Shift+L turns a bare URL into its own link", inlineFormatChange("https://a.example", "link"), "[https://a.example](https://a.example)");
+
+equal("italic keeps CJK text intact", inlineFormatChange("中文", "italic"), "*中文*");
+equal("bold leaves an inner italic run alone", inlineFormatChange("*强调*", "bold"), "***强调***");
+equal("bold on an already-bold run does not double the markers", inlineFormatChange("**a**", "bold"), "a");
+equal("inline code refuses to nest backticks", inlineFormatChange("`a`", "code"), "a");
+equal("strikethrough keeps inner text verbatim", inlineFormatChange("a~~b", "strike"), "~~a~~b~~");
+
+equal("the five chords are the documented ones", Object.fromEntries(
+  Object.entries(INLINE_FORMATS).map(([name, entry]) => [name, entry.key])),
+  { italic: "Mod-i", strike: "Mod-Shift-x", code: "Mod-Shift-k", bold: "Mod-Alt-b", link: "Mod-Shift-l" });
+check("Ctrl+B is never claimed by bold", INLINE_FORMATS.bold.key !== "Mod-b");
 
 /* ---------------------------------------------------------------- report */
 

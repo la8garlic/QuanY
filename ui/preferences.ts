@@ -38,6 +38,8 @@ export interface Preferences {
   status_metric: StatusMetric;
   /** Remembered Markdown editing surface; `live` is the Typora-style default. */
   md_edit_mode: MarkdownEditMode;
+  /** 今日写作目标（字）。0 表示不设目标，界面与未启用时完全一致。 */
+  daily_word_goal: number;
   autosave_ms: number;
   inherit_folder: boolean;
   language: Language;
@@ -58,6 +60,7 @@ export const defaultPrefs: Preferences = {
   margin_outline: true,
   status_metric: "words",
   md_edit_mode: "live",
+  daily_word_goal: 0,
   autosave_ms: 650, inherit_folder: true, language: "zh",
   restore_session: true, close_to_tray: true, silent_empty_draft: true,
   suppress_default_app_hint: false,
@@ -105,6 +108,10 @@ export function updatePreference(prefs: Preferences, key: string, value: Json): 
       return typeof value === "number" && value >= 1.4 && value <= 2.5 ? { ...prefs, leading: value } : prefs;
     case "autosave_ms":
       return typeof value === "number" && value >= 150 && value <= 60000 ? { ...prefs, autosave_ms: value } : prefs;
+    case "daily_word_goal":
+      // Mirrors the host guard: a whole number of words, `0` meaning "no goal".
+      return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 500_000
+        ? { ...prefs, daily_word_goal: value } : prefs;
     case "wrap": return typeof value === "boolean" ? { ...prefs, wrap: value } : prefs;
     case "typewriter": return typeof value === "boolean" ? { ...prefs, typewriter: value } : prefs;
     case "margin_outline": return typeof value === "boolean" ? { ...prefs, margin_outline: value } : prefs;

@@ -14,11 +14,12 @@ import { useOverlayStack } from "./hooks/use-overlay-stack";
 import { usePrintExpand } from "./hooks/use-print-expand";
 import { useReadingView } from "./hooks/use-reading-view";
 import { useWindowSession } from "./hooks/use-window-session";
+import { findAnchorLine } from "./editor/context-detect";
 import { editorContextMenu } from "./editor/editor-context-menu";
 import { refreshPipes, runSelectionPipe } from "./editor/pipe-runner";
 import { documentExtension, fileName, stripExtension } from "./formats";
 import { errorText, locale, t } from "./i18n";
-import { desktop, ipc, type DefaultAppStatus, type DocId, type TabId } from "./ipc";
+import { desktop, ipc, OPEN_DOCUMENT_EVENT, setAssetDocument, type DefaultAppStatus, type DocId, type TabId } from "./ipc";
 import { buildTreeRows, type TreeRow } from "./navigation/folder-tree";
 import { MarginOutline } from "./navigation/margin-outline";
 import { useOutline, usePublishOutline, type OutlineState } from "./navigation/use-outline";
@@ -72,6 +73,8 @@ export function App() {
   const { prefs, currentPrefs, receivePrefs, changePreference } = preferences;
 
   const [notice, setNotice] = useState<Failure | null>(null);
+  /** The document whose file on disk the snapshot panel should compare against, if any. */
+  const [diskCompare, setDiskCompare] = useState<DocId | null>(null);
   const [focusMode, setFocusMode] = useState(false);
   /** What Windows opens `.txt` and `.md` with today; `null` until the first read lands. */
   const [defaultAppStatus, setDefaultAppStatus] = useState<DefaultAppStatus | null>(null);
@@ -183,11 +186,25 @@ export function App() {
     useCallback((receive: () => void) => editor ? editor.subscribeReview(receive) : () => {}, [editor]),
     useCallback(() => activeTabId === null || !editor ? null : editor.getRemoteChanges(activeTabId), [editor, activeTabId]),
   );
+  /**
+   * The read-only disk comparison handed to the snapshot panel. It is memoised so the panel only
+   * re-reads the file when the target document actually changes, and cleared when that panel closes.
+   */
+  const externalCompare = useMemo(() => diskCompare !== null && diskCompare === activeId
+    ? { title: t("磁盘文件", "Disk file"), load: () => ipc.readDocumentDiskBody(diskCompare) }
+    : undefined, [diskCompare, activeId]);
+  // Leaving the snapshot panel (Esc, switching overlays, closing) always clears disk-compare mode.
+  useEffect(() => {
+    if (overlays.control !== "snapshots") setDiskCompare(null);
+  }, [overlays.control]);
   // Leaving a `.md` tab must never strand the reader over a plain-text document.
   useEffect(() => { if (!markdownActive) overlays.setReading(false); }, [markdownActive, overlays]);
   // A scroll position belongs to one document and one visit: a new tab, or leaving the reader,
   // must not leave a stale heading lit in the outline or published to the outline window.
   useEffect(() => { setReaderLine(null); }, [activeId, overlays.reading]);
+  // A draft's screenshots live in the host's sandbox, so images resolve against whatever document
+  // is visible rather than only against a file that already exists on disk.
+  useEffect(() => { setAssetDocument(activeId); }, [activeId]);
 
   const canMerge = windows.some(window => window.id !== desktop.label);
   /** The reminder only exists while something is actually wrong, and only until it is dismissed. */
@@ -200,6 +217,35 @@ export function App() {
   );
   const syncCount = active ? currentWindows.reduce((total, window) =>
     total + window.tabs.filter(tab => tab.doc_id === active.docId).length, 0) : 0;
+
+  /**
+   * Follow a relative document link clicked in the reading view or the split preview.
+   *
+   * The page raises a window event instead of importing the IPC layer, so a `.txt`-only window
+   * still never loads the Markdown engine. The newest handler is kept in a ref, so the listener
+   * is registered once and never goes stale.
+   */
+  const followLink = useRef<(path: string, anchor: string | null) => void>(() => {});
+  followLink.current = (path, anchor) => {
+    if (activeId === null || !editor) return;
+    run(async () => {
+      const opened = await ipc.openRelativeDocument(activeId, path);
+      if (!anchor) return;
+      const body = editor.bodyFor(opened)?.toString() ?? (await ipc.readDocument(opened)).body;
+      const line = findAnchorLine(body, anchor);
+      if (line === null) return;
+      await ipc.jumpWindowLine(desktop.label, opened, line);
+    }, activeId);
+  };
+  useEffect(() => {
+    const receive = (event: Event) => {
+      const detail = (event as CustomEvent<{ path?: unknown; anchor?: unknown }>).detail;
+      if (!detail || typeof detail.path !== "string") return;
+      followLink.current(detail.path, typeof detail.anchor === "string" ? detail.anchor : null);
+    };
+    window.addEventListener(OPEN_DOCUMENT_EVENT, receive);
+    return () => window.removeEventListener(OPEN_DOCUMENT_EVENT, receive);
+  }, []);
 
   /* ----------------------------------------------------------- window chrome */
 
@@ -301,6 +347,7 @@ export function App() {
       openFind: replace => overlays.openFind(replace),
       openSnapshots: () => overlays.openControl("snapshots"),
       openFolderSearch,
+      openLinkTarget: target => editor.openLinkTarget(target, docId),
       // Open a standard mergeable editor window landed right on the clicked offset.
       cloneToWindowAt: at => run(async () => {
         await pool.current!.save(tabId, null, false);
@@ -317,6 +364,48 @@ export function App() {
       }),
       run, notify,
     }, x, y)));
+  }
+
+  /**
+   * The document id images resolve against. A draft keeps its screenshots in the host's sandbox,
+   * so it is just as valid a target as a file on disk.
+   */
+  const assetDocId = active ? active.docId : null;
+
+  /**
+   * Print. A Markdown page is rendered into the hidden print sheet first, so paper carries the
+   * page the reader sees rather than its source; a `.txt` keeps the plain-text expansion.
+   */
+  async function printDocument() {
+    if (markdownActive && !overlays.reading && editor) {
+      const body = editor.getBody();
+      const sheet = document.getElementById("md-print-sheet");
+      if (body && sheet) {
+        const { prepareMarkdownPrint } = await import("./markdown/export");
+        await prepareMarkdownPrint(sheet, { body: body.toString(), docId: assetDocId });
+      }
+    }
+    window.print();
+  }
+
+  /** Copy the rendered page to the clipboard as rich HTML. */
+  async function copyRichHtml() {
+    const body = editor?.getBody();
+    if (!body) return;
+    const { copyRichHtml: copy } = await import("./markdown/export");
+    await copy({ body: body.toString(), docId: assetDocId });
+    notify(t("已复制为富文本 HTML", "Copied as rich HTML"));
+  }
+
+  /** Write the rendered page to a standalone, offline `<!doctype html>` file. */
+  async function exportHtml() {
+    const body = editor?.getBody();
+    if (!body) return;
+    const { buildStandaloneHtml } = await import("./markdown/export");
+    const title = activeDocTitle || t("泉涌导出", "QuanY export");
+    const html = await buildStandaloneHtml({ title, body: body.toString(), docId: assetDocId });
+    const path = await ipc.exportHtmlFile(title + ".html", html);
+    notify(path ? t("已导出：", "Exported: ") + path : t("已取消导出", "Export cancelled"));
   }
 
   /**
@@ -351,10 +440,11 @@ export function App() {
   const commandContext: CommandContext = {
     layout: layout!, windows, prefs, activeId, activeTabId, activeTab, activeSummary,
     reading: overlays.reading, markdownActive, canMerge, outlineOpen, actions, run,
-    openControl: overlays.openControl, openFolder, changePreference, chooseFontPreset,
+    openControl: overlays.openControl, openFolder, changePreference, chooseFontPreset, notify,
     toggleFocusMode, openElsewhere, readOnly, checkpoint, openAdjacent, formatProse,
     detach, openConvert: overlays.openConvert, openDelete: overlays.openDelete,
     toggleReading: reading.toggle,
+    copyRichHtml, exportHtml, printDocument,
   };
   // The catalog is rebuilt on every render, exactly like the palette list it replaces.
   const commands = layout ? buildCommands(commandContext) : [];
@@ -395,6 +485,7 @@ export function App() {
   useHotkeys({
     layout, currentPrefs, overlays, actions, pool, host, zoom,
     toggleFocusMode, openAdjacent: direction => run(() => openAdjacent(direction)), activate,
+    print: () => run(printDocument),
   });
   /** Escape falls through to the document: the review pill, then the reader, then the editor. */
   overlays.fallbacks.current = {
@@ -495,15 +586,17 @@ export function App() {
         : <header className="titlebar starting" data-tauri-drag-region data-chrome>{t("泉涌", "QuanY")}</header>}
       <section className={"workspace" + (splitMode ? " md-split" : "")}>
         <div className={"writing" + (!active ? " writing-empty" : "")} ref={host} onContextMenu={editorMenu} />
+        {/* Filled only while printing a Markdown page; `print.css` swaps it in for `.writing`. */}
+        <div id="md-print-sheet" aria-hidden="true" />
         {splitMode && active && editor && (
           <Suspense fallback={null}>
-            <MarkdownSplit key={active.tabId} editor={editor} docId={active.summary.is_draft ? null : active.docId} />
+            <MarkdownSplit key={active.tabId} editor={editor} docId={active.docId} />
           </Suspense>
         )}
         {layout && !layout.tabs.length && <button className="empty-editor" data-chrome type="button" onClick={create}><FileText />{t("新建草稿", "New draft")}</button>}
         {overlays.reading && markdownActive && active && (
           <Suspense fallback={null}>
-            <MarkdownReader key={active.tabId} body={readerBody} docId={active.summary.is_draft ? null : active.docId} scrollFraction={reading.scroll.current}
+            <MarkdownReader key={active.tabId} body={readerBody} docId={active.docId} scrollFraction={reading.scroll.current}
               shortcut={prefs.shortcuts.toggleReading} outlineOpen={outlineOpen}
               onToggleOutline={() => openOutlinePanel(ipc.toggleOutlineWindow)}
               onActiveLineChange={setReaderLine}
@@ -521,26 +614,33 @@ export function App() {
         <Suspense fallback={null}>
           {overlays.control === "snapshots" && active && <Snapshots key={active.docId} docId={active.docId}
             body={editor!} readOnly={editor!.view.state.readOnly}
-            mark={() => checkpoint(active.docId)}
+            externalCompare={externalCompare}
+            mark={async label => {
+              // A named milestone is pinned; an unnamed one keeps the ordinary manual defaults.
+              await pool.current!.saveDoc(active.docId, null, false);
+              await ipc.createRevision(active.docId, label, "manual", true);
+            }}
             restore={body => {
               const view = editor!.view;
               view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: body }, annotations: isolateHistory.of("full"), userEvent: "input.restore" });
-            }} close={overlays.closeControl} />}
+            }} close={() => { setDiskCompare(null); overlays.closeControl(); }} />}
           {overlays.control === "layouts" && <Layouts close={overlays.closeControl} />}
           {overlays.find && active && !overlays.reading && <FindBar view={editor!.view} request={overlays.find} close={overlays.closeFind}
-            subscribeBody={editor!.subscribeBody} subscribeMeta={editor!.subscribeMeta} />}
+            subscribeBody={editor!.subscribeBody} subscribeMeta={editor!.subscribeMeta} tabId={activeTabId} />}
         </Suspense>
         {overlays.convert !== null && <ConvertCard docId={overlays.convert} editor={editor!} run={run} save={save} close={overlays.closeConvert} />}
         {diskConflict && <DiskConflictBanner conflict={diskConflict} editor={editor!} run={run} save={save}
+          compare={() => { setDiskCompare(diskConflict.doc_id); overlays.showControl("snapshots"); }}
           dismiss={() => editor!.dismissConflict(diskConflict.doc_id)} />}
         {notice && !diskConflict && <NoticeBanner notice={notice} editor={editor!} run={run} save={save} close={() => setNotice(null)} />}
         {toast && <ToastNote message={toast} />}
         {remoteChanges?.showPill && !overlays.reading && activeTabId !== null && (
           <RemotePill changes={remoteChanges} editor={editor!} tabId={activeTabId} docId={activeId}
-            readOnly={Boolean(active?.readOnly)} run={run} compare={() => overlays.openControl("snapshots")} />
+            readOnly={Boolean(active?.readOnly)} run={run}
+            compare={() => { setDiskCompare(null); overlays.showControl("snapshots"); }} />
         )}
       </section>
-      {editor && <StatusBar editor={editor} active={active} metric={prefs.status_metric} activeFormat={activeFormat}
+      {editor && <StatusBar editor={editor} active={active} metric={prefs.status_metric} goal={prefs.daily_word_goal} activeFormat={activeFormat}
         markdownActive={markdownActive} mdEditMode={prefs.md_edit_mode} reading={overlays.reading} dirty={dirty}
         typewriter={prefs.typewriter}
         syncCount={syncCount} pathLabel={pathLabel}
@@ -550,6 +650,8 @@ export function App() {
         onConvert={overlays.openConvert} onToggleDraftFormat={docId => editor.toggleDraftFormat(docId)}
         onToggleStats={overlays.toggleStats} />}
       {overlays.statsOpen && editor && <StatsPopup editor={editor} metric={prefs.status_metric}
+        goal={prefs.daily_word_goal}
+        setGoal={next => run(() => changePreference("daily_word_goal", next))}
         chooseMetric={(next: StatusMetric) => run(() => changePreference("status_metric", next))} close={overlays.closeStats} />}
       {overlays.menu && <Popup menu={overlays.menu} close={overlays.closeMenu} />}
       <Suspense fallback={null}>
@@ -572,7 +674,8 @@ export function App() {
             }} />
         )}
         {layout && overlays.control === "folder-search" && <FolderSearch key={searchSeed} folder={layout.folder} initialQuery={searchSeed}
-          choose={chooseFolder} browse={() => overlays.openControl("hub")} open={openHit} close={overlays.closeControl} />}
+          choose={chooseFolder} browse={() => overlays.openControl("hub")} open={openHit} close={overlays.closeControl}
+          flushBeforeReplace={() => editor ? editor.flushAllDirty() : Promise.resolve()} />}
         {overlays.deleteTarget && <DeleteFile target={overlays.deleteTarget}
           close={overlays.closeDelete} confirm={() => {
             // Only the command catalog opens this, and it always carries an open document id.

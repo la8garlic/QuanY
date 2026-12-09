@@ -11,13 +11,20 @@
 }
 @keyframes panel-in { from { opacity: 0; transform: translateY(-.25rem); } to { opacity: 1; transform: none; } }
 
-.findbar { z-index: var(--z-panel); top: .625rem; right: .75rem; position: absolute; width: min(21.5rem, calc(100% - 1.5rem)); max-height: calc(100% - 1.25rem); overflow: auto; padding: .375rem .5rem; border-radius: .875rem; animation: panel-in 120ms ease-out; }
+.findbar { z-index: var(--z-panel); top: .625rem; right: .75rem; position: absolute; width: min(24.5rem, calc(100% - 1.5rem)); max-height: calc(100% - 1.25rem); overflow: auto; padding: .375rem .5rem; border-radius: .875rem; animation: panel-in 120ms ease-out; }
 .find-row { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem; }
 .find-row input { border: 0; background: transparent; flex: 1 1 4rem; width: 0; min-width: 0; padding: .25rem .375rem; outline: none; }
 .find-row .icon-button { width: 1.625rem; height: 1.625rem; }
 .find-glyph { color: var(--subtle); width: .9375rem; height: .9375rem; margin-left: .25rem; }
 .find-count { color: var(--subtle); min-width: 1.75rem; text-align: right; font-size: .6875rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .find-row .regex-toggle { width: auto; min-width: 1.625rem; padding-inline: .375rem; border-radius: 999px; font: 600 .75rem var(--ui-font); letter-spacing: .02em; }
+/* The three find switches (Aa, ab, selection) are text chips, so they grow to their label. */
+.find-row .find-option {
+  width: auto; min-width: 1.625rem; padding-inline: .3125rem; border-radius: 999px;
+  font: 600 .6875rem var(--ui-font); letter-spacing: .01em; line-height: 1;
+}
+.find-row .find-option svg { width: .8125rem; height: .8125rem; }
+.find-row .find-option:disabled { opacity: .38; }
 
 .delete-file { display: flex; flex-direction: column; min-height: 0; max-height: calc(100dvh - 1rem); }
 .delete-file header, .delete-file footer { padding: .4375rem .875rem; }
@@ -68,8 +75,34 @@
 .snapshot-actions, .snapshot-list { padding: .3125rem .5rem; display: flex; gap: .3125rem; align-items: center; }
 .snapshot-actions { flex: none; flex-wrap: wrap; border-top: .0625rem solid var(--line); }
 .snapshot-list { overflow-x: auto; flex: none; scrollbar-width: thin; border-bottom: .0625rem solid var(--line); }
-.snapshot-list button { flex: none; padding: .25rem .625rem; border-radius: 999px; background: var(--surface); color: var(--muted); font-size: .6875rem; }
-.snapshot-list button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-ink); font-weight: 500; }
+/* One snapshot is a chip: the label half selects it, the star pins it out of the rolling window. */
+.snapshot-chip {
+  flex: none; display: inline-flex; align-items: center; gap: .0625rem;
+  padding: .0625rem .1875rem .0625rem .125rem; border-radius: 999px; background: var(--surface);
+}
+.snapshot-chip > button:first-child {
+  display: inline-flex; flex-direction: column; align-items: flex-start; gap: .0625rem;
+  padding: .1875rem .5rem; border-radius: 999px; color: var(--muted); font-size: .6875rem; text-align: left;
+}
+.snapshot-chip > button:first-child[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-ink); }
+.snapshot-chip > button:first-child[aria-pressed="true"] .snapshot-label { color: var(--accent-ink); }
+.snapshot-source { font-size: .59375rem; letter-spacing: .02em; opacity: .85; }
+.snapshot-label { max-width: 9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.snapshot-pin {
+  flex: none; display: inline-flex; align-items: center; justify-content: center; padding: 0;
+  width: 1.25rem; height: 1.25rem; border-radius: 50%; color: var(--subtle);
+}
+.snapshot-pin[aria-pressed="true"] { background: transparent; color: var(--accent); }
+.snapshot-pin:hover:not(:disabled) { background: var(--hover); color: var(--accent); }
+.snapshot-pin svg { width: .75rem; height: .75rem; }
+.snapshot-remark {
+  flex: 1 1 7rem; min-width: 0; height: 1.5rem; padding: .0625rem .5rem; font-size: .75rem;
+  background: var(--canvas); color: var(--ink); border: .0625rem solid var(--border);
+  border-radius: 999px; outline: 0; user-select: text;
+}
+.snapshot-remark:focus { border-color: var(--accent); }
+/* The optional "compare with the file on disk" switch sits beside the close button. */
+.snapshot-disk-toggle { margin-left: auto; flex: none; font-size: .6875rem; }
 .diff-legend { padding: .3125rem .5625rem; color: var(--muted); font-size: .6875rem; }
 .snapshot-diff { padding: 0 .375rem .4375rem; user-select: text; }
 .snapshot-diff > div { display: grid; grid-template-columns: .8125rem 2.25rem 1fr; gap: .25rem; padding: .1875rem .3125rem; font-size: .71875rem; }
@@ -79,6 +112,11 @@
 .snapshot-diff .diff-remove > span:first-child { color: var(--error); }
 .snapshot-diff .diff-same { color: var(--muted); }
 .snapshot-diff code { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Word-level marks inside a paired remove/add line. Both tints come from the theme tokens, so
+   they follow the light and the dark palette without a second rule set. */
+.diff-inline-del, .diff-inline-add { border-radius: .1875rem; padding: 0 .0625rem; }
+.diff-inline-del { background: color-mix(in srgb, var(--error) 24%, transparent); }
+.diff-inline-add { background: color-mix(in srgb, var(--saved) 24%, transparent); }
 
 /* The delete confirmation shares the docked panels' header and input skin, so it keeps them here
    rather than importing the settings sheet into the editor window. */

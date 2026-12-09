@@ -56,3 +56,32 @@
 @media (max-width: 300px) {
   .external-status { display: none; }
 }
+
+/* Daily writing goal: opt-in, so every rule here only shows once a goal above zero is set. */
+.goal-chip { flex: none; color: var(--subtle); font-size: .6875rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+@media (max-width: 300px) {
+  .goal-chip { display: none; }
+}
+.goal-row {
+  display: flex; align-items: center; gap: .3125rem; flex-wrap: wrap;
+  margin-top: .5rem; padding-top: .5rem; border-top: .0625rem solid var(--line);
+  color: var(--subtle); font-size: .6875rem;
+}
+.goal-label { margin-right: auto; }
+.goal-row button {
+  height: 1.25rem; padding: 0 .4375rem; border-radius: 999px;
+  background: var(--surface); color: var(--muted); font-size: .6875rem;
+}
+.goal-row button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-ink); font-weight: 500; }
+.goal-input {
+  width: 4.25rem; height: 1.25rem; padding: 0 .375rem; border-radius: .3125rem;
+  border: .0625rem solid var(--line); background: var(--canvas); color: var(--ink);
+  font: inherit; text-align: right; font-variant-numeric: tabular-nums;
+}
+.goal-input:focus { border-color: var(--accent); outline: none; }
+.goal-progress {
+  height: .25rem; margin-top: .375rem; border-radius: 999px;
+  background: var(--surface); overflow: hidden;
+}
+.goal-progress > span { display: block; height: 100%; background: var(--accent); transition: width 160ms ease; }
+.goal-note { margin-top: .25rem; color: var(--subtle); font-size: .6875rem; font-variant-numeric: tabular-nums; }

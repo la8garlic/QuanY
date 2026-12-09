@@ -6,6 +6,9 @@
  * `muscle-rules.check.ts` exercises them directly, so the behaviour that writers feel is the
  * same object the checks run against.
  */
+import {
+  toggleBold, toggleInlineCode, toggleItalic, toggleStrikethrough, wrapLink,
+} from "../text-tools";
 
 export type TextFormat = "txt" | "md";
 
@@ -49,6 +52,29 @@ export function pairFor(input: string, format: TextFormat): Pair | null {
   const common = COMMON_PAIRS.get(input);
   if (common) return common;
   return format === "md" ? MARKDOWN_PAIRS.get(input) ?? null : null;
+}
+
+/* ------------------------------------------------------------------ inline formats */
+
+export type InlineFormat = "italic" | "strike" | "code" | "bold" | "link";
+
+/**
+ * The `.md`-only inline formats and the chord each one owns.
+ *
+ * Ctrl+B is deliberately absent: it already belongs to the global standalone outline window, so
+ * bold lives on Alt+Ctrl+B instead.
+ */
+export const INLINE_FORMATS: Record<InlineFormat, { key: string; transform: (text: string) => string }> = {
+  italic: { key: "Mod-i", transform: toggleItalic },
+  strike: { key: "Mod-Shift-x", transform: toggleStrikethrough },
+  code: { key: "Mod-Shift-k", transform: toggleInlineCode },
+  bold: { key: "Mod-Alt-b", transform: toggleBold },
+  link: { key: "Mod-Shift-l", transform: wrapLink },
+};
+
+/** Apply one inline format to a selection, exactly as the shortcut does. */
+export function inlineFormatChange(text: string, format: InlineFormat): string {
+  return INLINE_FORMATS[format].transform(text);
 }
 
 /* ------------------------------------------------------------------ list and quote lines */

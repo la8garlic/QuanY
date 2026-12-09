@@ -440,6 +440,26 @@ mod tests {
         assert!(!text_of(&folded, "c").chars().any(char::is_control));
     }
 
+    /// Clearing one source removes only its own slot; the other sources keep theirs.
+    #[test]
+    fn clearing_one_source_leaves_the_others() {
+        let slots = StatusSlots::new();
+        for (source, text) in [("alpha", "a"), ("beta", "b"), ("gamma", "c")] {
+            slots.apply(source, Some(text), Some(30)).expect("set");
+        }
+        let remaining = slots.apply("beta", None, None).expect("clear");
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|item| item.source.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "gamma"]
+        );
+        // The slot really is gone from the registry, not merely hidden from this answer.
+        assert_eq!(slots.list().len(), 2);
+        assert!(slots.list().iter().all(|item| item.source != "beta"));
+    }
+
     #[test]
     fn blank_text_clears_a_slot_and_absent_text_is_a_no_op() {
         let slots = StatusSlots::new();

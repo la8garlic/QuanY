@@ -1,18 +1,62 @@
 
 import { FolderOpen, Search, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { errorText, locale, t } from "./i18n";
-import { ipc, type SearchHit, type SearchResult } from "./ipc";
+import { ipc, type FolderReplaceReport, type SearchHit, type SearchOptions, type SearchResult } from "./ipc";
 import { Overlay } from "./overlay";
 
-function Highlight({ snippet, term }: { snippet: string; term: string }) {
-  if (!term) return snippet;
-  const literal = term.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&");
-  const parts = snippet.split(new RegExp("(" + literal + ")", "giu"));
-  return parts.map((part, index) => index % 2 ? <mark key={index}>{part}</mark> : part);
+function isAsciiWord(ch: string | undefined) {
+  return ch !== undefined && /^[A-Za-z0-9_]$/.test(ch);
 }
 
-export function FolderSearch({ folder, choose, browse, open, close, initialQuery = "" }: {
+function Highlight({ snippet, term, regex, caseSensitive, wholeWord }: {
+  snippet: string;
+  term: string;
+  regex: boolean;
+  caseSensitive: boolean;
+  wholeWord: boolean;
+}) {
+  if (!term) return snippet;
+  const body = regex ? term : term.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&");
+  const chars = Array.from(term);
+  const startBoundary = wholeWord && (regex || isAsciiWord(chars[0])) ? "\\b" : "";
+  const endBoundary = wholeWord && (regex || isAsciiWord(chars[chars.length - 1])) ? "\\b" : "";
+  let expr: RegExp;
+  try {
+    expr = new RegExp(`${startBoundary}(?:${body})${endBoundary}`, caseSensitive ? "gu" : "giu");
+  } catch {
+    return snippet;
+  }
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  let key = 0;
+  for (let match = expr.exec(snippet); match !== null; match = expr.exec(snippet)) {
+    const hit = match[0];
+    if (hit.length === 0) {
+      if (match.index >= snippet.length) break;
+      const cp = snippet.codePointAt(match.index)!;
+      expr.lastIndex = match.index + (cp > 0xffff ? 2 : 1);
+      continue;
+    }
+    if (match.index > cursor) parts.push(snippet.slice(cursor, match.index));
+    parts.push(<mark key={key++}>{hit}</mark>);
+    cursor = match.index + hit.length;
+  }
+  if (cursor === 0) return snippet;
+  if (cursor < snippet.length) parts.push(snippet.slice(cursor));
+  return parts;
+}
+
+/** The extension filter the compact toolbar offers. `all` means every supported format. */
+type ExtensionFilter = "all" | "md" | "txt";
+
+const EXTENSIONS: ExtensionFilter[] = ["all", "md", "txt"];
+
+function extensionLabel(value: ExtensionFilter) {
+  return value === "all" ? t("全部", "All") : "." + value;
+}
+
+export function FolderSearch({ folder, choose, browse, open, close, initialQuery = "", flushBeforeReplace }: {
   folder: string | null;
   choose(): Promise<void>;
   /** Hand the same slot back to the folder browser. */
@@ -21,16 +65,44 @@ export function FolderSearch({ folder, choose, browse, open, close, initialQuery
   close(): void;
   /** Seeded by "search the folder for this selection", so the search starts without typing. */
   initialQuery?: string;
+  /** Flushes dirty editor buffers into SQLite before replacing across the folder. */
+  flushBeforeReplace?: () => Promise<void>;
 }) {
   const [query, setQuery] = useState(initialQuery);
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [result, setResult] = useState<SearchResult | null>(null);
   const [error, setError] = useState("");
   const [working, setWorking] = useState(false);
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [regex, setRegex] = useState(false);
+  const [wholeWord, setWholeWord] = useState(false);
+  const [extension, setExtension] = useState<ExtensionFilter>("all");
+  const [showReplace, setShowReplace] = useState(false);
+  const [replacement, setReplacement] = useState("");
+  /** Files the reader unticked; everything else counts as selected by default. */
+  const [excluded, setExcluded] = useState<string[]>([]);
+  const [confirming, setConfirming] = useState(false);
+  const [replacing, setReplacing] = useState(false);
+  const [report, setReport] = useState<FolderReplaceReport | null>(null);
+  /** Bumped after a replacement so the same query runs again against the new bodies. */
+  const [revision, setRevision] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const term = query.trim();
+  const options: SearchOptions = {
+    case_sensitive: caseSensitive,
+    regex,
+    whole_word: wholeWord,
+    extensions: extension === "all" ? null : [extension],
+  };
+  // A plain string keeps the effect stable while `options` itself is rebuilt every render.
+  const optionsKey = JSON.stringify(options);
 
   useEffect(() => { input.current?.focus(); }, [folder]);
+  useEffect(() => {
+    setExcluded([]);
+    setConfirming(false);
+    setReport(null);
+  }, [folder, term, optionsKey]);
   useEffect(() => {
     if (!folder) return;
     let current = true;
@@ -45,7 +117,11 @@ export function FolderSearch({ folder, choose, browse, open, close, initialQuery
       void (async () => {
         await cancelled;
         if (!current) return;
-        const found = await ipc.searchFolder(term, hit => { if (current) setHits(previous => [...previous, hit]); });
+        const found = await ipc.searchFolder(
+          term,
+          hit => { if (current) setHits(previous => [...previous, hit]); },
+          options,
+        );
         if (!current) return;
         setHits(found.hits);
         setResult(found);
@@ -59,7 +135,8 @@ export function FolderSearch({ folder, choose, browse, open, close, initialQuery
       clearTimeout(timer);
       void ipc.cancelSearch().catch(error => console.error(error));
     };
-  }, [folder, term]);
+    // `optionsKey` stands in for `options`, which is a fresh object on every render.
+  }, [folder, term, optionsKey, revision]);
 
   const groups = new Map<string, SearchHit[]>();
   for (const hit of hits) {
@@ -67,10 +144,29 @@ export function FolderSearch({ folder, choose, browse, open, close, initialQuery
     if (group) group.push(hit);
     else groups.set(hit.relative, [hit]);
   }
+  const selected = [...groups.keys()].filter(relative => !excluded.includes(relative));
+  const reportIssues = report?.results.filter(entry => entry.error) ?? [];
   const title = t("文件夹正文全文搜索", "Search folder contents");
 
   function run(action: () => Promise<void>) {
     void action().catch(error => setError(errorText(error)));
+  }
+
+  function toggleFile(relative: string) {
+    setExcluded(previous =>
+      previous.includes(relative) ? previous.filter(entry => entry !== relative) : [...previous, relative]);
+  }
+
+  function replaceSelected() {
+    setReplacing(true);
+    setError("");
+    void (async () => {
+      await flushBeforeReplace?.();
+      const outcome = await ipc.replaceInFolder({ term, replacement, options, relative_paths: selected });
+      setReport(outcome);
+      setConfirming(false);
+      setRevision(previous => previous + 1);
+    })().catch(problem => setError(errorText(problem))).finally(() => setReplacing(false));
   }
 
   return (
@@ -82,12 +178,73 @@ export function FolderSearch({ folder, choose, browse, open, close, initialQuery
           <button type="button" className="search-browse-btn" title={t("切回目录浏览", "Back to browsing the folder")} onClick={browse}>{t("目录浏览", "Browse")}</button>
           <button type="button" className="icon-button" aria-label={t("关闭", "Close")} onClick={close}><X /></button>
         </div>
+        <div className="search-options" data-chrome>
+          <button type="button" aria-pressed={caseSensitive} title={t("区分大小写", "Match case")}
+            className={"search-toggle" + (caseSensitive ? " active" : "")}
+            onClick={() => setCaseSensitive(value => !value)}>Aa</button>
+          <button type="button" aria-pressed={regex} title={t("正则表达式", "Regular expression")}
+            className={"search-toggle" + (regex ? " active" : "")}
+            onClick={() => setRegex(value => !value)}>.*</button>
+          <button type="button" aria-pressed={wholeWord} title={t("全词匹配", "Whole word")}
+            className={"search-toggle" + (wholeWord ? " active" : "")}
+            onClick={() => setWholeWord(value => !value)}>ab</button>
+          <div className="search-ext" role="group" aria-label={t("文件格式", "File format")}>
+            {EXTENSIONS.map(value => <button type="button" key={value} aria-pressed={extension === value}
+              className={"search-chip" + (extension === value ? " active" : "")}
+              onClick={() => setExtension(value)}>{extensionLabel(value)}</button>)}
+          </div>
+          <button type="button" aria-expanded={showReplace}
+            className={"search-chip" + (showReplace ? " active" : "")}
+            onClick={() => { setShowReplace(value => !value); setConfirming(false); }}>
+            {t("展开替换", "Replace")}
+          </button>
+        </div>
+        {showReplace && <div className="search-replace" data-chrome>
+          <input value={replacement} onChange={event => setReplacement(event.target.value)}
+            aria-label={t("替换为", "Replace with")} placeholder={t("替换为…", "Replace with…")} />
+          {confirming
+            ? <div className="search-confirm" data-chrome>
+              <p>{t(
+                `将替换 ${selected.length} 个文件中的全部匹配；已打开的文档会先自动保存前置快照。`,
+                `Replace every match in ${selected.length} files. Open documents are snapshotted first.`,
+              )}</p>
+              <button type="button" className="panel-button" disabled={replacing || working || !term || !selected.length} onClick={replaceSelected}>
+                {replacing ? t("正在替换…", "Replacing…") : t("确认替换", "Replace")}
+              </button>
+              <button type="button" className="search-chip" disabled={replacing} onClick={() => setConfirming(false)}>
+                {t("取消", "Cancel")}
+              </button>
+            </div>
+            : <button type="button" className="panel-button" disabled={working || !term || !selected.length}
+              onClick={() => setConfirming(true)}>{t("替换已选文件", "Replace selected files")}</button>}
+        </div>}
+        {report && <div className="search-report" data-chrome>
+          <span>{t(
+            `已替换 ${report.files_changed} 个文件，共 ${report.total_replacements} 处匹配。`,
+            `Replaced matches in ${report.files_changed} files (${report.total_replacements} total).`,
+          )}</span>
+          {reportIssues.length > 0 && <details className="search-report-issues">
+            <summary title={reportIssues.map(entry => `${entry.relative}: ${entry.error}`).join("\n")}>
+              {t("部分文件未替换", "Some files were skipped")} · {reportIssues.length}
+            </summary>
+            <ul>
+              {reportIssues.map(entry => <li key={entry.relative}>{entry.relative}: {entry.error}</li>)}
+            </ul>
+          </details>}
+        </div>}
         <div className="search-results" aria-busy={working}>
           {[...groups].map(([relative, rows]) => <section key={relative}>
-            <h3 title={relative}>{relative}</h3>
+            <header className="search-group">
+              {showReplace && <input type="checkbox" checked={!excluded.includes(relative)}
+                aria-label={t(`替换 ${relative}`, `Replace in ${relative}`)}
+                onChange={() => toggleFile(relative)} />}
+              <h3 title={relative}>{relative}</h3>
+            </header>
             {rows.map(hit => <button className="search-hit" type="button" key={hit.line} onClick={() => run(() => open(hit))}>
               <span className="search-line">{hit.line.toLocaleString(locale)}</span>
-              <span className="search-snippet"><Highlight snippet={hit.snippet} term={term} /></span>
+              <span className="search-snippet">
+                <Highlight snippet={hit.snippet} term={term} regex={regex} caseSensitive={caseSensitive} wholeWord={wholeWord} />
+              </span>
               <small>{hit.matches.toLocaleString(locale)}{t(" 处", " hits")}</small>
             </button>)}
           </section>)}

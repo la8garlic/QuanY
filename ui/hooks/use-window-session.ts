@@ -14,7 +14,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { desktop, ipc, listen, type DocId, type DocumentData, type DocumentSummary, type RuntimeInfo, type TabId, type WindowSession } from "../ipc";
 import { parsePreferences, usePreferences } from "../preferences";
 import { TabPool } from "../tabs";
-import { jumpReaderToLine } from "../markdown/reader-nav";
+import { isReaderRenderedFor, jumpReaderToLine, READER_RENDERED_EVENT } from "../markdown/reader-nav";
 import { moveToLine, placeCaret } from "../editor/reveal";
 import type { OverlayStack } from "./use-overlay-stack";
 
@@ -57,6 +57,7 @@ export function useWindowSession({ host, pool, preferences, dropPaths, overlays,
   /** Both targets address a viewport, never a document. */
   const focusTarget = useRef<TabId | null>(null);
   const jumpTarget = useRef<{ id: TabId; line: number } | null>(null);
+  const pendingReaderJump = useRef<{ tabId: TabId; docId: DocId; line: number } | null>(null);
   const inventoryTimer = useRef<number | undefined>(undefined);
   const inventoryGeneration = useRef(0);
   /** Newest metadata moment per document, so a slow inventory cannot undo a fresh summary. */
@@ -114,12 +115,32 @@ export function useWindowSession({ host, pool, preferences, dropPaths, overlays,
    * editor behaviour. The caret is parked on the line without focus or scrolling: it is the
    * bookmark the reader returns to, and moving it must not drag the typewriter or the page.
    */
-  const jumpInReader = useCallback((mounted: TabPool, tabId: TabId, line: number) => {
-    if (!readingRef.current || mounted.activeTabId !== tabId) return false;
-    if (!jumpReaderToLine(line, true)) return false;
+  const jumpInReader = useCallback((mounted: TabPool, tabId: TabId, line: number, smooth = true) => {
+    const docId = mounted.docIdOf(tabId);
+    if (!readingRef.current || mounted.activeTabId !== tabId || docId === null) return false;
+    if (!isReaderRenderedFor(docId)) return false;
+    if (!jumpReaderToLine(line, smooth, docId)) {
+      placeCaret(mounted, tabId, line);
+      return true;
+    }
     placeCaret(mounted, tabId, line);
     return true;
   }, [readingRef]);
+
+  /** Honour a jump immediately, or defer it while `<MarkdownReader>` mounts/paints its page. */
+  const applyOrQueueJump = useCallback((mounted: TabPool, tabId: TabId, line: number) => {
+    const docId = mounted.docIdOf(tabId);
+    if (readingRef.current && docId !== null && mounted.getFormat(docId) === "md") {
+      if (jumpInReader(mounted, tabId, line)) {
+        pendingReaderJump.current = null;
+        return;
+      }
+      pendingReaderJump.current = { tabId, docId, line };
+      return;
+    }
+    pendingReaderJump.current = null;
+    moveToLine(mounted, tabId, line);
+  }, [jumpInReader, readingRef]);
 
   /**
    * A jump or a focus is remembered until its viewport is actually on screen.
@@ -133,18 +154,20 @@ export function useWindowSession({ host, pool, preferences, dropPaths, overlays,
     if (jump && mounted.active?.tabId === jump.id) {
       jumpTarget.current = null;
       focusTarget.current = null;
+      pendingReaderJump.current = null;
       requestAnimationFrame(() => {
-        if (!alive.current) return;
-        if (jumpInReader(mounted, jump.id, jump.line)) return;
-        moveToLine(mounted, jump.id, jump.line);
+        if (!alive.current || mounted.activeTabId !== jump.id) return;
+        applyOrQueueJump(mounted, jump.id, jump.line);
       });
+    } else if (pendingReaderJump.current && mounted.activeTabId !== pendingReaderJump.current.tabId) {
+      pendingReaderJump.current = null;
     }
     if (focusTarget.current !== null && mounted.active?.tabId === focusTarget.current) {
       const id = focusTarget.current;
       focusTarget.current = null;
       requestAnimationFrame(() => { if (alive.current) mounted.focus(id); });
     }
-  }, [jumpInReader]);
+  }, [applyOrQueueJump]);
 
   useEffect(() => {
     alive.current = true;
@@ -175,13 +198,13 @@ export function useWindowSession({ host, pool, preferences, dropPaths, overlays,
           else focusTarget.current = tabId;
           return;
         }
+        pendingReaderJump.current = null;
         jumpTarget.current = { id: tabId, line };
         if (mounted.activeTabId === tabId) {
           jumpTarget.current = null;
           requestAnimationFrame(() => {
-            if (!alive.current) return;
-            if (jumpInReader(mounted, tabId, line)) return;
-            moveToLine(mounted, tabId, line);
+            if (!alive.current || mounted.activeTabId !== tabId) return;
+            applyOrQueueJump(mounted, tabId, line);
           });
         }
       })),
@@ -232,19 +255,49 @@ export function useWindowSession({ host, pool, preferences, dropPaths, overlays,
       const id = windowState.current?.active_doc;
       if (id != null) void ipc.recordRecent(id).catch(report);
     };
+    const onReaderRendered = () => {
+      const pending = pendingReaderJump.current;
+      if (!pending || !alive.current) return;
+      if (mounted.activeTabId !== pending.tabId || mounted.activeDocId !== pending.docId) return;
+      if (!readingRef.current) {
+        pendingReaderJump.current = null;
+        moveToLine(mounted, pending.tabId, pending.line);
+        return;
+      }
+      if (jumpInReader(mounted, pending.tabId, pending.line, false)) {
+        pendingReaderJump.current = null;
+      }
+    };
     window.addEventListener("focus", visit);
+    window.addEventListener(READER_RENDERED_EVENT, onReaderRendered);
     return () => {
       alive.current = false;
       unsubscribe();
       for (const listeningPromise of listening) void listeningPromise.then(unlisten => unlisten(), () => {});
       window.removeEventListener("focus", visit);
+      window.removeEventListener(READER_RENDERED_EVENT, onReaderRendered);
       clearTimeout(inventoryTimer.current);
       inventoryGeneration.current++;
       mounted.dispose();
       pool.current = null;
       setEditor(null);
     };
-  }, [currentPrefs, dropPaths, host, jumpInReader, metadata, receiveLayout, receivePrefs, refreshInventory, report, resolveTargets, syncPref]);
+  }, [applyOrQueueJump, currentPrefs, dropPaths, host, jumpInReader, metadata, readingRef, receiveLayout, receivePrefs, refreshInventory, report, resolveTargets, syncPref]);
+
+  useEffect(() => {
+    if (overlays.reading) return;
+    const pending = pendingReaderJump.current;
+    const mounted = pool.current;
+    if (!pending || !mounted) return;
+    pendingReaderJump.current = null;
+    if (mounted.activeTabId === pending.tabId) {
+      requestAnimationFrame(() => {
+        if (alive.current && mounted.activeTabId === pending.tabId && !readingRef.current) {
+          moveToLine(mounted, pending.tabId, pending.line);
+        }
+      });
+    }
+  }, [overlays.reading, pool, readingRef]);
 
   // The host paints the first frame as soon as a body is mounted. Nothing is written to the
   // registry here: file associations belong to the user, and only the dialog may change them.

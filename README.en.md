@@ -10,7 +10,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/release-v3.2.1-0b57d0?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
+[![Release](https://img.shields.io/badge/release-v3.3.0-0b57d0?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-444746?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
 [![Windows CI](https://img.shields.io/github/actions/workflow/status/la8garlic/QuanY/windows.yml?branch=main&label=Windows%20x64&style=flat-square)](https://github.com/la8garlic/QuanY/actions/workflows/windows.yml)
 [![License](https://img.shields.io/badge/license-AGPL--3.0%20%7C%20Commercial-146c2e?style=flat-square)](LICENSE)
@@ -19,7 +19,7 @@
 [**User Guide**](docs/guide.en.md) ·
 [**CLI Docs**](docs/cli.en.md) ·
 [**MCP Setup**](docs/mcp.en.md) ·
-[**v3.2.1 Notes**](docs/releases/v3.2.1.en.md) ·
+[**v3.3.0 Notes**](docs/releases/v3.3.0.en.md) ·
 [**简体中文**](README.md)
 
 <br />
@@ -39,10 +39,10 @@
 ## Features
 
 - **Local files first**: Opens and saves standard `.txt` and `.md` files directly in your own folders, while keeping drafts and snapshots in local SQLite. `.txt` stays lightweight with zero rendering overhead, and UTF-8, UTF-16, and GB18030 work losslessly.
-- **Clean Markdown editing and reading**: Switch between Live Preview, Split View, and Reading View (`Ctrl+E`). Renders syntax highlighting, KaTeX math, Mermaid, and ECharts on demand, with screenshot pasting to `assets/`, link-over-selection, plain-text paste (`Ctrl+Shift+V`), section folding, and Chinese typography helpers.
+- **Clean Markdown editing and reading**: Switch between Live Preview, Split View, and Reading View (`Ctrl+E`). Renders syntax highlighting, KaTeX math, Mermaid, and ECharts on demand, with frontmatter metadata cards, callout cards, `==highlight==`, footnotes and inline shortcuts (`Ctrl+I`, `Ctrl+Alt+B`, …); copy rich HTML, export a single-file HTML page or print the rendered view to PDF.
 - **Multi-window and cloned views**: Tear off or merge tabs like a browser. Open the same document in multiple synced windows—each with its own scroll position, read-only toggle, and undo history—and save or restore full window layouts in one click.
-- **Fast navigation**: Jump across files, drafts, commands, headings, and `:line` numbers with `Ctrl+K`, search across folders with `Ctrl+Shift+F`, or keep a standalone outline window synced to your active document with `Ctrl+B`.
-- **Reviewable AI and script edits**: External edits do not overwrite disk files by default. QuanY snapshots the document first, applies minimal diffs with concurrency checks, and highlights changes inline so you can inspect or revert them in one click. Includes a zero-dependency MCP server (`quany mcp`), CLI (`quany`), metadata-only event stream (`watch`), status bar slots (`status-slot`, see [`examples/typing-speed.py`](examples/typing-speed.py)), and local `pipes.json` hooks.
+- **Fast navigation**: Jump across files, drafts, commands, headings, and `:line` numbers with `Ctrl+K`; in-page find offers match case, whole word, find in selection and a hit counter with highlights; `Ctrl+Shift+F` searches folders (regex, case, unsaved text included) with safe bulk replace; `Ctrl+B` keeps a standalone outline window synced to your active document.
+- **Reviewable AI and script edits**: External edits do not overwrite disk files by default. QuanY snapshots the document first, applies minimal diffs with concurrency checks, and highlights changes inline so you can accept or revert a single change, compare a disk conflict, or keep labelled, pinned, source-badged snapshots. Includes a zero-dependency MCP server (`quany mcp`), CLI (`quany`), metadata-only event stream (`watch`), status bar slots (`status-slot`, see [`examples/typing-speed.py`](examples/typing-speed.py)), and local `pipes.json` hooks — with a copyable setup generated on the **Integrations** settings page.
 - **Themes and comfort**: Ships with 5 built-in themes (Chrome Sky, Midnight, Rice paper, Cool mist, Sage paper), hot-reloaded JSON themes, per-zone system fonts, and typewriter scrolling.
 
 <div align="center">
@@ -105,6 +105,6 @@ npm run distribute
 
 ## Docs, Community & License
 
-- **Docs**: [User Guide](docs/guide.en.md) · [Custom Themes](docs/themes.en.md) · [CLI Docs](docs/cli.en.md) · [MCP Setup](docs/mcp.en.md) · [v3.2.1 Release Notes](docs/releases/v3.2.1.en.md) · [Contributing](CONTRIBUTING.en.md) · [Maintaining](docs/maintaining.en.md) · [Security](SECURITY.en.md) · [Code of Conduct](CODE_OF_CONDUCT.en.md)
+- **Docs**: [User Guide](docs/guide.en.md) · [Custom Themes](docs/themes.en.md) · [CLI Docs](docs/cli.en.md) · [MCP Setup](docs/mcp.en.md) · [v3.3.0 Release Notes](docs/releases/v3.3.0.en.md) · [Contributing](CONTRIBUTING.en.md) · [Maintaining](docs/maintaining.en.md) · [Security](SECURITY.en.md) · [Code of Conduct](CODE_OF_CONDUCT.en.md)
 - **Community**: [LINUX DO](https://linux.do/)
 - **License**: Dual-licensed under **[AGPL-3.0-only](LICENSE)** and a **commercial license** (free for personal and open-source use; contact la8garlic for closed-source integration or redistribution). Trademark rights are reserved for "泉涌", "QuanY", and icons under `assets/`; palettes and templates under `themes/` use the [MIT License](themes/LICENSE). See [NOTICE](NOTICE).

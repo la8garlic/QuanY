@@ -111,12 +111,61 @@ export interface OutlineEntry { level: number; title: string; line: number }
 export interface CachedOutline { doc_id: DocId | null; doc_title: string; items: OutlineEntry[]; active_index: number }
 export interface SearchHit { relative: string; line: number; snippet: string; matches: number }
 /**
+ * How a folder search matches. Every field is optional on the wire; an older host ignores them
+ * and an omitted option keeps the plain case-insensitive literal scan.
+ */
+export interface SearchOptions {
+  case_sensitive?: boolean;
+  regex?: boolean;
+  whole_word?: boolean;
+  /** Lowercase extensions without the dot; `null` or empty means every supported format. */
+  extensions?: string[] | null;
+}
+export interface FolderReplaceRequest {
+  term: string;
+  replacement: string;
+  options: SearchOptions;
+  /** Exactly the files the reader ticked; the host refuses to touch anything else. */
+  relative_paths: string[];
+}
+export interface FolderReplaceFileResult {
+  relative: string;
+  replacements: number;
+  doc_id: DocId | null;
+  error: string | null;
+}
+export interface FolderReplaceReport {
+  files_changed: number;
+  total_replacements: number;
+  results: FolderReplaceFileResult[];
+}
+/**
  * What the front end may know about an external pipe: enough to build a menu row, and nothing
  * about the local command line behind it.
  */
 export interface PipeSummary { id: string; name: string; formats: string[] }
+/** One skipped row of `pipes.json`: where it was, and why it did not load. */
+export interface PipeIssue { index: number | null; id: string | null; message: string }
+/** What the settings panel may know about `pipes.json`; never a command or an argument. */
+export interface PipeListing { pipes: PipeSummary[]; issues: PipeIssue[]; path: string; exists: boolean }
+/** The facts an MCP client configuration needs: the CLI to start and the folder to open. */
+export interface McpSetupInfo {
+  cli_command: string;
+  cli_found: boolean;
+  workspace_dir: string;
+  mode: RuntimeInfo["mode"];
+}
 export interface SearchResult { hits: SearchHit[]; truncated: boolean; skipped_large: number; errors: string[]; cancelled: boolean }
-export interface Revision { seq: number; written: number; created: number }
+/** One saved snapshot. `label` is a milestone name, `pinned` keeps it out of the rolling window. */
+export interface Revision {
+  seq: number;
+  written: number;
+  created: number;
+  label: string;
+  /** `manual`, `auto`, `agent:<name>` or `pipe:<id>`. */
+  source: string;
+  pinned: boolean;
+}
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type FlushRequest = { request_id: number } & (
   { reason: "close-window" | "merge-windows" | "exit" | "update" | "restore-layout" } |
@@ -330,6 +379,31 @@ declare global {
 const { invoke, Channel } = window.__TAURI__.core;
 export const desktop = window.__TAURI__.webviewWindow.getCurrentWebviewWindow();
 
+/**
+ * The document images resolve against when the caller was not given one.
+ *
+ * A scratch draft has no folder on disk, so the Markdown engine is built without a document id;
+ * the screenshots it pasted live in the host's per-document sandbox instead, and the editor shell
+ * keeps this pointer on the visible document so those images can still be read back.
+ */
+let activeAssetDocument: DocId | null = null;
+
+export function setAssetDocument(docId: DocId | null) {
+  activeAssetDocument = docId;
+}
+
+export function assetDocument(): DocId | null {
+  return activeAssetDocument;
+}
+
+/**
+ * Window event a rendered page raises when the reader clicks a relative document link.
+ *
+ * The page cannot open a tab itself, and the shell must never import the Markdown engine just to
+ * listen, so the two meet on this one DOM event carrying `{ path, anchor }`.
+ */
+export const OPEN_DOCUMENT_EVENT = "quany:open-document";
+
 export function listen<K extends keyof Events>(event: K, receive: (payload: Events[K]) => void) {
   return desktop.listen<Events[K]>(event, ({ payload }) => receive(payload));
 }
@@ -394,12 +468,21 @@ export const ipc = {
   openWorkspaceDocument: (relative: string, read_only = false) => invoke<TabId>("open_workspace_document", { relative, read_only }),
   scanFolder: () => invoke<FolderView>("scan_folder"),
   waitFolderChange: (after: number | null) => invoke<number | null>("wait_folder_change", { after }),
-  searchFolder: (term: string, onHit: (hit: SearchHit) => void) =>
-    invoke<SearchResult>("search_folder_contents", { term, on_hit: new Channel(onHit) }),
+  searchFolder: (term: string, onHit: (hit: SearchHit) => void, options: SearchOptions | null = null) =>
+    invoke<SearchResult>("search_folder_contents", { term, options, on_hit: new Channel(onHit) }),
   cancelSearch: () => invoke<void>("cancel_folder_search"),
+  /** Replace across the ticked files only, snapshotting every open document first. */
+  replaceInFolder: (request: FolderReplaceRequest) =>
+    invoke<FolderReplaceReport>("replace_in_folder", { request }),
   revisions: (doc_id: DocId) => invoke<Revision[]>("list_revisions", { doc_id }),
   readRevision: (doc_id: DocId, seq: number) => invoke<string>("read_revision", { doc_id, seq }),
-  createRevision: (doc_id: DocId) => invoke<void>("create_revision", { doc_id }),
+  /** Read-only: the body of the linked file as it is on disk right now, decoded with its own encoding. */
+  readDocumentDiskBody: (doc_id: DocId) => invoke<string>("read_document_disk_body", { doc_id }),
+  createRevision: (doc_id: DocId, label: string | null = null, source: string | null = null, pinned: boolean | null = null) =>
+    invoke<void>("create_revision", { doc_id, label, source, pinned }),
+  /** Rename a snapshot and/or pin it; omitted fields keep their current value. */
+  updateRevisionMeta: (doc_id: DocId, seq: number, label: string | null = null, pinned: boolean | null = null) =>
+    invoke<Revision>("update_revision_meta", { doc_id, seq, label, pinned }),
   recordRecent: (doc_id: DocId) => invoke<void>("record_recent_document", { doc_id }),
   listPrefs: () => invoke<Record<string, Json>>("list_prefs"),
   setPref: (key: string, value: Json) => invoke<void>("set_pref", { key, value }),
@@ -430,6 +513,21 @@ export const ipc = {
   readDocumentAsset: (doc_id: DocId, relative_path: string) => invoke<string>("read_document_asset", { doc_id, relative_path }),
   /** Store a pasted screenshot beside the document and return its `assets/<name>` reference. */
   saveDocumentImage: (doc_id: DocId, bytes: number[]) => invoke<string>("save_document_image", { doc_id, bytes }),
+  /** Open a document an in-text relative link points at; the answer is its document id. */
+  openRelativeDocument: (doc_id: DocId, relative_path: string) =>
+    invoke<DocId>("open_relative_document", {
+      doc_id,
+      // `./ch02.md` is how a sibling link is usually written; the host wants the bare path.
+      relative_path: relative_path.replace(/^\.[\\/]/, ""),
+    }),
+  /** Images in the document's `assets/` folder that no Markdown body there mentions. */
+  listUnusedAssets: (doc_id: DocId) => invoke<string[]>("list_unused_assets", { doc_id }),
+  /** Delete the given unused images; every name must be a bare file name. */
+  deleteUnusedAssets: (doc_id: DocId, names: string[]) =>
+    invoke<number>("delete_unused_assets", { doc_id, names }),
+  /** Ask for a path and write a standalone HTML page there; `null` when the dialog was cancelled. */
+  exportHtmlFile: (suggested_name: string, html: string) =>
+    invoke<string | null>("export_html_file", { suggested_name, html }),
   /** Enumerate installed font families. Cached by the host unless `refresh` is set. */
   listSystemFonts: (refresh = false) => invoke<SystemFont[]>("list_system_fonts", { refresh }),
   listThemes: () => invoke<ThemeListing>("list_themes"),
@@ -440,6 +538,16 @@ export const ipc = {
   reloadThemes: () => invoke<ThemeListing>("reload_themes"),
   /** Plain-text status bar slots owned by out-of-process plugins. Read-only. */
   listExternalStatus: () => invoke<StatusSlotItem[]>("list_external_status"),
+  /** Release one external status slot; every window is told, so the status bar updates at once. */
+  clearExternalStatusSlot: (source: string) => invoke<void>("clear_external_status_slot", { source }),
+  /** Where the MCP server binary is and which folder to open, for the config generator. */
+  mcpSetupInfo: () => invoke<McpSetupInfo>("mcp_setup_info"),
+  /** The external pipes that loaded, plus one readable reason per skipped row. */
+  inspectExternalPipes: () => invoke<PipeListing>("inspect_external_pipes"),
+  /** Reveal `pipes.json` in Explorer, or its folder when the file does not exist yet. */
+  openPipesConfigDir: () => invoke<void>("open_pipes_config_dir"),
+  /** Write an example `pipes.json`; never over a non-empty file the reader already has. */
+  createPipesTemplate: () => invoke<string>("create_pipes_template"),
 
   /* ------------------------------------------------ the standalone outline window & workspace CRUD */
 

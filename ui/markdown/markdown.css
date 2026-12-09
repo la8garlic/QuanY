@@ -460,6 +460,121 @@
 .md-icon-button:hover { background: var(--hover); color: var(--ink); }
 .md-icon-button svg { width: .82rem; height: .82rem; }
 
+/* ---------- Modern extras: frontmatter, callouts, highlight, footnotes ---------- */
+
+.md-frontmatter {
+  margin: 0 0 1.5em;
+  border: 1px solid var(--line);
+  border-radius: .625rem;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: .86em;
+}
+.md-frontmatter > summary {
+  cursor: pointer;
+  padding: .5em .85em;
+  color: var(--ink);
+  font-weight: 600;
+  list-style: none;
+}
+.md-frontmatter > summary::-webkit-details-marker { display: none; }
+.md-frontmatter > summary::before {
+  content: "▸";
+  display: inline-block;
+  margin-right: .45em;
+  color: var(--subtle);
+  transition: transform 110ms ease;
+}
+.md-frontmatter[open] > summary::before { transform: rotate(90deg); }
+.md-frontmatter dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: .3em .9em;
+  margin: 0;
+  padding: .1em .95em .8em;
+}
+.md-frontmatter dt { color: var(--subtle); font: .86em var(--ui-font); }
+.md-frontmatter dd { margin: 0; color: var(--ink); word-break: break-word; }
+
+/* A callout keeps the quote's left rule but gains a tinted card and a title bar. Every colour is
+   derived from a token, so night, paper and eye-care themes need no extra rules. */
+.md-reader-sheet .md-callout {
+  --callout-accent: var(--accent);
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--callout-accent) 32%, transparent);
+  border-left: .22rem solid var(--callout-accent);
+  border-radius: .625rem;
+  background: color-mix(in srgb, var(--callout-accent) 8%, var(--canvas));
+  color: var(--ink);
+  overflow: hidden;
+}
+.md-reader-sheet .md-callout-tip { --callout-accent: var(--saved); }
+.md-reader-sheet .md-callout-warning { --callout-accent: var(--draft); }
+.md-reader-sheet .md-callout-caution { --callout-accent: var(--error); }
+.md-reader-sheet .md-callout-important { --callout-accent: var(--accent); }
+.md-reader-sheet .md-callout-title {
+  display: flex;
+  align-items: center;
+  gap: .45em;
+  padding: .55em .9em .1em;
+  color: var(--callout-accent);
+  font: 600 .86em var(--ui-font);
+  letter-spacing: .01em;
+}
+.md-reader-sheet .md-callout-title svg { flex: none; width: 1em; height: 1em; }
+.md-reader-sheet .md-callout > p { margin: .4em .95em .8em; }
+.md-reader-sheet .md-callout > :last-child { margin-bottom: .8em; }
+.md-reader-sheet .md-callout > blockquote { margin: 0 .95em .8em; }
+
+.md-reader-sheet mark.md-highlight,
+.writing .md-highlight {
+  padding: .02em .12em;
+  border-radius: .22em;
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+  color: inherit;
+}
+
+.md-reader-sheet .md-footnotes {
+  margin: 2em 0 0;
+  padding-top: .9em;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: .88em;
+}
+.md-reader-sheet .md-footnotes ol { margin: 0; padding-left: 1.4em; }
+.md-reader-sheet .md-footnotes li { margin: .28em 0; }
+.md-reader-sheet .md-fn-ref a { color: var(--accent); font-weight: 600; text-decoration: none; }
+.md-reader-sheet .md-fn-back { margin-left: .35em; color: var(--subtle); text-decoration: none; }
+.md-reader-sheet .md-fn-back:hover { color: var(--accent); }
+
+/* Live Preview: the folded frontmatter strip. Padding, never margin, for the heightMap rule. */
+.writing .md-frontmatter-live { cursor: pointer; }
+.writing .md-frontmatter-live-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .6rem;
+  padding: .32rem .7rem;
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+  background: var(--surface);
+  color: var(--muted);
+  font: .74rem var(--ui-font);
+}
+.writing .md-frontmatter-live-title {
+  overflow: hidden;
+  color: var(--ink);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.writing .md-frontmatter-live-hint { color: var(--subtle); white-space: nowrap; }
+
+@media print {
+  .md-reader-sheet .md-callout { background: transparent !important; border-color: #000 !important; }
+  .md-frontmatter { break-inside: avoid; }
+}
+
 /* ---------- Lightbox ---------- */
 
 .md-lightbox {
@@ -675,6 +790,7 @@
   .workspace.md-split { display: block; }
   .workspace.md-split > .writing, .md-split-divider { display: none; }
   .md-split-pane { display: block; height: auto; overflow: visible; }
+  body:has(#md-print-sheet:not(:empty)) .md-split-pane { display: none !important; }
   .md-preview.md-split-preview { position: static; overflow: visible; height: auto; background: #fff; }
   .md-split-preview .md-reader-sheet { width: auto; padding: 0; color: #000; }
 }

@@ -36,16 +36,26 @@ mod workspace;
 pub use appearance::{
     export_theme_template, list_system_fonts, list_themes, open_themes_dir, reload_themes,
 };
-pub use assets::{open_data_dir, open_document_location, read_document_asset, save_document_image};
+pub use assets::{
+    delete_unused_assets, export_html_file, list_unused_assets, open_data_dir,
+    open_document_location, read_document_asset, save_document_image,
+};
 pub use documents::{
     adjacent_document, bookmark_tab, classify_dropped_paths, convert_document_utf8,
     create_revision, delete_document_permanently, follow_document_path, list_documents,
-    list_revisions, open_document, open_existing_document, overwrite_document_to_disk,
-    publish_document, publish_named_draft, read_document, read_revision, reload_document_from_disk,
-    rename_document_file, stage_document,
+    list_revisions, open_document, open_existing_document, open_relative_document,
+    overwrite_document_to_disk, publish_document, publish_named_draft, read_document,
+    read_document_disk_body, read_revision, reload_document_from_disk, rename_document_file,
+    stage_document, update_revision_meta,
 };
-pub use pipe::{list_external_pipes, run_external_pipe};
-pub use prefs::{list_external_status, list_prefs, record_recent_document, set_pref};
+pub use pipe::{
+    create_pipes_template, inspect_external_pipes, list_external_pipes, open_pipes_config_dir,
+    run_external_pipe,
+};
+pub use prefs::{
+    clear_external_status_slot, list_external_status, list_prefs, mcp_setup_info,
+    record_recent_document, set_pref,
+};
 pub use windows::{
     acknowledge_window_flush, activate_tab, cancel_tab_drop, close_editor_window,
     close_outline_window, close_tab, create_scratch, delete_layout_snapshot, detach_tab,
@@ -59,7 +69,7 @@ pub use windows::{
 pub use workspace::{
     cancel_folder_search, choose_document_path, choose_folder, create_directory_in_folder,
     create_file_in_folder, delete_workspace_path, move_workspace_path, open_external_url,
-    open_paths, open_workspace_document, rename_workspace_path, scan_folder,
+    open_paths, open_workspace_document, rename_workspace_path, replace_in_folder, scan_folder,
     search_folder_contents, set_workspace_folder, wait_folder_change,
 };
 

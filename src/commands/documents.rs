@@ -2,7 +2,7 @@
 //! classification, revisions, and the tab-level read-only gate.
 use super::Ipc;
 use crate::{
-    archive,
+    archive, chunks,
     db::documents as docs,
     error::{Error, Result},
     events::emit::{
@@ -12,7 +12,10 @@ use crate::{
     files,
     folders::{self},
     format,
+    language::tr,
     storage::{self, Document, DocumentSummary, Place, Session, StageDocument},
+    text::Text,
+    tracking::TrackedFiles,
     windows::{
         self, lifecycle,
         session::{self, WindowSession},
@@ -135,9 +138,54 @@ pub async fn publish_document(
 ) -> Ipc<DocumentSummary> {
     windows::require_editor(&window)?;
     with_library(app, move |app, _, Session { db, tracked }| {
-        publish_with_events(app, db, tracked, doc_id, destination.as_deref(), automatic)
+        let was_draft = storage::document_summary(db, doc_id)?.is_draft;
+        let summary =
+            publish_with_events(app, db, tracked, doc_id, destination.as_deref(), automatic)?;
+        if was_draft && !summary.is_draft {
+            return adopt_scratch_assets(app, db, tracked, doc_id, summary);
+        }
+        Ok(summary)
     })
     .await
+}
+
+/// Move a freshly named draft's pasted screenshots beside its new file.
+///
+/// A screenshot that would collide with a different image in the target folder is stored under a
+/// numbered name, and every body reference is rewritten in a single pass so no `![](assets/…)`
+/// can ever point at the wrong picture or chain-replace an earlier rename.
+fn adopt_scratch_assets(
+    app: &AppHandle,
+    db: &mut rusqlite::Connection,
+    tracked: &mut TrackedFiles,
+    doc_id: i64,
+    summary: DocumentSummary,
+) -> Result<DocumentSummary> {
+    let Some(path) = summary.path.as_deref() else {
+        return Ok(summary);
+    };
+    let Some(directory) = Path::new(path).parent() else {
+        return Ok(summary);
+    };
+    let root = app
+        .state::<crate::runtime::RuntimeProfile>()
+        .data_dir
+        .clone();
+    let renames = files::adopt_scratch_assets(&root, doc_id, directory)?;
+    if renames.is_empty() {
+        return Ok(summary);
+    }
+    let body = chunks::read_body(db, doc_id)?;
+    let Some(rewritten) = files::rewrite_asset_references(&body, &renames) else {
+        return Ok(summary);
+    };
+    chunks::replace_body(db, doc_id, &rewritten)?;
+    let version = storage::advance_version(db, doc_id, false)?;
+    // Put the rewritten references on disk too, with the document's own encoding.
+    let updated_summary = files::publish(db, tracked, doc_id, None)?;
+    emit_document_reload(app, db, doc_id, version)?;
+    emit_metadata(app, db, &updated_summary)?;
+    Ok(updated_summary)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -261,6 +309,12 @@ pub async fn delete_document_permanently(
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         let affected = session::recipients(db, doc_id)?;
         files::delete_document_permanently(db, tracked, doc_id, &expected_path)?;
+        // Any screenshot pasted while the document was a scratch draft goes with it.
+        let root = app
+            .state::<crate::runtime::RuntimeProfile>()
+            .data_dir
+            .clone();
+        let _ = files::remove_scratch_assets(&root, doc_id);
 
         windows::history::forget_document(db, doc_id);
         app.emit("document-deleted", doc_id)?;
@@ -316,6 +370,52 @@ pub async fn open_existing_document(
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
         tracked.track_best_effort(db, doc_id)?;
         windows::attach_document(app, db, &id, doc_id, read_only)
+    })
+    .await
+}
+
+/// Open the document a relative link points at, inside this window.
+///
+/// The link is resolved against the folder of the linking document and must still be inside the
+/// window's workspace root; a window with no bound folder may only reach that folder and the
+/// folders below it. `..`, drive letters, UNC paths, symlinks and junctions are refused before a
+/// single byte is read, and only `.md` / `.txt` files can be reached. The opened document's id is
+/// returned so the caller can land on a heading inside it.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn open_relative_document(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    relative_path: String,
+) -> Ipc<i64> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    with_library(app, move |app, _, state| {
+        let layout = session::require(&state.db, &id)?;
+        layout.tab_position(doc_id)?;
+        let base = match state.tracked.save_path(&state.db, doc_id)? {
+            Some(path) => path
+                .parent()
+                .map(Path::to_path_buf)
+                .ok_or("The document has no parent directory")?,
+            // A scratch document has no folder yet: the workspace root is the only honest base.
+            None => layout.folder.clone().ok_or(crate::language::tr(
+                "请先保存草稿或绑定工作区，再打开链接。",
+                "Save this draft or bind a workspace folder before following a link.",
+            ))?,
+        };
+        let target = files::resolve_relative_link(&base, layout.folder.as_deref(), &relative_path)?;
+        edit_window(app, state, &id, &target, false)?;
+        session::require(&state.db, &id)?
+            .active_doc
+            .ok_or_else(|| {
+                tr(
+                    "无法激活目标文档。",
+                    "The linked document could not be activated.",
+                )
+                .to_owned()
+            })
+            .map_err(Into::into)
     })
     .await
 }
@@ -384,6 +484,7 @@ pub async fn publish_named_draft(
             }
         };
         let summary = files::publish(db, tracked, doc_id, Some(&folder.join(name)))?;
+        let summary = adopt_scratch_assets(app, db, tracked, doc_id, summary)?;
         emit_metadata(app, db, &summary)?;
         Ok(summary)
     })
@@ -418,13 +519,135 @@ pub async fn read_revision(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn create_revision(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<()> {
+pub async fn create_revision(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    label: Option<String>,
+    source: Option<String>,
+    pinned: Option<bool>,
+) -> Ipc<()> {
     windows::require_editor(&window)?;
     with_library(app, move |_, _, Session { db, .. }| {
+        let source = source.as_deref().unwrap_or("manual");
+        let label = label.unwrap_or_default();
+        let pinned = pinned.unwrap_or(true);
         let tx = db.transaction()?;
-        archive::checkpoint(&tx, doc_id, true)?;
+        archive::checkpoint_with_meta(&tx, doc_id, true, source, &label, pinned)?;
         tx.commit()?;
         Ok(())
     })
     .await
+}
+
+/// Rename or pin one existing snapshot. Only the metadata moves; the body is left alone.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn update_revision_meta(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    seq: i64,
+    label: Option<String>,
+    pinned: Option<bool>,
+) -> Ipc<archive::Revision> {
+    windows::require_editor(&window)?;
+    with_library(app, move |_, _, Session { db, .. }| {
+        archive::update_meta(db, doc_id, seq, label.as_deref(), pinned)
+    })
+    .await
+}
+
+const MAX_DISK_READ: u64 = 20 * 1024 * 1024;
+
+fn read_bounded_disk_body(path: &Path) -> Result<String> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    if folders::is_disallowed_reparse_point_with_meta(path, &metadata)? {
+        return Err(tr(
+            "符号链接和目录联接不能在此读取。",
+            "Symlinks and junctions cannot be read here.",
+        )
+        .into());
+    }
+    if !metadata.is_file() {
+        return Err(tr("目标不是普通文件。", "The target is not a regular file.").into());
+    }
+    if metadata.len() > MAX_DISK_READ {
+        return Err(tr(
+            "磁盘文件超过 20 MiB 上限，无法加载对比。",
+            "The file on disk exceeds the 20 MiB limit.",
+        )
+        .into());
+    }
+    let read_once = || -> std::io::Result<Vec<u8>> {
+        let file = std::fs::File::options()
+            .read(true)
+            .share_mode(1 | 4)
+            .open(path)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_DISK_READ + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let bytes = match read_once() {
+        Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            read_once()?
+        }
+        result => result?,
+    };
+    if bytes.len() as u64 > MAX_DISK_READ {
+        return Err(tr(
+            "磁盘文件超过 20 MiB 上限，无法加载对比。",
+            "The file on disk exceeds the 20 MiB limit.",
+        )
+        .into());
+    }
+    Ok(Text::read(&bytes)?.body)
+}
+
+/// The body of a linked document as it stands on disk right now, decoded with its own encoding.
+///
+/// A read-only preview for the "compare with disk" panel: it never stages, never writes, and
+/// touches neither the library rows nor the file. A scratch document has no disk body and is
+/// refused exactly like any other path that does not resolve.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn read_document_disk_body(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+) -> Ipc<String> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    let path = with_library(app, move |_, _, Session { db, tracked }| {
+        // The document must be open in this window, and it must still own a file on disk.
+        session::require(db, &id)?.tab_position(doc_id)?;
+        tracked
+            .save_path(db, doc_id)?
+            .ok_or_else(|| "This document has no file on disk to compare against".into())
+    })
+    .await?;
+    tauri::async_runtime::spawn_blocking(move || read_bounded_disk_body(&path).map_err(Into::into))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[cfg(test)]
+mod disk_read_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_disk_read_rejects_oversize_and_reads_valid_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let small = dir.path().join("note.md");
+        std::fs::write(&small, "# 标题\r\n正文")?;
+        assert_eq!(read_bounded_disk_body(&small)?, "# 标题\n正文");
+
+        let huge = dir.path().join("huge.txt");
+        let file = std::fs::File::create(&huge)?;
+        file.set_len(MAX_DISK_READ + 1)?;
+        assert!(read_bounded_disk_body(&huge).is_err());
+        Ok(())
+    }
 }

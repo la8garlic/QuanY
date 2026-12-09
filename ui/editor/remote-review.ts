@@ -19,13 +19,10 @@ const maxRemoteHunks = 64;
 /** Two hunks this close to each other are the same place as far as the reader is concerned. */
 const hunkMergeDistance = 2;
 const pulseDuration = 1700;
-/** How long a review pill stays up before it steps out of the reader's way on its own. */
+/** How long a plain multi-window sync pill stays up before it steps out of the reader's way. */
 const pillLifetime = 10_000;
-/**
- * An agent rewrite is the one change the reader must not miss, so its pill lingers much longer
- * than a plain multi-window sync and stays until they act on it or close it.
- */
-const agentPillLifetime = 30_000;
+/** A preview of one hunk is one line, cut to this many characters. */
+const previewChars = 120;
 
 /** What the floating review pill needs to know about a viewport's unreviewed remote changes. */
 export interface RemoteChangesSummary {
@@ -40,6 +37,23 @@ export interface RemoteChangesSummary {
   source: string | null;
   snapshotSeq: number | null;
   canRevert: boolean;
+  /**
+   * The hunk the pill's per-hunk buttons act on right now — the cursor's hunk, or the first one
+   * while the reader has not jumped anywhere yet. `null` when there is nothing to act on.
+   */
+  activeHunk: ActiveHunk | null;
+}
+
+/** Everything the pill needs to preview and act on one hunk without re-deriving it. */
+export interface ActiveHunk {
+  index: number;
+  line: number;
+  endLine: number;
+  canRevert: boolean;
+  /** The text this hunk replaced, when the agent's inverse spans are still intact. */
+  originalPreview: string;
+  /** The text the hunk holds now. */
+  insertedPreview: string;
 }
 
 export interface AgentSpan {
@@ -48,6 +62,11 @@ export interface AgentSpan {
   inserted: string;
   original: string;
   tainted: boolean;
+  /**
+   * The reader accepted this span (or reverted it) one hunk at a time. It no longer takes part in
+   * a later revert, and its offsets are no longer maintained.
+   */
+  accepted?: boolean;
   containedIn?: { batchIndex: number; spanIndex: number; relFrom: number; relTo: number };
 }
 
@@ -93,7 +112,7 @@ function shiftBatchesForEdit(batches: AgentBatch[], changes: ChangeDesc) {
   if (!ranges.length) return;
   for (const batch of batches) {
     for (const span of batch.spans) {
-      if (span.containedIn || span.tainted) continue;
+      if (span.accepted || span.containedIn || span.tainted) continue;
       const sFrom = span.from, sTo = span.to;
       let overlapped = false;
       for (const { fromA, toA } of ranges) {
@@ -133,7 +152,7 @@ function shiftBatchesForAgent(batches: AgentBatch[], changes: ChangeSet, newBatc
   if (!ranges.length) return;
   for (const batch of batches) {
     for (const span of batch.spans) {
-      if (span.containedIn || span.tainted) continue;
+      if (span.accepted || span.containedIn || span.tainted) continue;
       const sFrom = span.from, sTo = span.to;
       const cover = ranges.find(r => r.fromA <= sFrom && r.toA >= sTo);
       if (cover) {
@@ -185,22 +204,138 @@ function shiftBatchesForAgent(batches: AgentBatch[], changes: ChangeSet, newBatc
   }
 }
 
+const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+
+/** One-line, whitespace-collapsed, length-capped preview for the review pill. */
+function preview(text: string) {
+  const flat = text.replace(/\s+/g, " ").trim();
+  if (flat.length <= previewChars) return flat;
+  // A cut that lands on a low surrogate would ship a broken emoji into the pill.
+  const cut = isLowSurrogate(flat.charCodeAt(previewChars)) ? previewChars - 1 : previewChars;
+  return flat.slice(0, cut) + "…";
+}
+
 function canSurgicallyRevert(state: ReviewState): boolean {
   for (const batch of state.agentBatches) {
     for (const span of batch.spans) {
-      if (span.tainted) continue;
+      if (span.tainted || span.accepted) continue;
       if (!span.containedIn) return true;
       let current: AgentSpan | undefined = span;
       let ok = true;
       while (current?.containedIn) {
         const parent: AgentSpan | undefined = state.agentBatches[current.containedIn.batchIndex]?.spans[current.containedIn.spanIndex];
-        if (!parent || parent.tainted) { ok = false; break; }
+        if (!parent || parent.tainted || parent.accepted) { ok = false; break; }
         current = parent;
       }
       if (ok) return true;
     }
   }
   return false;
+}
+
+function shiftSpanForAgentStep(span: AgentSpan, changes: ChangeDesc) {
+  let crossed = false;
+  let hasInside = false;
+  let insideStart = false;
+  let insideEnd = false;
+  const sFrom = span.from, sTo = span.to;
+  changes.iterChangedRanges((fromA, toA) => {
+    if (sFrom < sTo) {
+      if (fromA >= sFrom && toA <= sTo) {
+        hasInside = true;
+        if (fromA === sFrom) insideStart = true;
+        if (toA === sTo) insideEnd = true;
+      } else if (fromA < sTo && toA > sFrom) {
+        crossed = true;
+      }
+    } else if (fromA < sFrom && toA > sFrom) {
+      crossed = true;
+    }
+  });
+  if (crossed) {
+    span.tainted = true;
+  } else if (hasInside) {
+    span.from = insideStart ? changes.mapPos(sFrom, -1) : changes.mapPos(sFrom, 1);
+    span.to = insideEnd ? changes.mapPos(sTo, 1) : changes.mapPos(sTo, -1);
+  } else if (sFrom < sTo) {
+    span.from = changes.mapPos(sFrom, 1);
+    span.to = changes.mapPos(sTo, -1);
+  } else {
+    const mapped = changes.mapPos(sFrom, -1);
+    span.from = mapped;
+    span.to = mapped;
+  }
+}
+
+function simulateBatchRevert(
+  batches: readonly AgentBatch[],
+  currentDoc: Text,
+  isAllowed?: (batchIndex: number, spanIndex: number) => boolean,
+): { changes: ChangeSet; workingDoc: Text } {
+  let workingDoc = currentDoc;
+  let totalChanges = ChangeSet.empty(currentDoc.length);
+  const simBatches = batches.map(batch => ({
+    ...batch,
+    spans: batch.spans.map(span => ({
+      ...span,
+      containedIn: span.containedIn ? { ...span.containedIn } : undefined,
+    })),
+  }));
+
+  for (let b = simBatches.length - 1; b >= 0; b--) {
+    const batch = simBatches[b]!;
+    const stepEdits: { from: number; to: number; insert: string }[] = [];
+    const revertedSpans: { spanIndex: number; fromA: number }[] = [];
+    for (let s = 0; s < batch.spans.length; s++) {
+      const span = batch.spans[s]!;
+      if (isAllowed && !isAllowed(b, s)) continue;
+      if (span.tainted || span.accepted || span.containedIn) continue;
+      if (span.from < 0 || span.to > workingDoc.length || span.from > span.to) continue;
+      if (workingDoc.sliceString(span.from, span.to) !== span.inserted) continue;
+      stepEdits.push({ from: span.from, to: span.to, insert: span.original });
+      revertedSpans.push({ spanIndex: s, fromA: span.from });
+    }
+    if (!stepEdits.length) continue;
+    const stepChanges = ChangeSet.of(stepEdits, workingDoc.length);
+    workingDoc = stepChanges.apply(workingDoc);
+    totalChanges = totalChanges.compose(stepChanges);
+
+    for (let prev = 0; prev < b; prev++) {
+      for (const earlier of simBatches[prev]!.spans) {
+        if (earlier.containedIn && earlier.containedIn.batchIndex === b) {
+          const parent = revertedSpans.find(item => item.spanIndex === earlier.containedIn!.spanIndex);
+          if (parent) {
+            const newParentFrom = stepChanges.mapPos(parent.fromA, -1);
+            earlier.from = newParentFrom + earlier.containedIn.relFrom;
+            earlier.to = newParentFrom + earlier.containedIn.relTo;
+            earlier.containedIn = undefined;
+          } else {
+            earlier.tainted = true;
+          }
+          continue;
+        }
+        if (earlier.tainted || earlier.accepted || earlier.containedIn) continue;
+        shiftSpanForAgentStep(earlier, stepChanges);
+      }
+    }
+  }
+  return { changes: totalChanges, workingDoc };
+}
+
+/** Everything the review pill can display, in one comparable string. */
+function summarySignature(summary: RemoteChangesSummary | null): string {
+  if (!summary) return "";
+  const active = summary.activeHunk;
+  return [
+    summary.showPill ? 1 : 0,
+    summary.origin,
+    summary.source ?? "",
+    summary.snapshotSeq ?? "",
+    summary.canRevert ? 1 : 0,
+    summary.cursor,
+    summary.lines.join(","),
+    active ? `${active.index}:${active.line}:${active.endLine}:${active.canRevert ? 1 : 0}:${active.originalPreview}:${active.insertedPreview}` : "",
+  ].join("|");
 }
 
 function canRevertNow(state: ReviewState): boolean {
@@ -213,7 +348,9 @@ export class RemoteReviewTracker {
   private readonly states = new Map<TabId, ReviewState>();
   /** Snapshots are cached so `useSyncExternalStore` sees one identity per real change. */
   private readonly summaries = new Map<TabId, RemoteChangesSummary | null>();
+  private readonly lastSignatures = new Map<TabId, string>();
   private readonly listeners = new Set<() => void>();
+  private reverting = false;
 
   constructor(private readonly port: EditorPort) {}
 
@@ -222,12 +359,17 @@ export class RemoteReviewTracker {
     return () => { this.listeners.delete(receive); };
   };
 
-  attach(tabId: TabId) { this.states.set(tabId, emptyState()); }
+  attach(tabId: TabId) {
+    this.states.set(tabId, emptyState());
+    this.summaries.delete(tabId);
+    this.lastSignatures.delete(tabId);
+  }
 
   detach(tabId: TabId) {
     this.stopTimers(tabId);
     this.states.delete(tabId);
     this.summaries.delete(tabId);
+    this.lastSignatures.delete(tabId);
   }
 
   stopTimers(tabId: TabId) {
@@ -244,11 +386,15 @@ export class RemoteReviewTracker {
 
   /** Unreviewed remote changes of one viewport, or `null` when there is nothing to review. */
   getSummary(tabId: TabId): RemoteChangesSummary | null {
-    if (!this.summaries.has(tabId)) this.summaries.set(tabId, this.build(tabId));
+    if (!this.summaries.has(tabId)) {
+      const summary = this.build(tabId);
+      this.summaries.set(tabId, summary);
+      this.lastSignatures.set(tabId, summarySignature(summary));
+    }
     return this.summaries.get(tabId)!;
   }
 
-  private build(tabId: TabId): RemoteChangesSummary | null {
+  private build(tabId: TabId, liveDoc?: Text): RemoteChangesSummary | null {
     const session = this.port.sessionOf(tabId);
     const state = this.states.get(tabId);
     if (!session || !state || !state.hunks.length) return null;
@@ -262,13 +408,108 @@ export class RemoteReviewTracker {
       source: state.source,
       snapshotSeq: state.snapshotSeq,
       canRevert: canRevertNow(state),
+      activeHunk: this.activeHunk(state, session, liveDoc),
     };
   }
 
-  /** Records a new summary and drops the cached snapshot so subscribers re-read it. */
-  private changed(tabId: TabId) {
-    this.summaries.delete(tabId);
+  /** The hunk the per-hunk buttons act on, with a one-line preview of what it replaced. */
+  private activeHunk(state: ReviewState, session: TabSession, liveDoc?: Text): ActiveHunk | null {
+    const index = this.hunkIndex(state);
+    const hunk = index < 0 ? undefined : state.hunks[index];
+    if (!hunk) return null;
+    const doc = liveDoc ?? (this.port.shown() === session ? this.port.view.state.doc : session.editorState.doc);
+    const from = Math.max(0, Math.min(hunk.pos, doc.length));
+    const to = Math.max(from, Math.min(hunk.endPos, doc.length));
+    // Reconstruct the pre-agent text in forward order via reverse-batch simulation so multi-batch
+    // edits and consecutive deletions preview the exact text a per-hunk revert will restore.
+    const { keys } = this.selectHunkSpans(state, hunk);
+    const sim = keys.size > 0
+      ? simulateBatchRevert(state.agentBatches, doc, (b, s) => keys.has(`${b}:${s}`))
+      : null;
+    let original = "";
+    if (sim && !sim.changes.empty) {
+      const origFrom = sim.changes.mapPos(from, -1);
+      const origTo = sim.changes.mapPos(to, 1);
+      original = sim.workingDoc.sliceString(origFrom, origTo);
+    }
+    return {
+      index,
+      line: hunk.line,
+      endLine: hunk.endLine,
+      canRevert: Boolean(sim && !sim.changes.empty),
+      originalPreview: preview(original),
+      insertedPreview: preview(doc.sliceString(from, to)),
+    };
+  }
+
+  /** The hunk index per-hunk actions target: the cursor's, or the first while it is unset. */
+  private hunkIndex(state: ReviewState) {
+    if (!state.hunks.length) return -1;
+    return state.cursor < 0 ? 0 : Math.min(state.cursor, state.hunks.length - 1);
+  }
+
+  /** Untainted, unaccepted inverse spans belonging to this hunk, including contained child spans. */
+  private selectHunkSpans(state: ReviewState, hunk: RemoteHunk): { spans: AgentSpan[]; keys: Set<string> } {
+    const spans: AgentSpan[] = [];
+    const rootKeys = new Set<string>();
+    const keys = new Set<string>();
+    for (let b = 0; b < state.agentBatches.length; b++) {
+      const batch = state.agentBatches[b]!;
+      for (let s = 0; s < batch.spans.length; s++) {
+        const span = batch.spans[s]!;
+        if (span.tainted || span.accepted || span.containedIn) continue;
+        const overlaps = span.from === span.to
+          ? span.from >= hunk.pos && span.from <= hunk.endPos
+          : span.from < hunk.endPos && span.to > hunk.pos;
+        if (overlaps) {
+          const key = `${b}:${s}`;
+          rootKeys.add(key);
+          keys.add(key);
+          spans.push(span);
+        }
+      }
+    }
+    if (!rootKeys.size) return { spans, keys };
+    for (let b = 0; b < state.agentBatches.length; b++) {
+      const batch = state.agentBatches[b]!;
+      for (let s = 0; s < batch.spans.length; s++) {
+        const span = batch.spans[s]!;
+        if (span.tainted || span.accepted || !span.containedIn) continue;
+        let cur: AgentSpan | undefined = span;
+        let rootKey: string | null = null;
+        while (cur?.containedIn) {
+          const ref: NonNullable<AgentSpan["containedIn"]> = cur.containedIn;
+          const parent: AgentSpan | undefined = state.agentBatches[ref.batchIndex]?.spans[ref.spanIndex];
+          if (!parent || parent.tainted || parent.accepted) { rootKey = null; break; }
+          rootKey = `${ref.batchIndex}:${ref.spanIndex}`;
+          cur = parent;
+        }
+        if (rootKey && rootKeys.has(rootKey)) {
+          keys.add(`${b}:${s}`);
+          spans.push(span);
+        }
+      }
+    }
+    return { spans, keys };
+  }
+
+  /** Records a new summary and notifies subscribers. */
+  private changed(tabId: TabId, liveDoc?: Text) {
+    const summary = this.build(tabId, liveDoc);
+    this.summaries.set(tabId, summary);
+    this.lastSignatures.set(tabId, summarySignature(summary));
     for (const receive of this.listeners) receive();
+  }
+
+  /** Updates the cached summary and notifies subscribers only when visible pill data changed. */
+  private syncIfChanged(tabId: TabId, before: string, liveDoc?: Text) {
+    const summary = this.build(tabId, liveDoc);
+    const after = summarySignature(summary);
+    if (before !== after) {
+      this.summaries.set(tabId, summary);
+      this.lastSignatures.set(tabId, after);
+      for (const receive of this.listeners) receive();
+    }
   }
 
   /** How many of a viewport's hunks actually sit inside the visible vertical range right now. */
@@ -306,7 +547,7 @@ export class RemoteReviewTracker {
     }
     const hunks = collectChangedHunks(changes, doc);
     if (!hunks.length) return;
-    const before = this.signature(state);
+    const before = this.lastSignatures.get(session.tabId) ?? "";
     if (meta.origin === "agent") {
       const newSpans: AgentSpan[] = [];
       if (docBefore) {
@@ -378,7 +619,7 @@ export class RemoteReviewTracker {
     }
     // Repainting on every patch would make a remote typing session jittery; only a summary the
     // reader could actually see change is worth a React render.
-    if (before !== this.signature(state)) this.changed(session.tabId);
+    this.syncIfChanged(session.tabId, before, doc);
   }
 
   /**
@@ -398,7 +639,7 @@ export class RemoteReviewTracker {
       state = emptyState();
       this.states.set(session.tabId, state);
     }
-    const before = this.signature(state);
+    const before = this.lastSignatures.get(session.tabId) ?? "";
     const replayedBatches: AgentBatch[] = [];
     for (const patch of patches) {
       if (patch.meta.origin === "agent") {
@@ -451,7 +692,7 @@ export class RemoteReviewTracker {
       state.agentBatches.push(...replayedBatches);
     }
     if (!state.hunks.length) {
-      if (before !== this.signature(state)) this.changed(session.tabId);
+      this.syncIfChanged(session.tabId, before);
       return;
     }
     const tone: RemoteTone = state.origin === "agent" ? "agent" : "sync";
@@ -466,17 +707,18 @@ export class RemoteReviewTracker {
       })]);
       if (state.showPill) this.armDismiss(session, state);
       else this.clearDismiss(state);
+      this.syncIfChanged(session.tabId, before, doc);
     } else {
       this.clearDismiss(state);
+      this.syncIfChanged(session.tabId, before);
     }
-    if (before !== this.signature(state)) this.changed(session.tabId);
   }
 
   /** Attributes a previously unattributed refresh (e.g. conflict race) once its metadata arrives. */
   promoteRemoteMeta(session: TabSession, meta: RemoteMeta) {
     const state = this.states.get(session.tabId);
     if (!state || !state.hunks.length) return;
-    const before = this.signature(state);
+    const before = this.lastSignatures.get(session.tabId) ?? "";
     if (meta.origin === "agent") {
       state.origin = "agent";
       state.source = meta.source;
@@ -498,15 +740,11 @@ export class RemoteReviewTracker {
       })]);
       if (state.showPill) this.armDismiss(session, state);
       else this.clearDismiss(state);
+      this.syncIfChanged(session.tabId, before, doc);
     } else {
       this.clearDismiss(state);
+      this.syncIfChanged(session.tabId, before);
     }
-    if (before !== this.signature(state)) this.changed(session.tabId);
-  }
-
-  /** Everything the review pill can display, in one comparable string. */
-  private signature(state: ReviewState) {
-    return `${state.showPill ? 1 : 0}:${state.origin}:${state.source ?? ""}:${state.snapshotSeq ?? ""}:${canRevertNow(state) ? 1 : 0}:${state.hunks.map(hunk => hunk.line).join(",")}`;
   }
 
   /** Re-derives a hunk's line numbers after its offsets moved. */
@@ -552,12 +790,18 @@ export class RemoteReviewTracker {
   }
 
   private armDismiss(session: TabSession, state: ReviewState) {
+    // An agent rewrite is the one change the reader must not miss, and a long draft takes longer
+    // to read than any timer is worth: its pill and its line marks stay until the reader accepts,
+    // reverts, closes them, or the document is closed and reloaded.
+    if (state.origin === "agent") {
+      this.clearDismiss(state);
+      return;
+    }
     clearTimeout(state.dismissTimer);
     if (this.port.shown() !== session) {
       state.dismissTimer = undefined;
       return;
     }
-    const lifetime = state.origin === "agent" ? agentPillLifetime : pillLifetime;
     state.dismissTimer = window.setTimeout(() => {
       state.dismissTimer = undefined;
       if (this.port.disposed() || !this.port.exists(session) || this.port.shown() !== session || !state.showPill) return;
@@ -565,7 +809,7 @@ export class RemoteReviewTracker {
       state.cursor = -1;
       state.showPill = false;
       // Once the reminder is gone the next change starts from scratch, so a plain multi-window
-      // sync after an expired agent pill is announced in its own quieter tone again.
+      // sync after an expired pill is announced in its own quieter tone again.
       state.origin = "viewport";
       state.source = null;
       state.snapshotSeq = null;
@@ -573,7 +817,7 @@ export class RemoteReviewTracker {
       state.localEditsAfterAgent = false;
       this.port.dispatchEffects(session, [setRemoteMarks.of({ lines: [], tone: "sync" })]);
       this.changed(session.tabId);
-    }, lifetime);
+    }, pillLifetime);
   }
 
   private clearDismiss(state: ReviewState) {
@@ -600,9 +844,10 @@ export class RemoteReviewTracker {
 
   /** Keeps pending review marks and inverse agent spans mapped while the reader keeps typing here. */
   shiftRemote(session: TabSession, update: Pick<ViewUpdate, "changes" | "state">) {
+    if (this.reverting) return;
     const state = this.states.get(session.tabId);
     if (!state) return;
-    const before = this.signature(state);
+    const before = this.lastSignatures.get(session.tabId) ?? "";
     if (!update.changes.empty && (state.origin === "agent" || state.snapshotSeq !== null || state.agentBatches.length > 0)) {
       state.localEditsAfterAgent = true;
     }
@@ -617,7 +862,7 @@ export class RemoteReviewTracker {
     }
     // The pill deliberately stays up: someone mid-sentence should not lose a reminder they have
     // not read yet just because they kept typing.
-    if (before !== this.signature(state)) this.changed(session.tabId);
+    this.syncIfChanged(session.tabId, before, update.state.doc);
   }
 
   /**
@@ -644,6 +889,122 @@ export class RemoteReviewTracker {
   }
 
   /**
+   * Accepts the hunk the reader is looking at: the agent's text stays, its review mark goes, and
+   * the inverse spans that produced it can never be reverted afterwards.
+   */
+  acceptCurrentHunk(tabId: TabId): boolean {
+    const session = this.port.sessionOf(tabId);
+    const state = this.states.get(tabId);
+    if (!session || !state) return false;
+    const index = this.hunkIndex(state);
+    if (index < 0) return false;
+    const hunk = state.hunks[index]!;
+    const hasTrackedSpans = state.agentBatches.some(batch => batch.spans.length > 0);
+    for (const span of this.selectHunkSpans(state, hunk).spans) span.accepted = true;
+    if (!hasTrackedSpans) state.localEditsAfterAgent = true;
+    this.taintOrphans(state);
+    state.hunks = state.hunks.filter((_, position) => position !== index);
+    this.settleAfterHunk(tabId, session, state, index);
+    return true;
+  }
+
+  /**
+   * Reverts exactly one hunk back to the text the agent replaced.
+   *
+   * Only the inverse spans that still hold what the agent inserted are applied, as one composed
+   * isolated edit — so every other hunk and every independent user edit stays put. The remaining
+   * hunks and spans are then mapped over that edit.
+   */
+  revertCurrentHunk(tabId: TabId): boolean {
+    const session = this.port.sessionOf(tabId);
+    if (!session || !this.writableNow(session)) return false;
+    const state = this.states.get(tabId);
+    if (!state) return false;
+    const index = this.hunkIndex(state);
+    if (index < 0) return false;
+    const hunk = state.hunks[index]!;
+    const doc = this.port.view.state.doc;
+    const { spans, keys } = this.selectHunkSpans(state, hunk);
+    if (!keys.size) return false;
+    const { changes } = simulateBatchRevert(state.agentBatches, doc, (b, s) => keys.has(`${b}:${s}`));
+    if (changes.empty) return false;
+    for (const span of spans) span.accepted = true;
+    this.taintOrphans(state);
+    try {
+      this.reverting = true;
+      this.port.view.dispatch({
+        changes,
+        annotations: isolateHistory.of("full"),
+        userEvent: "input.restore",
+      });
+    } finally {
+      this.reverting = false;
+    }
+    // Everything still pending follows the text this revert just moved.
+    shiftBatchesForEdit(state.agentBatches, changes);
+    const next = this.port.view.state.doc;
+    state.hunks = state.hunks
+      .filter((_, position) => position !== index)
+      .map(other => this.snapHunk({
+        pos: changes.mapPos(other.pos, 1),
+        endPos: changes.mapPos(other.endPos, 1),
+        line: other.line,
+        endLine: other.endLine,
+      }, next));
+    this.settleAfterHunk(tabId, session, state, index);
+    return true;
+  }
+
+  /**
+   * Marks any span whose parent was just accepted or reverted as tainted: its `containedIn`
+   * offsets point at text that no longer exists, so it can no longer be reverted safely.
+   */
+  private taintOrphans(state: ReviewState) {
+    for (const batch of state.agentBatches) {
+      for (const span of batch.spans) {
+        if (span.tainted || span.accepted) continue;
+        let link = span.containedIn;
+        while (link) {
+          const parent = state.agentBatches[link.batchIndex]?.spans[link.spanIndex];
+          if (!parent) break;
+          if (parent.tainted || parent.accepted) {
+            span.tainted = true;
+            break;
+          }
+          link = parent.containedIn;
+        }
+      }
+    }
+  }
+
+  /** Re-anchors the pill on the hunk that took the removed one's place, or clears it entirely. */
+  private settleAfterHunk(tabId: TabId, session: TabSession, state: ReviewState, removed: number) {
+    if (!state.hunks.length) {
+      this.clear(tabId);
+      return;
+    }
+    const tone: RemoteTone = state.origin === "agent" ? "agent" : "sync";
+    const doc = this.port.shown() === session ? this.port.view.state.doc : session.editorState.doc;
+    state.cursor = Math.min(removed, state.hunks.length - 1);
+    state.showPill = true;
+    this.port.dispatchEffects(session, [setRemoteMarks.of({
+      lines: this.hunkLines(doc, state.hunks),
+      tone,
+    })]);
+    // Scrolling and pulsing only make sense on the viewport the reader is actually looking at.
+    if (this.port.shown() === session) {
+      const hunk = state.hunks[state.cursor]!;
+      this.port.view.dispatch({
+        effects: EditorView.scrollIntoView(Math.min(hunk.pos, doc.length), { y: "center" }),
+        annotations: [remoteSync.of(true), Transaction.addToHistory.of(false)],
+      });
+      this.pulse(session, state, this.hunkLines(doc, [hunk]), tone);
+    }
+    this.armDismiss(session, state);
+    this.changed(tabId);
+  }
+
+  /**
    * Reverts pending agent edits as one isolated local edit while preserving independent user edits.
    *
    * Uses tracked per-batch inverse spans whenever available: any span still matching what the
@@ -658,86 +1019,14 @@ export class RemoteReviewTracker {
     if (!state) return false;
     const hasTrackedSpans = state.agentBatches.some(batch => batch.spans.length > 0);
     if (hasTrackedSpans) {
-      const currentDoc = this.port.view.state.doc;
-      let workingDoc = currentDoc;
-      let totalChanges = ChangeSet.empty(currentDoc.length);
-      const simBatches = state.agentBatches.map(batch => ({
-        ...batch,
-        spans: batch.spans.map(span => ({
-          ...span,
-          containedIn: span.containedIn ? { ...span.containedIn } : undefined,
-        })),
-      }));
-
-      for (let b = simBatches.length - 1; b >= 0; b--) {
-        const batch = simBatches[b]!;
-        const stepEdits: { from: number; to: number; insert: string }[] = [];
-        const revertedSpans: { spanIndex: number; fromA: number }[] = [];
-        for (let s = 0; s < batch.spans.length; s++) {
-          const span = batch.spans[s]!;
-          if (span.tainted || span.containedIn) continue;
-          if (span.from < 0 || span.to > workingDoc.length || span.from > span.to) continue;
-          if (workingDoc.sliceString(span.from, span.to) !== span.inserted) continue;
-          stepEdits.push({ from: span.from, to: span.to, insert: span.original });
-          revertedSpans.push({ spanIndex: s, fromA: span.from });
-        }
-        if (!stepEdits.length) continue;
-        const stepChanges = ChangeSet.of(stepEdits, workingDoc.length);
-        workingDoc = stepChanges.apply(workingDoc);
-        totalChanges = totalChanges.compose(stepChanges);
-
-        for (let prev = 0; prev < b; prev++) {
-          for (const earlier of simBatches[prev]!.spans) {
-            if (earlier.containedIn && earlier.containedIn.batchIndex === b) {
-              const parent = revertedSpans.find(item => item.spanIndex === earlier.containedIn!.spanIndex);
-              if (parent) {
-                const newParentFrom = stepChanges.mapPos(parent.fromA, -1);
-                earlier.from = newParentFrom + earlier.containedIn.relFrom;
-                earlier.to = newParentFrom + earlier.containedIn.relTo;
-                earlier.containedIn = undefined;
-              } else {
-                earlier.tainted = true;
-              }
-              continue;
-            }
-            if (earlier.tainted || earlier.containedIn) continue;
-            let crossed = false;
-            let hasInside = false;
-            let insideStart = false;
-            let insideEnd = false;
-            const sFrom = earlier.from, sTo = earlier.to;
-            stepChanges.iterChangedRanges((fromA, toA) => {
-              if (sFrom < sTo) {
-                if (fromA >= sFrom && toA <= sTo) {
-                  hasInside = true;
-                  if (fromA === sFrom) insideStart = true;
-                  if (toA === sTo) insideEnd = true;
-                } else if (fromA < sTo && toA > sFrom) {
-                  crossed = true;
-                }
-              } else if (fromA < sFrom && toA > sFrom) {
-                crossed = true;
-              }
-            });
-            if (crossed) {
-              earlier.tainted = true;
-            } else if (hasInside) {
-              earlier.from = insideStart ? stepChanges.mapPos(sFrom, -1) : stepChanges.mapPos(sFrom, 1);
-              earlier.to = insideEnd ? stepChanges.mapPos(sTo, 1) : stepChanges.mapPos(sTo, -1);
-            } else if (sFrom < sTo) {
-              earlier.from = stepChanges.mapPos(sFrom, 1);
-              earlier.to = stepChanges.mapPos(sTo, -1);
-            } else {
-              const mapped = stepChanges.mapPos(sFrom, -1);
-              earlier.from = mapped;
-              earlier.to = mapped;
-            }
-          }
-        }
-      }
-
+      const { changes: totalChanges } = simulateBatchRevert(state.agentBatches, this.port.view.state.doc);
       if (totalChanges.empty) return false;
-      this.port.view.dispatch({ changes: totalChanges, annotations: isolateHistory.of("full"), userEvent: "input.restore" });
+      try {
+        this.reverting = true;
+        this.port.view.dispatch({ changes: totalChanges, annotations: isolateHistory.of("full"), userEvent: "input.restore" });
+      } finally {
+        this.reverting = false;
+      }
       this.clear(tabId);
       return true;
     }
@@ -750,7 +1039,12 @@ export class RemoteReviewTracker {
       || state.agentBatches.some(batch => batch.spans.length > 0)) return false;
     const changes = snapshotDiff(this.port.view.state.doc, Text.of(body.split("\n")));
     if (!changes.empty) {
-      this.port.view.dispatch({ changes, annotations: isolateHistory.of("full"), userEvent: "input.restore" });
+      try {
+        this.reverting = true;
+        this.port.view.dispatch({ changes, annotations: isolateHistory.of("full"), userEvent: "input.restore" });
+      } finally {
+        this.reverting = false;
+      }
     }
     this.clear(tabId);
     return true;

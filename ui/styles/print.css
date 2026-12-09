@@ -8,7 +8,7 @@
 @media print {
   /* `!important` is required because applyTheme() writes the live theme inline on :root, which
      would otherwise print light-theme text on white paper in dark mode. */
-  :root { color-scheme: light; --canvas: #fff !important; --chrome: #fff !important; --ink: #000 !important; --muted: #333 !important; --subtle: #444 !important; --accent: #000 !important; --accent-soft: transparent !important; }
+  :root { color-scheme: light; --canvas: #fff !important; --chrome: #fff !important; --surface: #f5f5f5 !important; --surface-2: #eee !important; --line: #ddd !important; --border: #ddd !important; --ink: #000 !important; --muted: #333 !important; --subtle: #444 !important; --accent: #000 !important; --accent-soft: transparent !important; }
   html, body, #root { height: auto; overflow: visible; }
   body { background: #fff; color: #000; user-select: text; }
   /* Every piece of chrome is marked with `data-chrome` in the markup, so one rule hides the
@@ -22,8 +22,22 @@
   .writing .cm-content { width: auto; max-width: none; margin: 0; padding: 0; min-height: 0; }
   .writing .cm-line.paragraph-start { padding-top: var(--paragraph-gap); }
   .writing .cm-unfocused-selection { background: transparent !important; }
+  /* Find highlights are screen-only: on paper they would print as fluorescent blocks. */
+  .writing .cm-find-match, .writing .cm-find-match-active { background: none !important; box-shadow: none !important; }
   .cm-caretGuideLayer { display: none; }
   .writing .cm-remote-pulse { animation: none !important; background: none !important; }
   /* An agent pulse carries both classes, so this one rule also covers it in print. */
   .writing .cm-line.cm-remote-mark::before { display: none !important; }
+
+  /* A Markdown page prints as the page the reader sees: `App` renders it into this sheet before
+     the dialog opens. When the sheet is empty (a plain Ctrl+P before any preparation) the source
+     keeps printing exactly as before. */
+  #md-print-sheet:not(:empty) { display: block; }
+  body:has(#md-print-sheet:not(:empty)) .writing { display: none !important; }
+  body:has(#md-print-sheet:not(:empty)) .md-split-pane { display: none !important; }
+  #md-print-sheet .md-reader-sheet { width: auto; padding: 0; color: #000; }
+  #md-print-sheet .md-callout { background: transparent !important; border-color: #000 !important; }
 }
+
+/* The sheet exists in the layout at all times so printing never has to build it from scratch. */
+#md-print-sheet { display: none; }

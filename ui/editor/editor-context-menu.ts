@@ -11,10 +11,10 @@ import type { EditorView } from "@codemirror/view";
 import type { Menu, MenuItem, MenuRow } from "../components/popup-menu";
 import type { DocumentExtension } from "../formats";
 import { t } from "../i18n";
-import { ipc, type DocId, type PipeSummary, type TabId, type WindowSession } from "../ipc";
+import { type DocId, type PipeSummary, type TabId, type WindowSession } from "../ipc";
 import type { TabPool } from "../tabs";
 import { cleanPastedText, collapseExtraNewlines, formatSelection, normalizeTypographyAndPunctuation, toggleBold, toggleBulletList, toggleInlineCode, toggleItalic, toggleQuote, toggleStrikethrough, toggleTaskList, wrapCodeBlock, wrapLink } from "../text-tools";
-import { detectUrlAt } from "./context-detect";
+import { detectLinkTargetAt, type LinkTarget } from "./context-detect";
 import { headingFoldStateAt, toggleHeadingFoldAt } from "./heading-fold";
 import { pipesForFormat } from "./pipe-runner";
 
@@ -35,6 +35,8 @@ export interface EditorMenuContext {
   openFind(replace: boolean): void;
   openSnapshots(): void;
   openFolderSearch(query: string): void;
+  /** Follow the link under the pointer: a browser, another document, or a heading in this one. */
+  openLinkTarget(target: LinkTarget): void;
   /** Open a synced standalone editor window of this document, landed on the right-clicked offset. */
   cloneToWindowAt(pos: number): void;
   setReadOnly(tabId: TabId, value: boolean): void;
@@ -176,14 +178,24 @@ function caretRows(ctx: EditorMenuContext): MenuRow[] {
   const { view, pos, readOnly, tabId, layout } = ctx;
   const state = view.state;
   const rows: MenuRow[] = [];
-  const url = detectUrlAt(state, pos, ctx.format);
-  if (url) {
+  const target = detectLinkTargetAt(state, pos, ctx.format);
+  if (target?.kind === "external") {
     rows.push(
-      { label: t("打开链接", "Open link"), run: () => ctx.run(() => ipc.openExternalUrl(url)) },
+      { label: t("打开链接", "Open link"), run: () => ctx.openLinkTarget(target) },
       {
         label: t("复制链接", "Copy link"),
-        run: () => { void navigator.clipboard.writeText(url).catch(error => ctx.notify(String(error))); },
+        run: () => { void navigator.clipboard.writeText(target.url).catch(error => ctx.notify(String(error))); },
       },
+      null,
+    );
+  } else if (target?.kind === "relative") {
+    rows.push(
+      { label: t("打开链接的文档", "Open linked document"), run: () => ctx.openLinkTarget(target) },
+      null,
+    );
+  } else if (target?.kind === "anchor") {
+    rows.push(
+      { label: t("跳到链接的标题", "Jump to linked heading"), run: () => ctx.openLinkTarget(target) },
       null,
     );
   } else {
