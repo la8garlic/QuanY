@@ -72,6 +72,8 @@ export function App() {
   const { prefs, currentPrefs, receivePrefs, changePreference } = preferences;
 
   const [notice, setNotice] = useState<Failure | null>(null);
+  /** The document whose file on disk the snapshot panel should compare against, if any. */
+  const [diskCompare, setDiskCompare] = useState<DocId | null>(null);
   const [focusMode, setFocusMode] = useState(false);
   /** What Windows opens `.txt` and `.md` with today; `null` until the first read lands. */
   const [defaultAppStatus, setDefaultAppStatus] = useState<DefaultAppStatus | null>(null);
@@ -183,6 +185,13 @@ export function App() {
     useCallback((receive: () => void) => editor ? editor.subscribeReview(receive) : () => {}, [editor]),
     useCallback(() => activeTabId === null || !editor ? null : editor.getRemoteChanges(activeTabId), [editor, activeTabId]),
   );
+  /**
+   * The read-only disk comparison handed to the snapshot panel. It is memoised so the panel only
+   * re-reads the file when the target document actually changes, and cleared when that panel closes.
+   */
+  const externalCompare = useMemo(() => diskCompare !== null && diskCompare === activeId
+    ? { title: t("磁盘文件", "Disk file"), load: () => ipc.readDocumentDiskBody(diskCompare) }
+    : undefined, [diskCompare, activeId]);
   // Leaving a `.md` tab must never strand the reader over a plain-text document.
   useEffect(() => { if (!markdownActive) overlays.setReading(false); }, [markdownActive, overlays]);
   // A scroll position belongs to one document and one visit: a new tab, or leaving the reader,
@@ -521,23 +530,30 @@ export function App() {
         <Suspense fallback={null}>
           {overlays.control === "snapshots" && active && <Snapshots key={active.docId} docId={active.docId}
             body={editor!} readOnly={editor!.view.state.readOnly}
-            mark={() => checkpoint(active.docId)}
+            externalCompare={externalCompare}
+            mark={async label => {
+              // A named milestone is pinned; an unnamed one keeps the ordinary manual defaults.
+              await pool.current!.saveDoc(active.docId, null, false);
+              await ipc.createRevision(active.docId, label, "manual", true);
+            }}
             restore={body => {
               const view = editor!.view;
               view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: body }, annotations: isolateHistory.of("full"), userEvent: "input.restore" });
-            }} close={overlays.closeControl} />}
+            }} close={() => { setDiskCompare(null); overlays.closeControl(); }} />}
           {overlays.control === "layouts" && <Layouts close={overlays.closeControl} />}
           {overlays.find && active && !overlays.reading && <FindBar view={editor!.view} request={overlays.find} close={overlays.closeFind}
             subscribeBody={editor!.subscribeBody} subscribeMeta={editor!.subscribeMeta} />}
         </Suspense>
         {overlays.convert !== null && <ConvertCard docId={overlays.convert} editor={editor!} run={run} save={save} close={overlays.closeConvert} />}
         {diskConflict && <DiskConflictBanner conflict={diskConflict} editor={editor!} run={run} save={save}
+          compare={() => { setDiskCompare(diskConflict.doc_id); overlays.openControl("snapshots"); }}
           dismiss={() => editor!.dismissConflict(diskConflict.doc_id)} />}
         {notice && !diskConflict && <NoticeBanner notice={notice} editor={editor!} run={run} save={save} close={() => setNotice(null)} />}
         {toast && <ToastNote message={toast} />}
         {remoteChanges?.showPill && !overlays.reading && activeTabId !== null && (
           <RemotePill changes={remoteChanges} editor={editor!} tabId={activeTabId} docId={activeId}
-            readOnly={Boolean(active?.readOnly)} run={run} compare={() => overlays.openControl("snapshots")} />
+            readOnly={Boolean(active?.readOnly)} run={run}
+            compare={() => { setDiskCompare(null); overlays.openControl("snapshots"); }} />
         )}
       </section>
       {editor && <StatusBar editor={editor} active={active} metric={prefs.status_metric} activeFormat={activeFormat}

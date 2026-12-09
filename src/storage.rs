@@ -134,8 +134,8 @@ fn set_journal_mode(db: &Connection, mode: &str) -> Result<()> {
     Ok(())
 }
 
-/// Document tables. Every schema version this build ships is identical here, so an older file
-/// cannot be upgraded in place — [`migrate`] copies it aside before it is rebuilt.
+/// Document tables. A v3 library is upgraded in place by [`migrate_v3_to_v4`]; anything older is
+/// copied aside by [`migrate`] before it is rebuilt.
 const DOCUMENT_SCHEMA: &str = "
     CREATE TABLE documents (
         id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE COLLATE NOCASE,
@@ -156,7 +156,9 @@ const DOCUMENT_SCHEMA: &str = "
      );
      CREATE TABLE revisions (
         seq INTEGER PRIMARY KEY, doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-        body TEXT NOT NULL, written INTEGER NOT NULL, created INTEGER NOT NULL DEFAULT (unixepoch())
+        body TEXT NOT NULL, written INTEGER NOT NULL, created INTEGER NOT NULL DEFAULT (unixepoch()),
+        label TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'auto',
+        pinned INTEGER NOT NULL DEFAULT 0
      );
      CREATE INDEX revision_doc ON revisions(doc_id, seq DESC);
      CREATE TABLE document_sync (
@@ -200,9 +202,10 @@ const WINDOW_SCHEMA: &str = "
      CREATE INDEX layout_snapshots_kind_created ON layout_snapshots(kind, created DESC);
 ";
 
-/// The only schema version this build knows. A brand new database is built at this version, an
-/// older one is backed up and then rebuilt, and a newer one is refused outright.
-const SCHEMA_VERSION: u32 = 3;
+/// The only schema version this build knows. A brand new database is built at this version, a v3
+/// library is upgraded in place (see [`migrate_v3_to_v4`]), anything older is backed up and then
+/// rebuilt, and a newer one is refused outright.
+const SCHEMA_VERSION: u32 = 4;
 
 fn read_schema_version(db: &Connection) -> Result<u32> {
     Ok(db.query_row("PRAGMA user_version", [], |row| row.get(0))?)
@@ -305,19 +308,61 @@ fn rebuild_schema(db: &mut Connection) -> Result<()> {
 
 /// Bring an existing file up to [`SCHEMA_VERSION`].
 ///
-/// The migration step is deliberately pluggable: when an older layout can be upgraded in place,
-/// branch on `version` here and return before the rebuild. Until then every older library is
-/// copied to `quany.sqlite3.v{version}.bak` — and the backup is verified to be on disk — before
-/// a single table is dropped, so old data can never evaporate without a trace.
+/// A v3 library can be upgraded in place, because the only change is three new columns on
+/// `revisions`; it is backed up first and then altered column by column, so every existing row —
+/// documents, windows and snapshots — survives untouched. Any older layout still has no in-place
+/// path, so it is copied to `quany.sqlite3.v{version}.bak` before a single table is dropped.
 fn migrate(db: &mut Connection, db_path: &Path, version: u32) -> Result<()> {
     let backup = backup_library(db, db_path, version)?;
     eprintln!(
-        "[quany] 已将 v{version} 稿本备份到 {}，随后按 v{SCHEMA_VERSION} 重建。 / Backed the v{version} \
-         library up to {} before rebuilding it as v{SCHEMA_VERSION}.",
+        "[quany] 已将 v{version} 稿本备份到 {}，随后升级到 v{SCHEMA_VERSION}。 / Backed the v{version} \
+         library up to {} before upgrading it to v{SCHEMA_VERSION}.",
         backup.display(),
         backup.display()
     );
+    let has_revisions: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='revisions')",
+        [],
+        |row| row.get(0),
+    )?;
+    if version == 3 && has_revisions {
+        migrate_v3_to_v4(db)?;
+        return Ok(());
+    }
     rebuild_schema(db)
+}
+
+/// Add the three snapshot-metadata columns to a v3 library without touching a single row.
+///
+/// `ALTER TABLE ... ADD COLUMN` is not `IF NOT EXISTS` in SQLite, so the existing columns are read
+/// first and any that a partially migrated file already carries are skipped. Everything happens in
+/// one transaction, including the version bump, so a failure leaves the library at v3.
+fn migrate_v3_to_v4(db: &mut Connection) -> Result<()> {
+    let existing = {
+        let mut statement = db.prepare("PRAGMA table_info(revisions)")?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        columns
+    };
+    let tx = db.transaction()?;
+    for (name, definition) in [
+        ("label", "TEXT NOT NULL DEFAULT ''"),
+        ("source", "TEXT NOT NULL DEFAULT 'auto'"),
+        ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !existing
+            .iter()
+            .any(|column| column.eq_ignore_ascii_case(name))
+        {
+            tx.execute_batch(&format!(
+                "ALTER TABLE revisions ADD COLUMN {name} {definition};"
+            ))?;
+        }
+    }
+    tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn initialize(db: &mut Connection, db_path: &Path, default_folder: &Path) -> Result<()> {
@@ -517,17 +562,17 @@ mod tests {
             let mut query = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?;
             let names = query.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             assert_eq!(names, ["closed_history", "document_sync", "documents", "draft_pieces", "layout_snapshots", "prefs", "revisions", "stage_receipts", "window_tabs", "windows"]);
-            assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?, 3);
+            assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?, SCHEMA_VERSION);
             assert_eq!(db.query_row("PRAGMA synchronous", [], |r| r.get::<_, u32>(0))?, 1);
             assert_eq!(db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, u32>(0))?, 1);
             Ok(())
         })
     }
 
-    /// A library left behind by an older build is not migrated: it is rebuilt as a clean v3
-    /// library — but only after a `.v2.bak` copy of the old file exists next to it.
+    /// A library left behind by an older build is not migrated: it is rebuilt as a clean library
+    /// at the current version — but only after a `.v2.bak` copy of the old file exists next to it.
     #[test]
-    fn an_older_library_is_rebuilt_as_a_clean_v3_library() -> Result<()> {
+    fn an_older_library_is_rebuilt_as_a_clean_library() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("quany.sqlite3");
         {
@@ -554,7 +599,7 @@ mod tests {
         library.access(|Session { db, .. }| {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?,
-                3
+                SCHEMA_VERSION
             );
             let mut columns = db.prepare("PRAGMA table_info(windows)")?;
             let names = columns
@@ -639,7 +684,7 @@ mod tests {
             .expect("a v99 library must be refused");
         let message = error.to_string();
         assert!(message.contains("v99"), "{message}");
-        assert!(message.contains("v3"), "{message}");
+        assert!(message.contains("v4"), "{message}");
         assert!(message.contains("已取消写入"), "{message}");
 
         let db = Connection::open(&path)?;
@@ -649,6 +694,68 @@ mod tests {
         })?;
         assert_eq!(body, "来自更新版本的稿件");
         Ok(())
+    }
+
+    /// A v3 library is upgraded in place: every document, viewport and snapshot survives, and the
+    /// three new snapshot columns arrive with their defaults, so no existing library is rebuilt.
+    #[test]
+    fn a_v3_library_is_upgraded_in_place_without_losing_rows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("quany.sqlite3");
+        {
+            let mut db = Connection::open(&path)?;
+            create_schema(&mut db)?;
+            // Roll the file back to the v3 shape: `revisions` carried no metadata columns yet.
+            db.execute_batch(
+                "DROP TABLE revisions;
+                 CREATE TABLE revisions (
+                    seq INTEGER PRIMARY KEY,
+                    doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                    body TEXT NOT NULL, written INTEGER NOT NULL,
+                    created INTEGER NOT NULL DEFAULT (unixepoch())
+                 );
+                 CREATE INDEX revision_doc ON revisions(doc_id, seq DESC);
+                 PRAGMA user_version = 3;",
+            )?;
+            db.execute_batch(
+                "INSERT INTO documents(id,body,modified) VALUES(1,'旧稿',11);
+                 INSERT INTO windows(id,z_order) VALUES('editor-1',1);
+                 INSERT INTO window_tabs(window_id,doc_id,position) VALUES('editor-1',1,0);
+                 INSERT INTO revisions(seq,doc_id,body,written) VALUES(7,1,'第一稿',5);",
+            )?;
+        }
+
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        assert!(
+            dir.path().join("quany.sqlite3.v3.bak").is_file(),
+            "a v3 library is copied aside before it is altered"
+        );
+        library.access(|Session { db, .. }| {
+            assert_eq!(read_schema_version(db)?, SCHEMA_VERSION);
+            let body: String =
+                db.query_row("SELECT body FROM documents WHERE id=1", [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(body, "旧稿");
+            let layout = session::require(db, "editor-1")?;
+            assert_eq!(layout.tabs.len(), 1);
+            assert_eq!(layout.tabs[0].doc_id, 1);
+            let (label, source, pinned): (String, String, bool) = db.query_row(
+                "SELECT label,source,pinned FROM revisions WHERE seq=7",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(
+                (label.as_str(), source.as_str(), pinned),
+                ("", "auto", false)
+            );
+            let stored: String =
+                db.query_row("SELECT body FROM revisions WHERE seq=7", [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(stored, "第一稿");
+            Ok(())
+        })
     }
 
     /// The rebuild may only start once the old file has been copied aside, so the backup has to

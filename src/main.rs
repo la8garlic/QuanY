@@ -233,6 +233,8 @@ fn main() {
             commands::list_revisions,
             commands::read_revision,
             commands::create_revision,
+            commands::update_revision_meta,
+            commands::read_document_disk_body,
             commands::choose_folder,
             commands::choose_document_path,
             commands::open_data_dir,

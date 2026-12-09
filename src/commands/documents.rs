@@ -13,6 +13,7 @@ use crate::{
     folders::{self},
     format,
     storage::{self, Document, DocumentSummary, Place, Session, StageDocument},
+    text::Text,
     windows::{
         self, lifecycle,
         session::{self, WindowSession},
@@ -418,13 +419,65 @@ pub async fn read_revision(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn create_revision(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<()> {
+pub async fn create_revision(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    label: Option<String>,
+    source: Option<String>,
+    pinned: Option<bool>,
+) -> Ipc<()> {
     windows::require_editor(&window)?;
     with_library(app, move |_, _, Session { db, .. }| {
+        let source = source.as_deref().unwrap_or("manual");
+        let label = label.unwrap_or_default();
+        let pinned = pinned.unwrap_or(true);
         let tx = db.transaction()?;
-        archive::checkpoint(&tx, doc_id, true)?;
+        archive::checkpoint_with_meta(&tx, doc_id, true, source, &label, pinned)?;
         tx.commit()?;
         Ok(())
+    })
+    .await
+}
+
+/// Rename or pin one existing snapshot. Only the metadata moves; the body is left alone.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn update_revision_meta(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+    seq: i64,
+    label: Option<String>,
+    pinned: Option<bool>,
+) -> Ipc<archive::Revision> {
+    windows::require_editor(&window)?;
+    with_library(app, move |_, _, Session { db, .. }| {
+        archive::update_meta(db, doc_id, seq, label.as_deref(), pinned)
+    })
+    .await
+}
+
+/// The body of a linked document as it stands on disk right now, decoded with its own encoding.
+///
+/// A read-only preview for the "compare with disk" panel: it never stages, never writes, and
+/// touches neither the library rows nor the file. A scratch document has no disk body and is
+/// refused exactly like any other path that does not resolve.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn read_document_disk_body(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: i64,
+) -> Ipc<String> {
+    windows::require_editor(&window)?;
+    let id = window.label().to_owned();
+    with_library(app, move |_, _, Session { db, tracked }| {
+        // The document must be open in this window, and it must still own a file on disk.
+        session::require(db, &id)?.tab_position(doc_id)?;
+        let path = tracked
+            .save_path(db, doc_id)?
+            .ok_or("This document has no file on disk to compare against")?;
+        let raw = std::fs::read(&path)?;
+        Ok(Text::read(&raw)?.body)
     })
     .await
 }

@@ -97,7 +97,9 @@ export async function runSelectionPipe(options: PipeRunOptions): Promise<void> {
   try {
     // The snapshot has to contain what the reader can see, so unsent keystrokes are staged first.
     await editor.save(tabId, null, false);
-    await ipc.createRevision(docId);
+    // The pre-run body is stamped with the pipe that is about to rewrite it, so the snapshot
+    // list can say where it came from. It is an ordinary, trimmable snapshot, not a milestone.
+    await ipc.createRevision(docId, null, `pipe:${pipe.id}`, false);
     snapshotSeq = (await ipc.revisions(docId))[0]?.seq ?? null;
   } catch (error) {
     // A document without snapshots still gets the tool run; it simply cannot be reverted in one click.

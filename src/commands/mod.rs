@@ -41,8 +41,8 @@ pub use documents::{
     adjacent_document, bookmark_tab, classify_dropped_paths, convert_document_utf8,
     create_revision, delete_document_permanently, follow_document_path, list_documents,
     list_revisions, open_document, open_existing_document, overwrite_document_to_disk,
-    publish_document, publish_named_draft, read_document, read_revision, reload_document_from_disk,
-    rename_document_file, stage_document,
+    publish_document, publish_named_draft, read_document, read_document_disk_body, read_revision,
+    reload_document_from_disk, rename_document_file, stage_document, update_revision_meta,
 };
 pub use pipe::{list_external_pipes, run_external_pipe};
 pub use prefs::{list_external_status, list_prefs, record_recent_document, set_pref};

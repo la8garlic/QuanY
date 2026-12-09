@@ -221,23 +221,122 @@ test("surgical revert handles agent deletion followed by user edit at EOF", asyn
   assert.equal(h.docText(), "keep\ndelete_me\nINDEPENDENT");
 });
 
-test("background tab does not arm 30s dismissTimer until tab becomes visible", () => {
+test("an agent pill never arms a timer, so a long review is never cleared behind the reader", () => {
   timers.clear();
-  const h = makeHarness("hello", { shown: false });
+  const h = makeHarness("hello");
   h.applyAgentEdits([{ from: 0, to: 5, insert: "HELLO" }], "agent", 1);
-
-  const dismissTimers = () => [...timers.values()].filter(t => t.delay === 30_000);
-  assert.equal(dismissTimers().length, 0);
+  // Only the short highlight pulse is allowed; nothing may count down to clearing the review.
+  const dismissTimers = () => [...timers.values()].filter(t => t.delay !== 1700);
+  assert.equal(dismissTimers().length, 0, "an agent review arms no dismiss timer at all");
   assert.equal(h.tracker.getSummary(h.tabId)?.showPill, true);
+  assert.equal(h.tracker.getSummary(h.tabId)?.total, 1);
 
-  // User switches back to the tab -> syncVisibility arms the 30s dismiss timer
+  // Leaving and re-entering the tab must not start one either.
+  h.setShown(false);
+  h.tracker.syncVisibility(h.session as never);
   h.setShown(true);
   h.tracker.syncVisibility(h.session as never);
-  assert.equal(dismissTimers().length, 1);
+  assert.equal(dismissTimers().length, 0, "visibility changes arm no timer for an agent pill");
+  assert.equal(h.tracker.getSummary(h.tabId)?.total, 1);
 
-  // Firing the dismiss timer clears the pill when visible
+  // The same holds for a tab that was in the background when the agent wrote.
+  const background = makeHarness("hello", { shown: false });
+  background.applyAgentEdits([{ from: 0, to: 5, insert: "HELLO" }], "agent", 1);
+  assert.equal(dismissTimers().length, 0, "a background agent tab arms no timer either");
+  assert.equal(background.tracker.getSummary(background.tabId)?.showPill, true);
+});
+
+test("a plain multi-window sync still steps aside after ten seconds", () => {
+  timers.clear();
+  const h = makeHarness("hello");
+  const changes = ChangeSet.of([{ from: 0, to: 5, insert: "HELLO" }], h.session.editorState.doc.length);
+  h.session.editorState = h.session.editorState.update({ changes }).state;
+  h.tracker.trackRemote(h.session as never, changes, h.session.editorState.doc, {
+    origin: "viewport", source: null, snapshotSeq: null,
+  });
+  assert.equal(h.tracker.getSummary(h.tabId)?.showPill, true);
+
+  const dismissTimers = () => [...timers.values()].filter(t => t.delay === 10_000);
+  assert.equal(dismissTimers().length, 1, "a plain sync keeps its ten-second lifetime");
   dismissTimers()[0]!.fn();
   assert.equal(h.tracker.getSummary(h.tabId), null);
+});
+
+test("acceptCurrentHunk drops one hunk, keeps its agent text, and leaves the other revertable", () => {
+  timers.clear();
+  const h = makeHarness("a1\nb2\nc3\nd4\ne5\nf6\ng7\nh8");
+  h.applyAgentEdits([
+    { from: 0, to: 2, insert: "A1_AI" },
+    { from: 18, to: 20, insert: "G7_AI" },
+  ], "claude", 3);
+  const summary = h.tracker.getSummary(h.tabId);
+  assert.equal(summary?.total, 2);
+  assert.equal(summary?.activeHunk?.line, 1);
+  assert.equal(summary?.activeHunk?.canRevert, true);
+  assert.equal(summary?.activeHunk?.insertedPreview, "A1_AI");
+  assert.equal(summary?.activeHunk?.originalPreview, "a1");
+
+  assert.equal(h.tracker.acceptCurrentHunk(h.tabId), true);
+  assert.equal(h.docText(), "A1_AI\nb2\nc3\nd4\ne5\nf6\nG7_AI\nh8");
+  const rest = h.tracker.getSummary(h.tabId);
+  assert.equal(rest?.total, 1);
+  assert.equal(rest?.activeHunk?.line, 7);
+
+  // The accepted hunk is out of reach, the remaining one still reverts.
+  assert.equal(h.tracker.revertCurrentHunk(h.tabId), true);
+  assert.equal(h.docText(), "A1_AI\nb2\nc3\nd4\ne5\nf6\ng7\nh8");
+  assert.equal(h.tracker.getSummary(h.tabId), null);
+});
+
+test("acceptCurrentHunk targets the hunk the reader jumped to", () => {
+  timers.clear();
+  const h = makeHarness("a1\nb2\nc3\nd4\ne5\nf6\ng7\nh8");
+  h.applyAgentEdits([
+    { from: 0, to: 2, insert: "A1_AI" },
+    { from: 18, to: 20, insert: "G7_AI" },
+  ], "claude", 3);
+  h.tracker.jump(h.tabId, 1);
+  h.tracker.jump(h.tabId, 1);
+  assert.equal(h.tracker.getSummary(h.tabId)?.activeHunk?.line, 7);
+  assert.equal(h.tracker.acceptCurrentHunk(h.tabId), true);
+  assert.equal(h.docText(), "A1_AI\nb2\nc3\nd4\ne5\nf6\nG7_AI\nh8");
+  const rest = h.tracker.getSummary(h.tabId);
+  assert.equal(rest?.total, 1);
+  assert.equal(rest?.activeHunk?.line, 1);
+});
+
+test("revertCurrentHunk restores one hunk and leaves another hunk and a user edit alone", async () => {
+  timers.clear();
+  const h = makeHarness("a1\nb2\nc3\nd4\ne5\nf6\ng7\nh8");
+  h.applyAgentEdits([
+    { from: 0, to: 2, insert: "A1_AI" },
+    { from: 18, to: 20, insert: "G7_AI" },
+  ], "claude", 5);
+  h.applyUserEdits([{ from: h.docText().length, to: h.docText().length, insert: "\nUSER" }]);
+  assert.equal(h.docText(), "A1_AI\nb2\nc3\nd4\ne5\nf6\nG7_AI\nh8\nUSER");
+
+  assert.equal(h.tracker.revertCurrentHunk(h.tabId), true);
+  assert.equal(h.docText(), "a1\nb2\nc3\nd4\ne5\nf6\nG7_AI\nh8\nUSER");
+  const rest = h.tracker.getSummary(h.tabId);
+  assert.equal(rest?.total, 1);
+  assert.equal(rest?.activeHunk?.line, 7);
+
+  // The full revert still works on what is left, and the user's own suffix survives it.
+  assert.equal(await h.tracker.revert(h.tabId), true);
+  assert.equal(h.docText(), "a1\nb2\nc3\nd4\ne5\nf6\ng7\nh8\nUSER");
+  assert.equal(h.tracker.getSummary(h.tabId), null);
+});
+
+test("revertCurrentHunk refuses when the reader already typed over that hunk", () => {
+  timers.clear();
+  const h = makeHarness("hello world");
+  h.applyAgentEdits([{ from: 0, to: 5, insert: "HELLO_AI" }], "claude", 5);
+  h.applyUserEdits([{ from: 6, to: 8, insert: "HUMAN" }]);
+  assert.equal(h.docText(), "HELLO_HUMAN world");
+  const before = h.docText();
+  assert.equal(h.tracker.revertCurrentHunk(h.tabId), false);
+  assert.equal(h.docText(), before);
+  assert.equal(h.tracker.getSummary(h.tabId)?.total, 1);
 });
 
 test("snapshot fallback works only when no inverse spans and no local edits occurred", async () => {

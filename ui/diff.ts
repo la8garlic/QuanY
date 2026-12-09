@@ -191,6 +191,96 @@ export function collectChangedHunks(changes: ChangeSet, doc: Text): RemoteHunk[]
   return hunks;
 }
 
+/* ------------------------------------------------------------ inline character diff */
+
+/** One run of a single changed line: unchanged text, an insert, or a removal. */
+export interface InlineSegment { kind: "same" | "add" | "remove"; text: string }
+
+/** Above this many characters of change a line pair is shown as one whole-run replacement. */
+const INLINE_BUDGET = 1024;
+/** Edit-distance ceiling for the codepoint diff, so a rewritten line stays linear. */
+const INLINE_MAX_D = 128;
+
+/**
+ * The shared head and tail of two strings, counted in UTF-16 units but never cutting a surrogate
+ * pair in half: a cut that lands on a low surrogate steps back one unit, so an emoji or an
+ * extension-B character stays whole on both sides.
+ */
+function trimEdges(before: string, after: string) {
+  const limit = Math.min(before.length, after.length);
+  let start = 0;
+  while (start < limit && before.charCodeAt(start) === after.charCodeAt(start)) start++;
+  if (start > 0 && (isLowSurrogate(before.charCodeAt(start)) || isLowSurrogate(after.charCodeAt(start)))) start--;
+  let tail = 0;
+  while (tail < limit - start
+    && before.charCodeAt(before.length - 1 - tail) === after.charCodeAt(after.length - 1 - tail)) tail++;
+  if (tail > 0 && (isLowSurrogate(before.charCodeAt(before.length - tail))
+    || isLowSurrogate(after.charCodeAt(after.length - tail)))) tail--;
+  return { start, tail };
+}
+
+/** Appends one run, merging it into the previous run when both describe the same kind of text. */
+function pushSegment(segments: InlineSegment[], kind: InlineSegment["kind"], text: string) {
+  if (!text) return;
+  const previous = segments[segments.length - 1];
+  if (previous && previous.kind === kind) previous.text += text;
+  else segments.push({ kind, text });
+}
+
+/**
+ * Character- (well, codepoint-) level diff of two single lines, for the snapshot panel.
+ *
+ * The common head and tail are trimmed first, which is what makes a one-character edit inside a
+ * long paragraph cost almost nothing. Only the middle runs through Myers, and only when the two
+ * middles together are short enough to be worth it; otherwise the middle is reported as one
+ * removal plus one insertion. Either way the two segment lists concatenate back to the inputs
+ * exactly, which is the contract the renderer relies on.
+ */
+export function inlineLineDiff(before: string, after: string): { before: InlineSegment[]; after: InlineSegment[] } {
+  if (before === after) {
+    return {
+      before: before ? [{ kind: "same", text: before }] : [],
+      after: after ? [{ kind: "same", text: after }] : [],
+    };
+  }
+  const { start, tail } = trimEdges(before, after);
+  const head = before.slice(0, start);
+  const suffix = tail > 0 ? before.slice(before.length - tail) : "";
+  const oldMiddle = before.slice(start, before.length - tail);
+  const newMiddle = after.slice(start, after.length - tail);
+  const ops = oldMiddle.length + newMiddle.length <= INLINE_BUDGET
+    ? shortestEdit([...oldMiddle], [...newMiddle], INLINE_MAX_D)
+    : null;
+
+  const beforeSegments: InlineSegment[] = [];
+  const afterSegments: InlineSegment[] = [];
+  pushSegment(beforeSegments, "same", head);
+  pushSegment(afterSegments, "same", head);
+  if (ops) {
+    const a = [...oldMiddle], b = [...newMiddle];
+    let i = 0, j = 0;
+    for (const op of ops) {
+      if (op === 0) {
+        pushSegment(beforeSegments, "same", a[i] ?? "");
+        pushSegment(afterSegments, "same", b[j] ?? "");
+        i++; j++;
+      } else if (op === -1) {
+        pushSegment(beforeSegments, "remove", a[i] ?? "");
+        i++;
+      } else {
+        pushSegment(afterSegments, "add", b[j] ?? "");
+        j++;
+      }
+    }
+  } else {
+    pushSegment(beforeSegments, "remove", oldMiddle);
+    pushSegment(afterSegments, "add", newMiddle);
+  }
+  pushSegment(beforeSegments, "same", suffix);
+  pushSegment(afterSegments, "same", suffix);
+  return { before: beforeSegments, after: afterSegments };
+}
+
 /* ------------------------------------------------------------ snapshot review diff */
 
 export type DiffLineKind = "add" | "remove" | "same";

@@ -116,7 +116,16 @@ export interface SearchHit { relative: string; line: number; snippet: string; ma
  */
 export interface PipeSummary { id: string; name: string; formats: string[] }
 export interface SearchResult { hits: SearchHit[]; truncated: boolean; skipped_large: number; errors: string[]; cancelled: boolean }
-export interface Revision { seq: number; written: number; created: number }
+/** One saved snapshot. `label` is a milestone name, `pinned` keeps it out of the rolling window. */
+export interface Revision {
+  seq: number;
+  written: number;
+  created: number;
+  label: string;
+  /** `manual`, `auto`, `agent:<name>` or `pipe:<id>`. */
+  source: string;
+  pinned: boolean;
+}
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type FlushRequest = { request_id: number } & (
   { reason: "close-window" | "merge-windows" | "exit" | "update" | "restore-layout" } |
@@ -305,7 +314,13 @@ export const ipc = {
   cancelSearch: () => invoke<void>("cancel_folder_search"),
   revisions: (doc_id: DocId) => invoke<Revision[]>("list_revisions", { doc_id }),
   readRevision: (doc_id: DocId, seq: number) => invoke<string>("read_revision", { doc_id, seq }),
-  createRevision: (doc_id: DocId) => invoke<void>("create_revision", { doc_id }),
+  /** Read-only: the body of the linked file as it is on disk right now, decoded with its own encoding. */
+  readDocumentDiskBody: (doc_id: DocId) => invoke<string>("read_document_disk_body", { doc_id }),
+  createRevision: (doc_id: DocId, label: string | null = null, source: string | null = null, pinned: boolean | null = null) =>
+    invoke<void>("create_revision", { doc_id, label, source, pinned }),
+  /** Rename a snapshot and/or pin it; omitted fields keep their current value. */
+  updateRevisionMeta: (doc_id: DocId, seq: number, label: string | null = null, pinned: boolean | null = null) =>
+    invoke<Revision>("update_revision_meta", { doc_id, seq, label, pinned }),
   recordRecent: (doc_id: DocId) => invoke<void>("record_recent_document", { doc_id }),
   listPrefs: () => invoke<Record<string, Json>>("list_prefs"),
   setPref: (key: string, value: Json) => invoke<void>("set_pref", { key, value }),

@@ -56,6 +56,26 @@
 .remote-changes-pill.is-agent .remote-step { color: var(--draft); }
 .remote-changes-pill.is-agent .remote-step:hover { background: color-mix(in srgb, var(--draft) 14%, transparent); color: var(--draft); }
 .remote-changes-pill .icon-button { width: 1.5rem; height: 1.5rem; }
+/* An agent pill carries per-hunk actions, so it wraps into a compact block on a narrow window. */
+.remote-changes-pill.is-agent {
+  flex-wrap: wrap; row-gap: .125rem; column-gap: .1875rem;
+  max-width: min(38rem, calc(100% - 2rem)); border-radius: 1.125rem;
+  padding: .25rem .4375rem .25rem .8125rem;
+}
+.remote-changes-pill.is-agent .remote-step { min-width: auto; height: 1.375rem; border-radius: 999px; padding-inline: .4375rem; font-size: .6875rem; }
+/* The pending hunk as one dimmed line: original, an arrow, and what stands there now. */
+.remote-changes-pill .remote-hunk-preview {
+  display: inline-flex; align-items: baseline; gap: .1875rem; min-width: 0; max-width: 18rem;
+  padding: .0625rem .375rem; border-radius: .5rem; font-size: .6875rem; line-height: 1.4;
+  background: color-mix(in srgb, var(--draft) 10%, transparent); color: var(--muted);
+}
+.remote-hunk-preview del, .remote-hunk-preview ins {
+  max-width: 7.5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.remote-hunk-preview del { color: var(--muted); }
+.remote-hunk-preview ins { color: var(--ink); }
+.remote-hunk-preview > span:not([aria-hidden]) { color: var(--subtle); }
+.remote-hunk-preview > span[aria-hidden] { color: var(--subtle); }
 /* A save error owns the bottom edge of the workspace, so the pill steps above it instead. */
 .save-error ~ .remote-changes-pill { bottom: 4.5rem; }
 .popup {

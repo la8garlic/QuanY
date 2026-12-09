@@ -320,6 +320,15 @@ pub(super) fn checked_source(
     }
 }
 
+/// The `source` stamp a pre-write snapshot carries: `agent:<name>` when the agent declared one, or
+/// a bare `agent` otherwise. It is what the snapshot list shows as the origin badge.
+fn agent_source(source: Option<&str>) -> String {
+    match source {
+        Some(name) if !name.is_empty() => format!("agent:{name}"),
+        _ => "agent".to_owned(),
+    }
+}
+
 /// The result of one committed agent write.
 #[derive(Debug)]
 pub(super) struct WriteOutcome {
@@ -336,18 +345,32 @@ pub(super) struct PatchedOutcome {
     pub(super) edits: Vec<patch::Edit>,
 }
 
+/// The source-less write used by the tests; production writes always name their author.
+#[cfg(test)]
 pub(super) fn write_body(
     db: &mut Connection,
     id: i64,
     base: u64,
     body: &str,
 ) -> Result<std::result::Result<WriteOutcome, Failure>> {
+    write_body_sourced(db, id, base, body, None)
+}
+
+/// Exactly [`write_body`], but the pre-write snapshot records which agent produced the change so
+/// the snapshot list can say "AI (claude)" instead of a bare timestamp.
+pub(super) fn write_body_sourced(
+    db: &mut Connection,
+    id: i64,
+    base: u64,
+    body: &str,
+    source: Option<&str>,
+) -> Result<std::result::Result<WriteOutcome, Failure>> {
     let current = storage::document_version(db, id)?;
     if current != base {
         return Ok(Err(Failure::version_conflict(current, base)));
     }
     let tx = db.transaction()?;
-    archive::checkpoint(&tx, id, true)?;
+    archive::checkpoint_with_meta(&tx, id, true, &agent_source(source), "", false)?;
     let snapshot_seq = archive::latest_seq(&tx, id)?;
     storage::replace_content(&tx, id, body)?;
     let doc_version = storage::advance_version(&tx, id, false)?;
@@ -363,11 +386,24 @@ pub(super) fn write_body(
 ///
 /// `edits` must already be folded by [`patch::normalize_edits`]; the request path normalises once
 /// at the entry point so a payload is never walked twice for the same result.
+/// The source-less patch used by the tests; production patches always name their author.
+#[cfg(test)]
 pub(super) fn patch_body(
     db: &mut Connection,
     id: i64,
     base: u64,
     edits: &[PatchEdit],
+) -> Result<std::result::Result<PatchedOutcome, Failure>> {
+    patch_body_sourced(db, id, base, edits, None)
+}
+
+/// Exactly [`patch_body`], with the authoring agent recorded on the pre-write snapshot.
+pub(super) fn patch_body_sourced(
+    db: &mut Connection,
+    id: i64,
+    base: u64,
+    edits: &[PatchEdit],
+    source: Option<&str>,
 ) -> Result<std::result::Result<PatchedOutcome, Failure>> {
     let current = storage::document_version(db, id)?;
     if current != base {
@@ -382,7 +418,7 @@ pub(super) fn patch_body(
     let length = planned.length;
     let planned = planned.edits;
     let tx = db.transaction()?;
-    archive::checkpoint(&tx, id, true)?;
+    archive::checkpoint_with_meta(&tx, id, true, &agent_source(source), "", false)?;
     let snapshot_seq = archive::latest_seq(&tx, id)?;
     chunks::apply(&tx, id, length, &planned)?;
     // A chunk patch leaves `documents` untouched, so both the recovery state and the pending flag
@@ -856,10 +892,11 @@ pub(super) async fn dispatch(
                 if let Err(failure) = ensure_open_writable(db, id)? {
                     return Ok(Err(failure));
                 }
-                let outcome = match write_body(db, id, base_version, &body)? {
-                    Ok(outcome) => outcome,
-                    Err(conflict) => return Ok(Err(conflict)),
-                };
+                let outcome =
+                    match write_body_sourced(db, id, base_version, &body, source.as_deref())? {
+                        Ok(outcome) => outcome,
+                        Err(conflict) => return Ok(Err(conflict)),
+                    };
                 emit_document_reloaded(
                     app,
                     db,
@@ -930,10 +967,11 @@ pub(super) async fn dispatch(
                         "dry_run": true, "valid": true, "applied_edits": applied_edits,
                         "edits": planned})));
                 }
-                let outcome = match patch_body(db, id, base_version, &edits)? {
-                    Ok(outcome) => outcome,
-                    Err(failure) => return Ok(Err(failure)),
-                };
+                let outcome =
+                    match patch_body_sourced(db, id, base_version, &edits, source.as_deref())? {
+                        Ok(outcome) => outcome,
+                        Err(failure) => return Ok(Err(failure)),
+                    };
                 let applied_edits = outcome.edits.len();
                 let snapshot_seq = outcome.snapshot_seq;
                 emit_document_patched(

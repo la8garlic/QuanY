@@ -19,13 +19,10 @@ const maxRemoteHunks = 64;
 /** Two hunks this close to each other are the same place as far as the reader is concerned. */
 const hunkMergeDistance = 2;
 const pulseDuration = 1700;
-/** How long a review pill stays up before it steps out of the reader's way on its own. */
+/** How long a plain multi-window sync pill stays up before it steps out of the reader's way. */
 const pillLifetime = 10_000;
-/**
- * An agent rewrite is the one change the reader must not miss, so its pill lingers much longer
- * than a plain multi-window sync and stays until they act on it or close it.
- */
-const agentPillLifetime = 30_000;
+/** A preview of one hunk is one line, cut to this many characters. */
+const previewChars = 120;
 
 /** What the floating review pill needs to know about a viewport's unreviewed remote changes. */
 export interface RemoteChangesSummary {
@@ -40,6 +37,23 @@ export interface RemoteChangesSummary {
   source: string | null;
   snapshotSeq: number | null;
   canRevert: boolean;
+  /**
+   * The hunk the pill's per-hunk buttons act on right now — the cursor's hunk, or the first one
+   * while the reader has not jumped anywhere yet. `null` when there is nothing to act on.
+   */
+  activeHunk: ActiveHunk | null;
+}
+
+/** Everything the pill needs to preview and act on one hunk without re-deriving it. */
+export interface ActiveHunk {
+  index: number;
+  line: number;
+  endLine: number;
+  canRevert: boolean;
+  /** The text this hunk replaced, when the agent's inverse spans are still intact. */
+  originalPreview: string;
+  /** The text the hunk holds now. */
+  insertedPreview: string;
 }
 
 export interface AgentSpan {
@@ -48,6 +62,11 @@ export interface AgentSpan {
   inserted: string;
   original: string;
   tainted: boolean;
+  /**
+   * The reader accepted this span (or reverted it) one hunk at a time. It no longer takes part in
+   * a later revert, and its offsets are no longer maintained.
+   */
+  accepted?: boolean;
   containedIn?: { batchIndex: number; spanIndex: number; relFrom: number; relTo: number };
 }
 
@@ -93,7 +112,7 @@ function shiftBatchesForEdit(batches: AgentBatch[], changes: ChangeDesc) {
   if (!ranges.length) return;
   for (const batch of batches) {
     for (const span of batch.spans) {
-      if (span.containedIn || span.tainted) continue;
+      if (span.accepted || span.containedIn || span.tainted) continue;
       const sFrom = span.from, sTo = span.to;
       let overlapped = false;
       for (const { fromA, toA } of ranges) {
@@ -133,7 +152,7 @@ function shiftBatchesForAgent(batches: AgentBatch[], changes: ChangeSet, newBatc
   if (!ranges.length) return;
   for (const batch of batches) {
     for (const span of batch.spans) {
-      if (span.containedIn || span.tainted) continue;
+      if (span.accepted || span.containedIn || span.tainted) continue;
       const sFrom = span.from, sTo = span.to;
       const cover = ranges.find(r => r.fromA <= sFrom && r.toA >= sTo);
       if (cover) {
@@ -185,10 +204,21 @@ function shiftBatchesForAgent(batches: AgentBatch[], changes: ChangeSet, newBatc
   }
 }
 
+const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+
+/** One-line, whitespace-collapsed, length-capped preview for the review pill. */
+function preview(text: string) {
+  const flat = text.replace(/\s+/g, " ").trim();
+  if (flat.length <= previewChars) return flat;
+  // A cut that lands on a low surrogate would ship a broken emoji into the pill.
+  const cut = isLowSurrogate(flat.charCodeAt(previewChars)) ? previewChars - 1 : previewChars;
+  return flat.slice(0, cut) + "…";
+}
+
 function canSurgicallyRevert(state: ReviewState): boolean {
   for (const batch of state.agentBatches) {
     for (const span of batch.spans) {
-      if (span.tainted) continue;
+      if (span.tainted || span.accepted) continue;
       if (!span.containedIn) return true;
       let current: AgentSpan | undefined = span;
       let ok = true;
@@ -262,7 +292,54 @@ export class RemoteReviewTracker {
       source: state.source,
       snapshotSeq: state.snapshotSeq,
       canRevert: canRevertNow(state),
+      activeHunk: this.activeHunk(state, session),
     };
+  }
+
+  /** The hunk the per-hunk buttons act on, with a one-line preview of what it replaced. */
+  private activeHunk(state: ReviewState, session: TabSession): ActiveHunk | null {
+    const index = this.hunkIndex(state);
+    const hunk = index < 0 ? undefined : state.hunks[index];
+    if (!hunk) return null;
+    const doc = session.editorState.doc;
+    const from = Math.max(0, Math.min(hunk.pos, doc.length));
+    const to = Math.max(from, Math.min(hunk.endPos, doc.length));
+    // Only spans that still hold exactly what the agent inserted can be reverted verbatim, so the
+    // pill never offers a revert that would have to be a no-op.
+    const spans = this.spansForHunk(state, hunk).filter(span => span.from >= 0
+      && span.to <= doc.length && span.from <= span.to
+      && doc.sliceString(span.from, span.to) === span.inserted);
+    const reverse = [...spans].sort((a, b) => b.from - a.from);
+    const original = reverse.map(span => span.original).join("");
+    return {
+      index,
+      line: hunk.line,
+      endLine: hunk.endLine,
+      canRevert: spans.length > 0,
+      originalPreview: preview(original),
+      insertedPreview: preview(doc.sliceString(from, to)),
+    };
+  }
+
+  /** The hunk index per-hunk actions target: the cursor's, or the first while it is unset. */
+  private hunkIndex(state: ReviewState) {
+    if (!state.hunks.length) return -1;
+    return state.cursor < 0 ? 0 : Math.min(state.cursor, state.hunks.length - 1);
+  }
+
+  /** Untainted, unaccepted inverse spans that still cover part of this hunk's range. */
+  private spansForHunk(state: ReviewState, hunk: RemoteHunk) {
+    const spans: AgentSpan[] = [];
+    for (const batch of state.agentBatches) {
+      for (const span of batch.spans) {
+        if (span.tainted || span.accepted) continue;
+        const overlaps = span.from === span.to
+          ? span.from >= hunk.pos && span.from <= hunk.endPos
+          : span.from < hunk.endPos && span.to > hunk.pos;
+        if (overlaps) spans.push(span);
+      }
+    }
+    return spans;
   }
 
   /** Records a new summary and drops the cached snapshot so subscribers re-read it. */
@@ -552,12 +629,18 @@ export class RemoteReviewTracker {
   }
 
   private armDismiss(session: TabSession, state: ReviewState) {
+    // An agent rewrite is the one change the reader must not miss, and a long draft takes longer
+    // to read than any timer is worth: its pill and its line marks stay until the reader accepts,
+    // reverts, closes them, or the document is closed and reloaded.
+    if (state.origin === "agent") {
+      this.clearDismiss(state);
+      return;
+    }
     clearTimeout(state.dismissTimer);
     if (this.port.shown() !== session) {
       state.dismissTimer = undefined;
       return;
     }
-    const lifetime = state.origin === "agent" ? agentPillLifetime : pillLifetime;
     state.dismissTimer = window.setTimeout(() => {
       state.dismissTimer = undefined;
       if (this.port.disposed() || !this.port.exists(session) || this.port.shown() !== session || !state.showPill) return;
@@ -565,7 +648,7 @@ export class RemoteReviewTracker {
       state.cursor = -1;
       state.showPill = false;
       // Once the reminder is gone the next change starts from scratch, so a plain multi-window
-      // sync after an expired agent pill is announced in its own quieter tone again.
+      // sync after an expired pill is announced in its own quieter tone again.
       state.origin = "viewport";
       state.source = null;
       state.snapshotSeq = null;
@@ -573,7 +656,7 @@ export class RemoteReviewTracker {
       state.localEditsAfterAgent = false;
       this.port.dispatchEffects(session, [setRemoteMarks.of({ lines: [], tone: "sync" })]);
       this.changed(session.tabId);
-    }, lifetime);
+    }, pillLifetime);
   }
 
   private clearDismiss(state: ReviewState) {
@@ -644,6 +727,122 @@ export class RemoteReviewTracker {
   }
 
   /**
+   * Accepts the hunk the reader is looking at: the agent's text stays, its review mark goes, and
+   * the inverse spans that produced it can never be reverted afterwards.
+   */
+  acceptCurrentHunk(tabId: TabId): boolean {
+    const session = this.port.sessionOf(tabId);
+    const state = this.states.get(tabId);
+    if (!session || !state) return false;
+    const index = this.hunkIndex(state);
+    if (index < 0) return false;
+    const hunk = state.hunks[index]!;
+    for (const span of this.spansForHunk(state, hunk)) span.accepted = true;
+    this.taintOrphans(state);
+    state.hunks = state.hunks.filter((_, position) => position !== index);
+    this.settleAfterHunk(tabId, session, state, index);
+    return true;
+  }
+
+  /**
+   * Reverts exactly one hunk back to the text the agent replaced.
+   *
+   * Only the inverse spans that still hold what the agent inserted are applied, as one composed
+   * isolated edit — so every other hunk and every independent user edit stays put. The remaining
+   * hunks and spans are then mapped over that edit.
+   */
+  revertCurrentHunk(tabId: TabId): boolean {
+    const session = this.port.sessionOf(tabId);
+    if (!session || !this.writableNow(session)) return false;
+    const state = this.states.get(tabId);
+    if (!state) return false;
+    const index = this.hunkIndex(state);
+    if (index < 0) return false;
+    const hunk = state.hunks[index]!;
+    const doc = this.port.view.state.doc;
+    const spans = this.spansForHunk(state, hunk).sort((a, b) => a.from - b.from);
+    const edits: { from: number; to: number; insert: string }[] = [];
+    for (const span of spans) {
+      if (span.from < 0 || span.to > doc.length || span.from > span.to) continue;
+      // A span the reader has typed into no longer describes what is there, so it is never
+      // silently overwritten.
+      if (doc.sliceString(span.from, span.to) !== span.inserted) continue;
+      edits.push({ from: span.from, to: span.to, insert: span.original });
+    }
+    if (!edits.length) return false;
+    for (const span of spans) span.accepted = true;
+    this.taintOrphans(state);
+    const changes = ChangeSet.of(edits, doc.length);
+    this.port.view.dispatch({
+      changes,
+      annotations: isolateHistory.of("full"),
+      userEvent: "input.restore",
+    });
+    // Everything still pending follows the text this revert just moved.
+    shiftBatchesForEdit(state.agentBatches, changes);
+    const next = this.port.view.state.doc;
+    state.hunks = state.hunks
+      .filter((_, position) => position !== index)
+      .map(other => this.snapHunk({
+        pos: changes.mapPos(other.pos, 1),
+        endPos: changes.mapPos(other.endPos, 1),
+        line: other.line,
+        endLine: other.endLine,
+      }, next));
+    this.settleAfterHunk(tabId, session, state, index);
+    return true;
+  }
+
+  /**
+   * Marks any span whose parent was just accepted or reverted as tainted: its `containedIn`
+   * offsets point at text that no longer exists, so it can no longer be reverted safely.
+   */
+  private taintOrphans(state: ReviewState) {
+    for (const batch of state.agentBatches) {
+      for (const span of batch.spans) {
+        if (span.tainted || span.accepted) continue;
+        let link = span.containedIn;
+        while (link) {
+          const parent = state.agentBatches[link.batchIndex]?.spans[link.spanIndex];
+          if (!parent) break;
+          if (parent.tainted || parent.accepted) {
+            span.tainted = true;
+            break;
+          }
+          link = parent.containedIn;
+        }
+      }
+    }
+  }
+
+  /** Re-anchors the pill on the hunk that took the removed one's place, or clears it entirely. */
+  private settleAfterHunk(tabId: TabId, session: TabSession, state: ReviewState, removed: number) {
+    if (!state.hunks.length) {
+      this.clear(tabId);
+      return;
+    }
+    const tone: RemoteTone = state.origin === "agent" ? "agent" : "sync";
+    const doc = this.port.view.state.doc;
+    state.cursor = Math.min(removed, state.hunks.length - 1);
+    state.showPill = true;
+    this.port.dispatchEffects(session, [setRemoteMarks.of({
+      lines: this.hunkLines(doc, state.hunks),
+      tone,
+    })]);
+    // Scrolling and pulsing only make sense on the viewport the reader is actually looking at.
+    if (this.port.shown() === session) {
+      const hunk = state.hunks[state.cursor]!;
+      this.port.view.dispatch({
+        effects: EditorView.scrollIntoView(Math.min(hunk.pos, doc.length), { y: "center" }),
+        annotations: [remoteSync.of(true), Transaction.addToHistory.of(false)],
+      });
+      this.pulse(session, state, this.hunkLines(doc, [hunk]), tone);
+    }
+    this.armDismiss(session, state);
+    this.changed(tabId);
+  }
+
+  /**
    * Reverts pending agent edits as one isolated local edit while preserving independent user edits.
    *
    * Uses tracked per-batch inverse spans whenever available: any span still matching what the
@@ -675,7 +874,7 @@ export class RemoteReviewTracker {
         const revertedSpans: { spanIndex: number; fromA: number }[] = [];
         for (let s = 0; s < batch.spans.length; s++) {
           const span = batch.spans[s]!;
-          if (span.tainted || span.containedIn) continue;
+          if (span.tainted || span.accepted || span.containedIn) continue;
           if (span.from < 0 || span.to > workingDoc.length || span.from > span.to) continue;
           if (workingDoc.sliceString(span.from, span.to) !== span.inserted) continue;
           stepEdits.push({ from: span.from, to: span.to, insert: span.original });

@@ -255,6 +255,14 @@ export class TabPool implements EditorPort {
   jumpRemoteChange(tabId: TabId, step: 1 | -1) { this.review.jump(tabId, step); }
   clearRemoteChanges(tabId: TabId) { this.review.clear(tabId); }
 
+  /** Accept the hunk the pill is pointing at: the agent text stays, its review mark goes. */
+  acceptCurrentRemoteChange(tabId: TabId): boolean { return this.review.acceptCurrentHunk(tabId); }
+
+  /** Revert only the hunk the pill is pointing at, leaving every other change untouched. */
+  revertCurrentRemoteChange(tabId: TabId): Promise<boolean> {
+    return Promise.resolve(this.review.revertCurrentHunk(tabId));
+  }
+
   /** One-click revert of an agent rewrite, staged like anything the reader typed. */
   revertRemoteChanges(tabId: TabId): Promise<boolean> {
     return this.review.revert(tabId, (session, seq) =>
