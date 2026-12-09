@@ -50,7 +50,6 @@ const SAFE_LINE_LOCAL_ESCAPES = new Set([
 
 /** Latin letters, digits and underscore: what "word" means for the whole-word switch. */
 const WORD = /[\p{Script=Latin}\p{N}_]/u;
-const WORD_GUARD = "[\\p{Script=Latin}\\p{N}_]";
 
 /**
  * Strict whitelist check: returns true only when `query` is provably equivalent under
@@ -129,11 +128,16 @@ function boundaryOk(doc: Text, at: number, width: number, query: string) {
   return true;
 }
 
-/** Compiles the search, wrapping a whole-word query in lookarounds. Null means "invalid regex". */
+function adjustScope(settings: Settings, delta: number): Settings {
+  if (!settings.scope) return settings;
+  const { from, to } = settings.scope;
+  return { ...settings, scope: { from, to: Math.max(from, to + delta) } };
+}
+
+/** Compiles the search. Null means "invalid regex". */
 function compile(query: string, settings: Settings): RegExp | null {
-  const pattern = settings.wholeWord ? `(?<!${WORD_GUARD})(?:${query})(?!${WORD_GUARD})` : query;
   try {
-    return new RegExp(pattern, settings.caseSensitive ? "gum" : "gumi");
+    return new RegExp(query, settings.caseSensitive ? "gum" : "gumi");
   } catch {
     return null;
   }
@@ -175,7 +179,7 @@ function advancePastZeroWidth(text: string, index: number): number | null {
  * neighbours a full-document scan would, and the literal path only walks the tree nodes that
  * overlap the range, so this stays cheap enough to run on every scroll.
  */
-export function findRanges(doc: Text, query: string, options: boolean | FindOptions | undefined, from: number, to: number): FindRange[] {
+export function findRanges(doc: Text, query: string, options: boolean | FindOptions | undefined, from: number, to: number, budgetMs = 20): FindRange[] {
   const found: FindRange[] = [];
   if (!query) return found;
   const settings = resolve(options);
@@ -191,9 +195,14 @@ export function findRanges(doc: Text, query: string, options: boolean | FindOpti
     const expression = compile(query, settings);
     if (!expression) return found;
     const text = doc.sliceString(start, end);
+    const started = performance.now();
+    let checks = 0;
     for (let match = expression.exec(text); match !== null; match = expression.exec(text)) {
+      if ((checks++ & 63) === 0 && performance.now() - started > budgetMs) break;
       const range = { from: start + match.index, to: start + match.index + match[0].length };
-      if (keep(range)) found.push(range);
+      if (keep(range) && (!settings.wholeWord || boundaryOk(doc, range.from, range.to - range.from, match[0]))) {
+        found.push(range);
+      }
       if (found.length >= MAX_VISIBLE_MATCHES) break;
       if (match[0].length === 0) {
         const next = advancePastZeroWidth(text, match.index);
@@ -247,22 +256,27 @@ export class FindSession {
     return this.literalCache.index;
   }
 
-  private scanSegment(expression: RegExp, text: string, offset: number, started: number, matches: RegexMatch[]) {
+  private scanSegment(expression: RegExp, text: string, offset: number, started: number, matches: RegexMatch[], wholeWord: boolean, doc: Text) {
     expression.lastIndex = 0;
+    let checks = 0;
     for (let match = expression.exec(text); match !== null; match = expression.exec(text)) {
-      if (matches.length >= MAX_REGEX_MATCHES) {
-        this.truncated = true;
-        return false;
+      const from = offset + match.index;
+      const to = from + match[0].length;
+      if (!wholeWord || boundaryOk(doc, from, match[0].length, match[0])) {
+        if (matches.length >= MAX_REGEX_MATCHES) {
+          this.truncated = true;
+          return false;
+        }
+        matches.push({
+          from,
+          to,
+          text: match[0],
+          groups: match.slice(1),
+          named: match.groups ?? {},
+          hasNamed: match.groups !== undefined,
+        });
       }
-      matches.push({
-        from: offset + match.index,
-        to: offset + match.index + match[0].length,
-        text: match[0],
-        groups: match.slice(1),
-        named: match.groups ?? {},
-        hasNamed: match.groups !== undefined,
-      });
-      if ((matches.length & 63) === 0 && performance.now() - started > this.budgetMs) {
+      if ((++checks & 63) === 0 && performance.now() - started > this.budgetMs) {
         this.timedOut = true;
         return false;
       }
@@ -296,7 +310,7 @@ export class FindSession {
     const started = performance.now();
     const matches: RegexMatch[] = [];
     if (!isLineLocalRegex(query)) {
-      this.scanSegment(expression, doc.toString(), 0, started, matches);
+      this.scanSegment(expression, doc.toString(), 0, started, matches, settings.wholeWord, doc);
     } else {
       let offset = 0;
       for (const line of doc.iterLines()) {
@@ -304,7 +318,7 @@ export class FindSession {
           this.timedOut = true;
           break;
         }
-        if (!this.scanSegment(expression, line, offset, started, matches)) break;
+        if (!this.scanSegment(expression, line, offset, started, matches, settings.wholeWord, doc)) break;
         offset += line.length + 1;
       }
     }
@@ -370,7 +384,7 @@ export class FindSession {
     const settings = resolve(options);
     const total = this.countIn(query, settings);
     const { from, to } = this.view.state.selection.main;
-    if (!total || from >= to) return { current: 0, total };
+    if (!total || (settings.regex ? from > to : from >= to)) return { current: 0, total };
     // Without whole-word or a scope the index can answer in log time instead of listing hits.
     if (!settings.regex && !settings.wholeWord && !settings.scope) {
       const index = this.literal(query, settings);
@@ -384,8 +398,8 @@ export class FindSession {
   }
 
   /** Matches the viewport shows, capped so a dense document cannot build a huge decoration set. */
-  visibleMatches(query: string, options: boolean | FindOptions, from: number, to: number) {
-    return findRanges(this.view.state.doc, query, options, from, to);
+  visibleMatches(query: string, options: boolean | FindOptions, from: number, to: number, budgetMs = Math.min(this.budgetMs, 20)) {
+    return findRanges(this.view.state.doc, query, options, from, to, budgetMs);
   }
 
   move(query: string, backwards: boolean, options: boolean | FindOptions = false) {
@@ -418,8 +432,9 @@ export class FindSession {
     }
     const hits = this.literalHits(query, settings);
     if (!hits.length) return;
-    let at = hits[0]!;
+    let at: number;
     if (backwards) {
+      at = hits[hits.length - 1]!;
       for (const hit of hits) {
         if (hit >= boundary) break;
         at = hit;
@@ -459,7 +474,7 @@ export class FindSession {
         changes: { from: current.from, to: current.to, insert },
         selection: { anchor: current.from + insert.length }, userEvent: "input.replace",
       });
-      this.moveIn(query, false, settings);
+      this.moveIn(query, false, adjustScope(settings, insert.length - (current.to - current.from)));
       return;
     }
     if (all) {
@@ -488,6 +503,6 @@ export class FindSession {
       changes: { from: at, to: at + query.length, insert: value },
       selection: { anchor: at + value.length }, userEvent: "input.replace",
     });
-    this.moveIn(query, false, settings);
+    this.moveIn(query, false, adjustScope(settings, value.length - query.length));
   }
 }

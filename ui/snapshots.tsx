@@ -1,6 +1,6 @@
 
 import { Pin, PinOff, Plus, X } from "lucide-react";
-import { useCallback, useDeferredValue, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { inlineLineDiff, lineDiff, type DiffRow, type InlineSegment } from "./diff";
 import { errorText, locale, t } from "./i18n";
 import { ipc, type DocId, type Revision } from "./ipc";
@@ -65,7 +65,14 @@ export function Snapshots({ docId, body, readOnly, mark, restore, close, externa
   const [label, setLabel] = useState("");
   const [error, setError] = useState("");
   const [writing, setWriting] = useState(false);
+  const aliveRef = useRef(true);
+  const diskReqRef = useRef(0);
   const current = useDeferredValue(useSyncExternalStore(body.subscribeBody, body.getBody));
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => { aliveRef.current = false; };
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -76,16 +83,21 @@ export function Snapshots({ docId, body, readOnly, mark, restore, close, externa
 
   /** Reads the disk body again; it is never written, only shown beside the draft. */
   const loadDisk = useCallback(() => {
+    const req = ++diskReqRef.current;
     if (!externalCompare) return;
-    let live = true;
-    void externalCompare.load().then(text => { if (live) setDisk(text); })
-      .catch(error => { if (live) setError(errorText(error)); });
+    setError("");
+    void externalCompare.load().then(text => {
+      if (aliveRef.current && req === diskReqRef.current) setDisk(text);
+    }).catch(error => {
+      if (aliveRef.current && req === diskReqRef.current) setError(errorText(error));
+    });
   }, [externalCompare]);
 
   // The disk body is only read when the caller asked for a comparison.
   useEffect(() => {
     setDisk(null);
     loadDisk();
+    return () => { diskReqRef.current++; };
   }, [loadDisk]);
 
   useEffect(() => {
@@ -123,7 +135,7 @@ export function Snapshots({ docId, body, readOnly, mark, restore, close, externa
       <header><strong>{t("版本快照", "Snapshots")}</strong>
         {externalCompare && <button type="button" className="panel-button snapshot-disk-toggle"
           title={t(`${externalCompare.title} → 当前稿件`, `${externalCompare.title} → current draft`)}
-          onClick={() => { select(null); setSnapshot(null); setDisk(null); loadDisk(); }}>
+          onClick={() => { setError(""); select(null); setSnapshot(null); setDisk(null); loadDisk(); }}>
           {t("与磁盘文件对比", "Compare with disk")}
         </button>}
         <button className="icon-button" type="button" aria-label={t("关闭", "Close")} onClick={close}><X /></button>
@@ -132,7 +144,15 @@ export function Snapshots({ docId, body, readOnly, mark, restore, close, externa
         {list?.length ? <div className="snapshot-list">
           {list.map(item => <span key={item.seq} className="snapshot-chip">
             <button type="button" aria-pressed={item.seq === selected}
-              onClick={() => { if (item.seq !== selected) { setSnapshot(null); setDisk(null); select(item.seq); } }}>
+              onClick={() => {
+                if (item.seq !== selected) {
+                  diskReqRef.current++;
+                  setError("");
+                  setSnapshot(null);
+                  setDisk(null);
+                  select(item.seq);
+                }
+              }}>
               <span className="snapshot-time">{date.format(item.created * 1000)}</span>
               <span className="snapshot-source">{sourceBadge(item.source)}</span>
               {item.label && <span className="snapshot-label">{item.label}</span>}
@@ -145,7 +165,7 @@ export function Snapshots({ docId, body, readOnly, mark, restore, close, externa
             </button>
           </span>)}
         </div> : <p className="overlay-empty">{list ? t("还没有版本快照", "No snapshots yet") : t("正在读取快照…", "Loading snapshots…")}</p>}
-        {before !== null && diff === null && !error && <p className="overlay-empty">{t("正在读取正文…", "Loading snapshot text…")}</p>}
+        {(selected !== null || Boolean(externalCompare)) && before === null && !error && <p className="overlay-empty">{t("正在读取正文…", "Loading snapshot text…")}</p>}
         {diff && (diff.rows.length ? <>
           <div className="diff-legend"><span>{snapshot !== null
             ? t("所选快照 → 当前稿件", "Selected snapshot → current draft")

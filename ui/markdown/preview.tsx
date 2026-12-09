@@ -20,6 +20,7 @@ import { t } from "../i18n";
 import { closesFence, openFence, type Fence } from "../markdown-syntax";
 import { mathSpans } from "./math";
 import { highlightCode } from "./highlight";
+import { READER_RENDERED_EVENT } from "./reader-nav";
 import {
   applyHighlights, calloutMatch, extractFootnotes, FOOTNOTE_TOKEN, splitFrontmatter,
   type CalloutKind, type Footnote, type Frontmatter,
@@ -32,6 +33,13 @@ const PURIFY_CONFIG = {
   FORBID_TAGS: ["script", "style", "iframe", "object", "embed", "form", "button", "link", "meta", "base"],
   FORBID_ATTR: ["srcset", "onerror", "onload", "onclick", "onmouseover", "onfocus", "formaction", "srcdoc"],
   ALLOW_DATA_ATTR: false,
+  RETURN_DOM_FRAGMENT: true as const,
+};
+
+const MERMAID_PURIFY_CONFIG = {
+  USE_PROFILES: { html: true, svg: true, svgFilters: true },
+  FORBID_TAGS: ["script", "foreignobject", "iframe", "object", "embed", "form", "link", "meta", "base"],
+  FORBID_ATTR: ["srcset", "formaction", "srcdoc"],
   RETURN_DOM_FRAGMENT: true as const,
 };
 
@@ -49,6 +57,10 @@ function sanitize(html: string) {
     link.setAttribute("rel", "noopener noreferrer");
   }
   return clean;
+}
+
+function sanitizeMermaidSvg(svg: string) {
+  return purify.sanitize(svg, MERMAID_PURIFY_CONFIG)!;
 }
 
 /* ------------------------------------------------------------------ markdown */
@@ -167,13 +179,21 @@ function restoreMath(fragment: DocumentFragment, slots: MathSlot[]) {
 /** The renderer instance type, so the overridden `heading` keeps its `this.parser` access typed. */
 type MarkedRenderer = InstanceType<typeof marked.Renderer>;
 
-export function renderMarkdown(source: string, startLine = 1) {
+export interface SharedFootnotes {
+  readonly footnotes: readonly Footnote[];
+  readonly counts: Map<number, number>;
+}
+
+export function renderMarkdown(source: string, startLine = 1, sharedFootnotes?: SharedFootnotes) {
   const atxLines = atxHeadingLines(source, startLine);
-  // `==highlight==` becomes a `<mark>` before marked parses; footnote definitions leave the body
-  // and each reference turns into a private-use token restored after sanitising.
-  const footnotes = extractFootnotes(source);
-  const { source: guarded, slots } = extractMath(applyHighlights(footnotes.body));
-  const tokens = marked.lexer(guarded, { gfm: true, breaks: false });
+  // Footnote definitions leave the body (per-document when `sharedFootnotes` is passed, or
+  // locally for standalone slices) and math is extracted before `applyHighlights` so `==` inside
+  // formulas never becomes `<mark>`.
+  const footnoteScan = sharedFootnotes ? null : extractFootnotes(source);
+  const footnotes = sharedFootnotes?.footnotes ?? footnoteScan!.footnotes;
+  const counts = sharedFootnotes?.counts ?? new Map<number, number>();
+  const { source: guarded, slots } = extractMath(footnoteScan ? footnoteScan.body : source);
+  const tokens = marked.lexer(applyHighlights(guarded), { gfm: true, breaks: false });
   const headingLines = new WeakMap<object, number>();
   // Only the top level is walked: `> # 标题` and a heading inside a list are nested tokens, and
   // letting them claim a line would push every later heading one slot out of step.
@@ -203,7 +223,7 @@ export function renderMarkdown(source: string, startLine = 1) {
     }
   }
   restoreHeadingLines(cleaned);
-  restoreFootnotes(cleaned, footnotes.footnotes);
+  restoreFootnotes(cleaned, footnotes, counts, !sharedFootnotes);
   return restoreMath(cleaned, slots);
 }
 
@@ -250,12 +270,17 @@ function restoreHeadingLines(fragment: DocumentFragment) {
 /* ------------------------------------------------------------------ footnotes */
 
 /**
- * Turn each footnote token into a numbered superscript and append the definition list.
+ * Turn each footnote token into a numbered superscript and optionally append the definition list.
  *
- * Both directions are plain anchors (`#md-fn-<id>` / `#md-fnref-<id>`), so the reader can jump
- * from the prose to the note and back without any script.
+ * Both directions use unique numeric anchors (`#md-fn-<n>` / `#md-fnref-<n>-<occ>`) so repeated
+ * references and special characters in author-chosen IDs never collide or break fragment jumps.
  */
-function restoreFootnotes(fragment: DocumentFragment, footnotes: readonly Footnote[]) {
+function restoreFootnotes(
+  fragment: DocumentFragment,
+  footnotes: readonly Footnote[],
+  counts: Map<number, number>,
+  appendSection: boolean,
+) {
   if (!footnotes.length) return;
   const byNumber = new Map(footnotes.map(footnote => [footnote.number, footnote]));
   const walker = document.createTreeWalker(fragment, NodeFilter.SHOW_TEXT);
@@ -267,11 +292,13 @@ function restoreFootnotes(fragment: DocumentFragment, footnotes: readonly Footno
     for (const match of node.data.matchAll(FOOTNOTE_TOKEN)) {
       const footnote = byNumber.get(Number(match[1]));
       if (!footnote) continue;
+      const occ = (counts.get(footnote.number) ?? 0) + 1;
+      counts.set(footnote.number, occ);
       const sup = document.createElement("sup");
       sup.className = "md-fn-ref";
       const link = document.createElement("a");
-      link.id = "md-fnref-" + footnote.id;
-      link.href = "#md-fn-" + footnote.id;
+      link.id = "md-fnref-" + footnote.number + "-" + occ;
+      link.href = "#md-fn-" + footnote.number;
       link.textContent = String(footnote.number);
       sup.append(link);
       parts.push(node.data.slice(copied, match.index), sup);
@@ -284,23 +311,27 @@ function restoreFootnotes(fragment: DocumentFragment, footnotes: readonly Footno
     node.replaceWith(replacement);
   }
 
+  if (appendSection) fragment.append(buildFootnotesSection(footnotes));
+}
+
+function buildFootnotesSection(footnotes: readonly Footnote[]) {
   const section = document.createElement("section");
   section.className = "md-footnotes";
   const list = document.createElement("ol");
   for (const footnote of footnotes) {
     const item = document.createElement("li");
-    item.id = "md-fn-" + footnote.id;
+    item.id = "md-fn-" + footnote.number;
     item.append(document.createTextNode(footnote.text + " "));
     const back = document.createElement("a");
     back.className = "md-fn-back";
-    back.href = "#md-fnref-" + footnote.id;
+    back.href = "#md-fnref-" + footnote.number + "-1";
     back.title = t("返回正文", "Back to the text");
     back.textContent = "↩";
     item.append(back);
     list.append(item);
   }
   section.append(list);
-  fragment.append(section);
+  return section;
 }
 
 /* ------------------------------------------------------------------ callouts */
@@ -349,17 +380,55 @@ function calloutIcon(kind: CalloutKind) {
   return svg;
 }
 
+function firstLineText(paragraph: Element): string {
+  let text = "";
+  for (const child of paragraph.childNodes) {
+    if (child.nodeName === "BR") break;
+    const raw = child.textContent ?? "";
+    const nl = raw.search(/\r?\n/);
+    if (nl >= 0) {
+      text += raw.slice(0, nl);
+      break;
+    }
+    text += raw;
+  }
+  return text;
+}
+
+function stripFirstLine(paragraph: Element): void {
+  while (paragraph.firstChild) {
+    const child = paragraph.firstChild;
+    if (child.nodeName === "BR") {
+      child.remove();
+      break;
+    }
+    if (child.nodeType === Node.TEXT_NODE) {
+      const textNode = child as Text;
+      const match = /\r?\n/.exec(textNode.data);
+      if (match) {
+        const rest = textNode.data.slice(match.index + match[0].length);
+        if (rest) textNode.data = rest;
+        else textNode.remove();
+        break;
+      }
+      textNode.remove();
+    } else {
+      child.remove();
+    }
+  }
+}
+
 /**
  * Turn `> [!NOTE]` quotes into tinted callout cards with a bilingual title bar.
  *
- * The marker paragraph is replaced by the bar, so the author's trailing words (if any) become
- * the title; the SVG glyph is built with the DOM API, never by string concatenation.
+ * Only the first line of the opening paragraph (up to `\n` or `<br>`) is consumed so body text
+ * in the same paragraph (`> [!NOTE]\n> body`) stays intact with its inline formatting.
  */
 export function decorateCallouts(root: DocumentFragment | HTMLElement) {
   for (const quote of [...root.querySelectorAll("blockquote")]) {
     const first = quote.querySelector(":scope > p:first-child");
     if (!first) continue;
-    const match = calloutMatch(first.textContent ?? "");
+    const match = calloutMatch(firstLineText(first));
     if (!match) continue;
     quote.classList.add("md-callout", "md-callout-" + match.kind);
     const bar = document.createElement("div");
@@ -367,7 +436,10 @@ export function decorateCallouts(root: DocumentFragment | HTMLElement) {
     const label = document.createElement("span");
     label.textContent = match.title || t(...CALLOUT_LABELS[match.kind]);
     bar.append(calloutIcon(match.kind), label);
-    first.remove();
+    stripFirstLine(first);
+    if (!first.querySelector("img,svg,input,span,code,br") && !(first.textContent ?? "").trim()) {
+      first.remove();
+    }
     quote.prepend(bar);
   }
 }
@@ -584,7 +656,7 @@ function hydrate(root: HTMLElement, docId: DocId | null, theme: string, live: Li
     const holder = document.createElement("div");
     if (lang === "mermaid") {
       holder.className = "md-mermaid-body";
-      void renderMermaid(code, theme).then(svg => { if (!cancelled()) holder.innerHTML = svg; });
+      void renderMermaid(code, theme).then(svg => { if (!cancelled()) holder.replaceChildren(sanitizeMermaidSvg(svg)); });
       node.replaceWith(figureCard("mermaid", holder, code, expandButton(() => {
         if (holder.querySelector("svg")) showOverlay(holder.cloneNode(true) as HTMLElement, () => {});
       })));
@@ -632,10 +704,12 @@ export async function renderStandalone(body: string, docId: DocId | null, theme 
   root.className = "md-reader-sheet";
   const split = splitFrontmatter(body);
   if (split.frontmatter) root.append(frontmatterDetails(split.frontmatter));
+  const footnoteScan = extractFootnotes(split.body);
+  const sharedFootnotes: SharedFootnotes = { footnotes: footnoteScan.footnotes, counts: new Map() };
 
-  for (const segment of splitRichBlocks(split.body)) {
+  for (const segment of splitRichBlocks(footnoteScan.body)) {
     if (segment.kind === "markdown") {
-      const holder = renderMarkdown(segment.text, segment.startLine + split.startLine - 1);
+      const holder = renderMarkdown(segment.text, segment.startLine + split.startLine - 1, sharedFootnotes);
       decorateCodeBlocks(holder);
       decorateTaskLists(holder);
       decorateTables(holder);
@@ -646,13 +720,14 @@ export async function renderStandalone(body: string, docId: DocId | null, theme 
       figure.className = "md-figure";
       const holder = document.createElement("div");
       holder.className = "md-mermaid-body";
-      holder.innerHTML = await renderMermaid(segment.text, theme);
+      holder.replaceChildren(sanitizeMermaidSvg(await renderMermaid(segment.text, theme)));
       figure.append(holder);
       root.append(figure);
     } else {
       root.append(exportCodeCard(segment.lang, segment.text));
     }
   }
+  if (footnoteScan.footnotes.length) root.append(buildFootnotesSection(footnoteScan.footnotes));
 
   for (const node of root.querySelectorAll<HTMLElement>("[data-math]")) {
     const html = await renderMath(safeDecodeURIComponent(node.dataset.math!), node.dataset.display === "1");
@@ -740,6 +815,7 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
   const live = useRef<Live[]>([]);
   const rendered = useRef(onRendered);
   rendered.current = onRendered;
+  const placed = useRef(false);
   const programmaticScroll = useRef(false);
   const programmaticTimer = useRef<number | undefined>(undefined);
   const [theme, setTheme] = useState(currentTheme);
@@ -781,9 +857,11 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
       // Frontmatter is a metadata card, never an `<hr>` plus a paragraph of YAML.
       const split = splitFrontmatter(body);
       if (split.frontmatter) node.append(frontmatterDetails(split.frontmatter));
-      for (const segment of splitRichBlocks(split.body)) {
+      const footnoteScan = extractFootnotes(split.body);
+      const sharedFootnotes: SharedFootnotes = { footnotes: footnoteScan.footnotes, counts: new Map() };
+      for (const segment of splitRichBlocks(footnoteScan.body)) {
         if (segment.kind === "markdown") {
-          const holder = renderMarkdown(segment.text, segment.startLine + split.startLine - 1);
+          const holder = renderMarkdown(segment.text, segment.startLine + split.startLine - 1, sharedFootnotes);
           decorateCodeBlocks(holder);
           decorateTaskLists(holder);
           decorateTables(holder);
@@ -797,9 +875,21 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
           node.append(placeholder);
         }
       }
+      if (footnoteScan.footnotes.length) node.append(buildFootnotesSection(footnoteScan.footnotes));
       hydrate(node, docId, theme, handles, () => cancelled);
-      if (box && fraction !== null) setScrollTop(box, fraction * Math.max(0, box.scrollHeight - box.clientHeight));
+      if (!placed.current) {
+        placed.current = true;
+        if (box && initialFraction > 0) {
+          setScrollTop(box, Math.max(0, Math.min(1, initialFraction)) * Math.max(0, box.scrollHeight - box.clientHeight));
+        }
+      } else if (box && fraction !== null) {
+        setScrollTop(box, fraction * Math.max(0, box.scrollHeight - box.clientHeight));
+      }
+      if (box) box.dataset.renderedDoc = docId === null ? "" : String(docId);
       rendered.current?.();
+      if (box?.classList.contains("md-reader")) {
+        window.dispatchEvent(new CustomEvent(READER_RENDERED_EVENT, { detail: { docId } }));
+      }
     };
     if (debounceMs > 0) {
       const timer = window.setTimeout(paint, debounceMs);
@@ -815,16 +905,6 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
     for (const item of live.current) item.dispose();
     live.current = [];
   }, []);
-
-  // The reading view's remembered position, applied once the first page has been painted.
-  const placed = useRef(false);
-  useEffect(() => {
-    if (placed.current) return;
-    const box = scroller.current;
-    if (!box) return;
-    placed.current = true;
-    setScrollTop(box, Math.max(0, Math.min(1, initialFraction)) * Math.max(0, box.scrollHeight - box.clientHeight));
-  });
 
   const handleScroll: UIEventHandler<HTMLDivElement> = event => {
     if (programmaticScroll.current) return;
@@ -851,9 +931,10 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
       findHeading(sheet, heading)?.scrollIntoView({ behavior: "smooth", block: "start" });
       return;
     }
+    if (/^https?:\/\//i.test(href)) return;
+    event.preventDefault();
     const relative = parseRelativeLink(href);
     if (!relative) return;
-    event.preventDefault();
     window.dispatchEvent(new CustomEvent(OPEN_DOCUMENT_EVENT, { detail: relative }));
   };
 

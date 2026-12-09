@@ -45,14 +45,21 @@ pub fn restore(app: &AppHandle, visible: bool) -> Result<()> {
         if !restore {
             let tx = db.transaction()?;
             session::erase_all(&tx)?;
+            let mut removed_scratches = Vec::new();
             if storage::pref::<bool>(&tx, "silent_empty_draft")? {
                 for layout in &sessions {
                     for tab in &layout.tabs {
-                        storage::delete_empty_scratch(&tx, tab.doc_id)?;
+                        if storage::delete_empty_scratch(&tx, tab.doc_id)? {
+                            removed_scratches.push(tab.doc_id);
+                        }
                     }
                 }
             }
             tx.commit()?;
+            let data_dir = &app.state::<crate::runtime::RuntimeProfile>().data_dir;
+            for doc_id in removed_scratches {
+                let _ = files::remove_scratch_assets(data_dir, doc_id);
+            }
             let fresh = create_editor_layout(app, db, None, None, visible)?;
             return Ok((vec![fresh], true));
         }
@@ -407,6 +414,10 @@ pub fn close_tab(app: &AppHandle, id: &str, tab_id: i64) -> Result<WindowSession
             tracked.untrack(doc_id);
         }
         if empty {
+            let _ = files::remove_scratch_assets(
+                &app.state::<crate::runtime::RuntimeProfile>().data_dir,
+                doc_id,
+            );
             history::forget_document(db, doc_id);
         } else {
             // A reopened tab is a fresh viewport, never a recycled row id.
@@ -487,7 +498,9 @@ pub fn close_window(app: &AppHandle, id: &str) -> Result<()> {
             }
         }
         tx.commit()?;
+        let data_dir = &app.state::<crate::runtime::RuntimeProfile>().data_dir;
         for doc_id in remove {
+            let _ = files::remove_scratch_assets(data_dir, doc_id);
             history::forget_document(db, doc_id);
             layout.remove_document(doc_id);
         }

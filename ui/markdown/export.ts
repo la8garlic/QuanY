@@ -2,15 +2,16 @@
  * The publication loop: copy the rendered page as rich HTML, save it as one standalone file, and
  * hand the print dialog a rendered sheet instead of Markdown source.
  *
- * The skeleton builders (`escapeHtml`, `stripScripts`, `buildDocumentHtml`) are pure, so
- * `export.check.ts` runs them under plain Node. Everything that needs the DOM — the actual
- * Markdown render, the theme tokens, the clipboard — is reached through `./preview` only at call
- * time, which also keeps `marked` out of the always-loaded entry bundle.
+ * The skeleton builders (`escapeHtml`, `buildDocumentHtml`) are pure when run without a DOM, so
+ * `export.check.ts` exercises them under plain Node. Everything that needs the DOM — the actual
+ * Markdown render, DOMPurify, the theme tokens, the clipboard — is reached only at call time,
+ * which also keeps `marked` out of the always-loaded entry bundle.
  */
+import DOMPurify from "dompurify";
 import type { DocId } from "../ipc";
-import { t } from "../i18n";
+import { locale, t } from "../i18n";
 
-/* ------------------------------------------------------------------ escaping */
+/* ------------------------------------------------------------------ escaping & sanitising */
 
 const HTML_ESCAPES: Record<string, string> = {
   "&": "&amp;",
@@ -25,18 +26,164 @@ export function escapeHtml(text: string) {
   return text.replace(/[&<>"']/g, ch => HTML_ESCAPES[ch]!);
 }
 
+const EXPORT_PURIFY_CONFIG = {
+  USE_PROFILES: { html: true, svg: true, svgFilters: true },
+  FORBID_TAGS: ["script", "foreignobject", "iframe", "object", "embed", "form", "link", "meta", "base"],
+  FORBID_ATTR: ["srcset", "formaction", "srcdoc"],
+};
+
+let exportPurify: ReturnType<typeof DOMPurify> | null = null;
+
+function getExportPurify() {
+  if (typeof window === "undefined" || typeof document === "undefined") return null;
+  if (!exportPurify) {
+    exportPurify = DOMPurify(window);
+    exportPurify.addHook("afterSanitizeAttributes", node => {
+      if (node.localName !== "input") return;
+      if (node instanceof HTMLInputElement && node.type === "checkbox") node.disabled = true;
+      else node.remove();
+    });
+  }
+  return exportPurify;
+}
+
+const DANGEROUS_URI = /^\s*(?:javascript|vbscript|data\s*:\s*text\/html)\s*:/i;
+const URI_ATTR = /^(?:href|src|xlink:href|action)$/i;
+const FORBIDDEN_ATTR = /^(?:on[a-z0-9_-]*|formaction|srcdoc)$/i;
+
+/** Strip dangerous attributes ONLY inside an HTML tag's attribute slice, never in prose/code text. */
+function stripDangerousTagAttributes(rawAttrs: string): string {
+  let out = "";
+  let i = 0;
+  const len = rawAttrs.length;
+  while (i < len) {
+    const sepStart = i;
+    while (i < len && (rawAttrs[i] === " " || rawAttrs[i] === "\t" || rawAttrs[i] === "\n" || rawAttrs[i] === "\r" || rawAttrs[i] === "/")) {
+      i++;
+    }
+    if (i >= len) {
+      out += rawAttrs.slice(sepStart);
+      break;
+    }
+    const sep = rawAttrs.slice(sepStart, i);
+    const nameStart = i;
+    while (i < len && !/[\s=/>]/.test(rawAttrs[i]!)) i++;
+    const name = rawAttrs.slice(nameStart, i);
+    if (!name) { i++; continue; }
+    let eqIdx = i;
+    while (eqIdx < len && /\s/.test(rawAttrs[eqIdx]!)) eqIdx++;
+    let rawVal = "";
+    let valText = "";
+    let hasVal = false;
+    if (eqIdx < len && rawAttrs[eqIdx] === "=") {
+      hasVal = true;
+      let vStart = eqIdx + 1;
+      while (vStart < len && /\s/.test(rawAttrs[vStart]!)) vStart++;
+      if (vStart < len && (rawAttrs[vStart] === '"' || rawAttrs[vStart] === "'")) {
+        const q = rawAttrs[vStart]!;
+        let vEnd = vStart + 1;
+        while (vEnd < len && rawAttrs[vEnd] !== q) vEnd++;
+        valText = rawAttrs.slice(vStart + 1, vEnd);
+        if (vEnd < len) vEnd++;
+        rawVal = rawAttrs.slice(i, vEnd);
+        i = vEnd;
+      } else {
+        let vEnd = vStart;
+        while (vEnd < len && !/[\s>]/.test(rawAttrs[vEnd]!)) vEnd++;
+        valText = rawAttrs.slice(vStart, vEnd);
+        rawVal = rawAttrs.slice(i, vEnd);
+        i = vEnd;
+      }
+    }
+    if (FORBIDDEN_ATTR.test(name)) continue;
+    if (hasVal && URI_ATTR.test(name) && DANGEROUS_URI.test(valText.replace(/[\x00-\x20]/g, ""))) {
+      out += (out === "" && sep.includes("/") ? " " : sep) + name + '="#"';
+      continue;
+    }
+    out += (out === "" && sep.includes("/") ? " " : sep) + name + rawVal;
+  }
+  return out;
+}
+
 /**
- * Remove every executable fragment from already-sanitised markup.
- *
- * `renderMarkdown` runs DOMPurify, so this is defence in depth for the one place the body leaves
- * the app: a `<script>` (or an `on…=` handler) that somehow survived must not reach the file.
+ * Pure-Node fallback when `buildDocumentHtml` runs without a DOM (e.g. unit tests): removes
+ * executable tags and scans ONLY HTML tag boundaries for `on*=` handlers and dangerous URIs,
+ * leaving ordinary prose and code (`const one = 1;`, `once=true`, `online=1`) untouched.
  */
-export function stripScripts(html: string) {
-  return html
-    .replace(/<script\b[\s\S]*?<\/script\s*>/gi, "")
-    .replace(/<script\b[^>]*>/gi, "")
-    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "")
-    .replace(/(href|src)\s*=\s*("|')\s*javascript:[^"']*\2/gi, "$1=$2#$2");
+function sanitizeBodyFallback(html: string): string {
+  const withoutDangerousBlocks = html
+    .replace(/<(script|foreignobject|iframe|object|embed)\b[^>]*>[\s\S]*?<\/\1\b[^>]*>/gi, "")
+    .replace(/<\/?(script|foreignobject|iframe|object|embed)\b[^>]*>/gi, "");
+
+  let out = "";
+  let i = 0;
+  const len = withoutDangerousBlocks.length;
+  while (i < len) {
+    const lt = withoutDangerousBlocks.indexOf("<", i);
+    if (lt < 0) {
+      out += withoutDangerousBlocks.slice(i);
+      break;
+    }
+    out += withoutDangerousBlocks.slice(i, lt);
+    const next = withoutDangerousBlocks[lt + 1];
+    if (!next || !/[a-zA-Z]/.test(next)) {
+      out += "<";
+      i = lt + 1;
+      continue;
+    }
+    let j = lt + 1;
+    while (j < len && /[a-zA-Z0-9:-]/.test(withoutDangerousBlocks[j]!)) j++;
+    const tagName = withoutDangerousBlocks.slice(lt + 1, j);
+    let quote: string | null = null;
+    let k = j;
+    while (k < len) {
+      const ch = withoutDangerousBlocks[k]!;
+      if (quote) {
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === ">") {
+        break;
+      }
+      k++;
+    }
+    if (k >= len) {
+      out += withoutDangerousBlocks.slice(lt);
+      break;
+    }
+    let rawAttrs = withoutDangerousBlocks.slice(j, k);
+    const selfClosing = rawAttrs.endsWith("/");
+    if (selfClosing) rawAttrs = rawAttrs.slice(0, -1);
+    const cleanAttrs = stripDangerousTagAttributes(rawAttrs);
+    out += "<" + tagName + cleanAttrs + (selfClosing ? "/>" : ">");
+    i = k + 1;
+  }
+  return out;
+}
+
+function sanitizeExportHtml(html: string): string {
+  const purify = getExportPurify();
+  if (purify) return purify.sanitize(html, EXPORT_PURIFY_CONFIG);
+  return sanitizeBodyFallback(html);
+}
+
+function sanitizeSheet(sheet: HTMLElement): void {
+  const purify = getExportPurify();
+  if (!purify) return;
+  const clean = purify.sanitize(sheet.innerHTML, {
+    ...EXPORT_PURIFY_CONFIG,
+    RETURN_DOM_FRAGMENT: true,
+  });
+  if (clean) sheet.replaceChildren(clean);
+  else sheet.replaceChildren();
+}
+
+/**
+ * Neutralise `<` inside `<style>` as the very last step so no sequence (even split tags like
+ * `</st<script></script>yle>`) can ever close `<style>` early or inject HTML.
+ */
+function sanitizeStyleCss(css: string): string {
+  return css.replace(/</g, "\\00003c");
 }
 
 /* ------------------------------------------------------------------ document skeleton */
@@ -53,13 +200,12 @@ export interface DocumentHtmlOptions {
 /**
  * One self-contained `<!doctype html>` page: no CDN, no script, no external stylesheet.
  *
- * The title and the style block are escaped, and the body goes through `stripScripts`, so a
- * document called `<script>alert(1)</script>` can never execute from the exported file.
+ * The title and the style block are escaped, and the body is sanitised (DOMPurify in the browser,
+ * tag-boundary scrub in pure Node), so untrusted markup can never execute from the exported file.
  */
 export function buildDocumentHtml(options: DocumentHtmlOptions): string {
-  // A `</style>` inside the sheet would close the block early, so it is escaped first and the
-  // whole thing then goes through the same script scrub as the body.
-  const css = stripScripts(options.css.replace(/<\/style/gi, "<\\/style"));
+  const safeCss = sanitizeStyleCss(options.css);
+  const safeBody = sanitizeExportHtml(options.body);
   return [
     "<!doctype html>",
     '<html lang="' + escapeHtml(options.language ?? "zh-CN") + '">',
@@ -67,11 +213,11 @@ export function buildDocumentHtml(options: DocumentHtmlOptions): string {
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     "<title>" + escapeHtml(options.title) + "</title>",
-    "<style>" + css + "</style>",
+    "<style>" + safeCss + "</style>",
     "</head>",
     "<body>",
     '<article class="md-reader-sheet">',
-    stripScripts(options.body),
+    safeBody,
     "</article>",
     "</body>",
     "</html>",
@@ -301,20 +447,30 @@ export function themeVariablesCss(): string {
   return ":root { " + declarations.join(" ") + " }";
 }
 
-/** KaTeX's own stylesheet, read back from the loaded document and stripped of font URLs. */
+/** KaTeX's own layout rules, read back from any loaded stylesheet (dev `<style>` or hashed chunk) without `@font-face`. */
 function katexCss(): string {
   const parts: string[] = [];
   for (const sheet of [...document.styleSheets]) {
-    if (!/katex/i.test(sheet.href ?? "")) continue;
+    let rules: CSSRuleList;
     try {
-      for (const rule of [...sheet.cssRules]) parts.push(rule.cssText);
+      rules = sheet.cssRules;
     } catch {
       // A cross-origin sheet cannot be read; the fallback below still lays formulas out.
+      continue;
+    }
+    const isKatexSheet = /katex/i.test(sheet.href ?? "")
+      || /katex/i.test((sheet.ownerNode as Element | null)?.getAttribute?.("data-vite-dev-id") ?? "")
+      || [...rules].some(rule => /\.katex\b/.test((rule as CSSStyleRule).selectorText ?? ""));
+    if (!isKatexSheet) continue;
+    for (const rule of [...rules]) {
+      if ((typeof CSSFontFaceRule !== "undefined" && rule instanceof CSSFontFaceRule)
+        || /^\s*@font-face\b/i.test(rule.cssText)) continue;
+      if (!/\.katex\b/.test((rule as CSSStyleRule).selectorText ?? rule.cssText)) continue;
+      parts.push(rule.cssText);
     }
   }
   if (!parts.length) return KATEX_FALLBACK_CSS;
-  // The fonts are not bundled into a single file, so every face falls back to the serif stack.
-  return parts.join("\n").replace(/url\([^)]*\)/g, "none");
+  return parts.join("\n");
 }
 
 /* ------------------------------------------------------------------ the rendered page */
@@ -339,11 +495,14 @@ async function renderSheet(source: MarkdownSource) {
  */
 export async function buildStandaloneHtml(options: MarkdownSource & { title: string }): Promise<string> {
   const sheet = await renderSheet(options);
+  sanitizeSheet(sheet);
   const body = sheet.innerHTML;
   const css = [themeVariablesCss(), EXPORT_CSS, katexCss()].join("\n");
   // Drop the off-screen tree (and with it every detached widget) before returning.
   sheet.replaceChildren();
-  return buildDocumentHtml({ title: options.title, body, css });
+  const activeLang = (typeof document !== "undefined" ? document.documentElement.lang : "") || locale;
+  const language = /^en\b/i.test(activeLang) ? "en" : "zh-CN";
+  return buildDocumentHtml({ title: options.title, body, css, language });
 }
 
 /** The inline style every pasted fragment carries, so it survives a plain rich-text target. */
@@ -355,6 +514,14 @@ const FRAGMENT_STYLE = [
   "max-width: 46rem",
 ].join("; ");
 
+/** Scope `:root`, `*`, and `body` rules so pasting/selecting never leaks global styles into the live window. */
+function scopedCopyCss(): string {
+  return EXPORT_CSS
+    .replace(/:root\b/g, ".quany-copy-host")
+    .replace(/(^|\n)\*\s*\{/g, "$1.quany-copy-host, .quany-copy-host * {")
+    .replace(/(^|\n|\s)body\s*\{/g, "$1.quany-copy-host {");
+}
+
 /**
  * Copy the rendered page to the clipboard as rich HTML (with a plain-text twin).
  *
@@ -364,7 +531,9 @@ const FRAGMENT_STYLE = [
  */
 export async function copyRichHtml(source: MarkdownSource): Promise<void> {
   const sheet = await renderSheet(source);
-  const fragment = '<div style="' + FRAGMENT_STYLE + '">' + '<style>' + EXPORT_CSS.replace(/<\/style/gi, "<\\/style") + "</style>" + sheet.innerHTML + "</div>";
+  sanitizeSheet(sheet);
+  const fragment = '<div class="quany-copy-host md-reader-sheet" style="' + FRAGMENT_STYLE + '"><style>'
+    + sanitizeStyleCss(scopedCopyCss()) + "</style>" + sheet.innerHTML + "</div>";
   const plain = sheet.textContent ?? "";
   sheet.replaceChildren();
 
@@ -390,6 +559,7 @@ export async function copyRichHtml(source: MarkdownSource): Promise<void> {
 /** Copy markup through a hidden selection; the one path that works without ClipboardItem. */
 function copyViaSelection(html: string) {
   const host = document.createElement("div");
+  host.className = "quany-copy-host";
   host.contentEditable = "true";
   host.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
   host.innerHTML = html;
@@ -412,10 +582,29 @@ function copyViaSelection(html: string) {
 
 /* ------------------------------------------------------------------ print */
 
+async function awaitImages(root: HTMLElement, timeoutMs = 1500): Promise<void> {
+  const images = [...root.querySelectorAll("img")];
+  if (!images.length) return;
+  const waitOne = (img: HTMLImageElement) => {
+    const loaded = img.complete
+      ? Promise.resolve()
+      : new Promise<void>(resolve => {
+          img.addEventListener("load", () => resolve(), { once: true });
+          img.addEventListener("error", () => resolve(), { once: true });
+        });
+    return loaded.then(() => typeof img.decode === "function" ? img.decode().catch(() => undefined) : undefined);
+  };
+  await Promise.race([
+    Promise.all(images.map(waitOne)),
+    new Promise<void>(resolve => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
 /** Fill the hidden print sheet with the rendered page; the print CSS shows it instead of source. */
 export async function prepareMarkdownPrint(target: HTMLElement, source: MarkdownSource): Promise<void> {
   const sheet = await renderSheet(source);
   target.replaceChildren(sheet);
+  await awaitImages(sheet);
 }
 
 /** Empty the print sheet again, so the next document starts clean. */

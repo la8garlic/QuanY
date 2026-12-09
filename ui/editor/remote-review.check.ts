@@ -31,7 +31,7 @@ const timers = new Map<number, ScheduledTimer>();
 const { RemoteReviewTracker } = await import("./remote-review.ts");
 const { asDocId, asTabId } = await import("../ipc.ts");
 
-function makeHarness(initialBody: string, opts: { shown?: boolean; readOnly?: boolean } = {}) {
+function makeHarness(initialBody: string, opts: { shown?: boolean; readOnly?: boolean; pumpShift?: boolean } = {}) {
   const tabId = asTabId(1);
   const docId = asDocId(10);
   let editorState = EditorState.create({ doc: initialBody });
@@ -64,6 +64,9 @@ function makeHarness(initialBody: string, opts: { shown?: boolean; readOnly?: bo
       const tr = editorState.update(spec);
       editorState = tr.state;
       if (spec.effects?.length) dispatchedEffects.push([...spec.effects]);
+      if (opts.pumpShift && !tr.changes.empty) {
+        tracker.shiftRemote(session as never, { changes: tr.changes, state: editorState } as never);
+      }
       return tr;
     },
   };
@@ -364,4 +367,116 @@ test("snapshot fallback works only when no inverse spans and no local edits occu
   });
   assert.equal(await h2.tracker.revert(h2.tabId, async () => "original"), true);
   assert.equal(h2.docText(), "original");
+});
+
+test("revertCurrentHunk does not double-shift or throw when view.dispatch synchronously calls shiftRemote", () => {
+  timers.clear();
+  // Shrinking hunk 1 via deletion then restoring it grows the document past its pre-revert length,
+  // which previously threw RangeError on the second mapPos pass when EditorPump called shiftRemote.
+  const h = makeHarness("first_very_long_deleted_line\nb2\nc3\nd4\ne5\nf6\ng7\nh8", { pumpShift: true });
+  h.applyAgentEdits([
+    { from: 0, to: 28, insert: "x" },
+    { from: 44, to: 46, insert: "G7_AI" },
+  ], "claude", 5);
+  assert.equal(h.docText(), "x\nb2\nc3\nd4\ne5\nf6\nG7_AI\nh8");
+  assert.equal(h.tracker.getSummary(h.tabId)?.total, 2);
+
+  assert.equal(h.tracker.revertCurrentHunk(h.tabId), true);
+  assert.equal(h.docText(), "first_very_long_deleted_line\nb2\nc3\nd4\ne5\nf6\nG7_AI\nh8");
+  const rest = h.tracker.getSummary(h.tabId);
+  assert.equal(rest?.total, 1);
+  assert.equal(rest?.activeHunk?.line, 7);
+  assert.equal(rest?.activeHunk?.canRevert, true);
+
+  assert.equal(h.tracker.revertCurrentHunk(h.tabId), true);
+  assert.equal(h.docText(), "first_very_long_deleted_line\nb2\nc3\nd4\ne5\nf6\ng7\nh8");
+  assert.equal(h.tracker.getSummary(h.tabId), null);
+});
+
+test("revertCurrentHunk reverts Batch 2 refining Batch 1 in the same hunk", () => {
+  timers.clear();
+  const h = makeHarness("alpha\nb2\nc3\nd4\ne5\nf6\ng7");
+  h.applyAgentEdits([{ from: 0, to: 5, insert: "BETA_1" }], "claude", 1);
+  h.applyAgentEdits([
+    { from: 0, to: 6, insert: "GAMMA_2" },
+    { from: 22, to: 24, insert: "G7_AI" },
+  ], "claude", 2);
+  assert.equal(h.docText(), "GAMMA_2\nb2\nc3\nd4\ne5\nf6\nG7_AI");
+
+  const summary = h.tracker.getSummary(h.tabId);
+  assert.equal(summary?.activeHunk?.canRevert, true);
+  assert.equal(summary?.activeHunk?.originalPreview, "alpha");
+  assert.equal(summary?.activeHunk?.insertedPreview, "GAMMA_2");
+
+  assert.equal(h.tracker.revertCurrentHunk(h.tabId), true);
+  assert.equal(h.docText(), "alpha\nb2\nc3\nd4\ne5\nf6\nG7_AI");
+  const rest = h.tracker.getSummary(h.tabId);
+  assert.equal(rest?.total, 1);
+  assert.equal(rest?.activeHunk?.line, 7);
+  assert.equal(h.tracker.revertCurrentHunk(h.tabId), true);
+  assert.equal(h.docText(), "alpha\nb2\nc3\nd4\ne5\nf6\ng7");
+});
+
+test("revertCurrentHunk restores two consecutive deletions in the same hunk in original order", () => {
+  timers.clear();
+  const h = makeHarness("ONE TWO THREE\nb2\nc3\nd4\ne5\nf6\ng7");
+  // Batch 1 deletes "ONE " at start, then Batch 2 deletes "TWO " at the same offset.
+  h.applyAgentEdits([{ from: 0, to: 4, insert: "" }], "claude", 1);
+  assert.equal(h.docText(), "TWO THREE\nb2\nc3\nd4\ne5\nf6\ng7");
+  h.applyAgentEdits([{ from: 0, to: 4, insert: "" }], "claude", 2);
+  assert.equal(h.docText(), "THREE\nb2\nc3\nd4\ne5\nf6\ng7");
+
+  const summary = h.tracker.getSummary(h.tabId);
+  assert.equal(summary?.activeHunk?.canRevert, true);
+  assert.equal(summary?.activeHunk?.originalPreview, "ONE TWO");
+
+  assert.equal(h.tracker.revertCurrentHunk(h.tabId), true);
+  assert.equal(h.docText(), "ONE TWO THREE\nb2\nc3\nd4\ne5\nf6\ng7");
+  assert.equal(h.tracker.getSummary(h.tabId), null);
+});
+
+test("originalPreview reconstructs multi-span hunk in forward order and notifies on active hunk taint", () => {
+  timers.clear();
+  const h = makeHarness("one and two\nb2\nc3\nd4\ne5\nf6\ng7");
+  h.applyAgentEdits([
+    { from: 0, to: 3, insert: "ONE" },
+    { from: 8, to: 11, insert: "TWO" },
+    { from: 24, to: 26, insert: "G7_AI" },
+  ], "claude", 1);
+  const first = h.tracker.getSummary(h.tabId);
+  assert.equal(first?.activeHunk?.originalPreview, "one and two");
+  assert.equal(first?.activeHunk?.insertedPreview, "ONE and TWO");
+
+  let notifications = 0;
+  const unsubscribe = h.tracker.subscribe(() => { notifications++; });
+  // Same-length replacement inside the first span taints only that span while keeping the second span
+  // in the hunk (or tainting the whole hunk if single-span), triggering a subscriber update.
+  h.applyUserEdits([{ from: 0, to: 3, insert: "USR" }, { from: 8, to: 11, insert: "END" }]);
+  unsubscribe();
+  assert.ok(notifications > 0, "tainting the active hunk notifies subscribers");
+  const after = h.tracker.getSummary(h.tabId);
+  assert.equal(after?.activeHunk?.canRevert, false);
+  assert.equal(after?.canRevert, true, "second hunk is still revertable");
+});
+
+test("acceptCurrentHunk on snapshot-fallback disables later full revert", async () => {
+  timers.clear();
+  const body = "one\na\nb\nc\nd\ne\ntwo";
+  const h = makeHarness(body);
+  const changes = ChangeSet.of([
+    { from: 0, to: 3, insert: "ONE_AI" },
+    { from: 14, to: 17, insert: "TWO_AI" },
+  ], body.length);
+  h.session.editorState = h.session.editorState.update({ changes }).state;
+  h.tracker.trackRemote(h.session as never, changes, h.session.editorState.doc, {
+    origin: "agent", source: "claude", snapshotSeq: 9,
+  });
+  assert.equal(h.tracker.getSummary(h.tabId)?.total, 2);
+  assert.equal(h.tracker.getSummary(h.tabId)?.canRevert, true);
+
+  assert.equal(h.tracker.acceptCurrentHunk(h.tabId), true);
+  assert.equal(h.tracker.getSummary(h.tabId)?.total, 1);
+  assert.equal(h.tracker.getSummary(h.tabId)?.canRevert, false);
+  assert.equal(await h.tracker.revert(h.tabId, async () => "one\na\nb\nc\nd\ne\ntwo"), false);
+  assert.equal(h.docText(), "ONE_AI\na\nb\nc\nd\ne\nTWO_AI");
 });

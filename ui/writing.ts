@@ -3,7 +3,7 @@ import { Annotation, Compartment, EditorSelection, EditorState, StateEffect, Sta
 import { history, historyKeymap, insertNewline, standardKeymap } from "@codemirror/commands";
 import { Decoration, EditorView, keymap, layer, placeholder, RectangleMarker, ViewPlugin, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 import { headingFoldExtension } from "./editor/heading-fold";
-import { findRanges } from "./find";
+import { findRanges, type FindRange } from "./find";
 import type { DocumentExtension } from "./formats";
 import { t } from "./i18n";
 import type { CaretGuide } from "./preferences";
@@ -369,11 +369,71 @@ export interface FindHighlight {
   scope: { from: number; to: number } | null;
 }
 
+export interface FindScope { from: number; to: number }
+
 /** Sent by the find bar; `setFindHighlight.of(null)` drops every decoration in one transaction. */
 export const setFindHighlight = StateEffect.define<FindHighlight | null>();
+/** Convenience helper for callers (such as `TabPool.show`) clearing stale highlights on tab switch. */
+export function clearFindHighlightEffect() { return setFindHighlight.of(null); }
+/** Locked selection for the find bar; automatically maps across edits and undo. */
+export const setFindScope = StateEffect.define<FindScope | null>();
+
+export const findScopeField = StateField.define<FindScope | null>({
+  create: () => null,
+  update(value, transaction) {
+    let next = value;
+    if (next && transaction.docChanged) {
+      const from = transaction.changes.mapPos(next.from, 1);
+      const to = Math.max(from, transaction.changes.mapPos(next.to, -1));
+      if (from !== next.from || to !== next.to) next = { from, to };
+    }
+    for (const effect of transaction.effects) {
+      if (effect.is(setFindScope)) next = effect.value;
+    }
+    return next;
+  },
+});
 
 const findMatch = Decoration.mark({ class: "cm-find-match" });
 const findMatchActive = Decoration.mark({ class: "cm-find-match cm-find-match-active" });
+const FIND_HIGHLIGHT_BUDGET_MS = 20;
+
+function visibleRangesKey(visibleRanges: readonly { from: number; to: number }[]) {
+  if (visibleRanges.length === 1) {
+    const only = visibleRanges[0]!;
+    return `${only.from}:${only.to}`;
+  }
+  return visibleRanges.map(range => `${range.from}:${range.to}`).join(",");
+}
+
+function sameHighlight(a: FindHighlight | null, b: FindHighlight | null) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.query === b.query
+    && a.regex === b.regex
+    && a.caseSensitive === b.caseSensitive
+    && a.wholeWord === b.wholeWord
+    && a.scope?.from === b.scope?.from
+    && a.scope?.to === b.scope?.to;
+}
+
+function scanVisibleMatches(view: EditorView, spec: FindHighlight | null): FindRange[] {
+  if (!spec || !spec.query) return [];
+  const matches: FindRange[] = [];
+  let previous = -1;
+  for (const visible of view.visibleRanges) {
+    const found = findRanges(view.state.doc, spec.query, {
+      regex: spec.regex, caseSensitive: spec.caseSensitive, wholeWord: spec.wholeWord, inSelection: spec.scope,
+    }, visible.from, visible.to, FIND_HIGHLIGHT_BUDGET_MS);
+    for (const range of found) {
+      // A zero-width match has nothing to paint, and adjacent viewports can repeat one hit.
+      if (range.from >= range.to || range.from <= previous) continue;
+      previous = range.from;
+      matches.push(range);
+    }
+  }
+  return matches;
+}
 
 /**
  * Marks the matches the viewport shows, and only those: the set is rebuilt from `visibleRanges`
@@ -381,23 +441,14 @@ const findMatchActive = Decoration.mark({ class: "cm-find-match cm-find-match-ac
  * match that is exactly the current selection is marked active, which is how the find bar says
  * "you are here" without touching the selection itself.
  */
-function findDecorations(view: EditorView, spec: FindHighlight | null): DecorationSet {
-  if (!spec || !spec.query) return Decoration.none;
+function markVisibleMatches(view: EditorView, matches: readonly FindRange[]): DecorationSet {
+  if (!matches.length) return Decoration.none;
   const main = view.state.selection.main;
   const ranges: Range<Decoration>[] = [];
-  let previous = -1;
-  for (const visible of view.visibleRanges) {
-    const matches = findRanges(view.state.doc, spec.query, {
-      regex: spec.regex, caseSensitive: spec.caseSensitive, wholeWord: spec.wholeWord, inSelection: spec.scope,
-    }, visible.from, visible.to);
-    for (const { from, to } of matches) {
-      // A zero-width match has nothing to paint, and adjacent viewports can repeat one hit.
-      if (from >= to || from === previous) continue;
-      previous = from;
-      ranges.push((from === main.from && to === main.to ? findMatchActive : findMatch).range(from, to));
-    }
+  for (const { from, to } of matches) {
+    ranges.push((from === main.from && to === main.to ? findMatchActive : findMatch).range(from, to));
   }
-  return ranges.length ? Decoration.set(ranges, true) : Decoration.none;
+  return Decoration.set(ranges, true);
 }
 
 const findHighlightField = StateField.define<FindHighlight | null>({
@@ -410,17 +461,50 @@ const findHighlightField = StateField.define<FindHighlight | null>({
 
 const findHighlightPlugin = ViewPlugin.fromClass(class {
   decorations: DecorationSet;
-  constructor(view: EditorView) { this.decorations = findDecorations(view, view.state.field(findHighlightField)); }
+  private lastDoc: Text | null = null;
+  private lastSpec: FindHighlight | null = null;
+  private lastRangesKey = "";
+  private cachedMatches: FindRange[] = [];
+
+  constructor(view: EditorView) {
+    const spec = view.state.field(findHighlightField);
+    this.lastDoc = view.state.doc;
+    this.lastSpec = spec;
+    this.lastRangesKey = visibleRangesKey(view.visibleRanges);
+    this.cachedMatches = scanVisibleMatches(view, spec);
+    this.decorations = markVisibleMatches(view, this.cachedMatches);
+  }
+
   update(update: ViewUpdate) {
     const spec = update.state.field(findHighlightField);
-    if (spec === update.startState.field(findHighlightField)
-      && !update.docChanged && !update.viewportChanged && !update.selectionSet) return;
-    this.decorations = findDecorations(update.view, spec);
+    const doc = update.state.doc;
+    const rangesKey = visibleRangesKey(update.view.visibleRanges);
+    if (!spec || !spec.query) {
+      if (this.cachedMatches.length || this.lastSpec !== spec) {
+        this.lastDoc = doc;
+        this.lastSpec = spec;
+        this.lastRangesKey = rangesKey;
+        this.cachedMatches = [];
+        this.decorations = Decoration.none;
+      }
+      return;
+    }
+    if (doc !== this.lastDoc || !sameHighlight(spec, this.lastSpec) || rangesKey !== this.lastRangesKey) {
+      this.lastDoc = doc;
+      this.lastSpec = spec;
+      this.lastRangesKey = rangesKey;
+      this.cachedMatches = scanVisibleMatches(update.view, spec);
+      this.decorations = markVisibleMatches(update.view, this.cachedMatches);
+      return;
+    }
+    if (update.selectionSet) {
+      this.decorations = markVisibleMatches(update.view, this.cachedMatches);
+    }
   }
 }, { decorations: plugin => plugin.decorations });
 
 /** Registered once per editor: with no query set it holds no decorations and does no work. */
-export const findHighlightFeedback: Extension = [findHighlightField, findHighlightPlugin];
+export const findHighlightFeedback: Extension = [findHighlightField, findScopeField, findHighlightPlugin];
 
 let flashToken = 0;
 

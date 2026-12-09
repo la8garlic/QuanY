@@ -449,6 +449,10 @@ function hideSingleLine(doc: Text, ranges: Range<Decoration>[], start: number, e
   }
 }
 
+function overlapsAny(ranges: readonly { from: number; to: number }[], from: number, to: number): boolean {
+  return ranges.some(range => from < range.to && to > range.from);
+}
+
 function scanContent(state: EditorState) {
   const { doc } = state;
   // Reuse CodeMirror's incremental syntax tree (with a small parse budget for offscreen blocks)
@@ -456,6 +460,7 @@ function scanContent(state: EditorState) {
   const tree = ensureSyntaxTree(state, doc.length, 25) ?? syntaxTree(state);
   const blocks: Range<Decoration>[] = [];
   const inlineMath: Range<Decoration>[] = [];
+  const displayMath: { from: number; to: number }[] = [];
   const frontmatter = frontmatterRange(doc);
   if (frontmatter) {
     blocks.push(Decoration.replace({
@@ -473,6 +478,7 @@ function scanContent(state: EditorState) {
       const first = doc.lineAt(start);
       const last = doc.lineAt(finish);
       const block = first.number !== last.number || (display && start === first.from && finish === last.to);
+      if (block) displayMath.push({ from: start, to: finish });
       const ranges = block ? blocks : inlineMath;
       ranges.push(Decoration.replace({ widget: new MathWidget(tex, display), block }).range(start, finish));
     }
@@ -532,7 +538,7 @@ function scanContent(state: EditorState) {
     },
   });
   scanMath(Math.min(doc.length, tree.length));
-  return { tree, blocks, inlineMath: Decoration.set(inlineMath) };
+  return { tree, blocks, inlineMath: Decoration.set(inlineMath), displayMath };
 }
 
 const content = StateField.define({
@@ -582,6 +588,7 @@ function activeRevealSignature(
   state: EditorState,
   tree: Tree,
   inlineMath: DecorationSet,
+  displayMath: readonly { from: number; to: number }[],
   pointerSelecting: boolean,
 ): string {
   if (pointerSelecting || state.selection.ranges.length !== 1) return "none";
@@ -590,9 +597,12 @@ function activeRevealSignature(
   const firstLine = doc.lineAt(main.from);
   const lastLine = doc.lineAt(main.to);
   if (firstLine.number !== lastLine.number) return "none";
+  const fm = frontmatterRange(doc);
+  if (fm && firstLine.number <= fm.lastLine) return "none";
 
   const spans = selectionSpans(state);
   const revealed: string[] = [];
+  const skipHighlight: { from: number; to: number }[] = [];
   const seen = new Set<string>();
   const add = (tag: string) => {
     if (seen.has(tag)) return;
@@ -605,7 +615,10 @@ function activeRevealSignature(
     to: firstLine.to,
     enter(node) {
       const name = node.name;
-      if (name === "FencedCode" || name === "CodeBlock" || name === "Table") return false;
+      if (name === "FencedCode" || name === "CodeBlock" || name === "Table") {
+        skipHighlight.push({ from: node.from, to: node.to });
+        return false;
+      }
       if (name === "HeaderMark") {
         if (!node.node.parent?.name.startsWith("ATXHeading")) return false;
         if (!isNonEmptyAtxHeading(firstLine.text)) return false;
@@ -621,6 +634,7 @@ function activeRevealSignature(
         return false;
       }
       if (name === "Link") {
+        skipHighlight.push({ from: node.from, to: node.to });
         if (!linkBrackets(doc, node.node)) return true;
         const startLine = doc.lineAt(node.from);
         const endLine = doc.lineAt(node.to);
@@ -631,6 +645,7 @@ function activeRevealSignature(
       }
       if (DELIMITED_CONTAINERS.has(name) || name === "Autolink"
         || name === "Image" || name === "TaskMarker") {
+        if (name === "Image" || name === "InlineCode") skipHighlight.push({ from: node.from, to: node.to });
         const startLine = doc.lineAt(node.from);
         const endLine = doc.lineAt(node.to);
         if (shouldRevealInlineNode(spans, node.from, node.to, startLine.from, endLine.to, false)) {
@@ -648,6 +663,17 @@ function activeRevealSignature(
     }
   });
 
+  if (firstLine.text.includes("==") && !insideLiteral(state, firstLine.from)) {
+    for (const span of highlightRanges(firstLine.text)) {
+      const fullFrom = firstLine.from + span.from - 2;
+      const fullTo = firstLine.from + span.to + 2;
+      if (overlapsAny(skipHighlight, fullFrom, fullTo) || overlapsAny(displayMath, fullFrom, fullTo)) continue;
+      if (shouldRevealInlineNode(spans, fullFrom, fullTo, firstLine.from, firstLine.to, false)) {
+        add(`hl:${fullFrom}:${fullTo}`);
+      }
+    }
+  }
+
   if (!revealed.length) return "none";
   revealed.sort();
   return revealed.join("|");
@@ -663,11 +689,12 @@ function buildInlineDecorations(view: EditorView, docId: DocId | null, pointerSe
   const quoted = new Set<number>();
   const mathStarts = new Set<number>();
   const frontmatterEnd = frontmatterRange(doc)?.to ?? 0;
-  const { tree, inlineMath } = state.field(content);
+  const { tree, inlineMath, displayMath } = state.field(content);
 
   for (const { from, to } of view.visibleRanges) {
     const firstVisible = doc.lineAt(from).number;
     const lastVisible = doc.lineAt(to).number;
+    const skipHighlight: { from: number; to: number }[] = [];
     /** Apply inline typography across every visible line — never stripped on active lines. */
     const style = (decoration: Decoration, start: number, end: number) => {
       if (start >= end) return;
@@ -686,10 +713,12 @@ function buildInlineDecorations(view: EditorView, docId: DocId | null, pointerSe
       else hideSingleLine(doc, ranges, start, end);
     };
 
-    tree.iterate({
-      from, to,
+    const iterFrom = Math.max(from, frontmatterEnd);
+    if (iterFrom < to) tree.iterate({
+      from: iterFrom, to,
       enter(node) {
         const name = node.name;
+        if (name !== "Document" && node.from < frontmatterEnd) return false;
         const line = doc.lineAt(node.from);
 
         switch (name) {
@@ -767,6 +796,7 @@ function buildInlineDecorations(view: EditorView, docId: DocId | null, pointerSe
           case "Emphasis":
           case "Strikethrough":
           case "InlineCode": {
+            if (name === "InlineCode") skipHighlight.push({ from: node.from, to: node.to });
             const deco = name === "StrongEmphasis" ? strongMark
               : name === "Emphasis" ? emMark
               : name === "Strikethrough" ? strikeMark
@@ -784,6 +814,7 @@ function buildInlineDecorations(view: EditorView, docId: DocId | null, pointerSe
             return name !== "InlineCode";
           }
           case "Link": {
+            skipHighlight.push({ from: node.from, to: node.to });
             const brackets = linkBrackets(doc, node.node);
             // Bare `[TODO]` / `[1]` notes are not inline links: leave brackets untouched.
             if (!brackets) return true;
@@ -823,6 +854,7 @@ function buildInlineDecorations(view: EditorView, docId: DocId | null, pointerSe
             return false;
           }
           case "Image": {
+            skipHighlight.push({ from: node.from, to: node.to });
             const endLine = doc.lineAt(node.to);
             const revealed = shouldRevealInlineNode(spans, node.from, node.to, line.from, endLine.to, pointerSelecting);
             if (revealed) return true;
@@ -836,6 +868,7 @@ function buildInlineDecorations(view: EditorView, docId: DocId | null, pointerSe
             return false;
           }
           case "FencedCode": case "CodeBlock": case "Table":
+            skipHighlight.push({ from: node.from, to: node.to });
             return false;
           default: {
             if (DELIMITED_MARKS.has(name)) {
@@ -863,10 +896,13 @@ function buildInlineDecorations(view: EditorView, docId: DocId | null, pointerSe
       for (const span of highlightRanges(line.text)) {
         const start = line.from + span.from;
         const end = line.from + span.to;
-        const revealed = shouldRevealInlineNode(spans, start, end, line.from, line.to, pointerSelecting);
+        const fullFrom = start - 2;
+        const fullTo = end + 2;
+        if (overlapsAny(skipHighlight, fullFrom, fullTo) || overlapsAny(displayMath, fullFrom, fullTo)) continue;
+        const revealed = shouldRevealInlineNode(spans, fullFrom, fullTo, line.from, line.to, pointerSelecting);
         style(highlightMark, start, end);
-        markOrHide(start - 2, start, revealed);
-        markOrHide(end, end + 2, revealed);
+        markOrHide(fullFrom, start, revealed);
+        markOrHide(end, fullTo, revealed);
       }
     }
   }
@@ -883,8 +919,8 @@ function livePreview(docId: DocId | null) {
     private alive = true;
 
     private signature(state: EditorState, selecting: boolean) {
-      const { tree, inlineMath } = state.field(content);
-      return activeRevealSignature(state, tree, inlineMath, selecting);
+      const { tree, inlineMath, displayMath } = state.field(content);
+      return activeRevealSignature(state, tree, inlineMath, displayMath, selecting);
     }
 
     private readonly onMouseDown = (event: MouseEvent) => {

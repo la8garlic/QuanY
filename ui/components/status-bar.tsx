@@ -54,33 +54,87 @@ function readDaily(): DailyRecord {
 }
 
 let daily = readDaily();
+let pendingDelta = 0;
+let dailyWriteDirty = false;
 let dailyWriteTimer: number | undefined;
+let externalDeltaSource = false;
 const dailyListeners = new Set<() => void>();
+const MAX_INFERRED_DELTA = 200;
+
+function flushDaily() {
+  window.clearTimeout(dailyWriteTimer);
+  dailyWriteTimer = undefined;
+  if (!pendingDelta && !dailyWriteDirty) return;
+  const today = todayStamp();
+  const stored = readDaily();
+  const base = stored.date === today ? stored.words : 0;
+  const words = Math.max(0, base + pendingDelta);
+  daily = { date: today, words };
+  pendingDelta = 0;
+  dailyWriteDirty = false;
+  try {
+    window.localStorage.setItem(DAILY_KEY, JSON.stringify(daily));
+  } catch {
+    /* private mode */
+  }
+}
 
 function persistDailySoon() {
   window.clearTimeout(dailyWriteTimer);
-  dailyWriteTimer = window.setTimeout(() => {
-    try { window.localStorage.setItem(DAILY_KEY, JSON.stringify(daily)); } catch { /* private mode */ }
-  }, DAILY_WRITE_MS);
+  dailyWriteTimer = window.setTimeout(flushDaily, DAILY_WRITE_MS);
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", event => {
+    if (event.key !== DAILY_KEY && event.key !== null) return;
+    const stored = readDaily();
+    const localPending = daily.date === stored.date ? pendingDelta : 0;
+    daily = { date: stored.date, words: Math.max(0, stored.words + localPending) };
+    for (const listener of dailyListeners) listener();
+  });
+  window.addEventListener("pagehide", flushDaily);
 }
 
 /** The words written today; a stale record is dropped the moment the date changes. */
 function dailyWords(): number {
   const today = todayStamp();
-  if (daily.date !== today) daily = { date: today, words: 0 };
+  if (daily.date !== today) {
+    daily = { date: today, words: 0 };
+    pendingDelta = 0;
+    dailyWriteDirty = false;
+  }
   return daily.words;
 }
 
-/** Record a net change of this session's own typing. */
+/** Record a net change of this session's own typing, merging with any newer `localStorage` state. */
 function recordDailyWords(delta: number) {
-  if (!delta) return;
+  if (!delta || !Number.isFinite(delta)) return;
+  const rounded = Math.round(delta);
+  if (!rounded) return;
   const today = todayStamp();
-  const base = daily.date === today ? daily.words : 0;
-  const words = Math.max(0, base + delta);
-  if (words === base && daily.date === today) return;
+  if (daily.date !== today) {
+    pendingDelta = 0;
+  }
+  const stored = readDaily();
+  const base = stored.date === today ? stored.words : 0;
+  pendingDelta += rounded;
+  const words = Math.max(0, base + pendingDelta);
+  if (words === 0) pendingDelta = -base;
   daily = { date: today, words };
+  dailyWriteDirty = true;
   for (const listener of dailyListeners) listener();
   persistDailySoon();
+}
+
+/**
+ * Record a writing-word delta directly from local editor edits.
+ *
+ * Once called by the editor pump, inferred `stats` diffing in `WordCount` is disabled so disk
+ * reloads, agent patches, snapshot restores and cloned-window sync never inflate daily progress.
+ */
+export function recordDailyDelta(delta: number) {
+  externalDeltaSource = true;
+  recordDailyWords(delta);
 }
 
 function subscribeDaily(listener: () => void) {
@@ -113,9 +167,10 @@ function WordCount({ editor, metric, goal, open, toggle }: {
     if (!stats) return;
     const docId = editor.activeDocId;
     const previous = seen.current;
-    seen.current = { docId, count: stats.字数 };
-    if (!previous || previous.docId !== docId) return;
-    recordDailyWords(stats.字数 - previous.count);
+    seen.current = { docId, count: stats.词数 };
+    if (externalDeltaSource || !previous || previous.docId !== docId) return;
+    const delta = stats.词数 - previous.count;
+    if (Math.abs(delta) <= MAX_INFERRED_DELTA) recordDailyWords(delta);
   }, [editor, stats]);
   if (!stats) return null;
   const words = metric === "words";

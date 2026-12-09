@@ -9,7 +9,7 @@ use crate::{
     files,
     folders::{self, Folder, SearchHit, SearchOptions, SearchResult, WorkspaceWatch},
     format,
-    storage::{self, Session},
+    storage::{self, Library, Session},
     text::Text,
     tracking::TrackedFiles,
     windows::{
@@ -21,7 +21,7 @@ use crate::{
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -279,16 +279,22 @@ pub struct FolderReplaceReport {
     pub results: Vec<FolderReplaceFileResult>,
 }
 
-/// Rewrite one file that no viewport currently holds: decode with its own encoding, replace,
-/// encode back with the same encoding and line endings, then swap the bytes in atomically.
-fn replace_on_disk(
-    db: &Connection,
-    doc_id: Option<i64>,
-    path: &Path,
-    regex: &regex::Regex,
-    replacement: &str,
+struct DiskReplacement {
+    text: Text,
+    body: String,
+    encoded: Vec<u8>,
+    replacements: usize,
+}
+
+struct ReplaceSpec<'a> {
+    regex: &'a regex::Regex,
+    replacement: &'a str,
     literal: bool,
-) -> Result<usize> {
+}
+
+/// Decode one disk file with its own encoding, replace matches, encode back with the same
+/// encoding and line endings, and swap the bytes in atomically. Returns `None` when nothing matched.
+fn replace_file_on_disk(path: &Path, spec: &ReplaceSpec<'_>) -> Result<Option<DiskReplacement>> {
     let file = File::open(path)?;
     let mut bytes = Vec::new();
     // Bound the read itself: a file that grows after `metadata` must not be pulled in whole.
@@ -300,15 +306,13 @@ fn replace_on_disk(
         ));
     }
     let text = Text::read(&bytes)?;
-    let (body, replacements) = folders::replace_matches(regex, &text.body, replacement, literal);
+    let (body, replacements) =
+        folders::replace_matches(spec.regex, &text.body, spec.replacement, spec.literal);
     if replacements == 0 {
-        return Ok(0);
+        return Ok(None);
     }
     let encoded = text.encode(&body)?;
-    if let Some(id) = doc_id {
-        // Keep the pre-replacement text as a snapshot before the row and the file move on.
-        archive::save_body_with_meta(db, id, &text.body, "folder-replace", "", false)?;
-    }
+    let body = body.into_owned();
     let parent = path
         .parent()
         .ok_or_else(|| Error::validation("The file has no parent directory"))?;
@@ -316,9 +320,44 @@ fn replace_on_disk(
     temp.write_all(&encoded)?;
     temp.as_file().sync_all()?;
     temp.persist(path).map_err(|error| error.error)?;
+    Ok(Some(DiskReplacement {
+        text,
+        body,
+        encoded,
+        replacements,
+    }))
+}
+
+/// Rewrite one file that no viewport currently holds and, if tracked in SQLite, record a snapshot
+/// and update the database row atomically.
+fn replace_on_disk(
+    db: &mut Connection,
+    doc_id: Option<i64>,
+    path: &Path,
+    spec: &ReplaceSpec<'_>,
+) -> Result<usize> {
+    let Some(DiskReplacement {
+        text,
+        body,
+        encoded,
+        replacements,
+    }) = replace_file_on_disk(path, spec)?
+    else {
+        return Ok(0);
+    };
     if let Some(id) = doc_id {
-        chunks::replace_body(db, id, &body)?;
-        doc_repo::rebind(db, id, path, &encoded, text.encoding)?;
+        let tx = db.transaction()?;
+        // Keep the pre-replacement text as a snapshot before the row moves on.
+        archive::save_body_with_meta(&tx, id, &text.body, "folder-replace", "", false)?;
+        chunks::replace_body(&tx, id, &body)?;
+        doc_repo::clear_stage_receipt(&tx, id)?;
+        doc_repo::rebind(&tx, id, path, &encoded, text.encoding)?;
+        tx.execute(
+            "UPDATE documents SET modified=unixepoch() WHERE id=?1",
+            [id],
+        )?;
+        storage::advance_version(&tx, id, false)?;
+        tx.commit()?;
     }
     Ok(replacements)
 }
@@ -327,52 +366,62 @@ fn replace_in_relative(
     app: &AppHandle,
     db: &mut Connection,
     tracked: &mut TrackedFiles,
-    root: &Path,
+    path: &Path,
     relative: &str,
-    regex: &regex::Regex,
-    request: &FolderReplaceRequest,
+    id: i64,
+    spec: &ReplaceSpec<'_>,
 ) -> Result<FolderReplaceFileResult> {
-    // The one boundary check every replacement passes: `..`, absolute paths, drive letters and
-    // junctions are refused before anything is read or written.
-    let path = folders::document_in_folder(root, Path::new(relative))?;
-    let literal = !request.options.regex;
     let unchanged = |doc_id: Option<i64>, replacements: usize| FolderReplaceFileResult {
         relative: relative.to_owned(),
         replacements,
         doc_id,
         error: None,
     };
-    let Some(id) = doc_repo::find_id_by_path(db, &path)? else {
-        let replacements = replace_on_disk(db, None, &path, regex, &request.replacement, literal)?;
-        return Ok(unchanged(None, replacements));
-    };
     let access = doc_repo::check_open_writable(db, id)?;
     let pending = doc_repo::is_pending(db, id)?;
     if access == OpenAccess::NotOpen && !pending {
-        let replacements =
-            replace_on_disk(db, Some(id), &path, regex, &request.replacement, literal)?;
+        let replacements = replace_on_disk(db, Some(id), path, spec)?;
         return Ok(unchanged(Some(id), replacements));
     }
     if access == OpenAccess::ReadOnly {
         return Err(Error::validation("Document is read-only"));
     }
-    // A snapshot of the pre-replacement body comes first, so the reader can always compare.
-    archive::checkpoint_with_meta(db, id, true, "folder-replace", "", false)?;
     let body = chunks::read_body(db, id)?;
     let (next, replacements) =
-        folders::replace_matches(regex, &body, &request.replacement, literal);
+        folders::replace_matches(spec.regex, &body, spec.replacement, spec.literal);
     if replacements == 0 {
         return Ok(unchanged(Some(id), 0));
     }
-    chunks::replace_body(db, id, &next)?;
-    doc_repo::mark_pending(db, id)?;
-    let version = storage::advance_version(db, id, false)?;
+    let (version, external_hold, agent_hold) = {
+        let tx = db.transaction()?;
+        // A snapshot of the pre-replacement body comes first, so the reader can always compare.
+        archive::checkpoint_with_meta(&tx, id, true, "folder-replace", "", false)?;
+        chunks::replace_body(&tx, id, &next)?;
+        doc_repo::clear_stage_receipt(&tx, id)?;
+        doc_repo::mark_pending(&tx, id)?;
+        let version = storage::advance_version(&tx, id, false)?;
+        let external_hold = doc_repo::has_external_hold(&tx, id)?;
+        let agent_hold = doc_repo::agent_write_held(&tx, id)?;
+        tx.commit()?;
+        (version, external_hold, agent_hold)
+    };
     let mut error = None;
     // Write back to disk only when nothing is holding the file: a conflict or an agent hold keeps
     // the replacement in the library, exactly like an ordinary unsaved edit.
-    if !doc_repo::has_external_hold(db, id)? && !doc_repo::agent_write_held(db, id)? {
-        if let Err(failure) = publish_with_events(app, db, tracked, id, None, false) {
-            error = Some(failure.to_string());
+    if external_hold {
+        error =
+            Some("Replaced in editor, but disk write is held by an external conflict".to_owned());
+    } else if !agent_hold {
+        match publish_with_events(app, db, tracked, id, None, false) {
+            Ok(summary) => {
+                if summary.pending || doc_repo::has_external_hold(db, id)? {
+                    error = Some(
+                        "Replaced in editor, but the file on disk has an external conflict"
+                            .to_owned(),
+                    );
+                }
+            }
+            Err(failure) => error = Some(failure.to_string()),
         }
     }
     // Every open viewport rereads the body the host now holds.
@@ -395,29 +444,107 @@ pub async fn replace_in_folder(
     if request.term.is_empty() {
         return Err("A replacement needs a search term".to_owned());
     }
+    if request.replacement.contains('\0') {
+        return Err(
+            Error::validation("Replacement text must not contain NUL characters").to_string(),
+        );
+    }
+    let replacement = request
+        .replacement
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let regex = folders::compile_pattern(&request.term, &request.options)
         .map_err(|error| error.to_string())?;
+    let literal = !request.options.regex;
+    let relative_paths = request.relative_paths;
     let id = window.label().to_owned();
-    with_library(app, move |app, _, Session { db, tracked }| {
-        app.state::<lifecycle::Coordinator>().ensure_idle()?;
-        let root = workspace(db, &id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let library = app.state::<Library>();
+        let coordinator = app.state::<lifecycle::Coordinator>();
+        let root = library
+            .access(|Session { db, .. }| {
+                coordinator.ensure_idle()?;
+                workspace(db, &id)
+            })
+            .map_err(|error| error.to_string())?;
+
+        let spec = ReplaceSpec {
+            regex: &regex,
+            replacement: &replacement,
+            literal,
+        };
         let mut report = FolderReplaceReport {
             files_changed: 0,
             total_replacements: 0,
-            results: Vec::with_capacity(request.relative_paths.len()),
+            results: Vec::with_capacity(relative_paths.len()),
         };
-        for relative in &request.relative_paths {
-            match replace_in_relative(app, db, tracked, &root, relative, &regex, &request) {
-                Ok(result) => {
-                    if result.replacements > 0 {
+        let mut seen_paths = HashSet::new();
+        let mut seen_invalid = HashSet::new();
+
+        for relative in relative_paths {
+            // The one boundary check every replacement passes: `..`, absolute paths, drive letters
+            // and junctions are refused before anything is read or written.
+            let path = match folders::document_in_folder(&root, Path::new(&relative)) {
+                Ok(canonical) => {
+                    if !seen_paths.insert(folders::root_key(&canonical)) {
+                        continue;
+                    }
+                    canonical
+                }
+                Err(error) => {
+                    if seen_invalid.insert(relative.clone()) {
+                        report.results.push(FolderReplaceFileResult {
+                            relative,
+                            replacements: 0,
+                            doc_id: None,
+                            error: Some(error.to_string()),
+                        });
+                    }
+                    continue;
+                }
+            };
+
+            coordinator
+                .ensure_idle()
+                .map_err(|error| error.to_string())?;
+            enum Step {
+                Tracked(FolderReplaceFileResult),
+                DiskOnly,
+            }
+            let outcome = library.access(|Session { db, tracked }| {
+                coordinator.ensure_idle()?;
+                match doc_repo::find_id_by_path(db, &path)? {
+                    Some(doc_id) => Ok(Step::Tracked(replace_in_relative(
+                        &app, db, tracked, &path, &relative, doc_id, &spec,
+                    )?)),
+                    None => Ok(Step::DiskOnly),
+                }
+            });
+
+            let result = match outcome {
+                Ok(Step::Tracked(file_result)) => Ok(file_result),
+                Ok(Step::DiskOnly) => {
+                    replace_file_on_disk(&path, &spec).map(|replaced| FolderReplaceFileResult {
+                        relative: relative.clone(),
+                        replacements: replaced.map_or(0, |item| item.replacements),
+                        doc_id: None,
+                        error: None,
+                    })
+                }
+                Err(error) => Err(error),
+            };
+
+            match result {
+                Ok(file_result) => {
+                    if file_result.replacements > 0 {
                         report.files_changed += 1;
                     }
-                    report.total_replacements += result.replacements;
-                    report.results.push(result);
+                    report.total_replacements += file_result.replacements;
+                    report.results.push(file_result);
                 }
                 // One unreadable or read-only file must never abort the batch.
                 Err(error) => report.results.push(FolderReplaceFileResult {
-                    relative: relative.clone(),
+                    relative,
                     replacements: 0,
                     doc_id: None,
                     error: Some(error.to_string()),
@@ -427,6 +554,7 @@ pub async fn replace_in_folder(
         Ok(report)
     })
     .await
+    .expect("folder replace aborted")
 }
 
 #[tauri::command(rename_all = "snake_case")]

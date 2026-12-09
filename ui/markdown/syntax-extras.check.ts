@@ -77,6 +77,12 @@ test("callouts: the text after the marker becomes the title", () => {
   assert.equal(calloutMatch("[!NOTE]")?.title, "");
 });
 
+test("callouts: standard multi-line callouts match only the first line", () => {
+  assert.deepEqual(calloutMatch("[!NOTE]\nbody line"), { kind: "note", title: "" });
+  assert.deepEqual(calloutMatch("[!WARNING] 注意\nbody line 1\nbody line 2"), { kind: "warning", title: "注意" });
+  assert.equal(calloutMatch("[!NOTE]tight"), null);
+});
+
 /* ---------------------------------------------------------------- ==highlight== */
 
 test("highlight: a plain ==pair== becomes a mark", () => {
@@ -103,6 +109,24 @@ test("highlight: a lone == is not a pair", () => {
 
 test("highlight: markdown-significant characters inside are escaped", () => {
   assert.equal(applyHighlights("==a < b & c=="), '<mark class="md-highlight">a &lt; b &amp; c</mark>');
+});
+
+test("highlight: multi-line $$...$$ math with == is untouched", () => {
+  const source = "$$\na == b == c\n$$\n\n==outside==";
+  assert.equal(applyHighlights(source), "$$\na == b == c\n$$\n\n<mark class=\"md-highlight\">outside</mark>");
+});
+
+test("highlight: URLs and link destinations containing == are untouched", () => {
+  assert.equal(
+    applyHighlights("see https://example.com/?a==1&b==2 and ==real=="),
+    'see https://example.com/?a==1&b==2 and <mark class="md-highlight">real</mark>',
+  );
+  assert.equal(
+    applyHighlights("[==label==](https://example.com/?a==1&b==2)"),
+    '[<mark class="md-highlight">label</mark>](https://example.com/?a==1&b==2)',
+  );
+  assert.deepEqual(highlightRanges("https://example.com/?a==1&b==2"), []);
+  assert.deepEqual(highlightRanges("[==ok==](https://example.com/?a==1&b==2)"), [{ from: 3, to: 5 }]);
 });
 
 test("highlight: highlightRanges reports the inner text only", () => {
@@ -146,4 +170,13 @@ test("footnotes: the same reference twice keeps one definition", () => {
   const scan = extractFootnotes("a[^x] b[^x]\n\n[^x]: 甲\n");
   assert.equal(scan.footnotes.length, 1);
   assert.equal(scan.body, "a" + footnoteToken(1) + " b" + footnoteToken(1) + "\n\n");
+});
+
+test("footnotes: multi-line $$...$$ math and URLs protect [^1]", () => {
+  const source = "$$\nx[^1]\n$$\n\n[link](https://example.com/[^1]) and prose[^1]\n\n[^1]: real\n";
+  const scan = extractFootnotes(source);
+  assert.equal(scan.footnotes.length, 1);
+  assert.equal(scan.body.includes("$$\nx[^1]\n$$"), true);
+  assert.equal(scan.body.includes("[link](https://example.com/[^1])"), true);
+  assert.equal(scan.body.includes("prose" + footnoteToken(1)), true);
 });

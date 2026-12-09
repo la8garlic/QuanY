@@ -34,7 +34,9 @@ const clientSource: Record<Client, string> = {
 const SOURCE_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 function mcpArgs(setup: McpSetupInfo, permission: Permission, source: string): string[] {
-  const args = ["mcp", "--workspace", setup.workspace_dir];
+  const args = ["mcp"];
+  if (setup.mode === "workspace") args.push("--workspace", setup.workspace_dir);
+  else if (setup.mode === "dev") args.push("--dev");
   if (permission === "read-only") args.push("--read-only");
   if (permission === "publish") args.push("--allow-publish");
   args.push("--source", source);
@@ -55,7 +57,8 @@ function jsonConfig(setup: McpSetupInfo, permission: Permission, source: string)
 
 /** One argument for a Windows command line: quoted only when it would otherwise split. */
 function shellArg(value: string): string {
-  return /^[A-Za-z0-9_\-.:\\/]+$/.test(value) ? value : `"${value}"`;
+  if (/^[A-Za-z0-9_\-.:\\/]+$/.test(value)) return value;
+  return `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, "$1$1")}"`;
 }
 
 function claudeCodeCommand(setup: McpSetupInfo, permission: Permission, source: string): string {

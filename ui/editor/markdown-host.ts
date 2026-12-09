@@ -59,7 +59,7 @@ export class MarkdownHost {
     });
     void this.loading.then(module => {
       if (!this.port.alive(session) || this.port.format(id) !== "md") return;
-      const assetId = session.summary.is_draft ? null : id;
+      const assetId = id;
       const mode = this.port.editMode();
       if (assetId === session.markdownAssetId && mode === session.markdownMode) return;
       session.markdownExt = module.markdownExtension(assetId, mode);

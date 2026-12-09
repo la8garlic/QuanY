@@ -8,7 +8,10 @@
  * window's bundle.
  */
 
+import type { DocId } from "../ipc";
+
 const HEADINGS = ".md-reader-sheet [data-source-line]";
+export const READER_RENDERED_EVENT = "quany-reader-rendered";
 
 /** Heading elements of the reading sheet, in document order (which is source order). */
 function headings(reader: HTMLElement) {
@@ -33,15 +36,25 @@ function flash(target: HTMLElement) {
   flashTimers.set(target, timer);
 }
 
+/** True once `.md-reader` has painted the body of `docId`. */
+export function isReaderRenderedFor(docId: DocId | null): boolean {
+  const reader = document.querySelector<HTMLElement>(".md-reader");
+  if (!reader) return false;
+  return reader.dataset.renderedDoc === (docId === null ? "" : String(docId));
+}
+
 /**
  * Scroll `.md-reader` so the heading on `line` lands in the upper quarter of the page.
  *
  * `false` means the reader is not on screen, or this page has no heading to land on — callers use
  * it to fall back to the editor instead of scrolling a hidden element.
  */
-export function jumpReaderToLine(line: number, smooth = true): boolean {
+export function jumpReaderToLine(line: number, smooth = true, docId?: DocId | null): boolean {
   const reader = document.querySelector<HTMLElement>(".md-reader");
   if (!reader) return false;
+  if (docId !== undefined && reader.dataset.renderedDoc !== (docId === null ? "" : String(docId))) {
+    return false;
+  }
   const entries = headings(reader);
   if (!entries.length) return false;
   // An exact heading wins; otherwise the last one above the requested line is the closest.

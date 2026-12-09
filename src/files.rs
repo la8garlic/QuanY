@@ -1143,7 +1143,7 @@ pub fn remove_scratch_assets(data_dir: &Path, doc_id: i64) -> Result<()> {
 }
 
 /// One plain image file name: no separators, no `..`, and a whitelisted extension.
-fn is_asset_file_name(name: &str) -> bool {
+pub fn is_asset_file_name(name: &str) -> bool {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
         return false;
     }
@@ -1170,20 +1170,100 @@ fn numbered_asset_name(name: &str, attempt: u32) -> String {
     format!("{stem}-{attempt}.{extension}")
 }
 
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode `%XX` UTF-8 escapes so references like `fig%201.png` or `%E5%9B%BE.png` match disk
+/// filenames even when Markdown writers percent-encode spaces or non-ASCII characters.
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut index = 0;
+    let mut pending = Vec::new();
+    let flush = |pending: &mut Vec<u8>, out: &mut String| {
+        if !pending.is_empty() {
+            out.push_str(&String::from_utf8_lossy(pending));
+            pending.clear();
+        }
+    };
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[index + 1]), hex_val(bytes[index + 2])) {
+                pending.push((hi << 4) | lo);
+                index += 3;
+                continue;
+            }
+        }
+        flush(&mut pending, &mut out);
+        if let Some(ch) = input[index..].chars().next() {
+            out.push(ch);
+            index += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    flush(&mut pending, &mut out);
+    out
+}
+
+/// Canonicalize `<dir>/assets` only when it is a real directory inside `dir`, never a symlink
+/// or junction escaping the document folder.
+fn verified_assets_dir(dir: &Path) -> Result<Option<PathBuf>> {
+    let base = match dunce::canonicalize(dir) {
+        Ok(base) => base,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let assets = base.join("assets");
+    let metadata = match fs::symlink_metadata(&assets) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if crate::folders::is_disallowed_reparse_point_with_meta(&assets, &metadata)? {
+        return Err(tr(
+            "图片目录是链接，已拒绝访问。",
+            "The image folder is a link; access was refused.",
+        )
+        .into());
+    }
+    if !metadata.is_dir() {
+        return Ok(None);
+    }
+    let canonical = dunce::canonicalize(&assets)?;
+    if !crate::folders::is_within(&canonical, &base) {
+        return Err(tr(
+            "图片目录不在文档所在文件夹内。",
+            "The image folder is outside the document's folder.",
+        )
+        .into());
+    }
+    Ok(Some(canonical))
+}
+
 /// Every image in `<dir>/assets` that no Markdown body in `dir` mentions.
 ///
-/// The test is deliberately conservative: a name that appears anywhere in any body counts as
-/// referenced, so a shared stem (`img-1.png` inside `img-10.png`) can only ever keep a file,
-/// never delete one that is still in use.
+/// The test is deliberately conservative: a name that appears anywhere in any body (including
+/// case-folded and percent-decoded forms) counts as referenced, so a shared stem (`img-1.png`
+/// inside `img-10.png`) can only ever keep a file, never delete one that is still in use.
 pub fn unused_assets(dir: &Path, bodies: &[String]) -> Result<Vec<String>> {
-    let assets = dir.join("assets");
-    if !assets.is_dir() {
+    let Some(assets) = verified_assets_dir(dir)? else {
         return Ok(Vec::new());
-    }
+    };
     let mut names = Vec::new();
     for entry in fs::read_dir(&assets)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() {
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if crate::folders::is_disallowed_reparse_point_with_meta(&path, &metadata)?
+            || !metadata.is_file()
+        {
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -1195,9 +1275,23 @@ pub fn unused_assets(dir: &Path, bodies: &[String]) -> Result<Vec<String>> {
         names.push(name);
     }
     names.sort();
+    let searchable: Vec<(String, String)> = bodies
+        .iter()
+        .map(|body| {
+            (
+                body.to_lowercase(),
+                percent_decode_lossy(body).to_lowercase(),
+            )
+        })
+        .collect();
     Ok(names
         .into_iter()
-        .filter(|name| !bodies.iter().any(|body| body.contains(name.as_str())))
+        .filter(|name| {
+            let needle = name.to_lowercase();
+            !searchable
+                .iter()
+                .any(|(raw, decoded)| raw.contains(&needle) || decoded.contains(&needle))
+        })
         .collect())
 }
 
@@ -1209,21 +1303,67 @@ pub fn delete_assets(dir: &Path, names: &[String]) -> Result<usize> {
             return Err(tr("图片文件名无效。", "Invalid image file name.").into());
         }
     }
-    let assets = dir.join("assets");
-    if !assets.is_dir() {
+    let Some(assets) = verified_assets_dir(dir)? else {
         return Ok(0);
-    }
-    let assets = dunce::canonicalize(&assets)?;
+    };
     let mut removed = 0;
     for name in names {
         let path = assets.join(name);
-        if !path.is_file() {
-            continue;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if crate::folders::is_disallowed_reparse_point_with_meta(&path, &metadata)?
+            || !metadata.is_file()
+        {
+            return Err(tr(
+                "图片文件是链接，已拒绝删除。",
+                "The image file is a link or not a regular file; deletion was refused.",
+            )
+            .into());
         }
         fs::remove_file(&path)?;
         removed += 1;
     }
     Ok(removed)
+}
+
+/// Rewrite `assets/<old>` references to `assets/<new>` in a single left-to-right pass so
+/// colliding renames such as `(a.png -> a-2.png)` and `(a-2.png -> a-3.png)` never chain.
+pub fn rewrite_asset_references(body: &str, renames: &[(String, String)]) -> Option<String> {
+    if renames.is_empty() || !body.contains("assets/") {
+        return None;
+    }
+    let mut replacements: Vec<(String, String)> = renames
+        .iter()
+        .map(|(old, new)| (format!("assets/{old}"), format!("assets/{new}")))
+        .collect();
+    replacements.sort_by_key(|left| std::cmp::Reverse(left.0.len()));
+
+    let mut out = String::with_capacity(body.len());
+    let mut cursor = 0;
+    let mut changed = false;
+    while let Some(rel) = body[cursor..].find("assets/") {
+        let pos = cursor + rel;
+        out.push_str(&body[cursor..pos]);
+        if let Some((from, to)) = replacements
+            .iter()
+            .find(|(from, _)| body[pos..].starts_with(from.as_str()))
+        {
+            out.push_str(to);
+            cursor = pos + from.len();
+            changed = true;
+        } else {
+            out.push_str("assets/");
+            cursor = pos + "assets/".len();
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&body[cursor..]);
+    Some(out)
 }
 
 /// Move the screenshots of a scratch document into `<target_dir>/assets` on first save.
@@ -1253,10 +1393,22 @@ pub fn adopt_scratch_assets(
         }
     }
     fs::create_dir_all(&destination)?;
+    let canonical_dest = dunce::canonicalize(&destination)?;
+    if !crate::folders::is_within(&canonical_dest, &target) {
+        return Err(tr(
+            "目标图片目录不在文档所在文件夹内。",
+            "The target image folder is outside the document's folder.",
+        )
+        .into());
+    }
     let mut renames = Vec::new();
     for entry in fs::read_dir(&source)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() {
+        let source_path = entry.path();
+        let entry_meta = fs::symlink_metadata(&source_path)?;
+        if crate::folders::is_disallowed_reparse_point_with_meta(&source_path, &entry_meta)?
+            || !entry_meta.is_file()
+        {
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -1265,44 +1417,68 @@ pub fn adopt_scratch_assets(
         if !is_asset_file_name(&name) {
             continue;
         }
-        let bytes = fs::read(entry.path())?;
-        let mut chosen = Some(name.clone());
+        let bytes = fs::read(&source_path)?;
         let mut attempt = 1u32;
-        while let Some(candidate_name) = chosen.clone() {
-            let candidate = destination.join(&candidate_name);
-            if !candidate.try_exists()? {
-                break;
-            }
-            if fs::read(&candidate).is_ok_and(|existing| existing == bytes) {
-                // The very same image is already there: adopt it and drop the scratch copy.
-                chosen = None;
-                break;
+        let mut candidate_name = name.clone();
+        let mut renamed_to = None;
+        loop {
+            let candidate = canonical_dest.join(&candidate_name);
+            if let Ok(metadata) = fs::symlink_metadata(&candidate) {
+                if crate::folders::is_disallowed_reparse_point_with_meta(&candidate, &metadata)? {
+                    return Err(tr(
+                        "目标图片文件是链接，已拒绝写入。",
+                        "The target image file is a link; writing was refused.",
+                    )
+                    .into());
+                }
+                if metadata.is_file()
+                    && fs::read(&candidate).is_ok_and(|existing| existing == bytes)
+                {
+                    // The very same image is already there: adopt it and drop the scratch copy.
+                    break;
+                }
+            } else {
+                match File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(mut file) => {
+                        let written = file.write_all(&bytes).and_then(|()| file.sync_all());
+                        drop(file);
+                        if let Err(error) = written {
+                            let _ = fs::remove_file(&candidate);
+                            return Err(error.into());
+                        }
+                        if fs::read(&candidate)? != bytes {
+                            let _ = fs::remove_file(&candidate);
+                            return Err(tr(
+                                "迁入图片校验失败，已保留暂存副本。",
+                                "The copied image failed verification; the scratch copy was kept.",
+                            )
+                            .into());
+                        }
+                        if candidate_name != name {
+                            renamed_to = Some(candidate_name);
+                        }
+                        break;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
             attempt = attempt.saturating_add(1);
-            chosen = (attempt <= 32).then(|| numbered_asset_name(&name, attempt));
-            if chosen.is_none() {
+            if attempt > 32 {
                 return Err(tr(
                     "目标图片目录中同名文件过多。",
                     "Too many files with that name in the target image folder.",
                 )
                 .into());
             }
+            candidate_name = numbered_asset_name(&name, attempt);
         }
-        let Some(chosen) = chosen else {
-            fs::remove_file(entry.path())?;
-            continue;
-        };
-        let path = destination.join(&chosen);
-        fs::write(&path, &bytes)?;
-        if fs::read(&path)? != bytes {
-            return Err(tr(
-                "迁入图片校验失败，已保留暂存副本。",
-                "The copied image failed verification; the scratch copy was kept.",
-            )
-            .into());
-        }
-        fs::remove_file(entry.path())?;
-        if chosen != name {
+        fs::remove_file(&source_path)?;
+        if let Some(chosen) = renamed_to {
             renames.push((name, chosen));
         }
     }
@@ -2415,5 +2591,57 @@ mod scratch_asset_tests {
         assert!(dir.join("assets").join("used.png").is_file());
         assert!(dir.join("assets").join("shared.png").is_file());
         Ok(())
+    }
+
+    #[test]
+    fn unused_assets_matches_case_insensitively_and_percent_encoded() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("book");
+        fs::create_dir_all(dir.join("assets"))?;
+        for name in ["hero.png", "fig 1.png", "图.png", "orphan.png"] {
+            fs::write(dir.join("assets").join(name), PNG)?;
+        }
+        let bodies = vec![
+            "![](assets/Hero.PNG)\n![](assets/fig%201.png)\n![](assets/%E5%9B%BE.png)".to_owned(),
+        ];
+        assert_eq!(unused_assets(&dir, &bodies)?, vec!["orphan.png".to_owned()]);
+        Ok(())
+    }
+
+    #[test]
+    fn unused_and_delete_assets_refuse_junction_escape() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("book");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("secret.png"), PNG)?;
+
+        let assets_junction = dir.join("assets");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&assets_junction)
+            .arg(&outside)
+            .status()?;
+        if status.success() {
+            assert!(unused_assets(&dir, &[]).is_err());
+            assert!(delete_assets(&dir, &["secret.png".to_owned()]).is_err());
+            assert!(outside.join("secret.png").is_file());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_asset_references_never_chains_colliding_renames() {
+        let renames = vec![
+            ("a.png".to_owned(), "a-2.png".to_owned()),
+            ("a-2.png".to_owned(), "a-3.png".to_owned()),
+        ];
+        let body = "first ![](assets/a.png) second ![](assets/a-2.png) keep ![](assets/b.png)";
+        let rewritten = rewrite_asset_references(body, &renames).expect("body should change");
+        assert_eq!(
+            rewritten,
+            "first ![](assets/a-2.png) second ![](assets/a-3.png) keep ![](assets/b.png)"
+        );
     }
 }

@@ -8,7 +8,7 @@
 @media print {
   /* `!important` is required because applyTheme() writes the live theme inline on :root, which
      would otherwise print light-theme text on white paper in dark mode. */
-  :root { color-scheme: light; --canvas: #fff !important; --chrome: #fff !important; --ink: #000 !important; --muted: #333 !important; --subtle: #444 !important; --accent: #000 !important; --accent-soft: transparent !important; }
+  :root { color-scheme: light; --canvas: #fff !important; --chrome: #fff !important; --surface: #f5f5f5 !important; --surface-2: #eee !important; --line: #ddd !important; --border: #ddd !important; --ink: #000 !important; --muted: #333 !important; --subtle: #444 !important; --accent: #000 !important; --accent-soft: transparent !important; }
   html, body, #root { height: auto; overflow: visible; }
   body { background: #fff; color: #000; user-select: text; }
   /* Every piece of chrome is marked with `data-chrome` in the markup, so one rule hides the
@@ -34,6 +34,7 @@
      keeps printing exactly as before. */
   #md-print-sheet:not(:empty) { display: block; }
   body:has(#md-print-sheet:not(:empty)) .writing { display: none !important; }
+  body:has(#md-print-sheet:not(:empty)) .md-split-pane { display: none !important; }
   #md-print-sheet .md-reader-sheet { width: auto; padding: 0; color: #000; }
   #md-print-sheet .md-callout { background: transparent !important; border-color: #000 !important; }
 }

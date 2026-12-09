@@ -9,6 +9,7 @@
 import { syntaxTree } from "@codemirror/language";
 import type { EditorState } from "@codemirror/state";
 import type { DocumentExtension } from "../formats";
+import { closesFence, openFence, type Fence } from "../markdown-syntax";
 
 /**
  * A bare link in running text. The closing brackets and quotes are excluded because a URL that
@@ -132,9 +133,20 @@ export function findAnchorLine(text: string, heading: string): number | null {
   const target = normalizeHeading(heading);
   if (!target) return null;
   const lines = text.split("\n");
+  let fence: Fence | null = null;
   let loose: number | null = null;
   for (let index = 0; index < lines.length; index++) {
-    const match = /^\s{0,3}#{1,6}\s+(.+)$/.exec(lines[index]!);
+    const line = lines[index]!.replace(/\r$/, "");
+    if (fence !== null) {
+      if (closesFence(line, fence)) fence = null;
+      continue;
+    }
+    const opened = openFence(line);
+    if (opened !== null) {
+      fence = opened;
+      continue;
+    }
+    const match = /^\s{0,3}#{1,6}\s+(.+)$/.exec(line);
     if (!match) continue;
     const title = normalizeHeading(match[1]!);
     if (!title) continue;

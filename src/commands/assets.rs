@@ -68,6 +68,27 @@ pub async fn open_document_location(
     .await
 }
 
+/// Windows reserved DOS device stems that cannot safely name an exported file.
+fn is_reserved_device_name(name: &str) -> bool {
+    let device = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    matches!(
+        device.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].into_iter().any(|prefix| {
+        device.strip_prefix(prefix).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    })
+}
+
 /// A file name the save dialog can show: no path separators, no control characters, `.html` last.
 fn export_file_name(suggested: &str) -> String {
     let cleaned: String = suggested
@@ -77,16 +98,25 @@ fn export_file_name(suggested: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim();
-    let base = if trimmed.is_empty() {
-        "quany-export"
+    let lower = trimmed.to_ascii_lowercase();
+    let (stem, has_html_ext) = if lower.ends_with(".html") {
+        (&trimmed[..trimmed.len() - 5], true)
+    } else if lower.ends_with(".htm") {
+        (&trimmed[..trimmed.len() - 4], true)
     } else {
-        trimmed
+        (trimmed, false)
     };
-    let lower = base.to_ascii_lowercase();
-    if lower.ends_with(".html") || lower.ends_with(".htm") {
-        base.to_owned()
+    let stem_clean = stem.trim();
+    if stem_clean.is_empty()
+        || stem_clean.trim_matches('.').is_empty()
+        || is_reserved_device_name(stem_clean)
+    {
+        return "quany-export.html".to_owned();
+    }
+    if has_html_ext {
+        trimmed.to_owned()
     } else {
-        format!("{base}.html")
+        format!("{trimmed}.html")
     }
 }
 
@@ -119,17 +149,24 @@ pub async fn export_html_file(
     if path.extension().is_none() {
         path.set_extension("html");
     }
-    let parent = path
-        .parent()
-        .ok_or("The chosen path has no parent directory")?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
-    temp.write_all(html.as_bytes())
-        .map_err(|error| error.to_string())?;
-    temp.as_file()
-        .sync_all()
-        .map_err(|error| error.to_string())?;
-    temp.persist(&path)
-        .map_err(|error| error.error.to_string())?;
+    let out_path = path.clone();
+    tauri::async_runtime::spawn_blocking(move || -> std::result::Result<(), String> {
+        let parent = out_path
+            .parent()
+            .ok_or_else(|| "The chosen path has no parent directory".to_owned())?;
+        let mut temp =
+            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+        temp.write_all(html.as_bytes())
+            .map_err(|error| error.to_string())?;
+        temp.as_file()
+            .sync_all()
+            .map_err(|error| error.to_string())?;
+        temp.persist(&out_path)
+            .map_err(|error| error.error.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     Ok(Some(path.display().to_string()))
 }
 
@@ -148,6 +185,28 @@ mod tests {
     fn export_name_drops_path_separators() {
         assert_eq!(export_file_name("../../etc/passwd"), "....etcpasswd.html");
         assert_eq!(export_file_name("a:b*c?d"), "abcd.html");
+    }
+
+    #[test]
+    fn export_name_guards_empty_stems_and_reserved_device_names() {
+        assert_eq!(export_file_name(".html"), "quany-export.html");
+        assert_eq!(export_file_name(" .HTM "), "quany-export.html");
+        assert_eq!(export_file_name("..."), "quany-export.html");
+        for reserved in [
+            "CON",
+            "con.html",
+            "NUL.htm",
+            "prn",
+            "aux",
+            "COM1",
+            "lpt9.html",
+        ] {
+            assert_eq!(
+                export_file_name(reserved),
+                "quany-export.html",
+                "{reserved}"
+            );
+        }
     }
 }
 
@@ -293,7 +352,23 @@ pub async fn delete_unused_assets(
     let id = window.label().to_owned();
     with_library(app, move |_, _, Session { db, tracked }| {
         let dir = markdown_dir(db, tracked, &id, doc_id)?;
-        files::delete_assets(&dir, &names)
+        if !documents::is_document_writable(db, &id, doc_id)? {
+            return Err("Cannot delete images from a read-only tab".into());
+        }
+        for name in &names {
+            if !files::is_asset_file_name(name) {
+                return Err("Invalid image file name".into());
+            }
+        }
+        let unused: std::collections::HashSet<String> =
+            files::unused_assets(&dir, &markdown_bodies(db, &dir)?)?
+                .into_iter()
+                .collect();
+        let safe_names: Vec<String> = names
+            .into_iter()
+            .filter(|name| unused.contains(name))
+            .collect();
+        files::delete_assets(&dir, &safe_names)
     })
     .await
 }

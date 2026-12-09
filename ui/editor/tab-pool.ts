@@ -8,6 +8,7 @@
 import { isolateHistory } from "@codemirror/commands";
 import { Text, Transaction, type ChangeSet, type StateEffect, type TransactionSpec } from "@codemirror/state";
 import { EditorView, type ViewUpdate } from "@codemirror/view";
+import { recordDailyDelta } from "../components/status-bar";
 import { snapshotDiff } from "../diff";
 import { documentExtension, type DocumentExtension } from "../formats";
 import { t } from "../i18n";
@@ -19,7 +20,7 @@ import type { Preferences } from "../preferences";
 import { chordKey } from "../shortcut-chords";
 import { manuscriptStats } from "../statistics";
 import { cleanPastedText } from "../text-tools";
-import { remoteSync, writingConfiguration, writingState } from "../writing";
+import { clearFindHighlightEffect, remoteSync, setFindScope, writingConfiguration, writingState } from "../writing";
 import { ConflictStore } from "./conflict-store";
 import { detectLinkTargetAt, findAnchorLine, type LinkTarget } from "./context-detect";
 import { EditorPump } from "./editor-pump";
@@ -113,13 +114,24 @@ export class TabPool implements EditorPort {
       restoring: () => this.isRestoring(),
       capture: session => this.captureViewport(session),
       bookmark: session => this.scheduleBookmark(session),
-      localEdit: (session, update) => this.sync.localEdit(session, update),
+      localEdit: (session, update) => {
+        this.sync.localEdit(session, update);
+        if (!this.passive) {
+          let delta = 0;
+          for (const tr of update.transactions) {
+            if (!tr.docChanged || tr.annotation(remoteSync) || tr.isUserEvent("input.restore")) continue;
+            delta += manuscriptStats(tr.state).词数 - manuscriptStats(tr.startState).词数;
+          }
+          if (delta !== 0) recordDailyDelta(delta);
+        }
+      },
       statsWanted: () => this.notify(this.statsListeners),
       bodyWanted: () => this.notify(this.bodyListeners),
       bodySubscribed: () => this.bodyListeners.size > 0,
       cursorWanted: () => this.notify(this.cursorListeners),
       cursorSubscribed: () => this.cursorListeners.size > 0,
     });
+    if (!this.passive) recordDailyDelta(0);
     this.view.scrollDOM.addEventListener("scroll", this.pump.onScroll, { passive: true });
     this.view.contentDOM.addEventListener("paste", this.onPaste, true);
     // Capture phase, so the clean paste claims Ctrl+Shift+V before CodeMirror's own keymap and
@@ -300,6 +312,16 @@ export class TabPool implements EditorPort {
   prepareExit(request: FlushRequest) { return this.sync.prepareExit(request); }
   finishExit(requestId: number) { this.sync.finishExit(requestId); }
 
+  /** Stage and publish any dirty open sessions so folder-wide replacements read current text. */
+  async flushAllDirty(): Promise<void> {
+    if (this.passive) return;
+    for (const session of this.cache.all()) {
+      if (this.sync.hasPending(session.tabId) || (session.summary.pending && session.summary.path)) {
+        await this.sync.flush(session);
+      }
+    }
+  }
+
   /* ------------------------------------------------------------ session cache */
 
   /** Line shown as the faint locator next to a multi-view tab. */
@@ -390,8 +412,8 @@ export class TabPool implements EditorPort {
     void (async () => {
       const opened = await ipc.openRelativeDocument(docId, target.path);
       if (!target.anchor) return;
-      const data = await ipc.readDocument(opened);
-      const line = findAnchorLine(data.body, target.anchor);
+      const body = this.bodyFor(opened)?.toString() ?? (await ipc.readDocument(opened)).body;
+      const line = findAnchorLine(body, target.anchor);
       if (line === null) return;
       await ipc.jumpWindowLine(desktop.label, opened, line);
     })().catch(error => this.onError(error, docId));
@@ -540,6 +562,7 @@ export class TabPool implements EditorPort {
       if (!this.passive && session && session.docId === previous.docId && this.sync.hasPending(previous.tabId)) {
         void this.sync.stageOnly(previous).catch(error => this.onError(error, previous.docId));
       }
+      this.dispatchEffects(previous, [clearFindHighlightEffect(), setFindScope.of(null)]);
     }
     this.visible = null;
     const token = ++this.scrollRestoreToken;

@@ -193,6 +193,10 @@ export function App() {
   const externalCompare = useMemo(() => diskCompare !== null && diskCompare === activeId
     ? { title: t("磁盘文件", "Disk file"), load: () => ipc.readDocumentDiskBody(diskCompare) }
     : undefined, [diskCompare, activeId]);
+  // Leaving the snapshot panel (Esc, switching overlays, closing) always clears disk-compare mode.
+  useEffect(() => {
+    if (overlays.control !== "snapshots") setDiskCompare(null);
+  }, [overlays.control]);
   // Leaving a `.md` tab must never strand the reader over a plain-text document.
   useEffect(() => { if (!markdownActive) overlays.setReading(false); }, [markdownActive, overlays]);
   // A scroll position belongs to one document and one visit: a new tab, or leaving the reader,
@@ -227,8 +231,8 @@ export function App() {
     run(async () => {
       const opened = await ipc.openRelativeDocument(activeId, path);
       if (!anchor) return;
-      const data = await ipc.readDocument(opened);
-      const line = findAnchorLine(data.body, anchor);
+      const body = editor.bodyFor(opened)?.toString() ?? (await ipc.readDocument(opened)).body;
+      const line = findAnchorLine(body, anchor);
       if (line === null) return;
       await ipc.jumpWindowLine(desktop.label, opened, line);
     }, activeId);
@@ -481,6 +485,7 @@ export function App() {
   useHotkeys({
     layout, currentPrefs, overlays, actions, pool, host, zoom,
     toggleFocusMode, openAdjacent: direction => run(() => openAdjacent(direction)), activate,
+    print: () => run(printDocument),
   });
   /** Escape falls through to the document: the review pill, then the reader, then the editor. */
   overlays.fallbacks.current = {
@@ -621,18 +626,18 @@ export function App() {
             }} close={() => { setDiskCompare(null); overlays.closeControl(); }} />}
           {overlays.control === "layouts" && <Layouts close={overlays.closeControl} />}
           {overlays.find && active && !overlays.reading && <FindBar view={editor!.view} request={overlays.find} close={overlays.closeFind}
-            subscribeBody={editor!.subscribeBody} subscribeMeta={editor!.subscribeMeta} />}
+            subscribeBody={editor!.subscribeBody} subscribeMeta={editor!.subscribeMeta} tabId={activeTabId} />}
         </Suspense>
         {overlays.convert !== null && <ConvertCard docId={overlays.convert} editor={editor!} run={run} save={save} close={overlays.closeConvert} />}
         {diskConflict && <DiskConflictBanner conflict={diskConflict} editor={editor!} run={run} save={save}
-          compare={() => { setDiskCompare(diskConflict.doc_id); overlays.openControl("snapshots"); }}
+          compare={() => { setDiskCompare(diskConflict.doc_id); overlays.showControl("snapshots"); }}
           dismiss={() => editor!.dismissConflict(diskConflict.doc_id)} />}
         {notice && !diskConflict && <NoticeBanner notice={notice} editor={editor!} run={run} save={save} close={() => setNotice(null)} />}
         {toast && <ToastNote message={toast} />}
         {remoteChanges?.showPill && !overlays.reading && activeTabId !== null && (
           <RemotePill changes={remoteChanges} editor={editor!} tabId={activeTabId} docId={activeId}
             readOnly={Boolean(active?.readOnly)} run={run}
-            compare={() => { setDiskCompare(null); overlays.openControl("snapshots"); }} />
+            compare={() => { setDiskCompare(null); overlays.showControl("snapshots"); }} />
         )}
       </section>
       {editor && <StatusBar editor={editor} active={active} metric={prefs.status_metric} goal={prefs.daily_word_goal} activeFormat={activeFormat}
@@ -669,7 +674,8 @@ export function App() {
             }} />
         )}
         {layout && overlays.control === "folder-search" && <FolderSearch key={searchSeed} folder={layout.folder} initialQuery={searchSeed}
-          choose={chooseFolder} browse={() => overlays.openControl("hub")} open={openHit} close={overlays.closeControl} />}
+          choose={chooseFolder} browse={() => overlays.openControl("hub")} open={openHit} close={overlays.closeControl}
+          flushBeforeReplace={() => editor ? editor.flushAllDirty() : Promise.resolve()} />}
         {overlays.deleteTarget && <DeleteFile target={overlays.deleteTarget}
           close={overlays.closeDelete} confirm={() => {
             // Only the command catalog opens this, and it always carries an open document id.

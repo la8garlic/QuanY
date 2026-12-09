@@ -54,13 +54,14 @@ pub fn save_body_with_meta(
         "INSERT INTO revisions(doc_id,body,written,label,source,pinned)
         SELECT id,?2,modified,?3,?4,?5 FROM documents WHERE id=?1
         AND NOT EXISTS (SELECT 1 FROM revisions WHERE doc_id=?1 AND seq=
-            (SELECT max(seq) FROM revisions WHERE doc_id=?1) AND body=?2)",
+            (SELECT max(seq) FROM revisions WHERE doc_id=?1)
+            AND body=?2 AND label=?3 AND source=?4 AND pinned=?5)",
         params![id, body, label, source, pinned],
     )?;
     if inserted > 0 {
         db.execute(
             "DELETE FROM revisions WHERE doc_id=?1 AND pinned=0 AND seq NOT IN
-            (SELECT seq FROM revisions WHERE doc_id=?1 ORDER BY seq DESC LIMIT ?2)",
+            (SELECT seq FROM revisions WHERE doc_id=?1 AND pinned=0 ORDER BY seq DESC LIMIT ?2)",
             params![id, RETENTION],
         )?;
     }
@@ -232,6 +233,67 @@ mod tests {
             assert_eq!(revisions[0].source, "agent:claude");
             assert!(!revisions[0].pinned);
             assert!(revisions[0].label.is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn milestone_with_identical_body_is_recorded_when_metadata_differs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        library.access(|Session { db, .. }| {
+            let id = insert_scratch(db)?;
+            chunks::replace_body(db, id, "同文稿")?;
+            save_body_with_meta(db, id, "同文稿", "auto", "", false)?;
+            save_body_with_meta(db, id, "同文稿", "manual", "第一卷定稿", true)?;
+            // Exact duplicate of the latest row (body + all metadata) is still skipped.
+            save_body_with_meta(db, id, "同文稿", "manual", "第一卷定稿", true)?;
+
+            let revisions = list(db, id)?;
+            assert_eq!(revisions.len(), 2);
+            assert_eq!(revisions[0].label, "第一卷定稿");
+            assert_eq!(revisions[0].source, "manual");
+            assert!(revisions[0].pinned);
+            assert_eq!(revisions[1].source, "auto");
+            assert!(revisions[1].label.is_empty());
+            assert!(!revisions[1].pinned);
+            assert_eq!(read(db, id, revisions[0].seq)?, "同文稿");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn pinned_snapshots_do_not_consume_unpinned_retention_quota() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path(), dir.path(), false)?;
+        library.access(|Session { db, .. }| {
+            let id = insert_scratch(db)?;
+            for index in 0..RETENTION {
+                let body = format!("自动稿 {index}");
+                chunks::replace_body(db, id, &body)?;
+                save_body_with_meta(db, id, &body, "auto", "", false)?;
+            }
+            for index in 0..45 {
+                let body = format!("里程碑 {index}");
+                chunks::replace_body(db, id, &body)?;
+                save_body_with_meta(db, id, &body, "manual", "定稿", true)?;
+            }
+
+            let revisions = list(db, id)?;
+            let pinned = revisions.iter().filter(|revision| revision.pinned).count();
+            let unpinned = revisions.iter().filter(|revision| !revision.pinned).count() as i64;
+            assert_eq!(pinned, 45);
+            assert_eq!(unpinned, RETENTION);
+
+            // Adding one more unpinned snapshot trims only the oldest unpinned row.
+            chunks::replace_body(db, id, "新自动稿")?;
+            save_body_with_meta(db, id, "新自动稿", "auto", "", false)?;
+            let after = list(db, id)?;
+            assert_eq!(after.iter().filter(|revision| revision.pinned).count(), 45);
+            assert_eq!(
+                after.iter().filter(|revision| !revision.pinned).count() as i64,
+                RETENTION
+            );
             Ok(())
         })
     }

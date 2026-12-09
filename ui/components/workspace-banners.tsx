@@ -146,8 +146,8 @@ export function RemotePill({ changes, editor, tabId, docId, readOnly, compare, r
 } & Pick<BannerActions, "run">) {
   const agent = changes.origin === "agent";
   const hunk = changes.activeHunk;
-  /** One representative line of the hunk, when there is anything to show. */
-  const preview = hunk && (hunk.originalPreview || hunk.insertedPreview) ? hunk : null;
+  /** One representative line of the hunk, only when an agent hunk is still cleanly revertable. */
+  const preview = agent && hunk?.canRevert && (hunk.originalPreview || hunk.insertedPreview) ? hunk : null;
   return (
     <aside className={"remote-changes-pill" + (agent ? " is-agent" : "")} data-chrome role="status">
       <span className="remote-changes-text">{remoteChangeLabel(changes)}</span>

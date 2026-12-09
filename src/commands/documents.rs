@@ -142,7 +142,7 @@ pub async fn publish_document(
         let summary =
             publish_with_events(app, db, tracked, doc_id, destination.as_deref(), automatic)?;
         if was_draft && !summary.is_draft {
-            adopt_scratch_assets(app, db, tracked, doc_id, &summary)?;
+            return adopt_scratch_assets(app, db, tracked, doc_id, summary);
         }
         Ok(summary)
     })
@@ -152,20 +152,20 @@ pub async fn publish_document(
 /// Move a freshly named draft's pasted screenshots beside its new file.
 ///
 /// A screenshot that would collide with a different image in the target folder is stored under a
-/// numbered name, and every body reference is rewritten in one step so no `![](assets/…)` can
-/// ever point at the wrong picture.
+/// numbered name, and every body reference is rewritten in a single pass so no `![](assets/…)`
+/// can ever point at the wrong picture or chain-replace an earlier rename.
 fn adopt_scratch_assets(
     app: &AppHandle,
     db: &mut rusqlite::Connection,
     tracked: &mut TrackedFiles,
     doc_id: i64,
-    summary: &DocumentSummary,
-) -> Result<()> {
+    summary: DocumentSummary,
+) -> Result<DocumentSummary> {
     let Some(path) = summary.path.as_deref() else {
-        return Ok(());
+        return Ok(summary);
     };
     let Some(directory) = Path::new(path).parent() else {
-        return Ok(());
+        return Ok(summary);
     };
     let root = app
         .state::<crate::runtime::RuntimeProfile>()
@@ -173,23 +173,19 @@ fn adopt_scratch_assets(
         .clone();
     let renames = files::adopt_scratch_assets(&root, doc_id, directory)?;
     if renames.is_empty() {
-        return Ok(());
+        return Ok(summary);
     }
-    let mut body = chunks::read_body(db, doc_id)?;
-    let mut changed = false;
-    for (old, new) in &renames {
-        let from = format!("assets/{old}");
-        if body.contains(&from) {
-            body = body.replace(&from, &format!("assets/{new}"));
-            changed = true;
-        }
-    }
-    if changed {
-        chunks::replace_body(db, doc_id, &body)?;
-        // Put the rewritten references on disk too, with the document's own encoding.
-        files::publish(db, tracked, doc_id, None)?;
-    }
-    Ok(())
+    let body = chunks::read_body(db, doc_id)?;
+    let Some(rewritten) = files::rewrite_asset_references(&body, &renames) else {
+        return Ok(summary);
+    };
+    chunks::replace_body(db, doc_id, &rewritten)?;
+    let version = storage::advance_version(db, doc_id, false)?;
+    // Put the rewritten references on disk too, with the document's own encoding.
+    let updated_summary = files::publish(db, tracked, doc_id, None)?;
+    emit_document_reload(app, db, doc_id, version)?;
+    emit_metadata(app, db, &updated_summary)?;
+    Ok(updated_summary)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -488,7 +484,7 @@ pub async fn publish_named_draft(
             }
         };
         let summary = files::publish(db, tracked, doc_id, Some(&folder.join(name)))?;
-        adopt_scratch_assets(app, db, tracked, doc_id, &summary)?;
+        let summary = adopt_scratch_assets(app, db, tracked, doc_id, summary)?;
         emit_metadata(app, db, &summary)?;
         Ok(summary)
     })
@@ -561,6 +557,56 @@ pub async fn update_revision_meta(
     .await
 }
 
+const MAX_DISK_READ: u64 = 20 * 1024 * 1024;
+
+fn read_bounded_disk_body(path: &Path) -> Result<String> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    if folders::is_disallowed_reparse_point_with_meta(path, &metadata)? {
+        return Err(tr(
+            "符号链接和目录联接不能在此读取。",
+            "Symlinks and junctions cannot be read here.",
+        )
+        .into());
+    }
+    if !metadata.is_file() {
+        return Err(tr("目标不是普通文件。", "The target is not a regular file.").into());
+    }
+    if metadata.len() > MAX_DISK_READ {
+        return Err(tr(
+            "磁盘文件超过 20 MiB 上限，无法加载对比。",
+            "The file on disk exceeds the 20 MiB limit.",
+        )
+        .into());
+    }
+    let read_once = || -> std::io::Result<Vec<u8>> {
+        let file = std::fs::File::options()
+            .read(true)
+            .share_mode(1 | 4)
+            .open(path)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_DISK_READ + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let bytes = match read_once() {
+        Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            read_once()?
+        }
+        result => result?,
+    };
+    if bytes.len() as u64 > MAX_DISK_READ {
+        return Err(tr(
+            "磁盘文件超过 20 MiB 上限，无法加载对比。",
+            "The file on disk exceeds the 20 MiB limit.",
+        )
+        .into());
+    }
+    Ok(Text::read(&bytes)?.body)
+}
+
 /// The body of a linked document as it stands on disk right now, decoded with its own encoding.
 ///
 /// A read-only preview for the "compare with disk" panel: it never stages, never writes, and
@@ -574,14 +620,34 @@ pub async fn read_document_disk_body(
 ) -> Ipc<String> {
     windows::require_editor(&window)?;
     let id = window.label().to_owned();
-    with_library(app, move |_, _, Session { db, tracked }| {
+    let path = with_library(app, move |_, _, Session { db, tracked }| {
         // The document must be open in this window, and it must still own a file on disk.
         session::require(db, &id)?.tab_position(doc_id)?;
-        let path = tracked
+        tracked
             .save_path(db, doc_id)?
-            .ok_or("This document has no file on disk to compare against")?;
-        let raw = std::fs::read(&path)?;
-        Ok(Text::read(&raw)?.body)
+            .ok_or_else(|| "This document has no file on disk to compare against".into())
     })
-    .await
+    .await?;
+    tauri::async_runtime::spawn_blocking(move || read_bounded_disk_body(&path).map_err(Into::into))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[cfg(test)]
+mod disk_read_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_disk_read_rejects_oversize_and_reads_valid_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let small = dir.path().join("note.md");
+        std::fs::write(&small, "# 标题\r\n正文")?;
+        assert_eq!(read_bounded_disk_body(&small)?, "# 标题\n正文");
+
+        let huge = dir.path().join("huge.txt");
+        let file = std::fs::File::create(&huge)?;
+        file.set_len(MAX_DISK_READ + 1)?;
+        assert!(read_bounded_disk_body(&huge).is_err());
+        Ok(())
+    }
 }

@@ -12,7 +12,8 @@ use super::Ipc;
 use crate::{events::valid_source, runtime::RuntimeProfile, windows};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::Read,
+    fs::OpenOptions,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -81,17 +82,13 @@ pub struct PipeListing {
     pub exists: bool,
 }
 
-/// A row exactly as it is written in the file, before any validation.
-#[derive(Deserialize)]
+/// A row extracted from `pipes.json`, before semantic validation.
 struct RawPipe {
     id: String,
     name: String,
     command: String,
-    #[serde(default)]
     args: Vec<String>,
-    #[serde(default)]
     timeout_ms: Option<u64>,
-    #[serde(default)]
     formats: Option<Vec<String>>,
 }
 
@@ -206,15 +203,10 @@ fn scan_pipes(path: &Path) -> (Vec<PipeConfig>, Vec<PipeIssue>) {
             .get("id")
             .and_then(|value| value.as_str())
             .map(str::to_owned);
-        let raw: RawPipe = match serde_json::from_value(row) {
+        let raw = match parse_raw_pipe(row) {
             Ok(raw) => raw,
-            Err(error) => {
-                note(
-                    &mut issues,
-                    Some(index),
-                    id.as_deref(),
-                    format!("This entry is not a pipe object: {error}"),
-                );
+            Err(message) => {
+                note(&mut issues, Some(index), id.as_deref(), message);
                 continue;
             }
         };
@@ -224,6 +216,67 @@ fn scan_pipes(path: &Path) -> (Vec<PipeConfig>, Vec<PipeIssue>) {
         }
     }
     (pipes, issues)
+}
+
+/// Extract a pipe row from raw JSON without ever echoing `command` or `args` into errors.
+fn parse_raw_pipe(row: serde_json::Value) -> Result<RawPipe, String> {
+    let serde_json::Value::Object(mut map) = row else {
+        return Err("This entry is not a JSON object".to_owned());
+    };
+    let take_required_string = |map: &mut serde_json::Map<String, serde_json::Value>,
+                                key: &str|
+     -> Result<String, String> {
+        match map.remove(key) {
+            Some(serde_json::Value::String(value)) => Ok(value),
+            Some(_) => Err(format!("The pipe `{key}` must be a string")),
+            None => Err(format!("The pipe is missing its `{key}` field")),
+        }
+    };
+    let id = take_required_string(&mut map, "id")?;
+    let name = take_required_string(&mut map, "name")?;
+    let command = take_required_string(&mut map, "command")?;
+    let args = match map.remove("args") {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(items)) => items
+            .into_iter()
+            .map(|item| match item {
+                serde_json::Value::String(value) => Ok(value),
+                _ => Err("The pipe `args` must be an array of strings".to_owned()),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err("The pipe `args` must be an array of strings".to_owned()),
+    };
+    let timeout_ms =
+        match map.remove("timeout_ms") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Number(number)) => Some(number.as_u64().ok_or_else(|| {
+                "The pipe `timeout_ms` must be a non-negative integer".to_owned()
+            })?),
+            Some(_) => {
+                return Err("The pipe `timeout_ms` must be a non-negative integer".to_owned());
+            }
+        };
+    let formats = match map.remove("formats") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(items)) => Some(
+            items
+                .into_iter()
+                .map(|item| match item {
+                    serde_json::Value::String(value) => Ok(value),
+                    _ => Err("The pipe `formats` must be an array of strings".to_owned()),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Some(_) => return Err("The pipe `formats` must be an array of strings".to_owned()),
+    };
+    Ok(RawPipe {
+        id,
+        name,
+        command,
+        args,
+        timeout_ms,
+        formats,
+    })
 }
 
 /// Record one issue and keep the stderr note the logs have always carried.
@@ -345,29 +398,80 @@ const TEMPLATE: &str = r#"[
 #[tauri::command(rename_all = "snake_case")]
 pub fn create_pipes_template(app: AppHandle, window: WebviewWindow) -> Ipc<String> {
     windows::require_app_window(&window)?;
-    let path = pipes_path(&app);
-    if path.is_file() {
-        match std::fs::read_to_string(&path) {
-            Ok(existing) if existing.trim().is_empty() => {}
-            Ok(_) => {
+    write_pipes_template(&pipes_path(&app))
+}
+
+fn write_pipes_template(path: &Path) -> Result<String, String> {
+    let mut existing_empty = false;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if crate::folders::is_disallowed_reparse_point_with_meta(path, &meta)
+                .map_err(|error| format!("Could not inspect {}: {error}", path.display()))?
+            {
+                return Err(format!(
+                    "pipes.json is a symlink or junction and was left untouched ({})",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "pipes.json already exists and is not a file; it was left untouched ({})",
+                    path.display()
+                ));
+            }
+            let file = std::fs::File::open(path).map_err(|error| {
+                format!(
+                    "pipes.json already exists but could not be read ({error}); it was left \
+                     untouched"
+                )
+            })?;
+            let mut existing = String::new();
+            if file
+                .take((CONFIG_LIMIT + 1) as u64)
+                .read_to_string(&mut existing)
+                .is_err()
+            {
+                return Err(
+                    "pipes.json already exists but could not be read as UTF-8; it was left \
+                     untouched"
+                        .to_owned(),
+                );
+            }
+            if existing.len() > CONFIG_LIMIT {
+                return Err(format!(
+                    "pipes.json already exists and is larger than {CONFIG_LIMIT} bytes; it was \
+                     left untouched ({})",
+                    path.display()
+                ));
+            }
+            let trimmed = existing
+                .strip_prefix('\u{feff}')
+                .unwrap_or(&existing)
+                .trim();
+            if !trimmed.is_empty() {
                 return Err(format!(
                     "pipes.json already exists and is not empty; it was left untouched ({})",
                     path.display()
                 ));
             }
-            Err(error) => {
-                return Err(format!(
-                    "pipes.json already exists but could not be read ({error}); it was left \
-                     untouched"
-                ));
-            }
+            existing_empty = true;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!("Could not inspect {}: {error}", path.display()));
         }
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
     }
-    std::fs::write(&path, TEMPLATE)
+    let mut file = if existing_empty {
+        OpenOptions::new().write(true).truncate(true).open(path)
+    } else {
+        OpenOptions::new().write(true).create_new(true).open(path)
+    }
+    .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
+    file.write_all(TEMPLATE.as_bytes())
         .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
     Ok(path.display().to_string())
 }
@@ -841,6 +945,46 @@ mod tests {
         for forbidden in ["command", "args", "python", "script.py"] {
             assert!(!json.contains(forbidden), "the listing leaked {forbidden}");
         }
+    }
+
+    #[test]
+    fn invalid_field_types_never_leak_command_or_args_values() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let listing = listing_of(
+            &dir,
+            r#"[
+              { "id": "bad-args", "name": "Bad Args", "command": "python",
+                "args": "--secret-token-xyz" },
+              { "id": "bad-cmd", "name": "Bad Cmd", "command": ["top-secret-bin"] }
+            ]"#,
+        );
+        assert!(listing.pipes.is_empty());
+        assert_eq!(listing.issues.len(), 2);
+        let json = serde_json::to_string(&listing).expect("a listing serialises");
+        assert!(!json.contains("secret-token-xyz"));
+        assert!(!json.contains("top-secret-bin"));
+    }
+
+    #[test]
+    fn create_pipes_template_handles_bom_oversized_and_existing_files() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("pipes.json");
+
+        // Fresh creation succeeds.
+        assert!(write_pipes_template(&path).is_ok());
+        assert_eq!(fs::read_to_string(&path).expect("read"), TEMPLATE);
+
+        // Non-empty file is refused.
+        assert!(write_pipes_template(&path).is_err());
+
+        // BOM + whitespace counts as empty and gets replaced with the template.
+        fs::write(&path, "\u{feff}   \r\n ").expect("write bom");
+        assert!(write_pipes_template(&path).is_ok());
+        assert_eq!(fs::read_to_string(&path).expect("read"), TEMPLATE);
+
+        // Oversized file is refused.
+        fs::write(&path, " ".repeat(CONFIG_LIMIT + 1)).expect("write huge");
+        assert!(write_pipes_template(&path).is_err());
     }
 
     /// A failing tool is reported by its own first line of stderr, or by its exit code.

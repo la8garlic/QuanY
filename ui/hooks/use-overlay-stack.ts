@@ -51,6 +51,13 @@ export function useOverlayStack() {
     setControl(previous => previous === next ? null : next);
   }, []);
 
+  /** Shows a control panel without toggling it off if it is already open. */
+  const showControl = useCallback((next: WorkspaceControl) => {
+    setMenu(null);
+    setFind(null);
+    setControl(next);
+  }, []);
+
   /** Closing a full-window panel always hands the caret back to the editor. */
   const closeControl = useCallback(() => {
     setControl(null);
@@ -111,7 +118,7 @@ export function useOverlayStack() {
   }, [closeControl, menu, convert, renaming, control, find, statsOpen, reading]);
 
   return {
-    control, openControl, closeControl,
+    control, openControl, showControl, closeControl,
     find, openFind, closeFind, setFind,
     menu, openMenu, closeMenu,
     convert, openConvert, closeConvert,

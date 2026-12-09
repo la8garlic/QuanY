@@ -35,6 +35,8 @@ export interface HotkeyOptions {
   toggleFocusMode(): void;
   openAdjacent(direction: number): void;
   activate(tabId: TabId): void;
+  /** Optional override for Ctrl+P (falls back to `window.print()`). */
+  print?: () => void;
 }
 
 export function useHotkeys(options: HotkeyOptions) {
@@ -42,7 +44,7 @@ export function useHotkeys(options: HotkeyOptions) {
   committed.current = options;
 
   const dispatch = useCallback((event: KeyboardEvent) => {
-    const { layout, currentPrefs, overlays, actions, pool, host, zoom, toggleFocusMode, openAdjacent, activate } = committed.current;
+    const { layout, currentPrefs, overlays, actions, pool, host, zoom, toggleFocusMode, openAdjacent, activate, print } = committed.current;
     if (event.isComposing || event.defaultPrevented || !layout) return;
     const key = event.key.toLowerCase();
     if (overlays.deleteTarget || overlays.defaultAppOpen) {
@@ -104,7 +106,8 @@ export function useHotkeys(options: HotkeyOptions) {
     // `browser-accelerators.ts`. It stays out of `actions` because nothing else rebinds it.
     if (token === "P" && !event.shiftKey) {
       event.preventDefault();
-      window.print();
+      if (print) print();
+      else window.print();
       return;
     }
     if (key === "+" || key === "=" || key === "-") {

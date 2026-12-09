@@ -18,7 +18,7 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn record_recent_document(app: AppHandle, window: WebviewWindow, doc_id: i64) -> Ipc<()> {
-    windows::require_editor(&window)?;
+    windows::require_app_window(&window)?;
     if app
         .state::<windows::lifecycle::Coordinator>()
         .writes_blocked()
@@ -98,7 +98,7 @@ pub fn list_external_status(
     app: AppHandle,
     window: WebviewWindow,
 ) -> Ipc<Vec<crate::events::StatusSlotItem>> {
-    windows::require_editor(&window)?;
+    windows::require_app_window(&window)?;
     Ok(app.state::<crate::events::StatusSlots>().list())
 }
 
@@ -148,11 +148,15 @@ pub fn mcp_setup_info(app: AppHandle, window: WebviewWindow) -> Ipc<McpSetupInfo
 }
 
 /// Where the MCP server binary sits for this installation, in the order it is documented:
-/// `bin\quany.exe` beside the app, `quany.exe` beside it, the same folder one level up, then
-/// the release CLI of a developer checkout.
+/// `bin\quany.exe` beside the app, `quany.exe` or `quany-cli.exe` beside it, the same folder
+/// one level up, then the release or debug CLI of a developer checkout.
 fn probe_cli(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
-    let mut candidates = vec![dir.join("bin").join("quany.exe"), dir.join("quany.exe")];
+    let mut candidates = vec![
+        dir.join("bin").join("quany.exe"),
+        dir.join("quany.exe"),
+        dir.join("quany-cli.exe"),
+    ];
     if let Some(parent) = dir.parent() {
         candidates.push(parent.join("bin").join("quany.exe"));
     }
@@ -163,6 +167,7 @@ fn probe_cli(exe: &Path) -> Option<PathBuf> {
                 .join("release")
                 .join("quany-cli.exe"),
         );
+        candidates.push(ancestor.join("target").join("debug").join("quany-cli.exe"));
     }
     candidates
         .into_iter()
@@ -247,6 +252,34 @@ mod tests {
                 dev.path()
                     .join("target")
                     .join("release")
+                    .join("quany-cli.exe")
+            )
+        );
+
+        let beside_cli = tempfile::tempdir().expect("a temporary directory");
+        let exe = app_exe(beside_cli.path());
+        touch(&beside_cli.path().join("app").join("quany-cli.exe"));
+        assert_eq!(
+            probe_cli(&exe),
+            Some(beside_cli.path().join("app").join("quany-cli.exe"))
+        );
+
+        let dev_debug = tempfile::tempdir().expect("a temporary directory");
+        let exe = app_exe(dev_debug.path());
+        touch(
+            &dev_debug
+                .path()
+                .join("target")
+                .join("debug")
+                .join("quany-cli.exe"),
+        );
+        assert_eq!(
+            probe_cli(&exe),
+            Some(
+                dev_debug
+                    .path()
+                    .join("target")
+                    .join("debug")
                     .join("quany-cli.exe")
             )
         );

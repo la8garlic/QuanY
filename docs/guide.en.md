@@ -32,7 +32,7 @@ QuanY supports both `.txt` and `.md` natively, with distinct cool-toned document
 - **Pasting images and links**: paste PNG, JPEG or WebP screenshots into a saved `.md` file to save them under a sibling `assets/` directory and insert `![](assets/…)`. Paste an `http(s)` URL over a selected single-line phrase to turn it into `[phrase](url)`. A draft that has no file yet keeps its screenshots in a per-document sandbox inside the data folder and moves them into `assets/` when you name and save it. Local image resolution is strictly confined to the document’s directory. **Clean unused images…** works only on a `.md` that owns an `assets/` folder, lists the filenames it would delete before asking, and counts an image referenced only from an unsaved chapter in the library as still in use.
 - **New syntax**: a YAML frontmatter block renders as a collapsible metadata card at the top of the page (a thin bar in Live preview); `> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` and `[!CAUTION]` render as titled callout cards; `==highlight==` renders as a marker and `[^footnote]` links both ways with the footnote list.
 - **Inline shortcuts** (`.md` only, applied to the selection or the word at the caret): **Ctrl+I** italic, **Ctrl+Shift+X** strikethrough, **Ctrl+Shift+K** inline code, **Ctrl+Alt+B** bold (**Ctrl+B** stays with the outline window), **Ctrl+Shift+L** link.
-- **Relative links and anchors**: in the reading view or the split preview, a relative link to a sibling `.md` / `.txt` opens inside QuanY instead of a browser, and a `#anchor` then jumps to that heading. Anchors are matched against ATX headings (`#` to `######`) after dropping the `#`s, inline emphasis / code / strikethrough marks and runs of whitespace; Setext headings are not matched, and absolute paths, drive letters, UNC prefixes and `..` are refused.
+- **Relative links and anchors**: click a link in the reading view or split preview, **Ctrl+click** it in the editor, or use the editor context menu (**Open linked document** / **Jump to linked heading**); a relative link to a sibling `.md` / `.txt` opens inside QuanY instead of a browser, and a `#anchor` then jumps to that heading. Anchors are matched against ATX headings (`#` to `######`) after dropping the `#`s, inline emphasis / code / strikethrough marks and runs of whitespace; Setext headings are not matched, and absolute paths, drive letters, UNC prefixes and `..` are refused.
 - **Exporting**: **Ctrl+K** offers **Copy as rich HTML**, which puts the rendered page (styles included) on the clipboard; **Export as standalone HTML…** writes a single offline `<!doctype html>` file with images inlined as `data:`, KaTeX styling inlined, Mermaid kept as SVG — and ECharts blocks written out as source code cards, since a canvas cannot be serialised into static HTML; KaTeX’s own font files are not embedded, so formulas fall back to a serif stack. **Print / export PDF** renders Markdown into a hidden print sheet first, so paper carries the rendered page rather than its source.
 - **Pair wrapping and Markdown editing ergonomics**:
   - Both `.txt` and `.md` support select-and-type wrapping for brackets and CJK quotes (`(`, `[`, `「`, `《`, etc.). `.md` adds `*`, `_`, `` ` `` and `~` (press twice to double-wrap, e.g. `*word*` → `**word**`).
@@ -46,7 +46,7 @@ Right-click the text and the menu offers only what can actually work at that spo
 
 **With no selection** (at most one contextual group on top):
 
-- Pointer on a link: **Open link** / **Copy link** are added.
+- Pointer on a link: **Open link** / **Open linked document** / **Jump to linked heading** (matching the link kind) and **Copy link** are added.
 - Otherwise, pointer on a heading line: **Collapse this section** / **Expand this section** is added.
 - An editable view shows seven rows: Paste (Ctrl+V), Paste without formatting (Ctrl+Shift+V), Clone to a new window here, Read-only reading, Find and replace (Ctrl+F), Snapshots, Select all (Ctrl+A).
 - A read-only view is trimmed to five rows: Resume editing, Clone to a new window here, Find (Ctrl+F), Snapshots, Select all (Ctrl+A).
@@ -123,7 +123,7 @@ To permanently delete a file, choose **Permanently delete current file…**, ver
 
 ## Writing goal
 
-The status-bar counter switches between characters, words and the selection. The same popover sets a **daily writing goal** in characters (`0` means none); a goal chip and progress bar then track the characters written today. With no goal set, the interface stays exactly as before.
+The status-bar counter switches between **Writing words** and **Characters** (non-space), and shows selection counts alongside when text is selected. The same word-count popover sets a **daily writing goal** in writing words (`0` means none); the status bar then shows a compact percentage chip while the popover shows the progress bar tracking the writing words written today. With no goal set, the interface stays exactly as before.
 
 ## Saving, encoding, data folders and upgrading
 

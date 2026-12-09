@@ -790,6 +790,7 @@
   .workspace.md-split { display: block; }
   .workspace.md-split > .writing, .md-split-divider { display: none; }
   .md-split-pane { display: block; height: auto; overflow: visible; }
+  body:has(#md-print-sheet:not(:empty)) .md-split-pane { display: none !important; }
   .md-preview.md-split-preview { position: static; overflow: visible; height: auto; background: #fff; }
   .md-split-preview .md-reader-sheet { width: auto; padding: 0; color: #000; }
 }

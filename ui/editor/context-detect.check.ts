@@ -110,3 +110,19 @@ test("anchors are matched on the heading's normalised text", () => {
   assert.equal(normalizeHeading("## **粗体** `x` ##"), "粗体 x");
   assert.equal(findAnchorLine(body, "不存在的标题"), null);
 });
+
+test("findAnchorLine skips `#` comments inside fenced code blocks", () => {
+  const body = [
+    "```python",
+    "# Intro",
+    "print('hi')",
+    "```",
+    "",
+    "~~~bash",
+    "# Intro",
+    "~~~",
+    "",
+    "# Intro",
+  ].join("\n");
+  assert.equal(findAnchorLine(body, "Intro"), 10);
+});

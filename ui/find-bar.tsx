@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { EditorView } from "@codemirror/view";
 import { FindSession, type FindOptions } from "./find";
 import { locale, t } from "./i18n";
-import { setFindHighlight } from "./writing";
+import { clearFindHighlightEffect, findScopeField, setFindHighlight, setFindScope, type FindScope } from "./writing";
 
 export interface FindRequest { replace: boolean; sequence: number }
 
@@ -17,7 +17,7 @@ function clampScope(scope: { from: number; to: number } | null, length: number) 
   return from === scope.from && to === scope.to ? scope : { from, to };
 }
 
-export function FindBar({ view, request, close, subscribeBody, subscribeMeta }: {
+export function FindBar({ view, request, close, subscribeBody, subscribeMeta, tabId }: {
   view: EditorView;
   request: FindRequest;
   close: () => void;
@@ -25,6 +25,8 @@ export function FindBar({ view, request, close, subscribeBody, subscribeMeta }: 
   subscribeBody: (listener: () => void) => () => void;
   /** Meta listener of the editor, so toggling read-only updates Replace controls immediately. */
   subscribeMeta?: (listener: () => void) => () => void;
+  /** Active tab identifier; switching tabs resets locked scope and re-applies highlights. */
+  tabId?: number | string | null;
 }) {
   const find = useMemo(() => new FindSession(view), [view]);
   const [query, setQuery] = useState("");
@@ -32,8 +34,12 @@ export function FindBar({ view, request, close, subscribeBody, subscribeMeta }: 
   const [regex, setRegex] = useState(false);
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [wholeWord, setWholeWord] = useState(false);
-  /** A locked selection: every count, jump and replacement stays inside it. */
-  const [scope, setScope] = useState<{ from: number; to: number } | null>(null);
+  /** A locked selection tied to the active tab: every count, jump and replacement stays inside it. */
+  const [scopeState, setScopeState] = useState<{ tabId: typeof tabId; range: FindScope } | null>(null);
+  const scope = scopeState && scopeState.tabId === tabId ? scopeState.range : null;
+  const setScope = (next: FindScope | null) => {
+    setScopeState(next ? { tabId, range: next } : null);
+  };
   const [expanded, setExpanded] = useState(request.replace);
   /** `null` while the debounced recount is still running. */
   const [stats, setStats] = useState<{ current: number; total: number } | null>(null);
@@ -51,9 +57,27 @@ export function FindBar({ view, request, close, subscribeBody, subscribeMeta }: 
   const [docTick, setDocTick] = useState(0);
   const [, setMetaTick] = useState(0);
   const [, setSelectionTick] = useState(0);
-  const bumpDoc = () => setDocTick(tick => tick + 1);
-  useEffect(() => subscribeBody(bumpDoc), [subscribeBody]);
+  const bumpDoc = () => {
+    const mapped = view.state.field(findScopeField, false);
+    if (mapped !== undefined) {
+      setScopeState(previous => {
+        const current = previous && previous.tabId === tabId ? previous.range : null;
+        if (current?.from === mapped?.from && current?.to === mapped?.to) return previous;
+        return mapped ? { tabId, range: mapped } : null;
+      });
+    }
+    setDocTick(tick => tick + 1);
+  };
+  useEffect(() => subscribeBody(bumpDoc), [subscribeBody, view, tabId]);
   useEffect(() => subscribeMeta?.(() => setMetaTick(tick => tick + 1)), [subscribeMeta]);
+  useEffect(() => {
+    setInvalid(false);
+    setTimedOut(false);
+    setTruncated(false);
+    try {
+      view.dispatch({ effects: setFindScope.of(null) });
+    } catch { /* the view may be disposed */ }
+  }, [tabId, view]);
   /**
    * The selection is not part of the body subscription, but the "find in selection" switch has to
    * wake up the moment the user drags over a passage, so the bar follows the native selection.
@@ -79,30 +103,41 @@ export function FindBar({ view, request, close, subscribeBody, subscribeMeta }: 
     if (!query) { setStats({ current: 0, total: 0 }); setInvalid(false); setTimedOut(false); setTruncated(false); return; }
     setStats(null);
     const timer = window.setTimeout(() => {
-      // An edit can move the end of the locked selection; clamp it before the next count.
-      const length = view.state.doc.length;
-      const locked = clampScope(scope, length);
-      if (locked !== scope) setScope(locked);
+      // An edit can move the end of the locked selection; read the mapped field or clamp as fallback.
+      const fieldScope = view.state.field(findScopeField, false);
+      const locked = fieldScope !== undefined ? fieldScope : clampScope(scope, view.state.doc.length);
+      if (locked?.from !== scope?.from || locked?.to !== scope?.to) setScope(locked);
       setStats(find.currentIndex(query, { ...options, inSelection: locked }));
       setInvalid(regex && find.regexInvalid);
       setTimedOut(regex && find.regexTimedOut);
       setTruncated(regex && find.regexTruncated);
     }, 150);
     return () => clearTimeout(timer);
-  }, [query, options, scope, find, view, docTick]);
+  }, [query, options, scope, find, view, docTick, tabId]);
 
-  // The highlight follows the query, the switches and the locked selection.
+  // The highlight follows the query, the switches, the locked selection, and tab switches.
   useEffect(() => {
-    try {
-      view.dispatch({
-        effects: setFindHighlight.of(query ? { query, regex, caseSensitive, wholeWord, scope } : null),
-      });
-    } catch { /* the view was disposed while the bar was closing */ }
-  }, [view, query, regex, caseSensitive, wholeWord, scope]);
+    const dispatchHighlight = (spec: Parameters<typeof setFindHighlight.of>[0]) => {
+      try {
+        view.dispatch({ effects: setFindHighlight.of(spec) });
+      } catch { /* the view was disposed while the bar was closing */ }
+    };
+    if (!query || invalid || timedOut) {
+      dispatchHighlight(null);
+      return;
+    }
+    const spec = { query, regex, caseSensitive, wholeWord, scope };
+    if (!regex) {
+      dispatchHighlight(spec);
+      return;
+    }
+    const timer = window.setTimeout(() => dispatchHighlight(spec), 120);
+    return () => clearTimeout(timer);
+  }, [view, tabId, query, regex, caseSensitive, wholeWord, scope, invalid, timedOut]);
 
-  // Closing the bar — or unmounting with it — must never leave highlights behind.
+  // Closing the bar — or unmounting with it — must never leave highlights or scope behind.
   useEffect(() => () => {
-    try { view.dispatch({ effects: setFindHighlight.of(null) }); } catch { /* the view is gone */ }
+    try { view.dispatch({ effects: [clearFindHighlightEffect(), setFindScope.of(null)] }); } catch { /* the view is gone */ }
   }, [view]);
 
   const jump = (backwards: boolean) => {
@@ -113,18 +148,29 @@ export function FindBar({ view, request, close, subscribeBody, subscribeMeta }: 
   const runReplace = (all: boolean) => {
     const before = view.state.doc.length;
     find.replace(query, value, all, options);
+    const fieldScope = view.state.field(findScopeField, false);
     const length = view.state.doc.length;
-    // Replacements never leave the locked selection, so the document's growth is the selection's.
-    const next = clampScope(scope && { from: scope.from, to: scope.to + (length - before) }, length);
+    // Replacements never leave the locked selection, so the mapped field (or document growth) tracks it.
+    const next = fieldScope !== undefined
+      ? fieldScope
+      : clampScope(scope && { from: scope.from, to: scope.to + (length - before) }, length);
     setScope(next);
     setStats(find.currentIndex(query, { ...options, inSelection: next }));
     bumpDoc();
   };
 
   const toggleScope = () => {
-    if (scope) { setScope(null); return; }
+    if (scope) {
+      try { view.dispatch({ effects: setFindScope.of(null) }); } catch { /* the view is gone */ }
+      setScope(null);
+      return;
+    }
     const { from, to } = view.state.selection.main;
-    if (to > from) setScope({ from, to });
+    if (to > from) {
+      const next = { from, to };
+      try { view.dispatch({ effects: setFindScope.of(next) }); } catch { /* the view is gone */ }
+      setScope(next);
+    }
   };
 
   useEffect(() => {

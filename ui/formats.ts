@@ -76,6 +76,15 @@ function plainOutline(doc: Text): readonly OutlineItem[] {
   return items;
 }
 
+/** 1-based closing line of a closed YAML frontmatter block starting on line 1, or 0. */
+function frontmatterEndLine(doc: Text): number {
+  if (doc.lines < 2 || !/^---[ \t]*$/.test(doc.line(1).text)) return 0;
+  for (let n = 2; n <= doc.lines; n++) {
+    if (/^(?:---|\.\.\.)[ \t]*$/.test(doc.line(n).text)) return n;
+  }
+  return 0;
+}
+
 /**
  * Markdown outline: every ATX heading from `#` to `######`, each keeping its real depth so the
  * outline panel, the margin ruler and the standalone outline window can indent them honestly.
@@ -84,9 +93,15 @@ function markdownOutline(doc: Text): readonly OutlineItem[] {
   const existing = markdownOutlines.get(doc);
   if (existing) return existing;
   const items: RawOutlineItem[] = [];
+  const skipUntilLine = frontmatterEndLine(doc);
   let pos = 0, line = 1;
   let fence: Fence | null = null;
   for (const raw of doc.iterLines()) {
+    if (line <= skipUntilLine) {
+      pos += raw.length + 1;
+      line++;
+      continue;
+    }
     if (fence) {
       if (closesFence(raw, fence)) fence = null;
     } else {

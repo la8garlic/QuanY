@@ -466,11 +466,10 @@ fn is_ascii_word(ch: char) -> bool {
 
 /// Compile a term into a matcher, or reject it as a validation error.
 ///
-/// A literal term is escaped; a regex term is used verbatim. `whole_word` adds an ASCII word
-/// boundary on each edge that starts or ends with a word character. A term whose edge is not a
-/// word character — every Chinese character, for instance, since the reduced `regex` feature set
-/// treats `\b` as ASCII — gets no boundary on that side, so `全词` keeps matching inside running
-/// Chinese prose instead of silently never matching.
+/// A literal term is escaped; a regex term is used verbatim. For literal searches, `whole_word`
+/// adds an ASCII word boundary only on edges that start or end with a word character (so CJK
+/// runs keep matching). For regex searches, `whole_word` always wraps as `\b(?:...)\b` because the
+/// edges may be metacharacters such as `(foo|bar)` or `foo\s`.
 pub(crate) fn compile_pattern(term: &str, options: &SearchOptions) -> Result<regex::Regex> {
     let escaped;
     let body = if options.regex {
@@ -480,13 +479,17 @@ pub(crate) fn compile_pattern(term: &str, options: &SearchOptions) -> Result<reg
         &escaped
     };
     let mut pattern = String::with_capacity(body.len() + 10);
-    if options.whole_word && term.chars().next().is_some_and(is_ascii_word) {
+    let boundary_start =
+        options.whole_word && (options.regex || term.chars().next().is_some_and(is_ascii_word));
+    let boundary_end =
+        options.whole_word && (options.regex || term.chars().last().is_some_and(is_ascii_word));
+    if boundary_start {
         pattern.push_str(r"\b");
     }
     pattern.push_str("(?:");
     pattern.push_str(body);
     pattern.push(')');
-    if options.whole_word && term.chars().last().is_some_and(is_ascii_word) {
+    if boundary_end {
         pattern.push_str(r"\b");
     }
     regex::RegexBuilder::new(&pattern)
@@ -498,24 +501,46 @@ pub(crate) fn compile_pattern(term: &str, options: &SearchOptions) -> Result<reg
         })
 }
 
-/// Replace every match, reporting how many there were. Literal mode inserts the replacement
-/// verbatim (no `$1` expansion); a regex search may reference capture groups.
+/// Replace every match line-by-line so `^`, `$`, and `\s+` match the exact same lines as
+/// [`search_folder_with_options`]. Literal mode inserts the replacement verbatim (no `$1`
+/// expansion); a regex search may reference capture groups.
 pub fn replace_matches<'t>(
     regex: &regex::Regex,
     body: &'t str,
     replacement: &'t str,
     literal: bool,
 ) -> (Cow<'t, str>, usize) {
-    let count = regex.find_iter(body).count();
-    if count == 0 {
-        return (Cow::Borrowed(body), 0);
+    let mut total = 0usize;
+    let mut out: Option<String> = None;
+    let mut offset = 0usize;
+    for line in body.split('\n') {
+        let count = regex.find_iter(line).count();
+        if count > 0 {
+            total += count;
+            let replaced = if literal {
+                regex.replace_all(line, regex::NoExpand(replacement))
+            } else {
+                regex.replace_all(line, replacement)
+            };
+            if let Some(buf) = out.as_mut() {
+                buf.push('\n');
+                buf.push_str(&replaced);
+            } else {
+                let mut buf = String::with_capacity(body.len());
+                buf.push_str(&body[..offset]);
+                buf.push_str(&replaced);
+                out = Some(buf);
+            }
+        } else if let Some(buf) = out.as_mut() {
+            buf.push('\n');
+            buf.push_str(line);
+        }
+        offset += line.len() + 1;
     }
-    let replaced = if literal {
-        regex.replace_all(body, regex::NoExpand(replacement))
-    } else {
-        regex.replace_all(body, replacement)
-    };
-    (replaced, count)
+    match out {
+        Some(replaced) => (Cow::Owned(replaced), total),
+        None => (Cow::Borrowed(body), 0),
+    }
 }
 
 /// The key an unsaved buffer is filed under: a normalised relative path, `/` separated and
@@ -1389,6 +1414,47 @@ mod tests {
                 "{relative:?} must be refused"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn line_scoped_replace_and_regex_whole_word_match_search_semantics() -> Result<()> {
+        let todo = compile_pattern(
+            "^TODO",
+            &SearchOptions {
+                regex: true,
+                ..SearchOptions::default()
+            },
+        )?;
+        let (replaced_todo, todo_count) =
+            replace_matches(&todo, "TODO one\nok\nTODO two", "DONE", false);
+        assert_eq!(todo_count, 2);
+        assert_eq!(replaced_todo, "DONE one\nok\nDONE two");
+
+        let spaces = compile_pattern(
+            r"\s+",
+            &SearchOptions {
+                regex: true,
+                ..SearchOptions::default()
+            },
+        )?;
+        let (replaced_spaces, space_count) =
+            replace_matches(&spaces, "a  b\nc   d\n\ne", "-", false);
+        assert_eq!(space_count, 2);
+        assert_eq!(replaced_spaces, "a-b\nc-d\n\ne");
+
+        let group_word = compile_pattern(
+            "(foo|bar)",
+            &SearchOptions {
+                regex: true,
+                whole_word: true,
+                ..SearchOptions::default()
+            },
+        )?;
+        let (replaced_group, group_count) =
+            replace_matches(&group_word, "foo foobar xbar bar", "[$1]", false);
+        assert_eq!(group_count, 2);
+        assert_eq!(replaced_group, "[foo] foobar xbar [bar]");
         Ok(())
     }
 }

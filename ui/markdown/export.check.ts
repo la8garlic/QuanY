@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import "../test-hooks.mjs";
 
-const { buildDocumentHtml, escapeHtml, EXPORT_CSS, stripScripts } = await import("./export.ts");
+const { buildDocumentHtml, escapeHtml, EXPORT_CSS } = await import("./export.ts");
 
 test("escapeHtml neutralises every HTML-significant character", () => {
   assert.equal(escapeHtml('a & b < c > d " e \' f'), "a &amp; b &lt; c &gt; d &quot; e &#39; f");
@@ -50,6 +50,32 @@ test("the skeleton is a standalone UTF-8 document", () => {
 test("a style block in the body cannot break out of the head style", () => {
   const html = buildDocumentHtml({ title: "t", body: "<p>x</p>", css: "a{}</style><script>alert(1)</script>" });
   assert.equal(html.includes("<script"), false);
+  const splitBreakout = buildDocumentHtml({
+    title: "t",
+    body: "<p>x</p>",
+    css: "a{}</st<script></script>yle><svg/onload=alert(1)>",
+  });
+  assert.equal(splitBreakout.includes("<script"), false);
+  assert.equal(splitBreakout.includes("<svg"), false);
+  assert.equal(/<\/style/i.test(splitBreakout.slice(splitBreakout.indexOf("<style>") + 7, splitBreakout.indexOf("</style>"))), false);
+});
+
+test("normal prose and code with on* substrings survive buildDocumentHtml intact", () => {
+  const prose = '<p>const one = 1; once=true; only = "x"; online=1</p><pre><code>const one = 1;\nonce=true;\nonly = "x";\nonline=1;</code></pre>';
+  const html = buildDocumentHtml({ title: "t", body: prose, css: "" });
+  assert.equal(html.includes('const one = 1; once=true; only = "x"; online=1'), true);
+  assert.equal(html.includes("const one = 1;\nonce=true;\nonly = \"x\";\nonline=1;"), true);
+});
+
+test("svg slash-separated event handlers are stripped", () => {
+  const html = buildDocumentHtml({ title: "t", body: '<svg/onload=alert(1)><circle cx="5" cy="5" r="4"/></svg>', css: "" });
+  assert.equal(/onload/i.test(html), false);
+  assert.equal(html.includes("<svg"), true);
+});
+
+test("language attribute honours the caller value", () => {
+  const html = buildDocumentHtml({ title: "t", body: "<p>hi</p>", css: "", language: "en" });
+  assert.equal(html.includes('<html lang="en">'), true);
 });
 
 test("the exported stylesheet covers every modern extra", () => {
@@ -63,7 +89,8 @@ test("the exported stylesheet pulls in no remote asset", () => {
   assert.equal(/@import/i.test(EXPORT_CSS), false);
 });
 
-test("stripScripts keeps ordinary markup untouched", () => {
+test("buildDocumentHtml keeps ordinary markup untouched", () => {
   const body = '<h1>标题</h1><p><mark class="md-highlight">重点</mark></p>';
-  assert.equal(stripScripts(body), body);
+  const html = buildDocumentHtml({ title: "t", body, css: "" });
+  assert.equal(html.includes(body), true);
 });
