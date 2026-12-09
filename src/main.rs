@@ -243,6 +243,7 @@ fn main() {
             commands::open_external_url,
             commands::read_document_asset,
             commands::save_document_image,
+            commands::export_html_file,
             commands::list_system_fonts,
             commands::list_themes,
             commands::open_themes_dir,

@@ -27,6 +27,7 @@ import {
   shouldRevealLineSyntax, type LineRange, type SelectionSpan,
 } from "./live-preview-rules";
 import { mathSpans } from "./math";
+import { highlightRanges, parseFrontmatter, type FrontmatterEntry } from "./syntax-extras";
 import { ICONS, copyText, currentTheme, mountChart, renderMath, renderMermaid, watchTheme, type ChartLang } from "./renderers";
 
 /* ------------------------------------------------------------------ helpers */
@@ -43,6 +44,7 @@ const strikeMark = Decoration.mark({ class: "md-strike" });
 const codeMark = Decoration.mark({ class: "md-code" });
 const linkMark = Decoration.mark({ class: "md-link" });
 const listMark = Decoration.mark({ class: "md-list-mark" });
+const highlightMark = Decoration.mark({ class: "md-highlight" });
 
 const lineClass = (name: string) => Decoration.line({ class: name });
 const headingClasses = [1, 2, 3, 4, 5, 6].map(level => lineClass("md-heading md-h" + level));
@@ -318,10 +320,77 @@ class ChartWidget extends WidgetType {
   ignoreEvent() { return false; }
 }
 
+/**
+ * The collapsed YAML frontmatter bar.
+ *
+ * A block widget, so the whole `---` … `---` range folds into one thin metadata strip while the
+ * caret is elsewhere; clicking it unfolds the raw YAML for editing.
+ */
+class FrontmatterWidget extends WidgetType {
+  constructor(readonly entries: readonly FrontmatterEntry[], readonly raw: string) { super(); }
+  eq(other: FrontmatterWidget) { return other.raw === this.raw; }
+  toDOM(view: EditorView) {
+    const shell = document.createElement("div");
+    shell.className = "md-widget md-widget-block md-frontmatter-live";
+    const bar = document.createElement("div");
+    bar.className = "md-frontmatter-live-bar";
+    const label = document.createElement("span");
+    label.className = "md-frontmatter-live-title";
+    const find = (key: string) => this.entries.find(entry => entry.key.toLowerCase() === key)?.value;
+    const parts = [find("title"), find("date")].filter((value): value is string => Boolean(value));
+    label.textContent = parts.length
+      ? parts.join(" · ")
+      : t(this.entries.length + " 项元数据", this.entries.length + " metadata fields");
+    const hint = document.createElement("span");
+    hint.className = "md-frontmatter-live-hint";
+    hint.textContent = t("点击展开", "Click to edit");
+    bar.append(label, hint);
+    shell.append(bar);
+    shell.addEventListener("mousedown", enterSource(view, shell));
+    return shell;
+  }
+  ignoreEvent() { return false; }
+}
+
 /* ------------------------------------------------------------------ content scan */
 
 const DELIMITED_CONTAINERS = new Set(["StrongEmphasis", "Emphasis", "Strikethrough", "InlineCode"]);
 const DELIMITED_MARKS = new Set(["EmphasisMark", "StrongEmphasisMark", "StrikethroughMark", "CodeMark"]);
+
+/** True inside a construct that owns its own rendering: fenced/indented code and tables. */
+function insideLiteral(state: EditorState, pos: number) {
+  for (let node: SyntaxNode | null = syntaxTree(state).resolveInner(pos, 1); node; node = node.parent) {
+    if (node.name === "FencedCode" || node.name === "CodeBlock" || node.name === "Table") return true;
+  }
+  return false;
+}
+
+interface FrontmatterRange {
+  readonly from: number;
+  readonly to: number;
+  readonly lastLine: number;
+  readonly entries: readonly FrontmatterEntry[];
+  readonly raw: string;
+}
+
+/**
+ * The document's frontmatter, when line 1 is exactly `---` and a later line closes it.
+ *
+ * Only the first two lines and the delimiter scan are read, so a long document pays nothing for
+ * the common case of having no frontmatter at all.
+ */
+function frontmatterRange(doc: Text): FrontmatterRange | null {
+  const first = doc.line(1);
+  if (!/^---[ \t]*$/.test(first.text)) return null;
+  for (let number = 2; number <= doc.lines; number++) {
+    const line = doc.line(number);
+    if (!/^(?:---|\.\.\.)[ \t]*$/.test(line.text)) continue;
+    const raw = doc.sliceString(first.from, line.to);
+    const parsed = parseFrontmatter(raw);
+    return { from: first.from, to: line.to, lastLine: number, entries: parsed?.entries ?? [], raw };
+  }
+  return null;
+}
 
 function selectionSpans(state: EditorState): SelectionSpan[] {
   return state.selection.ranges.map(range => ({
@@ -387,7 +456,14 @@ function scanContent(state: EditorState) {
   const tree = ensureSyntaxTree(state, doc.length, 25) ?? syntaxTree(state);
   const blocks: Range<Decoration>[] = [];
   const inlineMath: Range<Decoration>[] = [];
-  let cursor = 0;
+  const frontmatter = frontmatterRange(doc);
+  if (frontmatter) {
+    blocks.push(Decoration.replace({
+      widget: new FrontmatterWidget(frontmatter.entries, frontmatter.raw),
+      block: true,
+    }).range(frontmatter.from, frontmatter.to));
+  }
+  let cursor = frontmatter ? frontmatter.to : 0;
   const scanMath = (end: number) => {
     if (cursor >= end) return;
     for (const { from, to, tex, display } of mathSpans(doc.sliceString(cursor, end))) {
@@ -403,6 +479,7 @@ function scanContent(state: EditorState) {
   };
 
   tree.iterate({
+    from: cursor,
     enter(node) {
       switch (node.name) {
         case "FencedCode": {
@@ -585,6 +662,7 @@ function buildInlineDecorations(view: EditorView, docId: DocId | null, pointerSe
   const ranges: Range<Decoration>[] = [];
   const quoted = new Set<number>();
   const mathStarts = new Set<number>();
+  const frontmatterEnd = frontmatterRange(doc)?.to ?? 0;
   const { tree, inlineMath } = state.field(content);
 
   for (const { from, to } of view.visibleRanges) {
@@ -775,6 +853,22 @@ function buildInlineDecorations(view: EditorView, docId: DocId | null, pointerSe
       mathStarts.add(start);
       ranges.push(decoration.range(start, end));
     });
+
+    // `==text==`: the delimiters hide while the caret is elsewhere and the text keeps the wash,
+    // exactly like `**bold**` keeps its weight with the asterisks revealed on the active line.
+    for (let number = firstVisible; number <= lastVisible; number++) {
+      const line = doc.line(number);
+      if (line.from < frontmatterEnd) continue;
+      if (!line.text.includes("==") || insideLiteral(state, line.from)) continue;
+      for (const span of highlightRanges(line.text)) {
+        const start = line.from + span.from;
+        const end = line.from + span.to;
+        const revealed = shouldRevealInlineNode(spans, start, end, line.from, line.to, pointerSelecting);
+        style(highlightMark, start, end);
+        markOrHide(start - 2, start, revealed);
+        markOrHide(end, end + 2, revealed);
+      }
+    }
   }
 
   return Decoration.set(ranges, true);

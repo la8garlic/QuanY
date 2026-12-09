@@ -28,4 +28,15 @@
   .writing .cm-remote-pulse { animation: none !important; background: none !important; }
   /* An agent pulse carries both classes, so this one rule also covers it in print. */
   .writing .cm-line.cm-remote-mark::before { display: none !important; }
+
+  /* A Markdown page prints as the page the reader sees: `App` renders it into this sheet before
+     the dialog opens. When the sheet is empty (a plain Ctrl+P before any preparation) the source
+     keeps printing exactly as before. */
+  #md-print-sheet:not(:empty) { display: block; }
+  body:has(#md-print-sheet:not(:empty)) .writing { display: none !important; }
+  #md-print-sheet .md-reader-sheet { width: auto; padding: 0; color: #000; }
+  #md-print-sheet .md-callout { background: transparent !important; border-color: #000 !important; }
 }
+
+/* The sheet exists in the layout at all times so printing never has to build it from scratch. */
+#md-print-sheet { display: none; }

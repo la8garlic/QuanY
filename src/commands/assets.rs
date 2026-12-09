@@ -12,8 +12,12 @@ use crate::{
         session::{self},
     },
 };
+use std::io::Write;
 use std::path::Path;
 use tauri::{AppHandle, WebviewWindow};
+
+/// Upper bound on one exported page: a standalone document with inlined images stays far below.
+const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn open_data_dir(
@@ -55,6 +59,89 @@ pub async fn open_document_location(
         explorer(&path, true)
     })
     .await
+}
+
+/// A file name the save dialog can show: no path separators, no control characters, `.html` last.
+fn export_file_name(suggested: &str) -> String {
+    let cleaned: String = suggested
+        .chars()
+        .filter(|ch| {
+            !matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && !ch.is_control()
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    let base = if trimmed.is_empty() {
+        "quany-export"
+    } else {
+        trimmed
+    };
+    let lower = base.to_ascii_lowercase();
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
+        base.to_owned()
+    } else {
+        format!("{base}.html")
+    }
+}
+
+/// Write a standalone HTML page to a path the reader picks in the native save dialog.
+///
+/// The dialog is the only source of a path, the payload is bounded, and the bytes are swapped in
+/// atomically through a temporary file, so a failed write never truncates an existing export.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn export_html_file(
+    _app: AppHandle,
+    window: WebviewWindow,
+    suggested_name: String,
+    html: String,
+) -> Ipc<Option<String>> {
+    windows::require_editor(&window)?;
+    if html.len() > MAX_EXPORT_BYTES {
+        return Err("The exported page exceeds the 32 MiB limit".to_owned());
+    }
+    let name = export_file_name(&suggested_name);
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .add_filter("HTML (*.html)", &["html"])
+        .set_file_name(&name)
+        .save_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    let mut path = file.path().to_owned();
+    if path.extension().is_none() {
+        path.set_extension("html");
+    }
+    let parent = path
+        .parent()
+        .ok_or("The chosen path has no parent directory")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    temp.write_all(html.as_bytes())
+        .map_err(|error| error.to_string())?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    temp.persist(&path)
+        .map_err(|error| error.error.to_string())?;
+    Ok(Some(path.display().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::export_file_name;
+
+    #[test]
+    fn export_name_keeps_a_plain_name_and_adds_the_suffix() {
+        assert_eq!(export_file_name("稿件"), "稿件.html");
+        assert_eq!(export_file_name("report.HTML"), "report.HTML");
+        assert_eq!(export_file_name("  "), "quany-export.html");
+    }
+
+    #[test]
+    fn export_name_drops_path_separators() {
+        assert_eq!(export_file_name("../../etc/passwd"), "....etcpasswd.html");
+        assert_eq!(export_file_name("a:b*c?d"), "abcd.html");
+    }
 }
 
 /// Markdown images are resolved against the folder of a document that is open in this window.

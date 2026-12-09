@@ -328,6 +328,45 @@ export function App() {
     }, x, y)));
   }
 
+  /** The document id images resolve against: a draft has no folder on disk. */
+  const assetDocId = active && !active.summary.is_draft ? active.docId : null;
+
+  /**
+   * Print. A Markdown page is rendered into the hidden print sheet first, so paper carries the
+   * page the reader sees rather than its source; a `.txt` keeps the plain-text expansion.
+   */
+  async function printDocument() {
+    if (markdownActive && !overlays.reading && editor) {
+      const body = editor.getBody();
+      const sheet = document.getElementById("md-print-sheet");
+      if (body && sheet) {
+        const { prepareMarkdownPrint } = await import("./markdown/export");
+        await prepareMarkdownPrint(sheet, { body: body.toString(), docId: assetDocId });
+      }
+    }
+    window.print();
+  }
+
+  /** Copy the rendered page to the clipboard as rich HTML. */
+  async function copyRichHtml() {
+    const body = editor?.getBody();
+    if (!body) return;
+    const { copyRichHtml: copy } = await import("./markdown/export");
+    await copy({ body: body.toString(), docId: assetDocId });
+    notify(t("已复制为富文本 HTML", "Copied as rich HTML"));
+  }
+
+  /** Write the rendered page to a standalone, offline `<!doctype html>` file. */
+  async function exportHtml() {
+    const body = editor?.getBody();
+    if (!body) return;
+    const { buildStandaloneHtml } = await import("./markdown/export");
+    const title = activeDocTitle || t("泉涌导出", "QuanY export");
+    const html = await buildStandaloneHtml({ title, body: body.toString(), docId: assetDocId });
+    const path = await ipc.exportHtmlFile(title + ".html", html);
+    notify(path ? t("已导出：", "Exported: ") + path : t("已取消导出", "Export cancelled"));
+  }
+
   /**
    * Open the standalone outline panel.
    *
@@ -364,6 +403,7 @@ export function App() {
     toggleFocusMode, openElsewhere, readOnly, checkpoint, openAdjacent, formatProse,
     detach, openConvert: overlays.openConvert, openDelete: overlays.openDelete,
     toggleReading: reading.toggle,
+    copyRichHtml, exportHtml, printDocument,
   };
   // The catalog is rebuilt on every render, exactly like the palette list it replaces.
   const commands = layout ? buildCommands(commandContext) : [];
@@ -504,6 +544,8 @@ export function App() {
         : <header className="titlebar starting" data-tauri-drag-region data-chrome>{t("泉涌", "QuanY")}</header>}
       <section className={"workspace" + (splitMode ? " md-split" : "")}>
         <div className={"writing" + (!active ? " writing-empty" : "")} ref={host} onContextMenu={editorMenu} />
+        {/* Filled only while printing a Markdown page; `print.css` swaps it in for `.writing`. */}
+        <div id="md-print-sheet" aria-hidden="true" />
         {splitMode && active && editor && (
           <Suspense fallback={null}>
             <MarkdownSplit key={active.tabId} editor={editor} docId={active.summary.is_draft ? null : active.docId} />

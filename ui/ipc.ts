@@ -374,6 +374,9 @@ export const ipc = {
   readDocumentAsset: (doc_id: DocId, relative_path: string) => invoke<string>("read_document_asset", { doc_id, relative_path }),
   /** Store a pasted screenshot beside the document and return its `assets/<name>` reference. */
   saveDocumentImage: (doc_id: DocId, bytes: number[]) => invoke<string>("save_document_image", { doc_id, bytes }),
+  /** Ask for a path and write a standalone HTML page there; `null` when the dialog was cancelled. */
+  exportHtmlFile: (suggested_name: string, html: string) =>
+    invoke<string | null>("export_html_file", { suggested_name, html }),
   /** Enumerate installed font families. Cached by the host unless `refresh` is set. */
   listSystemFonts: (refresh = false) => invoke<SystemFont[]>("list_system_fonts", { refresh }),
   listThemes: () => invoke<ThemeListing>("list_themes"),

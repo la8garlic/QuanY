@@ -19,6 +19,10 @@ import { t } from "../i18n";
 import { closesFence, openFence, type Fence } from "../markdown-syntax";
 import { mathSpans } from "./math";
 import { highlightCode } from "./highlight";
+import {
+  applyHighlights, calloutMatch, extractFootnotes, FOOTNOTE_TOKEN, splitFrontmatter,
+  type CalloutKind, type Footnote, type Frontmatter,
+} from "./syntax-extras";
 import { ICONS, copyText, currentTheme, iconButton, mountChart, renderMath, renderMermaid, watchTheme, type ChartLang } from "./renderers";
 
 /* ------------------------------------------------------------------ sanitising */
@@ -164,7 +168,10 @@ type MarkedRenderer = InstanceType<typeof marked.Renderer>;
 
 export function renderMarkdown(source: string, startLine = 1) {
   const atxLines = atxHeadingLines(source, startLine);
-  const { source: guarded, slots } = extractMath(source);
+  // `==highlight==` becomes a `<mark>` before marked parses; footnote definitions leave the body
+  // and each reference turns into a private-use token restored after sanitising.
+  const footnotes = extractFootnotes(source);
+  const { source: guarded, slots } = extractMath(applyHighlights(footnotes.body));
   const tokens = marked.lexer(guarded, { gfm: true, breaks: false });
   const headingLines = new WeakMap<object, number>();
   // Only the top level is walked: `> # 标题` and a heading inside a list are nested tokens, and
@@ -195,6 +202,7 @@ export function renderMarkdown(source: string, startLine = 1) {
     }
   }
   restoreHeadingLines(cleaned);
+  restoreFootnotes(cleaned, footnotes.footnotes);
   return restoreMath(cleaned, slots);
 }
 
@@ -236,6 +244,162 @@ function restoreHeadingLines(fragment: DocumentFragment) {
       break;
     }
   }
+}
+
+/* ------------------------------------------------------------------ footnotes */
+
+/**
+ * Turn each footnote token into a numbered superscript and append the definition list.
+ *
+ * Both directions are plain anchors (`#md-fn-<id>` / `#md-fnref-<id>`), so the reader can jump
+ * from the prose to the note and back without any script.
+ */
+function restoreFootnotes(fragment: DocumentFragment, footnotes: readonly Footnote[]) {
+  if (!footnotes.length) return;
+  const byNumber = new Map(footnotes.map(footnote => [footnote.number, footnote]));
+  const walker = document.createTreeWalker(fragment, NodeFilter.SHOW_TEXT);
+  const textNodes: Text[] = [];
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) textNodes.push(node as Text);
+  for (const node of textNodes) {
+    const parts: (string | HTMLElement)[] = [];
+    let copied = 0;
+    for (const match of node.data.matchAll(FOOTNOTE_TOKEN)) {
+      const footnote = byNumber.get(Number(match[1]));
+      if (!footnote) continue;
+      const sup = document.createElement("sup");
+      sup.className = "md-fn-ref";
+      const link = document.createElement("a");
+      link.id = "md-fnref-" + footnote.id;
+      link.href = "#md-fn-" + footnote.id;
+      link.textContent = String(footnote.number);
+      sup.append(link);
+      parts.push(node.data.slice(copied, match.index), sup);
+      copied = match.index + match[0].length;
+    }
+    if (!parts.length) continue;
+    const replacement = document.createDocumentFragment();
+    for (const part of parts) replacement.append(part);
+    replacement.append(node.data.slice(copied));
+    node.replaceWith(replacement);
+  }
+
+  const section = document.createElement("section");
+  section.className = "md-footnotes";
+  const list = document.createElement("ol");
+  for (const footnote of footnotes) {
+    const item = document.createElement("li");
+    item.id = "md-fn-" + footnote.id;
+    item.append(document.createTextNode(footnote.text + " "));
+    const back = document.createElement("a");
+    back.className = "md-fn-back";
+    back.href = "#md-fnref-" + footnote.id;
+    back.title = t("返回正文", "Back to the text");
+    back.textContent = "↩";
+    item.append(back);
+    list.append(item);
+  }
+  section.append(list);
+  fragment.append(section);
+}
+
+/* ------------------------------------------------------------------ callouts */
+
+const CALLOUT_LABELS: Record<CalloutKind, [string, string]> = {
+  note: ["说明", "Note"],
+  tip: ["提示", "Tip"],
+  important: ["重要", "Important"],
+  warning: ["警告", "Warning"],
+  caution: ["注意", "Caution"],
+};
+
+/** The icon body of each kind, drawn as `<path d>` data. Never user content. */
+const CALLOUT_PATHS: Record<CalloutKind, readonly string[]> = {
+  note: ["M12 16v-5", "M12 8h.01"],
+  tip: ["M9 18h6", "M10 22h4", "M12 2a7 7 0 0 0-4 12.7V18h8v-3.3A7 7 0 0 0 12 2Z"],
+  important: ["M12 8v5", "M12 16h.01"],
+  warning: ["M12 3 2 21h20Z", "M12 9v5", "M12 17h.01"],
+  caution: ["M8 2h8l6 6v8l-6 6H8l-6-6V8Z", "M12 8v5", "M12 16h.01"],
+};
+
+/** A note/important icon also carries a circle; the others are pure glyphs. */
+const CALLOUT_RINGED = new Set<CalloutKind>(["note", "important"]);
+
+function calloutIcon(kind: CalloutKind) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  if (CALLOUT_RINGED.has(kind)) {
+    const ring = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    ring.setAttribute("cx", "12");
+    ring.setAttribute("cy", "12");
+    ring.setAttribute("r", "9");
+    svg.append(ring);
+  }
+  for (const data of CALLOUT_PATHS[kind]) {
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", data);
+    svg.append(path);
+  }
+  return svg;
+}
+
+/**
+ * Turn `> [!NOTE]` quotes into tinted callout cards with a bilingual title bar.
+ *
+ * The marker paragraph is replaced by the bar, so the author's trailing words (if any) become
+ * the title; the SVG glyph is built with the DOM API, never by string concatenation.
+ */
+export function decorateCallouts(root: DocumentFragment | HTMLElement) {
+  for (const quote of [...root.querySelectorAll("blockquote")]) {
+    const first = quote.querySelector(":scope > p:first-child");
+    if (!first) continue;
+    const match = calloutMatch(first.textContent ?? "");
+    if (!match) continue;
+    quote.classList.add("md-callout", "md-callout-" + match.kind);
+    const bar = document.createElement("div");
+    bar.className = "md-callout-title";
+    const label = document.createElement("span");
+    label.textContent = match.title || t(...CALLOUT_LABELS[match.kind]);
+    bar.append(calloutIcon(match.kind), label);
+    first.remove();
+    quote.prepend(bar);
+  }
+}
+
+/* ------------------------------------------------------------------ frontmatter */
+
+/** `title · date` when both exist, otherwise a plain count of the fields. */
+export function frontmatterSummary(frontmatter: Frontmatter) {
+  const find = (key: string) => frontmatter.entries.find(entry => entry.key.toLowerCase() === key)?.value;
+  const parts = [find("title"), find("date")].filter((value): value is string => Boolean(value));
+  if (parts.length) return parts.join(" · ");
+  return t(frontmatter.entries.length + " 项元数据", frontmatter.entries.length + " metadata fields");
+}
+
+/** A collapsible metadata card for the top of a rendered page. */
+export function frontmatterDetails(frontmatter: Frontmatter) {
+  const details = document.createElement("details");
+  details.className = "md-frontmatter";
+  const summary = document.createElement("summary");
+  summary.textContent = frontmatterSummary(frontmatter);
+  details.append(summary);
+  if (frontmatter.entries.length) {
+    const list = document.createElement("dl");
+    for (const entry of frontmatter.entries) {
+      const term = document.createElement("dt");
+      term.textContent = entry.key;
+      const value = document.createElement("dd");
+      value.textContent = entry.value;
+      list.append(term, value);
+    }
+    details.append(list);
+  }
+  return details;
 }
 
 /* ------------------------------------------------------------------ DOM post-processing */
@@ -429,6 +593,93 @@ function hydrate(root: HTMLElement, docId: DocId | null, theme: string, live: Li
   }
 }
 
+/* ------------------------------------------------------------------ standalone page */
+
+/** A code card with no copy button: the shape an exported page keeps. */
+function exportCodeCard(label: string, code: string) {
+  const card = document.createElement("div");
+  card.className = "md-code";
+  const bar = document.createElement("div");
+  bar.className = "md-code-bar";
+  const name = document.createElement("span");
+  name.textContent = label;
+  bar.append(name);
+  const pre = document.createElement("pre");
+  const element = document.createElement("code");
+  element.textContent = code;
+  pre.append(element);
+  card.append(bar, pre);
+  return card;
+}
+
+/**
+ * Render a whole document to a fully hydrated element, for the HTML export and the print sheet.
+ *
+ * The result is the same DOM the reader sees, except that every asynchronous piece (KaTeX,
+ * highlight.js, Mermaid, local images) is awaited, ECharts degrades to its source block — a
+ * canvas cannot survive a static file — and every interactive control is removed.
+ */
+export async function renderStandalone(body: string, docId: DocId | null, theme = currentTheme()): Promise<HTMLElement> {
+  const root = document.createElement("div");
+  root.className = "md-reader-sheet";
+  const split = splitFrontmatter(body);
+  if (split.frontmatter) root.append(frontmatterDetails(split.frontmatter));
+
+  for (const segment of splitRichBlocks(split.body)) {
+    if (segment.kind === "markdown") {
+      const holder = renderMarkdown(segment.text, segment.startLine + split.startLine - 1);
+      decorateCodeBlocks(holder);
+      decorateTaskLists(holder);
+      decorateTables(holder);
+      decorateCallouts(holder);
+      root.append(holder);
+    } else if (segment.lang === "mermaid") {
+      const figure = document.createElement("div");
+      figure.className = "md-figure";
+      const holder = document.createElement("div");
+      holder.className = "md-mermaid-body";
+      holder.innerHTML = await renderMermaid(segment.text, theme);
+      figure.append(holder);
+      root.append(figure);
+    } else {
+      root.append(exportCodeCard(segment.lang, segment.text));
+    }
+  }
+
+  for (const node of root.querySelectorAll<HTMLElement>("[data-math]")) {
+    const html = await renderMath(safeDecodeURIComponent(node.dataset.math!), node.dataset.display === "1");
+    node.innerHTML = html;
+  }
+  for (const code of root.querySelectorAll<HTMLElement>("pre > code")) {
+    const language = LANGUAGE_CLASS.exec(code.className)?.[1] ?? "";
+    if (!language) continue;
+    const html = await highlightCode(code.textContent ?? "", language);
+    if (!html) continue;
+    code.classList.add("hljs");
+    code.innerHTML = html;
+  }
+  for (const image of [...root.querySelectorAll("img")]) {
+    const source = image.dataset.mdSrc;
+    if (source) {
+      delete image.dataset.mdSrc;
+      const resolved = await imageSource(docId, source);
+      if (resolved) image.src = resolved;
+      else image.replaceWith(missingImage(image.alt || source));
+    } else if (!image.getAttribute("src")) {
+      image.replaceWith(missingImage(image.alt));
+    }
+  }
+  for (const button of [...root.querySelectorAll("button")]) button.remove();
+  return root;
+}
+
+function missingImage(label: string) {
+  const span = document.createElement("span");
+  span.className = "md-image-missing";
+  span.textContent = label;
+  return span;
+}
+
 /* ------------------------------------------------------------------ component */
 
 export interface MarkdownPreviewProps {
@@ -503,12 +754,16 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
       node.textContent = "";
       const handles: Live[] = [];
       live.current = handles;
-      for (const segment of splitRichBlocks(body)) {
+      // Frontmatter is a metadata card, never an `<hr>` plus a paragraph of YAML.
+      const split = splitFrontmatter(body);
+      if (split.frontmatter) node.append(frontmatterDetails(split.frontmatter));
+      for (const segment of splitRichBlocks(split.body)) {
         if (segment.kind === "markdown") {
-          const holder = renderMarkdown(segment.text, segment.startLine);
+          const holder = renderMarkdown(segment.text, segment.startLine + split.startLine - 1);
           decorateCodeBlocks(holder);
           decorateTaskLists(holder);
           decorateTables(holder);
+          decorateCallouts(holder);
           node.append(holder);
         } else {
           const placeholder = document.createElement("div");

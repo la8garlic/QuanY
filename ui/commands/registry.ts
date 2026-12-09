@@ -84,6 +84,12 @@ export interface CommandContext {
   openConvert(id: DocId): void;
   openDelete(target: DeleteFileTarget): void;
   toggleReading(): void;
+  /** Copy the visible Markdown page as rich HTML. */
+  copyRichHtml(): Promise<void>;
+  /** Save the visible Markdown page as one standalone HTML file. */
+  exportHtml(): Promise<void>;
+  /** Print; a Markdown page is rendered into the print sheet first. */
+  printDocument(): Promise<void>;
 }
 
 /** The caret guide cycles rule -> margin -> line -> off -> rule from the command palette. */
@@ -165,7 +171,21 @@ export function buildCommands(ctx: CommandContext): AppCommand[] {
       id: "print",
       title: t("打印 / 导出 PDF", "Print / export PDF"),
       keywords: "print pdf 打印 导出",
-      run: () => window.print(),
+      run: () => ctx.run(ctx.printDocument),
+    },
+    {
+      id: "copy-rich-html",
+      title: t("复制为富文本 HTML", "Copy as rich HTML"),
+      keywords: "copy rich html clipboard 复制 富文本 粘贴",
+      enabled: ctx.markdownActive,
+      run: () => ctx.run(ctx.copyRichHtml, ctx.activeId),
+    },
+    {
+      id: "export-html",
+      title: t("导出为独立 HTML…", "Export as standalone HTML…"),
+      keywords: "export html standalone offline 导出 独立 离线 网页",
+      enabled: ctx.markdownActive,
+      run: () => ctx.run(ctx.exportHtml, ctx.activeId),
     },
     {
       id: "summon-all",

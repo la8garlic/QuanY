@@ -36,7 +36,10 @@ mod workspace;
 pub use appearance::{
     export_theme_template, list_system_fonts, list_themes, open_themes_dir, reload_themes,
 };
-pub use assets::{open_data_dir, open_document_location, read_document_asset, save_document_image};
+pub use assets::{
+    export_html_file, open_data_dir, open_document_location, read_document_asset,
+    save_document_image,
+};
 pub use documents::{
     adjacent_document, bookmark_tab, classify_dropped_paths, convert_document_utf8,
     create_revision, delete_document_permanently, follow_document_path, list_documents,
