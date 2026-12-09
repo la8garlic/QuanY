@@ -11,7 +11,6 @@ Place custom `.json` theme files inside the `themes/` folder under your data dir
 | Edition | Theme folder |
 | --- | --- |
 | Installed | `%LOCALAPPDATA%\cn.quany.writer\themes\` |
-| Portable | `<EXE directory>\QuanY-Data\themes\` |
 | Development | `<repo root>\.quany-dev\data\themes\` |
 | Standalone workspace (`--workspace`) | `<workspace>\themes\` |
 

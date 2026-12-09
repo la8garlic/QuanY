@@ -1,11 +1,9 @@
 use crate::language::tr;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     env,
     ffi::OsStr,
     fs, io,
-    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 use tauri::{utils::config::BundleType, Manager, State, WebviewWindow};
@@ -13,12 +11,11 @@ use tauri::{utils::config::BundleType, Manager, State, WebviewWindow};
 const INSTALLED_ID: &str = "cn.quany.writer";
 const DEV_ID: &str = "cn.quany.writer.dev";
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeMode {
     Workspace(PathBuf),
     Dev,
     Installed,
-    Portable,
 }
 
 impl RuntimeMode {
@@ -27,7 +24,6 @@ impl RuntimeMode {
             Self::Workspace(_) => "workspace",
             Self::Dev => "dev",
             Self::Installed => "installed",
-            Self::Portable => "portable",
         }
     }
 
@@ -45,7 +41,9 @@ impl RuntimeMode {
         } else if bundle == Some(BundleType::Nsis) {
             Self::Installed
         } else {
-            Self::Portable
+            // A bare release executable that is neither installed nor built as dev data: treat it
+            // as a development run so it never writes the installed data directory or registry.
+            Self::Dev
         }
     }
 }
@@ -57,6 +55,7 @@ pub struct RuntimeCapabilities {
     pub in_app_update: bool,
 }
 
+#[derive(Clone)]
 pub struct RuntimeProfile {
     pub mode: RuntimeMode,
     pub identifier: String,
@@ -132,24 +131,6 @@ impl RuntimeProfile {
                     documents.join("泉涌"),
                 )
             }
-            RuntimeMode::Portable => {
-                let exe = executable()?;
-                let exe_dir =
-                    dunce::canonicalize(exe.parent().expect("executable has a parent directory"))?;
-                let path_bytes: Vec<u8> = exe_dir
-                    .as_os_str()
-                    .encode_wide()
-                    .flat_map(u16::to_le_bytes)
-                    .collect();
-                let digest = Sha256::digest(path_bytes);
-                let hash = u64::from_be_bytes(digest[..8].try_into().expect("eight digest bytes"));
-                let data_dir = exe_dir.join("QuanY-Data");
-                (
-                    format!("{INSTALLED_ID}.portable.{hash:016x}"),
-                    data_dir.clone(),
-                    data_dir.join("drafts"),
-                )
-            }
         };
         let installed = mode == RuntimeMode::Installed;
         // WebView2 appends EBWebView to the supplied user data directory.
@@ -164,9 +145,11 @@ impl RuntimeProfile {
             data_dir,
             webview_dir,
             default_folder,
+            // Autostart, file association and in-app updates all need a real per-user install;
+            // development and workspace runs get none of them.
             capabilities: RuntimeCapabilities {
                 autostart: installed,
-                file_association: true,
+                file_association: installed,
                 in_app_update: installed,
             },
         })
@@ -177,16 +160,7 @@ impl RuntimeProfile {
             return fs::create_dir_all(&self.data_dir);
         }
         for dir in [&self.data_dir, &self.webview_dir, &self.default_folder] {
-            if self.mode == RuntimeMode::Portable {
-                fs::create_dir_all(dir)
-                    .and_then(|()| tempfile::tempfile_in(dir).map(drop))
-                    .map_err(|error| io::Error::new(error.kind(), format!(
-                        "QuanY Portable cannot write to {}. Move QuanY to a writable folder or use --workspace.\n便携版无法写入该目录。请将泉涌移到可写目录，或使用 --workspace。\n{error}",
-                        dir.display()
-                    )))?;
-            } else {
-                fs::create_dir_all(dir)?;
-            }
+            fs::create_dir_all(dir)?;
         }
         Ok(())
     }
@@ -195,7 +169,7 @@ impl RuntimeProfile {
         match self.mode {
             RuntimeMode::Dev => format!("[DEV] {name}"),
             RuntimeMode::Workspace(_) => format!("{name} · {}", tr("独立稿本", "Workspace")),
-            RuntimeMode::Installed | RuntimeMode::Portable => name.into(),
+            RuntimeMode::Installed => name.into(),
         }
     }
 }
@@ -238,14 +212,14 @@ mod tests {
         assert_eq!(profile.default_folder, drafts);
     }
 
+    /// Autostart, file association and in-app updates are only offered by a real installation:
+    /// every other mode reports all three as unavailable.
     fn assert_capabilities(profile: &RuntimeProfile, installed: bool) {
         assert_eq!(
             profile.capabilities,
             RuntimeCapabilities {
                 autostart: installed,
-                // Every mode can offer itself as a TXT/Markdown handler; the choice stays with the
-                // user, so nothing here needs an installer.
-                file_association: true,
+                file_association: installed,
                 in_app_update: installed,
             }
         );
@@ -284,8 +258,8 @@ mod tests {
     fn release_uses_installed_only_for_nsis() {
         for (bundle, mode) in [
             (Some(BundleType::Nsis), RuntimeMode::Installed),
-            (Some(BundleType::Msi), RuntimeMode::Portable),
-            (None, RuntimeMode::Portable),
+            (Some(BundleType::Msi), RuntimeMode::Dev),
+            (None, RuntimeMode::Dev),
         ] {
             assert_eq!(
                 RuntimeMode::resolve(
@@ -367,34 +341,6 @@ mod tests {
             root.path().join("Documents").join("泉涌"),
         );
         assert_capabilities(&profile, true);
-        Ok(())
-    }
-
-    #[test]
-    fn portable_paths_and_identifier_follow_canonical_executable_directory() -> io::Result<()> {
-        let root = tempfile::tempdir()?;
-        let first_dir = root.path().join("first");
-        let second_dir = root.path().join("second");
-        fs::create_dir(&first_dir)?;
-        fs::create_dir(&second_dir)?;
-        let first = profile(RuntimeMode::Portable, root.path(), &first_dir)?;
-        let alias = profile(
-            RuntimeMode::Portable,
-            &second_dir,
-            &second_dir.join(r"..\first"),
-        )?;
-        let second = profile(RuntimeMode::Portable, root.path(), &second_dir)?;
-        assert!(first.identifier.starts_with("cn.quany.writer.portable."));
-        assert_eq!(first.identifier, alias.identifier);
-        assert_ne!(first.identifier, second.identifier);
-        let data = dunce::canonicalize(&first_dir)?.join("QuanY-Data");
-        assert_paths(
-            &first,
-            data.clone(),
-            data.join("webview"),
-            data.join("drafts"),
-        );
-        assert_capabilities(&first, false);
         Ok(())
     }
 }

@@ -81,7 +81,7 @@ use std::{
 type Ipc<T> = std::result::Result<T, String>;
 
 /// Reveal a path in Explorer, optionally selecting it, without ever waiting on the shell.
-pub(super) fn explorer(path: &Path, select: bool) -> Result<()> {
+pub(crate) fn explorer(path: &Path, select: bool) -> Result<()> {
     let root = env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
     let mut command = Command::new(PathBuf::from(root).join("explorer.exe"));
     if select {

@@ -4,7 +4,7 @@
 
 Windows 安装版将 CLI 安装到安装目录的 bin\quany.exe，并加入当前用户的 PATH。安装后打开一个新的终端即可使用 quany。开发构建使用 cargo build -p quany-cli --release，产物为 target\release\quany-cli.exe。
 
-CLI 优先连接同级或上一级目录的便携稿本，再查安装版。显式指定 --workspace DIR 或设置 QUANY_DATA_DIR 时，只连接指定稿本。从仓库内运行并指定 --dev 或设置 QUANY_ENV=dev 时，还可发现 .quany-dev/data。--timeout MS 默认是 5000。open 和 draft 可按需启动 GUI。使用 --help 或 --version 可直接查看终端帮助和构建版本。
+CLI 优先连接安装版稿本；显式指定 --workspace DIR 或设置 QUANY_DATA_DIR 时，只连接指定稿本。从仓库内运行并指定 --dev 或设置 QUANY_ENV=dev 时，还可发现 .quany-dev/data。--timeout MS 默认是 5000。open 和 draft 可按需启动 GUI。使用 --help 或 --version 可直接查看终端帮助和构建版本。
 
 全局选项：--json 输出机器可读结果；--workspace DIR 指定稿本；--timeout MS 设定单次请求上限；--dev 启用仓库发现；--help / -h 与 --version / -V 不需要连接稿本。
 

@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn follows_independent_file_ids_when_old_name_is_reused() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         let first = root.path().join("first.txt");
         let moved = root.path().join("moved.txt");
         let second = root.path().join("second.txt");
@@ -282,7 +282,7 @@ mod tests {
     #[test]
     fn atomic_replace_falls_back_to_live_path_and_preserves_conflict_detection() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         let path = root.path().join("manuscript.txt");
         let tmp = root.path().join("manuscript.tmp");
         fs::write(&path, "original")?;
@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn track_best_effort_leaves_inaccessible_path_untracked_without_failing() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         library.access(|Session { db, tracked }| {
             // An illegal Win32 filename causes `CreateFileW` to fail with `ERROR_INVALID_NAME`
             // (non-`NotFound`) instantaneously without touching the network.

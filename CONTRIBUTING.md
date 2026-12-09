@@ -22,8 +22,8 @@ npm run test:ui
 cargo clippy --workspace --release --locked --features custom-protocol -- -D warnings
 cargo test --workspace --locked --features custom-protocol
 cargo build -p quany-cli --release --locked
-npm run build:portable
-.\release\portable\QuanY.exe --workspace "$env:TEMP\quany-contributor"
+npm run build:installer
+cargo run -- --workspace "$env:TEMP\quany-contributor"
 ```
 
 `npm run dev` 启动 Vite 和开发版，SQLite、WebView2 偏好和新稿都放在 `.quany-dev\data`。`--workspace` 指定独立 SQLite 稿本、文本和 WebView2 目录。安装版登录启动写入当前用户注册表，全局热键属于当前桌面会话，验证这些功能时使用专门的 Windows 账户或虚拟机。

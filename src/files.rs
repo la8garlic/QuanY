@@ -1101,7 +1101,7 @@ mod tests {
     #[test]
     fn publishes_gb18030_lf_then_converts_to_utf8() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         let path = root.path().join("稿件.txt");
         fs::write(&path, GB)?;
         library.access(|Session { db, tracked }| {
@@ -1135,7 +1135,7 @@ mod tests {
     #[test]
     fn renames_without_clobbering_and_can_change_case() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         let original = root.path().join("draft.txt");
         fs::write(&original, "original")?;
         fs::write(root.path().join("disk.txt"), "disk")?;
@@ -1170,7 +1170,7 @@ mod tests {
     #[test]
     fn rename_preserves_source_extension_unless_explicitly_changed() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         fs::write(root.path().join("note.md"), "# note")?;
         fs::write(root.path().join("plain.txt"), "plain")?;
         library.access(|Session { db, tracked }| {
@@ -1206,7 +1206,7 @@ mod tests {
     #[test]
     fn creates_empty_file_and_requires_destination_for_scratch() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         library.access(|Session { db, tracked }| {
             let id = create_file_in_folder(db, tracked, root.path(), "章一")?;
             let path = root.path().join("章一.txt");
@@ -1228,7 +1228,7 @@ mod tests {
     #[test]
     fn refreshes_clean_disk_changes_and_preserves_pending_edits() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         let path = root.path().join("disk.txt");
         fs::write(&path, "original")?;
         library.access(|Session { db, tracked }| {
@@ -1277,7 +1277,7 @@ mod tests {
     #[test]
     fn workspace_operations_keep_document_paths_in_sync() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         fs::create_dir(root.path().join("卷一"))?;
         fs::write(root.path().join("卷一").join("章一.md"), "# 一")?;
         fs::write(root.path().join("草稿.txt"), "草稿")?;
@@ -1427,7 +1427,7 @@ mod tests {
     fn deleting_a_multi_viewport_document_retires_every_window_activation() -> Result<()> {
         use crate::windows::session::{self, WindowSession, WindowTab};
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         let path = root.path().join("doomed.txt");
         fs::write(&path, "bye")?;
         library.access(|Session { db, tracked }| {
@@ -1480,7 +1480,7 @@ mod tests {
     #[test]
     fn relocating_a_folder_tolerates_a_stored_path_whose_case_drifted() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         let folder = root.path().join("Volume");
         fs::create_dir(&folder)?;
         fs::write(folder.join("chapter.md"), "# 一")?;
@@ -1516,7 +1516,7 @@ mod tests {
     #[test]
     fn deletes_readonly_document_permanently_without_leaving_db_inconsistent() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         let path = root.path().join("readonly.txt");
         fs::write(&path, "locked")?;
         library.access(|Session { db, tracked }| {
@@ -1535,7 +1535,7 @@ mod tests {
     #[test]
     fn utf8_document_starting_with_bom_char_never_doubles_bom() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         library.access(|Session { db, tracked }| {
             // Case 1: LF scratch doc starting with U+FEFF published as UTF-8, then edited and re-saved.
             let id = storage::insert_scratch_with_body(db, "\u{feff}hello")?;
@@ -1573,7 +1573,7 @@ mod tests {
     #[test]
     fn save_as_back_to_missing_original_path_writes_fresh_file() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         let path = root.path().join("vanished.txt");
         fs::write(&path, "initial")?;
         library.access(|Session { db, tracked }| {
@@ -1597,7 +1597,7 @@ mod tests {
     #[test]
     fn workspace_guards_refuse_unsupported_extensions_ignored_dirs_and_symlinks() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         let real_dir = root.path().join("real_dir");
         let dest_dir = root.path().join("dest_dir");
         fs::create_dir(&real_dir)?;
@@ -1687,7 +1687,7 @@ mod tests {
     #[test]
     fn renaming_a_folder_syncs_documents_beyond_260_chars() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         let deep_rel = PathBuf::from("Volume")
             .join("a".repeat(90))
             .join("b".repeat(90))
@@ -1847,7 +1847,7 @@ mod external_tests {
     #[test]
     fn external_reload_and_both_resolution_paths_keep_revisions() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         let path = root.path().join("manuscript.txt");
         fs::write(&path, "first")?;
         library.access(|Session { db, tracked }| {
@@ -1919,7 +1919,7 @@ mod external_tests {
         let root = tempfile::tempdir()?;
         let path = root.path().join("manuscript.txt");
         fs::write(&path, "disk")?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         let id = library.access(|Session { db, tracked }| {
             let id = open_disk_file(db, tracked, &path)?.id;
             storage::replace_content(db, id, "mine")?;
@@ -1927,7 +1927,7 @@ mod external_tests {
             Ok(id)
         })?;
         drop(library);
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         library.access(|Session { db, tracked }| {
             assert!(has_external_hold(db, id)?);
             assert!(publish(db, tracked, id, None)
@@ -1946,7 +1946,7 @@ mod external_tests {
         let root = tempfile::tempdir()?;
         let path = root.path().join("manuscript.txt");
         fs::write(&path, "disk v1")?;
-        let library = Library::open(root.path(), root.path(), false)?;
+        let library = Library::open(root.path(), root.path())?;
         library.access(|Session { db, tracked }| {
             let id = open_disk_file(db, tracked, &path)?.id;
             storage::replace_content(db, id, "mine")?;

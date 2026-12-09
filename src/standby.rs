@@ -7,7 +7,14 @@ use crate::{
     windows,
 };
 use serde::{Deserialize, Serialize};
-use std::{env, io, sync::Mutex};
+use std::{
+    collections::HashMap,
+    env, fs, io,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Mutex,
+};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -20,7 +27,14 @@ use winreg::{
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const STARTUP_APPROVED_RUN: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+/// The full path `AutostartEntry::location` reports; the API wants it without the hive prefix.
+const RUN_LOCATION: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE: &str = "QuanY";
+/// The name the pre-QuanY releases (笺记) registered under.
+const LEGACY_VALUE: &str = "Jianji";
+const STARTUP_FOLDER: &str = r"Microsoft\Windows\Start Menu\Programs\Startup";
+const SOURCE_REGISTRY: &str = "registry_run";
+const SOURCE_FOLDER: &str = "startup_folder";
 
 pub struct Standby(Mutex<Bindings>);
 
@@ -33,6 +47,41 @@ pub struct Binding {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Bindings {
     main: Binding,
+}
+
+/// Everything the settings page needs to explain *why* sign-in startup is on or off.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutostartState {
+    Enabled,
+    Disabled,
+    DisabledByTaskManager,
+    OtherExecutable,
+    BrokenPath,
+}
+
+/// One sign-in startup registration, ours or a leftover from an older install.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AutostartEntry {
+    /// `registry_run` or `startup_folder`.
+    pub source: String,
+    /// Full registry key path, or the full `.lnk` path.
+    pub location: String,
+    pub name: String,
+    pub command: String,
+    pub executable: Option<String>,
+    pub executable_exists: bool,
+    pub points_to_current: bool,
+    pub task_manager_disabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AutostartStatus {
+    pub enabled: bool,
+    pub state: AutostartState,
+    pub current_executable: String,
+    pub current_entry: Option<AutostartEntry>,
+    pub legacy_entries: Vec<AutostartEntry>,
 }
 
 fn register(app: &AppHandle, shortcut: Shortcut) -> Result<()> {
@@ -59,14 +108,326 @@ fn register(app: &AppHandle, shortcut: Shortcut) -> Result<()> {
     Ok(())
 }
 
-fn launch_command(exe: &std::path::Path) -> String {
+fn launch_command(exe: &Path) -> String {
     format!("\"{}\" --background", exe.display())
 }
 
 fn is_startup_approved(bytes: &[u8]) -> bool {
     // Windows marks disabled StartupApproved entries with an odd leading status byte (e.g. 0x03).
+    // No bytes at all means the entry was never approved or denied, i.e. it runs.
     bytes.first().is_none_or(|&byte| byte & 1 == 0)
 }
+
+// ---------------------------------------------------------------------------
+// Reading sign-in startup registrations
+// ---------------------------------------------------------------------------
+
+/// `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`.
+fn startup_dir() -> Option<PathBuf> {
+    env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join(STARTUP_FOLDER))
+}
+
+fn powershell() -> io::Result<PathBuf> {
+    env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+        .ok_or_else(|| {
+            io::Error::other(tr(
+                "缺少 SystemRoot 环境变量",
+                "Missing SystemRoot environment",
+            ))
+        })
+}
+
+fn run_values() -> io::Result<Vec<(String, String)>> {
+    let key = match RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN, KEY_READ) {
+        Ok(key) => key,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut names = Vec::new();
+    for item in key.enum_values() {
+        let Ok((name, _)) = item else { continue };
+        names.push(name);
+    }
+    let mut values = Vec::new();
+    for name in names {
+        if let Ok(command) = key.get_value::<String, _>(&name) {
+            values.push((name, command));
+        }
+    }
+    values.sort_by_key(|(name, _)| name.to_lowercase());
+    Ok(values)
+}
+
+fn startup_approved_bytes(name: &str) -> Option<Vec<u8>> {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(STARTUP_APPROVED_RUN, KEY_READ)
+        .ok()
+        .and_then(|key| key.get_raw_value(name).ok())
+        .map(|raw| raw.bytes.into_owned())
+}
+
+fn executable_file_name(executable: &str) -> Option<String> {
+    Path::new(executable)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+}
+
+/// Names and executables that belong to QuanY, regardless of which release wrote them.
+fn quany_run_value(name: &str, executable: Option<&str>) -> bool {
+    if name.eq_ignore_ascii_case(VALUE) || name.eq_ignore_ascii_case(LEGACY_VALUE) {
+        return true;
+    }
+    executable
+        .and_then(executable_file_name)
+        .is_some_and(|file| {
+            matches!(file.as_str(), "quany.exe" | "泉涌.exe" | "笺记.exe") || file.contains("quany")
+        })
+}
+
+fn registry_entries(current_exe: &Path) -> io::Result<Vec<AutostartEntry>> {
+    let mut entries = Vec::new();
+    for (name, command) in run_values()? {
+        let executable = crate::association::command_executable(&command);
+        if !quany_run_value(&name, executable.as_deref()) {
+            continue;
+        }
+        let task_manager_disabled = startup_approved_bytes(&name)
+            .as_deref()
+            .is_some_and(|bytes| !is_startup_approved(bytes));
+        let executable_exists = executable
+            .as_deref()
+            .is_some_and(|exe| Path::new(exe).is_file());
+        let points_to_current = executable
+            .as_deref()
+            .is_some_and(|exe| crate::association::same_executable(Path::new(exe), current_exe));
+        entries.push(AutostartEntry {
+            source: SOURCE_REGISTRY.to_owned(),
+            location: RUN_LOCATION.to_owned(),
+            name,
+            command,
+            executable,
+            executable_exists,
+            points_to_current,
+            task_manager_disabled,
+        });
+    }
+    Ok(entries)
+}
+
+/// One PowerShell call resolves every shortcut target; the directory travels as an environment
+/// variable so no path ever becomes part of the script text.
+const SHORTCUT_SCRIPT: &str = r"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+$shell = New-Object -ComObject WScript.Shell
+$items = @()
+Get-ChildItem -LiteralPath $env:QUANY_STARTUP_DIR -Filter *.lnk -File -ErrorAction SilentlyContinue | ForEach-Object {
+    $target = $(try { $shell.CreateShortcut($_.FullName).TargetPath } catch { '' })
+    $items += [pscustomobject]@{ name = $_.Name; path = $_.FullName; target = $target }
+}
+ConvertTo-Json -InputObject $items -Compress
+";
+
+#[derive(Deserialize)]
+struct ShortcutTarget {
+    name: String,
+    path: String,
+    target: String,
+}
+
+fn shortcut_targets(dir: &Path) -> io::Result<Vec<ShortcutTarget>> {
+    let output = Command::new(powershell()?)
+        .args(["-NoProfile", "-NonInteractive", "-Command", SHORTCUT_SCRIPT])
+        .env("QUANY_STARTUP_DIR", dir)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "{} {}",
+            tr(
+                "无法读取启动文件夹快捷方式：",
+                "Could not read startup folder shortcuts:"
+            ),
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let text = text.trim().trim_start_matches('\u{feff}');
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Ok(list) = serde_json::from_str::<Vec<ShortcutTarget>>(text) {
+        return Ok(list);
+    }
+    // A single shortcut makes PowerShell emit one object instead of an array.
+    if let Ok(single) = serde_json::from_str::<ShortcutTarget>(text) {
+        return Ok(vec![single]);
+    }
+    Err(io::Error::other(format!(
+        "{} {text}",
+        tr(
+            "无法解析启动文件夹快捷方式：",
+            "Could not parse startup folder shortcuts:"
+        )
+    )))
+}
+
+fn target_map(resolved: Vec<ShortcutTarget>) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for shortcut in resolved {
+        let target = shortcut.target.trim().to_owned();
+        if target.is_empty() {
+            continue;
+        }
+        map.insert(shortcut.path.to_lowercase(), target.clone());
+        map.insert(shortcut.name.to_lowercase(), target);
+    }
+    map
+}
+
+/// The `.lnk` files in the Startup folder that claim to be QuanY (or 笺记).
+fn quany_shortcuts(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut shortcuts = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+        {
+            continue;
+        }
+        let Some(name) = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let lower = name.to_lowercase();
+        if !(lower.contains("quany") || name.contains("泉涌") || name.contains("笺记")) {
+            continue;
+        }
+        shortcuts.push((name, path));
+    }
+    shortcuts.sort_by_key(|(name, _)| name.to_lowercase());
+    Ok(shortcuts)
+}
+
+fn startup_folder_entries(current_exe: &Path) -> Vec<AutostartEntry> {
+    let Some(dir) = startup_dir() else {
+        return Vec::new();
+    };
+    let shortcuts = match quany_shortcuts(&dir) {
+        Ok(shortcuts) => shortcuts,
+        Err(_) => return Vec::new(),
+    };
+    // An unreadable shortcut still counts as a leftover; it just has no known target.
+    let targets = shortcut_targets(&dir).map(target_map).unwrap_or_default();
+    let mut entries = Vec::new();
+    for (name, path) in shortcuts {
+        let location = path.to_string_lossy().into_owned();
+        let command = targets
+            .get(&location.to_lowercase())
+            .or_else(|| targets.get(&name.to_lowercase()))
+            .cloned()
+            .unwrap_or_default();
+        let executable = if command.trim().is_empty() {
+            None
+        } else {
+            Some(command.clone())
+        };
+        let executable_exists = executable
+            .as_deref()
+            .is_some_and(|target| Path::new(target).is_file());
+        let points_to_current = executable.as_deref().is_some_and(|target| {
+            crate::association::same_executable(Path::new(target), current_exe)
+        });
+        entries.push(AutostartEntry {
+            source: SOURCE_FOLDER.to_owned(),
+            location,
+            name,
+            command,
+            executable,
+            executable_exists,
+            points_to_current,
+            task_manager_disabled: false,
+        });
+    }
+    entries
+}
+
+/// The state machine the settings page renders. Kept pure so it can be tested without a registry.
+fn derive_state(
+    current: Option<&AutostartEntry>,
+    legacy: &[AutostartEntry],
+) -> (AutostartState, bool) {
+    match current {
+        Some(entry) if !entry.task_manager_disabled => (AutostartState::Enabled, true),
+        Some(_) => (AutostartState::DisabledByTaskManager, false),
+        None if legacy.iter().any(|entry| entry.executable_exists) => {
+            (AutostartState::OtherExecutable, false)
+        }
+        None if !legacy.is_empty() => (AutostartState::BrokenPath, false),
+        None => (AutostartState::Disabled, false),
+    }
+}
+
+/// Our own registration: a `Run` value that points at this executable. `QuanY` wins over any
+/// duplicate, so the canonical value is the one the state machine follows.
+fn take_current_entry(entries: &mut Vec<AutostartEntry>) -> Option<AutostartEntry> {
+    let index = entries
+        .iter()
+        .position(|entry| entry.points_to_current && entry.name.eq_ignore_ascii_case(VALUE))
+        .or_else(|| entries.iter().position(|entry| entry.points_to_current))?;
+    Some(entries.remove(index))
+}
+
+fn assemble_status(
+    current_exe: &Path,
+    current_entry: Option<AutostartEntry>,
+    legacy_entries: Vec<AutostartEntry>,
+) -> AutostartStatus {
+    let (state, enabled) = derive_state(current_entry.as_ref(), &legacy_entries);
+    AutostartStatus {
+        enabled,
+        state,
+        current_executable: current_exe.to_string_lossy().into_owned(),
+        current_entry,
+        legacy_entries,
+    }
+}
+
+/// Read-only inspection of the sign-in startup state, measured against `current_exe`.
+///
+/// The legacy scanner passes the executable it is investigating; every mode may read, because
+/// leftover entries must be reportable even where the build cannot write new ones.
+pub(crate) fn inspect_autostart_for(current_exe: &Path) -> io::Result<AutostartStatus> {
+    let mut entries = registry_entries(current_exe)?;
+    let current_entry = take_current_entry(&mut entries);
+    entries.extend(startup_folder_entries(current_exe));
+    Ok(assemble_status(current_exe, current_entry, entries))
+}
+
+/// Contract entry point for callers that hold the managed runtime profile: reading the sign-in
+/// state is mode-independent, so the profile only saves the caller from resolving the executable.
+pub(crate) fn inspect_autostart(profile: &RuntimeProfile) -> io::Result<AutostartStatus> {
+    let _ = profile;
+    inspect_autostart_for(&env::current_exe()?)
+}
+
+/// Every registration that is *not* ours, in a stable order.
+fn legacy_entries(current_exe: &Path) -> io::Result<Vec<AutostartEntry>> {
+    let mut entries = registry_entries(current_exe)?;
+    drop(take_current_entry(&mut entries));
+    entries.extend(startup_folder_entries(current_exe));
+    Ok(entries)
+}
+
+// ---------------------------------------------------------------------------
+// Writing sign-in startup registrations
+// ---------------------------------------------------------------------------
 
 fn delete_value_if_present(key: &RegKey, name: &str) -> io::Result<()> {
     match key.delete_value(name) {
@@ -76,47 +437,127 @@ fn delete_value_if_present(key: &RegKey, name: &str) -> io::Result<()> {
     }
 }
 
-fn clear_startup_approved() -> io::Result<()> {
-    match RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey_with_flags(STARTUP_APPROVED_RUN, KEY_SET_VALUE)
-    {
-        Ok(key) => delete_value_if_present(&key, VALUE),
+fn delete_registry_value(path: &str, name: &str) -> io::Result<()> {
+    match RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(path, KEY_SET_VALUE) {
+        Ok(key) => delete_value_if_present(&key, name),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
 }
 
-fn startup_enabled(profile: &RuntimeProfile) -> io::Result<bool> {
-    if !profile.capabilities.autostart {
-        return Ok(false);
-    }
-    let run = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN, KEY_READ);
-    let value = run.and_then(|key| key.get_value::<String, _>(VALUE));
-    let matches_run = match value {
-        Ok(cmd) => cmd == launch_command(&env::current_exe()?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    if !matches_run {
-        return Ok(false);
-    }
-    let approved =
-        RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(STARTUP_APPROVED_RUN, KEY_READ);
-    match approved.and_then(|key| key.get_raw_value(VALUE)) {
-        Ok(raw) => Ok(is_startup_approved(&raw.bytes)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(e) => Err(e),
+/// Remove one leftover: the `Run` value (plus its Task Manager approval bit) or the shortcut.
+fn delete_autostart_entry(entry: &AutostartEntry) -> io::Result<()> {
+    match entry.source.as_str() {
+        SOURCE_REGISTRY => {
+            delete_registry_value(RUN, &entry.name)?;
+            delete_registry_value(STARTUP_APPROVED_RUN, &entry.name)
+        }
+        SOURCE_FOLDER => match fs::remove_file(&entry.location) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        },
+        _ => Ok(()),
     }
 }
 
-/// 设置当前用户登录后的后台启动项，仅管理泉涌自己的注册表值。
-#[tauri::command]
-pub fn set_autostart(
+/// Register `QuanY` for this executable and take over every leftover registration.
+fn take_over_autostart(current_exe: &Path) -> io::Result<()> {
+    let (run, _) =
+        RegKey::predef(HKEY_CURRENT_USER).create_subkey_with_flags(RUN, KEY_SET_VALUE)?;
+    run.set_value(VALUE, &launch_command(current_exe))?;
+    drop(run);
+    // A stale approval bit would keep the fresh entry disabled in Task Manager.
+    delete_registry_value(STARTUP_APPROVED_RUN, VALUE)?;
+    for entry in legacy_entries(current_exe)? {
+        delete_autostart_entry(&entry)?;
+    }
+    Ok(())
+}
+
+/// Turn startup off unconditionally: a stale entry must be removable even when it is not ours.
+fn release_autostart() -> io::Result<()> {
+    for name in [VALUE, LEGACY_VALUE] {
+        delete_registry_value(RUN, name)?;
+        delete_registry_value(STARTUP_APPROVED_RUN, name)?;
+    }
+    Ok(())
+}
+
+fn apply_autostart(enabled: bool) -> io::Result<AutostartStatus> {
+    let current_exe = env::current_exe()?;
+    if enabled {
+        take_over_autostart(&current_exe)?;
+    } else {
+        release_autostart()?;
+    }
+    inspect_autostart_for(&current_exe)
+}
+
+fn clear_legacy_autostart_entries() -> io::Result<AutostartStatus> {
+    let current_exe = env::current_exe()?;
+    for entry in legacy_entries(&current_exe)? {
+        delete_autostart_entry(&entry)?;
+    }
+    inspect_autostart_for(&current_exe)
+}
+
+/// Remove every registration that points at `target_exe`, never touching one for another copy.
+///
+/// Used by the uninstall/legacy cleanup path, which knows the executable it is leaving behind.
+pub(crate) fn remove_autostart_entries_for_exe(target_exe: &Path) -> io::Result<Vec<String>> {
+    let mut removed = Vec::new();
+    for (name, command) in run_values()? {
+        let points_to_target = crate::association::command_executable(&command)
+            .is_some_and(|exe| crate::association::same_executable(Path::new(&exe), target_exe));
+        if !points_to_target {
+            continue;
+        }
+        delete_registry_value(RUN, &name)?;
+        delete_registry_value(STARTUP_APPROVED_RUN, &name)?;
+        removed.push(format!(r"{RUN_LOCATION}\{name}"));
+    }
+    let Some(dir) = startup_dir() else {
+        return Ok(removed);
+    };
+    let shortcuts = match quany_shortcuts(&dir) {
+        Ok(shortcuts) => shortcuts,
+        Err(_) => return Ok(removed),
+    };
+    if shortcuts.is_empty() {
+        return Ok(removed);
+    }
+    let targets = target_map(shortcut_targets(&dir)?);
+    for (name, path) in shortcuts {
+        let location = path.to_string_lossy().into_owned();
+        let target = targets
+            .get(&location.to_lowercase())
+            .or_else(|| targets.get(&name.to_lowercase()));
+        let Some(target) = target else { continue };
+        if !crate::association::same_executable(Path::new(target), target_exe) {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => removed.push(format!(r"Startup\{name}")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(removed)
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+/// 设置当前用户登录后的后台启动项；开启时接管并清理所有旧版本残留。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_autostart(
     app: AppHandle,
     window: tauri::WebviewWindow,
     profile: State<'_, RuntimeProfile>,
     enabled: bool,
-) -> std::result::Result<bool, String> {
+) -> std::result::Result<AutostartStatus, String> {
     windows::require_app_window(&window)?;
     if !profile.capabilities.autostart {
         return Err(tr(
@@ -125,51 +566,72 @@ pub fn set_autostart(
         )
         .into());
     }
-    let actual = (|| -> io::Result<bool> {
-        if startup_enabled(&profile)? == enabled {
-            return Ok(enabled);
-        }
-        let (run, _) =
-            RegKey::predef(HKEY_CURRENT_USER).create_subkey_with_flags(RUN, KEY_SET_VALUE)?;
-        if enabled {
-            run.set_value(VALUE, &launch_command(&env::current_exe()?))?;
-            clear_startup_approved()?;
-        } else {
-            delete_value_if_present(&run, VALUE)?;
-            clear_startup_approved()?;
-        }
-        startup_enabled(&profile)
-    })()
-    .map_err(|e| {
-        format!(
-            "{} {e}",
-            tr(
-                "无法更新登录启动项：",
-                "Could not update startup at sign-in:"
+    let status = tauri::async_runtime::spawn_blocking(move || apply_autostart(enabled))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| {
+            format!(
+                "{} {error}",
+                tr(
+                    "无法更新登录启动项：",
+                    "Could not update startup at sign-in:"
+                )
             )
-        )
-    })?;
+        })?;
     app.emit("standby-changed", ())
         .map_err(|error| error.to_string())?;
-    Ok(actual)
+    Ok(status)
+}
+
+/// 删除不属于当前副本的登录启动残留，不动指向当前程序的有效项。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn clear_legacy_autostart(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    _profile: State<'_, RuntimeProfile>,
+) -> std::result::Result<AutostartStatus, String> {
+    windows::require_app_window(&window)?;
+    let status = tauri::async_runtime::spawn_blocking(clear_legacy_autostart_entries)
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| {
+            format!(
+                "{} {error}",
+                tr(
+                    "无法清理登录启动旧项：",
+                    "Could not remove legacy startup entries:"
+                )
+            )
+        })?;
+    app.emit("standby-changed", ())
+        .map_err(|error| error.to_string())?;
+    Ok(status)
 }
 
 #[derive(Deserialize, Serialize)]
 pub struct Preferences {
     bindings: Bindings,
     autostart: bool,
+    autostart_status: AutostartStatus,
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn standby_settings(
+pub async fn standby_settings(
     window: tauri::WebviewWindow,
     state: State<'_, Standby>,
     profile: State<'_, RuntimeProfile>,
 ) -> std::result::Result<Preferences, String> {
     windows::require_app_window(&window)?;
+    let bindings = state.0.lock().expect("hotkey lock poisoned").clone();
+    let snapshot = profile.inner().clone();
+    let status = tauri::async_runtime::spawn_blocking(move || inspect_autostart(&snapshot))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
     Ok(Preferences {
-        bindings: state.0.lock().expect("hotkey lock poisoned").clone(),
-        autostart: startup_enabled(&profile).map_err(|error| error.to_string())?,
+        bindings,
+        autostart: status.enabled,
+        autostart_status: status,
     })
 }
 
@@ -249,12 +711,7 @@ struct TrayItems {
 }
 
 fn tray_tooltip(profile: &RuntimeProfile) -> String {
-    let name = profile.title(match profile.mode {
-        RuntimeMode::Portable => tr("泉涌（便携版）", "QuanY (Portable)"),
-        RuntimeMode::Installed | RuntimeMode::Workspace(_) | RuntimeMode::Dev => {
-            tr("泉涌", "QuanY")
-        }
-    });
+    let name = profile.title(tr("泉涌", "QuanY"));
     format!(
         "{name} · {}",
         tr("单击打开主窗口", "Click to open main window")
@@ -360,6 +817,19 @@ pub fn install(app: &tauri::App) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn entry(name: &str, executable_exists: bool, task_manager_disabled: bool) -> AutostartEntry {
+        AutostartEntry {
+            source: SOURCE_REGISTRY.to_owned(),
+            location: RUN_LOCATION.to_owned(),
+            name: name.to_owned(),
+            command: r#""C:\Program Files\QuanY\QuanY.exe" --background"#.to_owned(),
+            executable: Some(r"C:\Program Files\QuanY\QuanY.exe".to_owned()),
+            executable_exists,
+            points_to_current: true,
+            task_manager_disabled,
+        }
+    }
+
     #[test]
     fn startup_approved_binary_flags_match_windows_task_manager_semantics() {
         assert!(is_startup_approved(&[]));
@@ -371,5 +841,77 @@ mod tests {
             0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
         ]));
         assert!(!is_startup_approved(&[0x07, 0, 0, 0]));
+        assert!(is_startup_approved(&[0x00]));
+        assert!(is_startup_approved(&[0x04]));
+    }
+
+    #[test]
+    fn an_approved_current_entry_is_enabled() {
+        let current = entry("QuanY", true, false);
+        assert_eq!(
+            derive_state(Some(&current), &[]),
+            (AutostartState::Enabled, true)
+        );
+        // A leftover does not change the answer: ours is still what runs.
+        let legacy = entry("Jianji", true, false);
+        assert_eq!(
+            derive_state(Some(&current), std::slice::from_ref(&legacy)),
+            (AutostartState::Enabled, true)
+        );
+    }
+
+    #[test]
+    fn a_current_entry_disabled_in_task_manager_says_so() {
+        let current = entry("QuanY", true, true);
+        assert_eq!(
+            derive_state(Some(&current), &[]),
+            (AutostartState::DisabledByTaskManager, false)
+        );
+    }
+
+    #[test]
+    fn legacy_entries_decide_between_other_executable_and_broken_path() {
+        let installed = entry("Jianji", true, false);
+        assert_eq!(
+            derive_state(None, std::slice::from_ref(&installed)),
+            (AutostartState::OtherExecutable, false)
+        );
+        let broken = entry("Jianji", false, false);
+        assert_eq!(
+            derive_state(None, std::slice::from_ref(&broken)),
+            (AutostartState::BrokenPath, false)
+        );
+        // One usable leftover is enough to call the state "another executable".
+        let mixed = vec![broken, installed];
+        assert_eq!(
+            derive_state(None, &mixed),
+            (AutostartState::OtherExecutable, false)
+        );
+    }
+
+    #[test]
+    fn nothing_registered_is_plain_disabled() {
+        assert_eq!(derive_state(None, &[]), (AutostartState::Disabled, false));
+    }
+
+    #[test]
+    fn run_values_belong_to_quany_by_name_or_executable() {
+        assert!(quany_run_value("QuanY", None));
+        assert!(quany_run_value("quany", Some("D:\\old\\other.exe")));
+        assert!(quany_run_value("Jianji", None));
+        assert!(quany_run_value("Legacy", Some(r"C:\Old\QuanY.exe")));
+        assert!(quany_run_value("Legacy", Some(r"C:\Old\泉涌.exe")));
+        assert!(quany_run_value("Legacy", Some(r"C:\Old\笺记.exe")));
+        assert!(quany_run_value("Anything", Some(r"C:\X\QuanY.Beta.exe")));
+        assert!(!quany_run_value("Legacy", Some(r"C:\Old\Other.exe")));
+        assert!(!quany_run_value("Legacy", None));
+    }
+
+    #[test]
+    fn the_registered_command_asks_for_background_startup() {
+        assert_eq!(
+            launch_command(Path::new(r"C:\Program Files\QuanY\QuanY.exe")),
+            r#""C:\Program Files\QuanY\QuanY.exe" --background"#
+        );
     }
 }

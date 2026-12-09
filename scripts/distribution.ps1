@@ -1,4 +1,4 @@
-# Assemble a user-level NSIS installer, optionally with the single-file portable executable.
+# Assemble the per-user NSIS installer that is the only distributed artefact.
 # License texts are embedded by Vite into the binary.
 param([switch]$InstallerOnly, [switch]$CliBuilt)
 
@@ -19,12 +19,19 @@ $cli = Join-Path $meta.target_directory 'release/quany-cli.exe'
 $output = if ($InstallerOnly) { 'release/installer' } else { 'release/distribution' }
 $dir = [IO.Directory]::CreateDirectory((Join-Path $PWD $output)).FullName
 $setup = Join-Path $dir 'QuanY-Setup.exe'
+
+# The portable executable is no longer produced. Drop anything an older run left behind so the
+# output directory only ever holds the installer and its checksum.
+foreach ($stale in @('QuanY.exe', 'SHA256SUMS.txt')) {
+    $stalePath = Join-Path $dir $stale
+    if (Test-Path -LiteralPath $stalePath) { Remove-Item -LiteralPath $stalePath -Force }
+}
 $tauri = Join-Path $PWD 'node_modules/.bin/tauri.cmd'
 $tauriConfig = [IO.File]::ReadAllText((Join-Path $PWD 'tauri.conf.json'), [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
 $productName = $tauriConfig.productName
 
 # NSIS patches the bundle marker in its input EXE. Stage a fresh copy so Cargo's cached
-# executable stays portable across consecutive builds and distributions.
+# executable stays reusable across consecutive builds and distributions.
 $stagingParent = [IO.Directory]::CreateDirectory((Join-Path $PWD 'release/nsis-build')).FullName
 $staging = [IO.Directory]::CreateDirectory((Join-Path $stagingParent ([IO.Path]::GetRandomFileName()))).FullName
 $previousTarget = $env:CARGO_TARGET_DIR
@@ -56,23 +63,13 @@ if ($InstallerOnly) {
     return
 }
 
-$portable = Join-Path $dir 'QuanY.exe'
-Copy-Item -LiteralPath $exe -Destination $portable -Force
-
-$checksums = [System.Collections.Generic.List[string]]::new()
-foreach ($entry in @(
-    @{ Name = 'QuanY-Setup.exe'; Path = $setup },
-    @{ Name = 'QuanY.exe'; Path = $portable }
-)) {
-    $hasher = [Security.Cryptography.SHA256]::Create()
-    $stream = [IO.File]::OpenRead($entry.Path)
-    try {
-        $sha = [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
-    } finally {
-        $stream.Dispose()
-        $hasher.Dispose()
-    }
-    $checksums.Add("$sha  $($entry.Name)")
-    Write-Output "$($entry.Name)  SHA256=$sha"
+$hasher = [Security.Cryptography.SHA256]::Create()
+$stream = [IO.File]::OpenRead($setup)
+try {
+    $sha = [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+} finally {
+    $stream.Dispose()
+    $hasher.Dispose()
 }
-[IO.File]::WriteAllText((Join-Path $dir 'SHA256SUMS.txt'), ($checksums -join [char]10) + [char]10)
+Write-Output "QuanY-Setup.exe  SHA256=$sha"
+[IO.File]::WriteAllText((Join-Path $dir 'SHA256SUMS.txt'), "$sha  QuanY-Setup.exe" + [char]10)

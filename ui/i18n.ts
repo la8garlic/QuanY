@@ -29,7 +29,7 @@ export function interfaceSizeName(size: UiScale) {
 
 export function runtimeName(mode: RuntimeInfo["mode"]) {
   return {
-    dev: t("开发版", "Development"), portable: t("便携版", "Portable"),
+    dev: t("开发版", "Development"),
     installed: t("安装版", "Installed"), workspace: t("独立稿本", "Workspace"),
   }[mode];
 }

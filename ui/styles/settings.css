@@ -172,3 +172,91 @@
 .license-view form, .license-pages { display: flex; align-items: center; gap: .375rem; margin-block: .4375rem; }
 .license-view form input { flex: 1; min-width: 0; padding: .3125rem .625rem; border: .0625rem solid var(--line); border-radius: 999px; background: var(--surface); }
 .license-pages { justify-content: space-between; color: var(--muted); font-size: .6875rem; }
+
+/* ------------------------------------------------ legacy & portable cleanup (About tab) */
+/* A soft accent card: one calm surface for "here is what is left behind", never an alarm. */
+.legacy-alert {
+  display: grid; gap: .5rem; padding: .75rem; border-radius: .75rem;
+  background: color-mix(in srgb, var(--accent) 8%, var(--canvas));
+}
+.legacy-alert strong { font-size: .8125rem; font-weight: 600; }
+.legacy-alert .settings-help { padding: 0; }
+.legacy-alert code {
+  display: block; font: .6875rem/1.5 var(--code-font); color: var(--ink);
+  overflow-wrap: anywhere; user-select: text;
+}
+.legacy-alert ul { margin: 0; }
+.legacy-cleanup { display: grid; gap: .75rem; padding: .75rem 0; border-bottom: .0625rem solid var(--line); }
+.legacy-heading { display: grid; gap: .25rem; }
+.legacy-heading > strong { font-size: .8125rem; font-weight: 600; }
+.legacy-heading .settings-help { padding: 0; }
+.legacy-actions { display: flex; flex-wrap: wrap; gap: .375rem; align-items: center; }
+.legacy-chips { display: flex; flex-wrap: wrap; gap: .25rem; }
+.legacy-chip {
+  display: inline-flex; align-items: center; gap: .25rem; max-width: 100%;
+  padding: .125rem .5rem; border-radius: 999px;
+  background: var(--surface-2); color: var(--muted); font-size: .6875rem;
+}
+.legacy-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.legacy-chip button { display: inline-flex; flex: none; padding: 0; border: 0; background: none; color: var(--subtle); }
+.legacy-chip button:hover { color: var(--ink); }
+.legacy-chip svg { width: .75rem; height: .75rem; }
+.legacy-toolbar { display: flex; flex-wrap: wrap; gap: .375rem; align-items: center; justify-content: space-between; }
+.legacy-list { display: grid; gap: .5rem; margin: 0; padding: 0; list-style: none; }
+.legacy-card {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .5rem .625rem;
+  min-width: 0; padding: .75rem; border-radius: .75rem; background: var(--surface);
+  transition: background-color 110ms ease;
+}
+.legacy-card:hover { background: var(--hover); }
+.legacy-card > input { margin: .125rem 0 0; }
+.legacy-card > :not(input) { grid-column: 2; min-width: 0; }
+.legacy-card > .legacy-data-box { grid-column: 1 / -1; }
+.legacy-card code { display: block; font: .6875rem/1.5 var(--code-font); color: var(--ink); overflow-wrap: anywhere; user-select: text; }
+.legacy-path { display: flex; flex-wrap: wrap; align-items: flex-start; gap: .375rem; min-width: 0; }
+.legacy-path code { flex: 1 1 8rem; }
+.legacy-tags { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem; min-width: 0; font-size: .6875rem; }
+.legacy-tags > span, .legacy-tags > small {
+  padding: .0625rem .4375rem; border-radius: 999px; background: var(--surface-2); color: var(--muted);
+}
+.legacy-tags > small { color: var(--subtle); max-width: 100%; overflow-wrap: anywhere; }
+/* A copy that is still running is warm, not alarming: the reader decides, the colour does not. */
+.legacy-tags .running { color: var(--draft); background: color-mix(in srgb, var(--draft) 14%, transparent); }
+.legacy-tags .ok { color: var(--saved); background: color-mix(in srgb, var(--saved) 12%, transparent); }
+.legacy-tags .stale { color: var(--error); background: color-mix(in srgb, var(--error) 12%, transparent); }
+.legacy-data-box {
+  display: grid; gap: .375rem; padding: .5rem .625rem; border-radius: .625rem;
+  background: var(--canvas); border: .0625rem solid var(--line); min-width: 0;
+}
+.legacy-check {
+  display: flex; align-items: flex-start; gap: .375rem;
+  color: var(--muted); font-size: .6875rem; line-height: 1.45;
+}
+.legacy-check input { flex: none; margin: .125rem 0 0; }
+.legacy-confirm {
+  display: grid; gap: .5rem; padding: .625rem .75rem; border-radius: .75rem;
+  background: color-mix(in srgb, var(--error) 8%, var(--canvas));
+  border: .0625rem solid color-mix(in srgb, var(--error) 30%, transparent);
+}
+.legacy-confirm strong { font-size: .8125rem; font-weight: 600; }
+.legacy-confirm ul { margin: 0; padding-left: 1.125rem; color: var(--muted); font-size: .71875rem; }
+.legacy-results { display: grid; gap: .375rem; font-size: .71875rem; color: var(--muted); }
+.legacy-result { display: flex; align-items: flex-start; gap: .375rem; min-width: 0; }
+.legacy-result > span { display: inline-flex; flex: none; }
+.legacy-result > div { display: grid; gap: .125rem; min-width: 0; overflow-wrap: anywhere; }
+.legacy-result small { color: var(--subtle); }
+.legacy-result .ok { color: var(--saved); }
+.legacy-result .failed { color: var(--error); }
+.legacy-result svg { width: .875rem; height: .875rem; }
+.legacy-link {
+  justify-self: start; padding: 0; border: 0; background: none;
+  color: var(--accent); font-size: .71875rem; text-align: left;
+}
+.legacy-link:hover { text-decoration: underline; }
+
+@container settings-panel (max-width: 36.25rem) {
+  .legacy-card { grid-template-columns: auto minmax(0, 1fr); }
+  .legacy-toolbar { align-items: stretch; }
+  .legacy-actions .panel-button { flex: 1 1 auto; justify-content: center; }
+  .legacy-path code, .legacy-card code, .legacy-alert code { overflow-wrap: anywhere; }
+}
