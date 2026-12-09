@@ -10,7 +10,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/release-v3.2.1-0b57d0?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
+[![Release](https://img.shields.io/badge/release-v3.3.0-0b57d0?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-444746?style=flat-square)](https://github.com/la8garlic/QuanY/releases/latest)
 [![Windows CI](https://img.shields.io/github/actions/workflow/status/la8garlic/QuanY/windows.yml?branch=main&label=Windows%20x64&style=flat-square)](https://github.com/la8garlic/QuanY/actions/workflows/windows.yml)
 [![License](https://img.shields.io/badge/license-AGPL--3.0%20%7C%20Commercial-146c2e?style=flat-square)](LICENSE)
@@ -19,7 +19,7 @@
 [**使用指南**](docs/guide.zh-CN.md) ·
 [**CLI 文档**](docs/cli.zh-CN.md) ·
 [**MCP 接入**](docs/mcp.zh-CN.md) ·
-[**v3.2.1 说明**](docs/releases/v3.2.1.zh-CN.md) ·
+[**v3.3.0 说明**](docs/releases/v3.3.0.zh-CN.md) ·
 [**English**](README.en.md)
 
 <br />
@@ -105,6 +105,6 @@ npm run distribute
 
 ## 文档、社区与许可
 
-- **文档**：[使用指南](docs/guide.zh-CN.md) · [自定义主题](docs/themes.zh-CN.md) · [CLI 文档](docs/cli.zh-CN.md) · [MCP 接入](docs/mcp.zh-CN.md) · [v3.2.1 更新说明](docs/releases/v3.2.1.zh-CN.md) · [参与开发](CONTRIBUTING.md) · [维护与发版](docs/maintaining.zh-CN.md) · [安全策略](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md)
+- **文档**：[使用指南](docs/guide.zh-CN.md) · [自定义主题](docs/themes.zh-CN.md) · [CLI 文档](docs/cli.zh-CN.md) · [MCP 接入](docs/mcp.zh-CN.md) · [v3.3.0 更新说明](docs/releases/v3.3.0.zh-CN.md) · [参与开发](CONTRIBUTING.md) · [维护与发版](docs/maintaining.zh-CN.md) · [安全策略](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md)
 - **社区友链**：[LINUX DO](https://linux.do/)
 - **许可证**：源码采用 **[AGPL-3.0-only](LICENSE)** 与**商业双许可**（个人及开源使用免费；闭源集成或二次分发需联系作者 la8garlic 获取商业授权）。「泉涌」「QuanY」名称及 `assets/` 图标保留商标权；`themes/` 内置配色与模板采用 [MIT 许可](themes/LICENSE)。详见 [NOTICE](NOTICE)。
