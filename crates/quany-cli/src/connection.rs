@@ -47,7 +47,6 @@ fn format_launch_args(workspace: Option<&Path>) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Mode {
     Workspace,
-    Portable,
     Installed,
     Dev,
 }
@@ -56,7 +55,6 @@ impl Mode {
     fn name(&self) -> &str {
         match self {
             Self::Workspace => "workspace",
-            Self::Portable => "portable",
             Self::Installed => "installed",
             Self::Dev => "dev",
         }
@@ -120,24 +118,16 @@ fn profiles(
     let installed_layout = bin
         .file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case("bin"));
-    let build_layout = parent
-        .and_then(Path::file_name)
-        .is_some_and(|name| name.eq_ignore_ascii_case("target"));
     let installed_gui = installed_layout
         .then(|| parent.and_then(|dir| gui_at(dir, cli)))
         .flatten();
-    let portable_gui = (!installed_layout && !build_layout)
-        .then(|| gui_at(bin, cli))
-        .flatten();
+    let beside_gui = (!installed_layout).then(|| gui_at(bin, cli)).flatten();
     let dev_gui = repo.and_then(|repo| {
         gui_at(&repo.join("target/debug"), cli)
             .or_else(|| gui_at(&repo.join("target/release"), cli))
     });
     if let Some(data) = workspace {
-        let gui = installed_gui
-            .or(portable_gui)
-            .or_else(|| gui_at(bin, cli))
-            .or(dev_gui);
+        let gui = installed_gui.or(beside_gui).or(dev_gui);
         return Discovery {
             profiles: vec![Profile {
                 mode: Mode::Workspace,
@@ -162,25 +152,6 @@ fn profiles(
             index
         })
         .filter(|&index| profiles[index].gui.is_some());
-    let mut portable_launch = None;
-    for dir in std::iter::once(bin).chain(parent) {
-        let data = dir.join("QuanY-Data");
-        let gui = if dir == bin {
-            portable_gui.clone()
-        } else if !installed_layout && !build_layout {
-            gui_at(dir, cli)
-        } else {
-            None
-        };
-        if portable_launch.is_none() && gui.is_some() {
-            portable_launch = Some(profiles.len());
-        }
-        profiles.push(Profile {
-            mode: Mode::Portable,
-            data,
-            gui,
-        });
-    }
     let installed_launch = local
         .map(|local| {
             let index = profiles.len();
@@ -194,7 +165,7 @@ fn profiles(
         .filter(|&index| profiles[index].gui.is_some());
     Discovery {
         profiles,
-        launch: dev_launch.or(portable_launch).or(installed_launch),
+        launch: dev_launch.or(installed_launch),
         explicit: false,
     }
 }
@@ -204,8 +175,8 @@ fn valid_hex(value: &str, size: usize) -> bool {
 }
 
 /// A manifest that cannot be trusted. While probing automatically this only rules out one
-/// candidate — a portable install left behind after its data directory was deleted must not stop
-/// the CLI from finding the profile that *is* running. Naming a workspace explicitly is different:
+/// candidate — a profile left behind after its data directory was deleted must not stop the CLI
+/// from finding the profile that *is* running. Naming a workspace explicitly is different:
 /// the user asked for that one profile, so the failure is theirs to see.
 fn stale_manifest(explicit: bool, failure: Failure) -> Result<Option<(File, Manifest)>, Failure> {
     if explicit {
@@ -547,7 +518,7 @@ fn launch_gui(profile: &Profile, exe: &Path) -> Result<(), Failure> {
         Mode::Dev => {
             launcher.env("QUANY_ENV", "dev");
         }
-        Mode::Installed | Mode::Portable => {
+        Mode::Installed => {
             launcher.env_remove("QUANY_ENV");
         }
     }
@@ -587,14 +558,7 @@ mod tests {
             .into_iter()
             .map(|profile| (profile.mode, profile.data))
             .collect();
-        assert_eq!(
-            locations,
-            [
-                (Mode::Portable, PathBuf::from(r"C:\install\bin\QuanY-Data")),
-                (Mode::Portable, PathBuf::from(r"C:\install\QuanY-Data")),
-                (Mode::Installed, local.join(INSTALLED_ID)),
-            ]
-        );
+        assert_eq!(locations, [(Mode::Installed, local.join(INSTALLED_ID))]);
     }
 
     #[test]
@@ -634,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn dev_mode_precedes_portable_and_installed_when_inside_repo() {
+    fn dev_mode_precedes_installed_when_inside_repo() {
         let repo = TestDir::new("dev-precedence");
         fs::create_dir(repo.path().join(".git")).expect(".git");
         fs::write(repo.path().join("Cargo.toml"), "").expect("Cargo.toml");
@@ -659,7 +623,7 @@ mod tests {
     fn explicit_workspace_matches_manifest_regardless_of_instance_mode() {
         let dir = TestDir::new("explicit-ws");
         let canon = fs::canonicalize(dir.path()).expect("canonicalize");
-        for mode in ["portable", "installed", "dev", "workspace"] {
+        for mode in ["installed", "dev", "workspace"] {
             let manifest = Manifest {
                 protocol_version: VERSION,
                 app_version: "3.0.0".into(),

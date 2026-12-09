@@ -504,7 +504,7 @@ mod tests {
     #[test]
     fn bootstrap_packs_the_active_document_and_registers_only_a_valid_window() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         let manager = WindowManager::default();
         let coordinator = Coordinator::default();
         let capabilities = RuntimeCapabilities {

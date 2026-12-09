@@ -641,7 +641,7 @@ mod tests {
 
     fn seeded() -> Result<(tempfile::TempDir, Library)> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         Ok((dir, library))
     }
 

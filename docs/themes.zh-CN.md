@@ -13,7 +13,6 @@
 | 运行形态 | 主题目录 |
 | --- | --- |
 | 安装版 | `%LOCALAPPDATA%\cn.quany.writer\themes\` |
-| 便携版 | `<EXE 所在目录>\QuanY-Data\themes\` |
 | 开发版 | `<仓库根>\.quany-dev\data\themes\` |
 | 独立稿本（`--workspace`） | `<工作目录>\themes\` |
 

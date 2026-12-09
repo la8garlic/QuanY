@@ -208,7 +208,7 @@ export function App() {
 
   const canMerge = windows.some(window => window.id !== desktop.label);
   /** The reminder only exists while something is actually wrong, and only until it is dismissed. */
-  const showDefaultAppHint = Boolean(defaultAppStatus && !defaultAppStatus.all_default && !prefs.suppress_default_app_hint);
+  const showDefaultAppHint = Boolean(session.capabilities?.file_association && defaultAppStatus && !defaultAppStatus.all_default && !prefs.suppress_default_app_hint);
   const dirty = Boolean(active && (active.summary.pending || editor!.dirty(active.tabId)));
   const pathLabel = active?.summary.path ?? (active?.summary.is_draft ? t("临时草稿", "Draft") : "");
   const currentWindows = useMemo(

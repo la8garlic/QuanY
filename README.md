@@ -16,7 +16,6 @@
 [![License](https://img.shields.io/badge/license-AGPL--3.0%20%7C%20Commercial-146c2e?style=flat-square)](LICENSE)
 
 [**下载安装包**](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) ·
-[**便携版**](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe) ·
 [**使用指南**](docs/guide.zh-CN.md) ·
 [**CLI 文档**](docs/cli.zh-CN.md) ·
 [**MCP 接入**](docs/mcp.zh-CN.md) ·
@@ -76,8 +75,9 @@
 | 版本 | 下载 | 说明 |
 | --- | --- | --- |
 | **Windows 安装版** | [QuanY-Setup.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) | 无需管理员权限，自动配置 `quany` CLI、`.txt`/`.md` 默认打开方式、托盘自启与离线验签更新 |
-| **单文件便携版** | [QuanY.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe) | 免安装不写注册表，数据保存在同目录 `QuanY-Data`，即拷即用 |
 
+> 只分发免管理员权限的当前用户安装版。需要多份稿本互不干扰时，用 `--workspace <目录>` 指定独立稿本；历史单文件便携版已停止分发，旧数据可在「设置 → 关于与更新 → 旧版与便携版清理」中扫描后移入回收站。
+>
 > 适用于 **Windows x64**，依赖 [WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。从 v2.x 升级前建议先保存未落盘草稿，首次启动会自动备份旧数据库为 `quany.sqlite3.v1.bak`。
 
 <details>

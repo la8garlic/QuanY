@@ -8,6 +8,7 @@ import { FolderOpen } from "lucide-react";
 import { runtimeName, t } from "../i18n";
 import { ipc, type RuntimeInfo, type UpdateCheck } from "../ipc";
 import { LicenseText, Row } from "./controls";
+import { LegacyCleanup, type LegacyCleanupProps } from "./legacy-cleanup";
 
 /** Where the update check got to: a verified package may be installed without asking again. */
 export type ReleaseState = { phase: "available" | "verified"; release: Extract<UpdateCheck, { status: "available" }> } |
@@ -22,9 +23,11 @@ export interface AboutProps {
   licenses: string[] | null;
   notices(): void;
   run(action: () => Promise<unknown>, block?: boolean): void;
+  /** The shell owns the scan report, so the sweep keeps its results across tab switches. */
+  legacy: LegacyCleanupProps;
 }
 
-export function AboutSection({ info, busy, release, setRelease, showLicenses, licenses, notices, run }: AboutProps) {
+export function AboutSection({ info, busy, release, setRelease, showLicenses, licenses, notices, run, legacy }: AboutProps) {
   function check() {
     run(async () => {
       setRelease(null);
@@ -63,6 +66,7 @@ export function AboutSection({ info, busy, release, setRelease, showLicenses, li
         {release.phase === "verified" ? t("保存全部窗口并安装", "Save all windows and install") : t("下载并验签", "Download and verify")}
       </button>
     </div>}
+    <LegacyCleanup {...legacy} />
     <Row label={t("许可证与第三方声明", "Licenses and third-party notices")}>
       <button className="panel-button" type="button" aria-expanded={showLicenses} onClick={notices}>
         {showLicenses ? t("收起", "Hide") : t("查看许可证", "View licenses")}

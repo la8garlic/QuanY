@@ -686,7 +686,7 @@ mod tests {
     #[test]
     fn main_window_routing_uses_recent_live_editors_only() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             for id in ["editor-1", "editor-2", "editor-3"] {
                 session::save(db, &mut WindowSession::new(id.into()))?;
@@ -714,7 +714,7 @@ mod tests {
     fn reopening_an_open_document_reuses_its_viewport_and_only_a_clone_adds_a_second() -> Result<()>
     {
         let dir = tempfile::tempdir()?;
-        let library = Library::open(dir.path(), dir.path(), false)?;
+        let library = Library::open(dir.path(), dir.path())?;
         library.access(|Session { db, .. }| {
             let doc_id = storage::insert_scratch(db)?;
             let mut layout = WindowSession::new("editor-1".into());

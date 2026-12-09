@@ -29,7 +29,7 @@ stdout 只输出 JSON-RPC 帧，日志与诊断一律走 stderr，因此任何�
 | 参数 | 作用 |
 | --- | --- |
 | `--source ID` | 标记改稿与状态栏槽位的来源，须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`。省略时取客户端 `clientInfo.name` 并规整为该格式，仍为空则用 `mcp-client`。 |
-| `--workspace DIR` | 只连接指定稿本。便携版或同时运行多个稿本时必须给出。 |
+| `--workspace DIR` | 只连接指定稿本。同时运行多个稿本时必须给出。 |
 | `--dev` | 允许发现仓库内的 `.quany-dev/data`，仅用于开发。 |
 | `--timeout MS` | 单次桥接请求的超时，默认 5000。长文档检索可适当放大。 |
 
@@ -90,22 +90,22 @@ claude mcp add quany -- quany mcp --workspace "D:\稿本" --source claude-code
 }
 ```
 
-### 便携版 + 只读模式
+### 独立稿本 + 只读模式
 
-便携版不写注册表，路径随文件夹走。同时运行多个稿本时，用 `--workspace` 明确指定，并可用 `--read-only` 把权限收到最小：
+用 `--workspace` 打开独立稿本时，路径随文件夹走。同时运行多个稿本时，用 `--workspace` 明确指定，并可用 `--read-only` 把权限收到最小：
 
 ```json
 {
   "mcpServers": {
-    "quany-portable": {
+    "quany-workspace": {
       "command": "D:\\Tools\\QuanY\\quany.exe",
-      "args": ["mcp", "--workspace", "D:\\泉涌稿本", "--read-only", "--source", "portable-readonly"]
+      "args": ["mcp", "--workspace", "D:\\泉涌稿本", "--read-only", "--source", "workspace-readonly"]
     }
   }
 }
 ```
 
-注意：MCP Server 位于 `quany.exe` 内，而非便携主程序 `QuanY.exe`。只有便携主程序时，请从安装版取得 `bin\quany.exe` 放到便携目录旁，或直接使用安装版。
+注意：MCP Server 位于安装目录 `bin\quany.exe` 内，随安装版一起提供；单文件便携版已停止分发，如需在独立稿本中使用，请用 `--workspace` 指定目录。
 
 ## 12 个 Tool
 
@@ -160,7 +160,7 @@ claude mcp add quany -- quany mcp --workspace "D:\稿本" --source claude-code
 
 | 现象 | 原因与处理 |
 | --- | --- |
-| `not_running` | 泉涌没有运行，或当前连的不是它的稿本。先启动应用；便携版或多稿本环境请用 `--workspace` 指向正确目录，确认 `status` 能看到窗口。 |
+| `not_running` | 泉涌没有运行，或当前连的不是它的稿本。先启动应用；多稿本环境请用 `--workspace` 指向正确目录，确认 `status` 能看到窗口。 |
 | `version_conflict` | 读取之后文档被改动（人或其他 Agent）。重新调用 `read_document` 拿最新 `doc_version`，基于新正文重做这次修改；错误里会带 `current_version` 与 `base_version`。 |
 | `read_only` | 目标文档以只读方式打开。让用户以可写方式重新打开，或改用另一份文档；这是文档级限制，与 `--read-only` 档位无关。 |
 | `no_workspace_folder` | 当前窗口没有绑定工作区文件夹。先在应用里绑定文件夹，再用 `get_workspace_tree` 或文件夹检索。 |

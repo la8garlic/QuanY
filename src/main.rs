@@ -15,6 +15,7 @@ mod fonts;
 mod format;
 mod language;
 mod launch;
+mod legacy;
 mod outline_parse;
 mod patch;
 mod runtime;
@@ -118,12 +119,8 @@ fn main() {
         .setup(move |app| {
             let profile = app.state::<RuntimeProfile>();
             profile.prepare_directories()?;
-            let library = storage::Library::open(
-                &profile.data_dir,
-                &profile.default_folder,
-                profile.mode == RuntimeMode::Portable,
-            )
-            .unwrap_or_else(|error| startup_error(&error));
+            let library = storage::Library::open(&profile.data_dir, &profile.default_folder)
+                .unwrap_or_else(|error| startup_error(&error));
             app.manage(library);
             app.manage(folders::WorkspaceWatch::default());
             app.manage(updater::PendingUpdate::default());
@@ -161,6 +158,11 @@ fn main() {
             association::apply_default_apps,
             standby::standby_settings,
             standby::set_autostart,
+            standby::clear_legacy_autostart,
+            association::repair_stale_associations,
+            legacy::scan_legacy_installations,
+            legacy::cleanup_legacy_installations,
+            legacy::reveal_legacy_path,
             updater::check_update,
             updater::download_update,
             updater::install_update,

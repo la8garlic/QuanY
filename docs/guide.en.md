@@ -4,7 +4,7 @@
 
 ## Install and launch
 
-Download [QuanY-Setup.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) for a per-user installation or run the single-file portable [QuanY.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe). To verify a download, compare `Get-FileHash .\QuanY-Setup.exe -Algorithm SHA256` with `SHA256SUMS.txt` from the same release. The installer also places the `quany` CLI at `bin\quany.exe` inside the installation folder and appends that `bin` folder to your user `PATH` (see the [CLI guide](cli.en.md) and [MCP setup guide](mcp.en.md)).
+Download [QuanY-Setup.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) for a per-user installation. To verify a download, compare `Get-FileHash .\QuanY-Setup.exe -Algorithm SHA256` with `SHA256SUMS.txt` from the same release. The installer also places the `quany` CLI at `bin\quany.exe` inside the installation folder and appends that `bin` folder to your user `PATH` (see the [CLI guide](cli.en.md) and [MCP setup guide](mcp.en.md)).
 
 In the installed edition, choose **Settings → Windows & files → Default app (TXT / MD)** to open Windows Default apps and associate `.txt` and `.md` separately with **泉涌 QuanY**. Opening individual TXT or Markdown files from Explorer routes them to a standalone editor window. Dropping a file opens a tab. Dropping a folder can bind an empty editor, or open a new editor window bound to that folder.
 
@@ -134,7 +134,6 @@ QuanY detects UTF-8, UTF-8 BOM, BOM-marked UTF-16 LE/BE and GB18030, including G
 | Edition | Data folder | Default folder |
 | --- | --- | --- |
 | Installed | `%LOCALAPPDATA%\cn.quany.writer` | `Documents\泉涌` |
-| Portable | `QuanY-Data` beside `QuanY.exe` | `QuanY-Data\drafts` |
 | Development | `.quany-dev\data` in the checkout or `QuanY-DevData` beside the executable elsewhere | `drafts` inside the data folder |
 | Workspace | The folder passed to `--workspace <directory>` | `文本` inside the workspace |
 
@@ -142,14 +141,14 @@ QuanY detects UTF-8, UTF-8 BOM, BOM-marked UTF-16 LE/BE and GB18030, including G
 
 - **From v2.x**: before upgrading, save any unlinked temporary drafts to `.txt` or `.md` files and choose **Save and exit** from the tray. When v3.0.0 opens an older `quany.sqlite3`, it automatically writes a full standalone backup via `VACUUM INTO` beside the database (for example `quany.sqlite3.v1.bak`, never overwriting an existing backup) before rebuilding the library at schema v3. Saved `.txt` and `.md` files on disk are untouched and open directly. Opening a library from a newer schema with an older QuanY build is safely refused without writing anything.
 - **From v1.x**: save temporary drafts and any sticky notes you want to keep as TXT files in v1, exit and back up the old directory, then open those TXT files directly in v3.0.0.
-- **Backing up and moving**: choose **Save and exit** from the tray, then copy the data folder and any `.txt` / `.md` files saved elsewhere. Move `QuanY.exe` together with the entire `QuanY-Data` folder to relocate the portable edition.
+- **Backing up and moving**: choose **Save and exit** from the tray, then copy the data folder and any `.txt` / `.md` files saved elsewhere. The single-file portable edition is no longer shipped; if you used one, Settings → About & updates → **Legacy and portable cleanup** can scan its leftover data and move it to the Windows Recycle Bin.
 
 ## Settings, tray and updates
 
 - **Appearance & layout** controls language, interface size, 5 built-in themes (defaulting to **Chrome Sky**, with live mini-window previews) and custom JSON themes (see the [theme guide](themes.en.md)), separate installed fonts for interface / writing / code plus the writing preset, text size, line spacing, paragraph spacing, text width, default Markdown editing mode (Live preview / Split view), line wrapping, paper-edge outline ruler, typewriter scrolling (also toggleable directly from the status bar) and the 4-mode caret line guide (off, dashed rule, margin ticks, line wash — marking only the visual wrapped line holding the caret and staying faint in the unfocused window during side-by-side reference).
 - **Windows & files** controls session restore, keeping the app in the tray when closing the last editor, discarding empty drafts, folder inheritance on detach, default save folder, autosave delay and **Default app (TXT / MD)**.
-- **Shortcuts & tray** lets you record the global summon hotkey and rebindable editor shortcuts, and lists built-in fixed shortcuts for reference. Esc cancels recording, and conflicts leave the earlier binding in place. The installed edition also supports starting in the tray at Windows sign-in.
+- **Shortcuts & tray** lets you record the global summon hotkey and rebindable editor shortcuts, and lists built-in fixed shortcuts for reference. Esc cancels recording, and conflicts leave the earlier binding in place. The installed edition also supports starting in the tray at Windows sign-in; autostart entries left behind by an old portable copy can be adopted or removed here.
 - **Integrations** shows how outside tools reach QuanY in one page. It generates a copyable MCP configuration snippet per client (Claude Desktop, Cursor, Claude Code, Codex) and permission level (read-only, review writes, full writes); **external pipe diagnostics** list which `pipes.json` rows loaded and why the others were skipped (these diagnostic messages stay in English, and a command line or argument never leaves the host); **status slots** list which source holds each slot and let you clear one.
-- **About & updates** shows the version, edition and data folder, with buttons to open the folder and view third-party notices. The installed edition checks for updates on demand, verifies the downloaded package offline, and saves all windows before starting NSIS. Other editions open the release page.
+- **About & updates** shows the version, edition and data folder, with buttons to open the folder and view third-party notices. The installed edition checks for updates on demand, verifies the downloaded package offline, and saves all windows before starting NSIS. Other editions open the release page. **Legacy and portable cleanup** scans the data folders a portable copy left behind and, once confirmed, moves them to the Windows Recycle Bin.
 
 When reporting a problem, include your app and Windows versions, reproduction steps, and what happens with a blank sample. Redact filenames, account paths and manuscript contents from screenshots.

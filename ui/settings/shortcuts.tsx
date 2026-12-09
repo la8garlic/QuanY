@@ -23,15 +23,27 @@ export interface ShortcutsProps extends SectionProps {
   clearError(): void;
   resetKeys(): void;
   run(action: () => Promise<unknown>, block?: boolean): void;
+  /** Jump to the About tab, where the manual legacy / portable sweep lives. */
+  goToLegacyCleanup(): void;
 }
 
 export function ShortcutsSection(props: ShortcutsProps) {
-  const { prefs, busy, info, standby, setStandby, recording, record, clearError, resetKeys, run } = props;
+  const { prefs, busy, info, standby, setStandby, recording, record, clearError, resetKeys, run, goToLegacyCleanup } = props;
   const autostart = t("登录 Windows 后在托盘启动", "Start in the tray at Windows sign-in");
-  const needsInstall = t("仅安装版可用。", "Available in the installed edition.");
   const globalKeys = [
     ["hotkey_main", t("全局唤起主窗口", "Summon main window"), standby?.bindings.main],
   ] as const;
+  /** The exact reason the switch is off or pointed at the wrong file, when there is one. */
+  const status = standby?.autostart_status;
+  const autostartHint = info && !info.capabilities.autostart
+    ? t("仅安装版可用（已停止支持便携版）。", "Available in the installed edition only (portable support has ended).")
+    : status?.state === "disabled_by_task_manager"
+      ? t("当前在 Windows 任务管理器中被禁用；重新开启此开关即可恢复。", "Windows Task Manager has it disabled; turn this switch back on to restore it.")
+      : status?.state === "broken_path"
+        ? t("检测到的启动项指向的文件已不存在。", "The detected startup entry points at a file that no longer exists.")
+        : status?.state === "other_executable"
+          ? t("启动项指向另一份泉涌，而不是当前安装版。", "The startup entry points at another copy of QuanY, not this installed edition.")
+          : undefined;
   /** Gestures the window claims for itself; they are shown for reference and never recorded. */
   const fixedKeys: readonly (readonly [string, string])[] = [
     ["Alt+1 ~ 9", t("切换标签页", "Switch tabs")],
@@ -44,13 +56,47 @@ export function ShortcutsSection(props: ShortcutsProps) {
   ];
 
   return <>
-    <Row label={autostart} help={info && !info.capabilities.autostart ? needsInstall : undefined}>
+    <Row label={autostart}>
       <Switch label={autostart} checked={standby?.autostart ?? false} disabled={!info?.capabilities.autostart || !standby || busy}
         select={value => run(async () => {
-          const autostart = await ipc.setAutostart(value);
-          setStandby(previous => previous && { ...previous, autostart });
+          const next = await ipc.setAutostart(value);
+          setStandby(previous => previous && { ...previous, autostart: next.enabled, autostart_status: next });
         })} />
     </Row>
+    {autostartHint && <p className="settings-help">{autostartHint}</p>}
+    {status && status.legacy_entries.length > 0 && <div className="legacy-alert">
+      <strong>{t("检测到旧启动项", "Older startup entries found")}</strong>
+      <p className="settings-help">{t("这些项会在登录时启动旧版或已失效的泉涌。", "These start an older or missing copy of QuanY at sign-in.")}</p>
+      <ul className="legacy-list">
+        {status.legacy_entries.map(entry => {
+          const target = entry.executable ?? entry.command;
+          return <li key={`${entry.source}:${entry.location}:${entry.name}`}>
+            <div className="legacy-tags">
+              <span>{entry.source === "registry_run" ? t("注册表启动项", "Registry Run") : t("启动文件夹", "Startup folder")}</span>
+              <span>{entry.name}</span>
+              <span className={entry.executable_exists ? "ok" : "stale"}>
+                {entry.executable_exists ? t("文件仍存在", "File still exists") : t("路径已失效", "Path is missing")}
+              </span>
+            </div>
+            {target && <code title={target}>{target}</code>}
+            {entry.source === "startup_folder" && <small className="settings-help" title={entry.location}>{entry.location}</small>}
+          </li>;
+        })}
+      </ul>
+      <div className="legacy-actions">
+        <button className="panel-button" type="button" disabled={!info?.capabilities.autostart || busy}
+          onClick={() => run(async () => {
+            const next = await ipc.setAutostart(true);
+            setStandby(previous => previous && { ...previous, autostart: next.enabled, autostart_status: next });
+          })}>{t("接管为当前安装版自启", "Switch to this installed edition")}</button>
+        <button className="panel-button" type="button" disabled={busy}
+          onClick={() => run(async () => {
+            const next = await ipc.clearLegacyAutostart();
+            setStandby(previous => previous && { ...previous, autostart: next.enabled, autostart_status: next });
+          })}>{t("清除旧自启项", "Remove old startup entries")}</button>
+      </div>
+      <button className="legacy-link" type="button" onClick={goToLegacyCleanup}>{t("前往旧版清理 →", "Open legacy cleanup →")}</button>
+    </div>}
     {globalKeys.map(([key, label, binding]) => <Row key={key} label={label} help={binding?.issue ?? undefined}>
       <Keycaps label={label} chord={binding?.key ?? "…"} disabled={!standby || busy} recording={key === recording}
         select={() => { clearError(); record(key); }} />

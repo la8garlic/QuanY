@@ -173,7 +173,8 @@ export type FlushRequest = { request_id: number } & (
 );
 export interface FlushResult { request_id: number; error: string | null }
 export interface RuntimeInfo {
-  mode: "dev" | "portable" | "installed" | "workspace";
+  /** `portable` is gone: QuanY ships as a per-user installer, a dev build or a `--workspace` copy. */
+  mode: "dev" | "installed" | "workspace";
   version: string;
   data_dir: string;
   default_folder: string;
@@ -210,7 +211,100 @@ export interface WindowBootstrap {
   jump: { doc_id: DocId; line: number | null } | null;
 }
 interface Binding { key: string; issue: string | null }
-export interface StandbySettings { bindings: { main: Binding }; autostart: boolean }
+/** One value that starts QuanY (or an older copy of it) when the user signs in. */
+export interface AutostartEntry {
+  source: "registry_run" | "startup_folder";
+  /** The full registry key, or the `.lnk` path inside the Startup folder. */
+  location: string;
+  name: string;
+  command: string;
+  executable: string | null;
+  executable_exists: boolean;
+  points_to_current: boolean;
+  task_manager_disabled: boolean;
+}
+export type AutostartState =
+  | "enabled"
+  | "disabled"
+  | "disabled_by_task_manager"
+  | "other_executable"
+  | "broken_path";
+export interface AutostartStatus {
+  enabled: boolean;
+  state: AutostartState;
+  current_executable: string;
+  current_entry: AutostartEntry | null;
+  /** Entries left by an older portable copy, a stale path, `Jianji`, or a Startup shortcut. */
+  legacy_entries: AutostartEntry[];
+}
+export interface StandbySettings {
+  bindings: { main: Binding };
+  autostart: boolean;
+  autostart_status: AutostartStatus;
+}
+/** A `.txt` / `.md` registration that still points at an older or missing executable. */
+export interface AssociationResidual {
+  registry_key: string;
+  command: string;
+  executable: string | null;
+  executable_exists: boolean;
+}
+export type LegacyKind = "portable" | "other_install" | "orphan_data" | "broken_reference";
+export interface LegacyDataInfo {
+  path: string;
+  size_bytes: number;
+  has_database: boolean;
+  document_count: number | null;
+  unsaved_draft_count: number | null;
+  drafts_file_count: number;
+}
+/** One old QuanY copy, an orphaned `QuanY-Data`, or a registry reference to a missing one. */
+export interface LegacyCandidate {
+  id: string;
+  kind: LegacyKind;
+  exe_path: string | null;
+  version: string | null;
+  exe_size_bytes: number | null;
+  modified_secs: number | null;
+  data_dir: LegacyDataInfo | null;
+  running_pids: number[];
+  sources: string[];
+  registry_refs: string[];
+}
+export interface LegacyScanRequest {
+  include_common_dirs: boolean;
+  extra_dirs: string[];
+  max_depth?: number | null;
+}
+export interface LegacyScanReport {
+  current_exe: string;
+  current_version: string;
+  scanned_roots: string[];
+  items: LegacyCandidate[];
+  autostart: AutostartStatus;
+  association_stale_refs: AssociationResidual[];
+  warnings: string[];
+}
+export interface LegacyCleanupTarget {
+  id: string;
+  exe_path: string | null;
+  data_dir_path: string | null;
+  delete_data_dir: boolean;
+  stop_running: boolean;
+}
+export interface LegacyCleanupItemResult {
+  id: string;
+  ok: boolean;
+  trashed_paths: string[];
+  stopped_pids: number[];
+  cleaned_registry_refs: string[];
+  error: string | null;
+}
+export interface LegacyCleanupReport {
+  results: LegacyCleanupItemResult[];
+  autostart: AutostartStatus;
+  association_stale_refs: AssociationResidual[];
+}
 export type UpdateCheck = { status: "up-to-date"; version: string } |
   { status: "available"; version: string; notes: string | null };
 /** One installed font family, as reported by the host's safe sfnt reader. */
@@ -395,7 +489,16 @@ export const ipc = {
   runtimeInfo: () => invoke<RuntimeInfo>("runtime_info"),
   openDataDir: () => invoke<void>("open_data_dir"),
   standbySettings: () => invoke<StandbySettings>("standby_settings"),
-  setAutostart: (enabled: boolean) => invoke<boolean>("set_autostart", { enabled }),
+  setAutostart: (enabled: boolean) => invoke<AutostartStatus>("set_autostart", { enabled }),
+  /** Remove every startup entry that does not point at this build, leaving a valid one alone. */
+  clearLegacyAutostart: () => invoke<AutostartStatus>("clear_legacy_autostart"),
+  /** Re-point QuanY's own `.txt` / `.md` registrations at this build; returns what is left. */
+  repairStaleAssociations: () => invoke<AssociationResidual[]>("repair_stale_associations"),
+  /** Manual, on-demand sweep for old copies, orphaned libraries and dead references. */
+  scanLegacyInstallations: (request: LegacyScanRequest) => invoke<LegacyScanReport>("scan_legacy_installations", { request }),
+  /** Move the selected items to the Recycle Bin (never a hard delete) and clean their registry refs. */
+  cleanupLegacyInstallations: (targets: LegacyCleanupTarget[]) => invoke<LegacyCleanupReport>("cleanup_legacy_installations", { targets }),
+  revealLegacyPath: (path: string) => invoke<void>("reveal_legacy_path", { path }),
   checkUpdate: () => invoke<UpdateCheck>("check_update"),
   downloadUpdate: () => invoke<void>("download_update"),
   installUpdate: () => invoke<void>("install_update"),

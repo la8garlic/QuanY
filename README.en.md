@@ -16,7 +16,6 @@
 [![License](https://img.shields.io/badge/license-AGPL--3.0%20%7C%20Commercial-146c2e?style=flat-square)](LICENSE)
 
 [**Download Installer**](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) ·
-[**Portable**](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe) ·
 [**User Guide**](docs/guide.en.md) ·
 [**CLI Docs**](docs/cli.en.md) ·
 [**MCP Setup**](docs/mcp.en.md) ·
@@ -76,8 +75,9 @@ The installer adds `quany` to your user `PATH`, so **Claude Desktop, Cursor, Cla
 | Edition | Download | Notes |
 | --- | --- | --- |
 | **Windows Installer** | [QuanY-Setup.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY-Setup.exe) | Per-user install (no admin required), sets up `quany` CLI, `.txt`/`.md` file associations, tray startup, and verified updates |
-| **Portable Single-File** | [QuanY.exe](https://github.com/la8garlic/QuanY/releases/latest/download/QuanY.exe) | No install or registry writes; stores all data in a sibling `QuanY-Data` folder |
 
+> Only the per-user installer is distributed. To keep several libraries apart, name one with `--workspace <dir>`; the single-file portable edition is no longer shipped, and its old data can be scanned and moved to the Recycle Bin from Settings → About & updates → Legacy and portable cleanup.
+>
 > Built for **Windows x64** using [WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Before upgrading from v2.x, save any unlinked drafts; first launch automatically backs up the old database to `quany.sqlite3.v1.bak`.
 
 <details>
