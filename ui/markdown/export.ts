@@ -50,6 +50,12 @@ function getExportPurify() {
 const DANGEROUS_URI = /^\s*(?:javascript|vbscript|data\s*:\s*text\/html)\s*:/i;
 const URI_ATTR = /^(?:href|src|xlink:href|action)$/i;
 const FORBIDDEN_ATTR = /^(?:on[a-z0-9_-]*|formaction|srcdoc)$/i;
+const FORBIDDEN_TAGS = new Set([
+  "script", "foreignobject", "iframe", "object", "embed", "form", "link", "meta", "base",
+]);
+const FORBIDDEN_BLOCK_TAGS = new Set([
+  "script", "foreignobject", "iframe", "object", "embed",
+]);
 
 /** Strip dangerous attributes ONLY inside an HTML tag's attribute slice, never in prose/code text. */
 function stripDangerousTagAttributes(rawAttrs: string): string {
@@ -105,55 +111,123 @@ function stripDangerousTagAttributes(rawAttrs: string): string {
   return out;
 }
 
+/** Find the index just past `</tagName ...>`, or `html.length` if the block was left unclosed. */
+function findClosingTagEnd(html: string, start: number, lowerTag: string): number {
+  const len = html.length;
+  let pos = start;
+  while (pos < len) {
+    const idx = html.indexOf("</", pos);
+    if (idx < 0) return len;
+    let j = idx + 2;
+    while (j < len && /[a-zA-Z0-9:-]/.test(html[j]!)) j++;
+    const name = html.slice(idx + 2, j).toLowerCase();
+    if (name === lowerTag) {
+      let end = j;
+      while (end < len && html[end] !== ">") end++;
+      return end < len ? end + 1 : len;
+    }
+    pos = idx + 2;
+  }
+  return len;
+}
+
 /**
- * Pure-Node fallback when `buildDocumentHtml` runs without a DOM (e.g. unit tests): removes
- * executable tags and scans ONLY HTML tag boundaries for `on*=` handlers and dangerous URIs,
- * leaving ordinary prose and code (`const one = 1;`, `once=true`, `online=1`) untouched.
+ * Pure-Node fallback when `buildDocumentHtml` runs without a DOM (e.g. unit tests): tokenises HTML
+ * tag boundaries directly (no regex tag-stripping passes), drops forbidden elements and comments,
+ * scrubs `on*=` handlers and dangerous URIs inside tag attributes, escapes malformed `<`, and
+ * leaves ordinary prose and code (`const one = 1;`, `once=true`, `online=1`) untouched.
  */
 function sanitizeBodyFallback(html: string): string {
-  const withoutDangerousBlocks = html
-    .replace(/<(script|foreignobject|iframe|object|embed)\b[^>]*>[\s\S]*?<\/\1\b[^>]*>/gi, "")
-    .replace(/<\/?(script|foreignobject|iframe|object|embed)\b[^>]*>/gi, "");
-
   let out = "";
   let i = 0;
-  const len = withoutDangerousBlocks.length;
+  const len = html.length;
   while (i < len) {
-    const lt = withoutDangerousBlocks.indexOf("<", i);
+    const lt = html.indexOf("<", i);
     if (lt < 0) {
-      out += withoutDangerousBlocks.slice(i);
+      out += html.slice(i);
       break;
     }
-    out += withoutDangerousBlocks.slice(i, lt);
-    const next = withoutDangerousBlocks[lt + 1];
-    if (!next || !/[a-zA-Z]/.test(next)) {
-      out += "<";
+    out += html.slice(i, lt);
+    const next = html[lt + 1];
+    if (!next) {
+      out += "&lt;";
+      i = lt + 1;
+      continue;
+    }
+    if (next === "!") {
+      if (html.startsWith("<!--", lt)) {
+        const endComment = html.indexOf("-->", lt + 4);
+        i = endComment < 0 ? len : endComment + 3;
+      } else {
+        out += "&lt;";
+        i = lt + 1;
+      }
+      continue;
+    }
+    if (next === "/") {
+      let j = lt + 2;
+      while (j < len && /[a-zA-Z0-9:-]/.test(html[j]!)) j++;
+      const closeName = html.slice(lt + 2, j);
+      if (!closeName) {
+        out += "&lt;";
+        i = lt + 1;
+        continue;
+      }
+      let k = j;
+      while (k < len && html[k] !== ">" && html[k] !== "<") k++;
+      if (k >= len || html[k] !== ">") {
+        out += "&lt;";
+        i = lt + 1;
+        continue;
+      }
+      if (!FORBIDDEN_TAGS.has(closeName.toLowerCase())) {
+        out += "</" + closeName + ">";
+      }
+      i = k + 1;
+      continue;
+    }
+    if (!/[a-zA-Z]/.test(next)) {
+      out += "&lt;";
       i = lt + 1;
       continue;
     }
     let j = lt + 1;
-    while (j < len && /[a-zA-Z0-9:-]/.test(withoutDangerousBlocks[j]!)) j++;
-    const tagName = withoutDangerousBlocks.slice(lt + 1, j);
+    while (j < len && /[a-zA-Z0-9:-]/.test(html[j]!)) j++;
+    const tagName = html.slice(lt + 1, j);
     let quote: string | null = null;
+    let malformed = false;
     let k = j;
     while (k < len) {
-      const ch = withoutDangerousBlocks[k]!;
+      const ch = html[k]!;
       if (quote) {
         if (ch === quote) quote = null;
       } else if (ch === '"' || ch === "'") {
         quote = ch;
+      } else if (ch === "<") {
+        malformed = true;
+        break;
       } else if (ch === ">") {
         break;
       }
       k++;
     }
-    if (k >= len) {
-      out += withoutDangerousBlocks.slice(lt);
-      break;
+    if (malformed || k >= len) {
+      out += "&lt;";
+      i = lt + 1;
+      continue;
     }
-    let rawAttrs = withoutDangerousBlocks.slice(j, k);
+    let rawAttrs = html.slice(j, k);
     const selfClosing = rawAttrs.endsWith("/");
     if (selfClosing) rawAttrs = rawAttrs.slice(0, -1);
+    const lower = tagName.toLowerCase();
+    if (FORBIDDEN_BLOCK_TAGS.has(lower)) {
+      i = selfClosing ? k + 1 : findClosingTagEnd(html, k + 1, lower);
+      continue;
+    }
+    if (FORBIDDEN_TAGS.has(lower)) {
+      i = k + 1;
+      continue;
+    }
     const cleanAttrs = stripDangerousTagAttributes(rawAttrs);
     out += "<" + tagName + cleanAttrs + (selfClosing ? "/>" : ">");
     i = k + 1;

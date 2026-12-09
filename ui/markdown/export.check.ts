@@ -33,6 +33,16 @@ test("a script in the body is stripped even if sanitising missed it", () => {
   assert.equal(html.includes("<p>a</p>"), true);
 });
 
+test("nested or split script tags cannot reconstruct an executable tag", () => {
+  const html = buildDocumentHtml({
+    title: "t",
+    body: '<p>ok</p><scr<script></script>ipt>alert(1)</script><<script>alert(2)</script><!-- <script>x</script> -->',
+    css: "",
+  });
+  assert.equal(/<script\b/i.test(html), false);
+  assert.equal(html.includes("<p>ok</p>"), true);
+});
+
 test("a javascript: link is neutralised", () => {
   const html = buildDocumentHtml({ title: "t", body: '<a href="javascript:alert(1)">x</a>', css: "" });
   assert.equal(/href\s*=\s*"javascript:/i.test(html), false);
