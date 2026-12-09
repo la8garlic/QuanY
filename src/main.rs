@@ -250,8 +250,13 @@ fn main() {
             commands::export_theme_template,
             commands::reload_themes,
             commands::list_external_status,
+            commands::clear_external_status_slot,
             commands::list_external_pipes,
+            commands::inspect_external_pipes,
+            commands::open_pipes_config_dir,
+            commands::create_pipes_template,
             commands::run_external_pipe,
+            commands::mcp_setup_info,
         ])
         .build(context);
     match built {

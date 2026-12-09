@@ -61,6 +61,26 @@ pub struct PipeSummary {
     pub formats: Vec<String>,
 }
 
+/// One rejected or ignored part of `pipes.json`, with a reason the settings panel can show.
+#[derive(Clone, Debug, Serialize)]
+pub struct PipeIssue {
+    /// 0-based row index; `None` when the whole file is at fault.
+    pub index: Option<usize>,
+    /// The id as written, when the row had one, so the reader can find the line again.
+    pub id: Option<String>,
+    pub message: String,
+}
+
+/// Everything the settings panel may know about `pipes.json`: the rows that loaded and the
+/// readable reasons the others did not. It never carries a command or an argument.
+#[derive(Clone, Debug, Serialize)]
+pub struct PipeListing {
+    pub pipes: Vec<PipeSummary>,
+    pub issues: Vec<PipeIssue>,
+    pub path: String,
+    pub exists: bool,
+}
+
 /// A row exactly as it is written in the file, before any validation.
 #[derive(Deserialize)]
 struct RawPipe {
@@ -80,10 +100,40 @@ fn pipes_path(app: &AppHandle) -> PathBuf {
 }
 
 /// Read and validate `pipes.json`. A missing, empty or unreadable file simply means "no pipes";
-/// an invalid row is skipped with a note on stderr and never fails the whole load.
+/// an invalid row is skipped with a note and never fails the whole load.
 pub fn load_pipes(path: &Path) -> Vec<PipeConfig> {
-    let Ok(file) = std::fs::File::open(path) else {
-        return Vec::new();
+    scan_pipes(path).0
+}
+
+/// Read `pipes.json` together with every reason a row was skipped, for the settings panel.
+pub fn inspect_pipes(path: &Path) -> PipeListing {
+    let (pipes, issues) = scan_pipes(path);
+    PipeListing {
+        pipes: pipes.iter().map(summary_of).collect(),
+        issues,
+        path: path.display().to_string(),
+        exists: path.is_file(),
+    }
+}
+
+/// The one scanner behind both [`load_pipes`] and [`inspect_pipes`], so the menu and the
+/// diagnostics can never disagree about which rows are valid.
+fn scan_pipes(path: &Path) -> (Vec<PipeConfig>, Vec<PipeIssue>) {
+    let mut issues: Vec<PipeIssue> = Vec::new();
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            // A file that is not there is simply "no pipes"; anything else is worth a note.
+            if error.kind() != std::io::ErrorKind::NotFound {
+                note(
+                    &mut issues,
+                    None,
+                    None,
+                    format!("pipes.json could not be opened: {error}"),
+                );
+            }
+            return (Vec::new(), issues);
+        }
     };
     // One byte past the cap is read on purpose: it is how an oversized file is detected
     // without ever buffering more than `CONFIG_LIMIT + 1` bytes.
@@ -93,81 +143,140 @@ pub fn load_pipes(path: &Path) -> Vec<PipeConfig> {
         .read_to_string(&mut text)
         .is_err()
     {
-        eprintln!("pipes.json could not be read; no external pipe is available");
-        return Vec::new();
+        note(
+            &mut issues,
+            None,
+            None,
+            "pipes.json is not readable UTF-8 text; no external pipe is available".to_owned(),
+        );
+        return (Vec::new(), issues);
     }
     if text.len() > CONFIG_LIMIT {
-        eprintln!("pipes.json is larger than {CONFIG_LIMIT} bytes; no external pipe is available");
-        return Vec::new();
+        note(
+            &mut issues,
+            None,
+            None,
+            format!(
+                "pipes.json is larger than {CONFIG_LIMIT} bytes; no external pipe is available"
+            ),
+        );
+        return (Vec::new(), issues);
     }
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     if text.trim().is_empty() {
-        return Vec::new();
+        return (Vec::new(), issues);
     }
     let rows = match serde_json::from_str::<serde_json::Value>(text) {
         Ok(serde_json::Value::Array(rows)) => rows,
         Ok(_) => {
-            eprintln!("pipes.json is not a JSON array; no external pipe is available");
-            return Vec::new();
+            note(
+                &mut issues,
+                None,
+                None,
+                "pipes.json is not a JSON array; no external pipe is available".to_owned(),
+            );
+            return (Vec::new(), issues);
         }
         Err(error) => {
-            eprintln!("pipes.json could not be parsed ({error}); no external pipe is available");
-            return Vec::new();
+            note(
+                &mut issues,
+                None,
+                None,
+                format!("pipes.json could not be parsed ({error}); no external pipe is available"),
+            );
+            return (Vec::new(), issues);
         }
     };
     let mut pipes: Vec<PipeConfig> = Vec::new();
-    for row in rows {
+    for (index, row) in rows.into_iter().enumerate() {
         if pipes.len() == MAX_PIPES {
-            eprintln!("pipes.json holds more than {MAX_PIPES} pipes; the rest are ignored");
+            note(
+                &mut issues,
+                None,
+                None,
+                format!(
+                    "pipes.json holds more than {MAX_PIPES} pipes; every entry after the first \
+                     {MAX_PIPES} is ignored"
+                ),
+            );
             break;
         }
+        // The id is read before the row is consumed so a rejected entry still names its line.
+        let id = row
+            .get("id")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned);
         let raw: RawPipe = match serde_json::from_value(row) {
             Ok(raw) => raw,
             Err(error) => {
-                eprintln!("Skipping an unreadable pipe entry: {error}");
+                note(
+                    &mut issues,
+                    Some(index),
+                    id.as_deref(),
+                    format!("This entry is not a pipe object: {error}"),
+                );
                 continue;
             }
         };
-        if let Some(pipe) = validate_pipe(raw, &pipes) {
-            pipes.push(pipe);
+        match validate_pipe(&raw, &pipes) {
+            Ok(pipe) => pipes.push(pipe),
+            Err(message) => note(&mut issues, Some(index), Some(raw.id.trim()), message),
         }
     }
-    pipes
+    (pipes, issues)
 }
 
-/// Turn one raw row into a pipe, or reject it with a note on stderr.
-fn validate_pipe(raw: RawPipe, taken: &[PipeConfig]) -> Option<PipeConfig> {
+/// Record one issue and keep the stderr note the logs have always carried.
+fn note(issues: &mut Vec<PipeIssue>, index: Option<usize>, id: Option<&str>, message: String) {
+    eprintln!("pipes.json: {message}");
+    issues.push(PipeIssue {
+        index,
+        id: id.map(str::to_owned),
+        message,
+    });
+}
+
+fn summary_of(pipe: &PipeConfig) -> PipeSummary {
+    PipeSummary {
+        id: pipe.id.clone(),
+        name: pipe.name.clone(),
+        formats: pipe.formats.clone(),
+    }
+}
+
+/// Turn one raw row into a pipe, or reject it with a reason the settings panel can show.
+fn validate_pipe(raw: &RawPipe, taken: &[PipeConfig]) -> Result<PipeConfig, String> {
     let id = raw.id.trim();
     if !valid_source(id) {
-        eprintln!("Skipping a pipe whose id is not a slug: {:?}", raw.id);
-        return None;
+        return Err(format!(
+            "The id {:?} is not a slug (^[a-z0-9][a-z0-9_-]{{0,31}}$)",
+            raw.id
+        ));
     }
     if taken.iter().any(|pipe| pipe.id == id) {
-        eprintln!("Skipping the duplicate pipe id {id}");
-        return None;
+        return Err(format!("The id {id} is already used by an earlier pipe"));
     }
     let name = raw.name.trim();
-    if name.is_empty() || name.chars().count() > NAME_LIMIT {
-        eprintln!(
-            "Skipping the pipe {id}: its name is empty or longer than {NAME_LIMIT} characters"
-        );
-        return None;
+    if name.is_empty() {
+        return Err("The pipe has no name".to_owned());
+    }
+    if name.chars().count() > NAME_LIMIT {
+        return Err(format!("The name is longer than {NAME_LIMIT} characters"));
     }
     let command = raw.command.trim();
     if command.is_empty() {
-        eprintln!("Skipping the pipe {id}: it names no command");
-        return None;
+        return Err("The pipe names no command".to_owned());
     }
-    Some(PipeConfig {
+    Ok(PipeConfig {
         id: id.to_owned(),
         name: name.to_owned(),
         command: command.to_owned(),
-        args: raw.args,
+        args: raw.args.clone(),
         timeout_ms: raw
             .timeout_ms
             .unwrap_or(DEFAULT_TIMEOUT_MS)
             .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS),
-        formats: formats_of(raw.formats),
+        formats: formats_of(raw.formats.clone()),
     })
 }
 
@@ -194,14 +303,73 @@ fn formats_of(raw: Option<Vec<String>>) -> Vec<String> {
 #[tauri::command(rename_all = "snake_case")]
 pub fn list_external_pipes(app: AppHandle, window: WebviewWindow) -> Ipc<Vec<PipeSummary>> {
     windows::require_editor(&window)?;
-    Ok(load_pipes(&pipes_path(&app))
-        .into_iter()
-        .map(|pipe| PipeSummary {
-            id: pipe.id,
-            name: pipe.name,
-            formats: pipe.formats,
-        })
-        .collect())
+    Ok(inspect_pipes(&pipes_path(&app)).pipes)
+}
+
+/// What the settings panel shows: the menu rows plus one readable note per skipped row.
+#[tauri::command(rename_all = "snake_case")]
+pub fn inspect_external_pipes(app: AppHandle, window: WebviewWindow) -> Ipc<PipeListing> {
+    windows::require_app_window(&window)?;
+    Ok(inspect_pipes(&pipes_path(&app)))
+}
+
+/// Reveal `pipes.json` in Explorer, or its folder when the file has not been created yet.
+#[tauri::command(rename_all = "snake_case")]
+pub fn open_pipes_config_dir(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+    windows::require_app_window(&window)?;
+    let profile = app.state::<RuntimeProfile>();
+    let path = pipes_path(&app);
+    let (target, select) = if path.is_file() {
+        (path, true)
+    } else {
+        (profile.data_dir.clone(), false)
+    };
+    super::explorer(&target, select).map_err(|error| error.to_string())
+}
+
+/// A safe, ready-to-edit example written only when there is nothing to lose.
+const TEMPLATE: &str = r#"[
+  {
+    "id": "upper",
+    "name": "转大写（示例）",
+    "_comment": "Example: command and args only ever live in this file, never in the UI. 把选中文本转成大写；请替换成你自己的工具。",
+    "command": "python",
+    "args": ["-c", "import sys; sys.stdout.write(sys.stdin.read().upper())"],
+    "timeout_ms": 15000,
+    "formats": ["txt", "md"]
+  }
+]
+"#;
+
+/// Write the example `pipes.json`, but never over a file the reader already filled in.
+#[tauri::command(rename_all = "snake_case")]
+pub fn create_pipes_template(app: AppHandle, window: WebviewWindow) -> Ipc<String> {
+    windows::require_app_window(&window)?;
+    let path = pipes_path(&app);
+    if path.is_file() {
+        match std::fs::read_to_string(&path) {
+            Ok(existing) if existing.trim().is_empty() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "pipes.json already exists and is not empty; it was left untouched ({})",
+                    path.display()
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "pipes.json already exists but could not be read ({error}); it was left \
+                     untouched"
+                ));
+            }
+        }
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
+    }
+    std::fs::write(&path, TEMPLATE)
+        .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
+    Ok(path.display().to_string())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -556,6 +724,123 @@ mod tests {
         assert!(json.contains("polish-zh"));
         assert!(!json.contains("command"));
         assert!(!json.contains("args"));
+    }
+
+    fn listing_of(dir: &tempfile::TempDir, body: &str) -> PipeListing {
+        inspect_pipes(&write(dir, body))
+    }
+
+    /// An absent file is not an error: the panel just reports that there is nothing yet.
+    #[test]
+    fn a_missing_file_is_listed_as_absent_without_issues() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let listing = inspect_pipes(&dir.path().join("absent.json"));
+        assert!(!listing.exists);
+        assert!(listing.pipes.is_empty());
+        assert!(listing.issues.is_empty());
+        assert!(listing.path.ends_with("absent.json"));
+    }
+
+    /// A file-wide failure becomes exactly one readable note instead of silent empty pipes.
+    #[test]
+    fn a_broken_file_is_reported_as_one_readable_issue() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+
+        let listing = listing_of(&dir, r#"{ "id": "a" }"#);
+        assert!(listing.exists);
+        assert!(listing.pipes.is_empty());
+        assert_eq!(listing.issues.len(), 1);
+        assert_eq!(listing.issues[0].index, None);
+        assert!(listing.issues[0].id.is_none());
+        assert!(listing.issues[0].message.contains("not a JSON array"));
+
+        let listing = listing_of(&dir, "[ { \"id\": ");
+        assert_eq!(listing.issues.len(), 1);
+        assert!(listing.issues[0].message.contains("could not be parsed"));
+    }
+
+    /// Every rejected row is reported with its own position and reason, next to the valid rows.
+    #[test]
+    fn each_rejected_row_gets_its_index_and_reason() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let listing = listing_of(
+            &dir,
+            r#"[
+              { "id": "polish-zh", "name": "中文润色", "command": "python" },
+              { "id": "Bad Id", "name": "bad slug", "command": "python" },
+              { "id": "polish-zh", "name": "duplicate", "command": "python" },
+              { "id": "no-name", "name": "   ", "command": "python" },
+              { "id": "long-name", "name": "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三",
+                "command": "python" },
+              { "id": "no-command", "name": "no command", "command": "  " }
+            ]"#,
+        );
+        let ids: Vec<&str> = listing.pipes.iter().map(|pipe| pipe.id.as_str()).collect();
+        assert_eq!(ids, ["polish-zh"]);
+        let positions: Vec<Option<usize>> =
+            listing.issues.iter().map(|issue| issue.index).collect();
+        assert_eq!(
+            positions,
+            [Some(1), Some(2), Some(3), Some(4), Some(5)],
+            "every rejected row is reported at its own index"
+        );
+        assert_eq!(listing.issues[0].id.as_deref(), Some("Bad Id"));
+        assert!(listing.issues[0].message.contains("is not a slug"));
+        assert!(listing.issues[1].message.contains("already used"));
+        assert!(listing.issues[2].message.contains("no name"));
+        assert!(listing.issues[3].message.contains("longer than"));
+        assert!(listing.issues[4].message.contains("names no command"));
+    }
+
+    /// The thirteenth pipe is not silently dropped: the panel gets one note about the cap.
+    #[test]
+    fn more_than_a_dozen_pipes_is_reported_once() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let rows: Vec<String> = (0..13)
+            .map(|index| {
+                format!(
+                    r#"{{ "id": "pipe-{index}", "name": "pipe {index}", "command": "python" }}"#
+                )
+            })
+            .collect();
+        let listing = listing_of(&dir, &format!("[{}]", rows.join(",")));
+        assert_eq!(listing.pipes.len(), MAX_PIPES);
+        assert_eq!(listing.issues.len(), 1);
+        assert_eq!(listing.issues[0].index, None);
+        assert!(listing.issues[0].message.contains("more than 12 pipes"));
+    }
+
+    /// The example the settings panel writes must itself load cleanly, with no issues.
+    #[test]
+    fn the_template_is_a_valid_pipes_file() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let listing = listing_of(&dir, TEMPLATE);
+        assert!(listing.issues.is_empty());
+        assert_eq!(listing.pipes.len(), 1);
+        assert_eq!(listing.pipes[0].id, "upper");
+        assert_eq!(listing.pipes[0].formats, ["txt", "md"]);
+    }
+
+    /// What the panel receives never contains a command line, not even inside the reasons.
+    #[test]
+    fn a_listing_never_serialises_a_command_line() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let listing = listing_of(
+            &dir,
+            r#"[
+              { "id": "upper", "name": "UPPER", "command": "python",
+                "args": ["C:/secret/script.py"] },
+              { "id": "upper", "name": "duplicate", "command": "python",
+                "args": ["C:/secret/other.py"] }
+            ]"#,
+        );
+        assert_eq!(listing.pipes.len(), 1);
+        assert_eq!(listing.issues.len(), 1);
+        let json = serde_json::to_string(&listing).expect("a listing serialises");
+        assert!(json.contains("upper"));
+        for forbidden in ["command", "args", "python", "script.py"] {
+            assert!(!json.contains(forbidden), "the listing leaked {forbidden}");
+        }
     }
 
     /// A failing tool is reported by its own first line of stderr, or by its exit code.

@@ -1,5 +1,5 @@
 
-import { Info, Keyboard, Palette, PanelTop, X } from "lucide-react";
+import { Info, Keyboard, Palette, PanelTop, Plug, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useCallback, useRef, useState, type KeyboardEvent } from "react";
 import "../styles/settings.css";
 import { errorText, t } from "../i18n";
@@ -10,10 +10,11 @@ import { loadThemes, watchThemes } from "../themes";
 import { DefaultAppDialog } from "../components/default-app-dialog";
 import { AboutSection, type ReleaseState } from "./about";
 import { AppearanceSection } from "./appearance";
+import { IntegrationsSection } from "./integrations";
 import { ShortcutsSection, type GlobalKey } from "./shortcuts";
 import { WindowsSection } from "./windows";
 
-export type Section = "appearance" | "windows" | "shortcuts" | "about";
+export type Section = "appearance" | "windows" | "shortcuts" | "integrations" | "about";
 type RecordKey = ShortcutAction | GlobalKey;
 
 /** The settings window is its own entry, so closing it is a window call, not a route change. */
@@ -25,9 +26,10 @@ function closeSettings(report: (message: string) => void) {
  * The settings window.
  *
  * This shell owns the window's state — the runtime facts, the standby bindings, the theme list,
- * the font list, the update state, the license corpus and the one active recorder — and the four
+ * the font list, the update state, the license corpus and the one active recorder — and the five
  * sections below only render it. Splitting the state from the panels is what keeps a theme
- * reload from touching the shortcut list.
+ * reload from touching the shortcut list. The integrations panel loads its own external facts
+ * when it is first opened, so nothing about pipes or MCP runs while the other tabs are shown.
  */
 export function Settings() {
   const { prefs, changePreference: change, receivePrefs, syncPref } = usePreferences();
@@ -202,6 +204,7 @@ export function Settings() {
     appearance: { label: t("外观与排版", "Appearance & layout"), icon: Palette },
     windows: { label: t("窗口与文件", "Windows & files"), icon: PanelTop },
     shortcuts: { label: t("快捷键与待命", "Shortcuts & tray"), icon: Keyboard },
+    integrations: { label: t("集成与扩展", "Integrations"), icon: Plug },
     about: { label: t("关于与更新", "About & updates"), icon: Info },
   };
   const settingsTitle = t("设置中心", "Settings");
@@ -233,6 +236,7 @@ export function Settings() {
               : section === "shortcuts" ? <ShortcutsSection prefs={prefs} change={changeTo} busy={busy} run={run}
                 info={info} standby={standby} setStandby={setStandby} recording={recording} record={record}
                 clearError={() => setError("")} resetKeys={resetKeys} />
+              : section === "integrations" ? <IntegrationsSection busy={busy} run={run} />
               : <AboutSection info={info} busy={busy} release={release} setRelease={setRelease}
                 showLicenses={showLicenses} licenses={licenses} notices={notices} run={run} />}
           </div>

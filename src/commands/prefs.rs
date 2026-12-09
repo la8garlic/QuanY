@@ -3,12 +3,17 @@
 use super::Ipc;
 use crate::{
     events::emit::{emit_pref, with_library},
+    runtime::RuntimeProfile,
     standby,
     storage::{self, Session},
     windows::{self},
 };
+use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 use tauri::{AppHandle, Manager, WebviewWindow};
 
 #[tauri::command(rename_all = "snake_case")]
@@ -95,4 +100,178 @@ pub fn list_external_status(
 ) -> Ipc<Vec<crate::events::StatusSlotItem>> {
     windows::require_editor(&window)?;
     Ok(app.state::<crate::events::StatusSlots>().list())
+}
+
+/// Release one external status slot and tell every open window, so no stale text lingers.
+#[tauri::command(rename_all = "snake_case")]
+pub fn clear_external_status_slot(
+    app: AppHandle,
+    window: WebviewWindow,
+    source: String,
+) -> Ipc<()> {
+    windows::require_app_window(&window)?;
+    if !crate::events::valid_source(&source) {
+        return Err("A status slot source must match ^[a-z0-9][a-z0-9_-]{0,31}$".to_owned());
+    }
+    // `set` with no text clears the slot, aborts its reaper and broadcasts the new list.
+    app.state::<crate::events::StatusSlots>()
+        .set(&app, &source, None, None)
+        .map(drop)
+        .map_err(|failure| failure.message)
+}
+
+/// The facts a reader needs to paste an MCP client configuration that actually starts.
+#[derive(Clone, Debug, Serialize)]
+pub struct McpSetupInfo {
+    /// The full path of `quany.exe` when one was found, otherwise the bare program name.
+    pub cli_command: String,
+    pub cli_found: bool,
+    /// The full data folder of this profile, which `--workspace` points at.
+    pub workspace_dir: String,
+    /// `installed`, `portable`, `dev` or `workspace`.
+    pub mode: String,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn mcp_setup_info(app: AppHandle, window: WebviewWindow) -> Ipc<McpSetupInfo> {
+    windows::require_app_window(&window)?;
+    let profile = app.state::<RuntimeProfile>();
+    let cli = std::env::current_exe().ok().and_then(|exe| probe_cli(&exe));
+    Ok(McpSetupInfo {
+        cli_command: cli
+            .as_ref()
+            .map_or_else(|| "quany".to_owned(), |path| path.display().to_string()),
+        cli_found: cli.is_some(),
+        workspace_dir: profile.data_dir.display().to_string(),
+        mode: profile.mode.as_str().to_owned(),
+    })
+}
+
+/// Where the MCP server binary sits for this installation, in the order it is documented:
+/// `bin\quany.exe` beside the app, `quany.exe` beside it, the same folder one level up, then
+/// the release CLI of a developer checkout.
+fn probe_cli(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let mut candidates = vec![dir.join("bin").join("quany.exe"), dir.join("quany.exe")];
+    if let Some(parent) = dir.parent() {
+        candidates.push(parent.join("bin").join("quany.exe"));
+    }
+    for ancestor in exe.ancestors() {
+        candidates.push(
+            ancestor
+                .join("target")
+                .join("release")
+                .join("quany-cli.exe"),
+        );
+    }
+    candidates
+        .into_iter()
+        .find(|path| path.is_file() && !is_self(path, exe))
+}
+
+/// `QuanY.exe` and `quany.exe` are one file on a case-insensitive Windows volume, so the GUI
+/// beside itself must never be offered as the MCP server: it has no `mcp` subcommand.
+fn is_self(path: &Path, exe: &Path) -> bool {
+    match (std::fs::canonicalize(path), std::fs::canonicalize(exe)) {
+        (Ok(path), Ok(exe)) => path == exe,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// Create an empty file, making its parent folders first.
+    fn touch(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("the parent folder is created");
+        }
+        fs::write(path, b"").expect("the placeholder file is written");
+    }
+
+    /// The app's own executable, so tests never depend on where the real build lives.
+    fn app_exe(root: &Path) -> PathBuf {
+        let exe = root.join("app").join("QuanY.exe");
+        touch(&exe);
+        exe
+    }
+
+    #[test]
+    fn no_cli_near_the_app_is_reported_as_missing() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        assert!(probe_cli(&app_exe(root.path())).is_none());
+    }
+
+    /// Each documented location is found on its own, which is what makes the hint honest.
+    #[test]
+    fn each_documented_cli_location_is_found() {
+        let bin = tempfile::tempdir().expect("a temporary directory");
+        let exe = app_exe(bin.path());
+        touch(&bin.path().join("app").join("bin").join("quany.exe"));
+        assert_eq!(
+            probe_cli(&exe),
+            Some(bin.path().join("app").join("bin").join("quany.exe"))
+        );
+
+        // A launcher under another name still finds `quany.exe` beside it.
+        let beside = tempfile::tempdir().expect("a temporary directory");
+        let beside_exe = beside.path().join("app").join("launcher.exe");
+        touch(&beside_exe);
+        touch(&beside.path().join("app").join("quany.exe"));
+        assert_eq!(
+            probe_cli(&beside_exe),
+            Some(beside.path().join("app").join("quany.exe"))
+        );
+
+        let parent = tempfile::tempdir().expect("a temporary directory");
+        let exe = app_exe(parent.path());
+        touch(&parent.path().join("bin").join("quany.exe"));
+        assert_eq!(
+            probe_cli(&exe),
+            Some(parent.path().join("bin").join("quany.exe"))
+        );
+
+        let dev = tempfile::tempdir().expect("a temporary directory");
+        let exe = app_exe(dev.path());
+        touch(
+            &dev.path()
+                .join("target")
+                .join("release")
+                .join("quany-cli.exe"),
+        );
+        assert_eq!(
+            probe_cli(&exe),
+            Some(
+                dev.path()
+                    .join("target")
+                    .join("release")
+                    .join("quany-cli.exe")
+            )
+        );
+    }
+
+    /// With several candidates present the nearest one wins, as documented.
+    #[test]
+    fn the_nearest_cli_wins() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let exe = app_exe(root.path());
+        let inner = root.path().join("app").join("bin").join("quany.exe");
+        touch(&inner);
+        touch(&root.path().join("bin").join("quany.exe"));
+        assert_eq!(probe_cli(&exe), Some(inner));
+    }
+
+    /// Windows folds `QuanY.exe` and `quany.exe` into one file, so the GUI itself must be
+    /// rejected rather than offered as a server that cannot answer `mcp`.
+    #[test]
+    fn the_gui_is_never_offered_as_the_cli() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let exe = app_exe(root.path());
+        assert!(
+            probe_cli(&exe).is_none(),
+            "the app executable is not the CLI"
+        );
+    }
 }

@@ -47,8 +47,14 @@ pub use documents::{
     publish_document, publish_named_draft, read_document, read_document_disk_body, read_revision,
     reload_document_from_disk, rename_document_file, stage_document, update_revision_meta,
 };
-pub use pipe::{list_external_pipes, run_external_pipe};
-pub use prefs::{list_external_status, list_prefs, record_recent_document, set_pref};
+pub use pipe::{
+    create_pipes_template, inspect_external_pipes, list_external_pipes, open_pipes_config_dir,
+    run_external_pipe,
+};
+pub use prefs::{
+    clear_external_status_slot, list_external_status, list_prefs, mcp_setup_info,
+    record_recent_document, set_pref,
+};
 pub use windows::{
     acknowledge_window_flush, activate_tab, cancel_tab_drop, close_editor_window,
     close_outline_window, close_tab, create_scratch, delete_layout_snapshot, detach_tab,

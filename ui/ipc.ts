@@ -144,6 +144,17 @@ export interface FolderReplaceReport {
  * about the local command line behind it.
  */
 export interface PipeSummary { id: string; name: string; formats: string[] }
+/** One skipped row of `pipes.json`: where it was, and why it did not load. */
+export interface PipeIssue { index: number | null; id: string | null; message: string }
+/** What the settings panel may know about `pipes.json`; never a command or an argument. */
+export interface PipeListing { pipes: PipeSummary[]; issues: PipeIssue[]; path: string; exists: boolean }
+/** The facts an MCP client configuration needs: the CLI to start and the folder to open. */
+export interface McpSetupInfo {
+  cli_command: string;
+  cli_found: boolean;
+  workspace_dir: string;
+  mode: RuntimeInfo["mode"];
+}
 export interface SearchResult { hits: SearchHit[]; truncated: boolean; skipped_large: number; errors: string[]; cancelled: boolean }
 /** One saved snapshot. `label` is a milestone name, `pinned` keeps it out of the rolling window. */
 export interface Revision {
@@ -387,6 +398,16 @@ export const ipc = {
   reloadThemes: () => invoke<ThemeListing>("reload_themes"),
   /** Plain-text status bar slots owned by out-of-process plugins. Read-only. */
   listExternalStatus: () => invoke<StatusSlotItem[]>("list_external_status"),
+  /** Release one external status slot; every window is told, so the status bar updates at once. */
+  clearExternalStatusSlot: (source: string) => invoke<void>("clear_external_status_slot", { source }),
+  /** Where the MCP server binary is and which folder to open, for the config generator. */
+  mcpSetupInfo: () => invoke<McpSetupInfo>("mcp_setup_info"),
+  /** The external pipes that loaded, plus one readable reason per skipped row. */
+  inspectExternalPipes: () => invoke<PipeListing>("inspect_external_pipes"),
+  /** Reveal `pipes.json` in Explorer, or its folder when the file does not exist yet. */
+  openPipesConfigDir: () => invoke<void>("open_pipes_config_dir"),
+  /** Write an example `pipes.json`; never over a non-empty file the reader already has. */
+  createPipesTemplate: () => invoke<string>("create_pipes_template"),
 
   /* ------------------------------------------------ the standalone outline window & workspace CRUD */
 
