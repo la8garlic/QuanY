@@ -1,7 +1,12 @@
-use crate::{error::Result, format, text::Text};
+use crate::{
+    error::{Error, Result},
+    format,
+    text::Text,
+};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     ffi::OsStr,
     fs::{self, File},
@@ -17,8 +22,11 @@ use std::{
 use tokio::sync::watch;
 use windows_namespace_request_sys::query::{FileInformationClass, QueryFileInformation};
 
-const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_HITS: usize = 200;
+/// Upper bound on a compiled pattern's program size, so a pathological (or adversarial) regex
+/// cannot turn one search — or one replacement pass — into an out-of-memory abort.
+const REGEX_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 /// How deep a scan may descend below the workspace root. A pathologically nested tree must not
 /// be able to turn one folder scan into an unbounded walk.
 const MAX_WALK_DEPTH: usize = 24;
@@ -436,9 +444,114 @@ pub struct SearchResult {
     pub cancelled: bool,
 }
 
-pub fn search_folder_contents(
+/// How one folder search is matched. Every field has a default, so an older front end that sends
+/// no options at all keeps the plain case-insensitive literal scan it always had.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SearchOptions {
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default)]
+    pub whole_word: bool,
+    /// Only match these extensions (lowercase, no dot, e.g. `["md"]`); `None` or an empty list
+    /// means every supported format.
+    #[serde(default)]
+    pub extensions: Option<Vec<String>>,
+}
+
+fn is_ascii_word(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// Compile a term into a matcher, or reject it as a validation error.
+///
+/// A literal term is escaped; a regex term is used verbatim. `whole_word` adds an ASCII word
+/// boundary on each edge that starts or ends with a word character. A term whose edge is not a
+/// word character — every Chinese character, for instance, since the reduced `regex` feature set
+/// treats `\b` as ASCII — gets no boundary on that side, so `全词` keeps matching inside running
+/// Chinese prose instead of silently never matching.
+pub(crate) fn compile_pattern(term: &str, options: &SearchOptions) -> Result<regex::Regex> {
+    let escaped;
+    let body = if options.regex {
+        term
+    } else {
+        escaped = regex::escape(term);
+        &escaped
+    };
+    let mut pattern = String::with_capacity(body.len() + 10);
+    if options.whole_word && term.chars().next().is_some_and(is_ascii_word) {
+        pattern.push_str(r"\b");
+    }
+    pattern.push_str("(?:");
+    pattern.push_str(body);
+    pattern.push(')');
+    if options.whole_word && term.chars().last().is_some_and(is_ascii_word) {
+        pattern.push_str(r"\b");
+    }
+    regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!options.case_sensitive)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|error| {
+            Error::validation(format!("Invalid search pattern / 搜索表达式无效: {error}"))
+        })
+}
+
+/// Replace every match, reporting how many there were. Literal mode inserts the replacement
+/// verbatim (no `$1` expansion); a regex search may reference capture groups.
+pub fn replace_matches<'t>(
+    regex: &regex::Regex,
+    body: &'t str,
+    replacement: &'t str,
+    literal: bool,
+) -> (Cow<'t, str>, usize) {
+    let count = regex.find_iter(body).count();
+    if count == 0 {
+        return (Cow::Borrowed(body), 0);
+    }
+    let replaced = if literal {
+        regex.replace_all(body, regex::NoExpand(replacement))
+    } else {
+        regex.replace_all(body, replacement)
+    };
+    (replaced, count)
+}
+
+/// The key an unsaved buffer is filed under: a normalised relative path, `/` separated and
+/// lowercased, matching the frontend's notion of the same file.
+pub(crate) fn override_key(relative: &Path) -> String {
+    relative.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
+fn extension_allowed(relative: &Path, options: &SearchOptions) -> bool {
+    let Some(extensions) = options.extensions.as_ref() else {
+        return true;
+    };
+    if extensions.is_empty() {
+        return true;
+    }
+    let Some(extension) = relative.extension().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    let extension = extension.to_ascii_lowercase();
+    extensions.iter().any(|allowed| {
+        allowed
+            .trim_start_matches('.')
+            .eq_ignore_ascii_case(&extension)
+    })
+}
+
+/// Search the folder with the requested matching rules.
+///
+/// `overrides` maps a normalised relative path to the newest body SQLite holds for a document
+/// whose edits are not on disk yet (`pending = 1`). A file listed there is searched in memory, so
+/// a search never reports a stale line from the copy on disk.
+pub fn search_folder_with_options(
     root: &Path,
     term: &str,
+    options: &SearchOptions,
+    overrides: &HashMap<String, String>,
     generation: u64,
     current_gen: &AtomicU64,
     mut hit_found: impl FnMut(&SearchHit) -> Result<()>,
@@ -447,9 +560,7 @@ pub fn search_folder_contents(
     if term.is_empty() {
         return Ok(result);
     }
-    let regex = regex::RegexBuilder::new(&regex::escape(term))
-        .case_insensitive(true)
-        .build()?;
+    let regex = compile_pattern(term, options)?;
     let active = || generation == current_gen.load(Ordering::Acquire);
     for entry in Walk::new(root) {
         if !active() {
@@ -463,32 +574,40 @@ pub fn search_folder_contents(
                 continue;
             }
         };
+        if !extension_allowed(&relative, options) {
+            continue;
+        }
         let path = root.join(&relative);
-        let read = || -> Result<Option<Text>> {
-            let file = fs::File::open(&path)?;
-            if file.metadata()?.len() > MAX_FILE_BYTES {
-                return Ok(None);
+        let body: Cow<'_, str> = match overrides.get(&override_key(&relative)) {
+            Some(pending) => Cow::Borrowed(pending.as_str()),
+            None => {
+                let read = || -> Result<Option<Text>> {
+                    let file = fs::File::open(&path)?;
+                    if file.metadata()?.len() > MAX_FILE_BYTES {
+                        return Ok(None);
+                    }
+                    // Bound the read even when an external writer grows the file after metadata.
+                    let mut bytes = Vec::new();
+                    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+                    if bytes.len() as u64 > MAX_FILE_BYTES {
+                        return Ok(None);
+                    }
+                    Ok(Some(Text::read(&bytes)?))
+                };
+                match read() {
+                    Ok(Some(text)) => Cow::Owned(text.body),
+                    Ok(None) => {
+                        result.skipped_large += 1;
+                        continue;
+                    }
+                    Err(error) => {
+                        result.errors.push(format!("{}: {error}", path.display()));
+                        continue;
+                    }
+                }
             }
-            // Bound the read even when an external writer grows the file after metadata.
-            let mut bytes = Vec::new();
-            file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_FILE_BYTES {
-                return Ok(None);
-            }
-            Ok(Some(Text::read(&bytes)?))
         };
-        let text = match read() {
-            Ok(Some(text)) => text,
-            Ok(None) => {
-                result.skipped_large += 1;
-                continue;
-            }
-            Err(error) => {
-                result.errors.push(format!("{}: {error}", path.display()));
-                continue;
-            }
-        };
-        for (index, line) in text.body.split('\n').enumerate() {
+        for (index, line) in body.split('\n').enumerate() {
             if !active() {
                 break;
             }
@@ -521,6 +640,25 @@ pub fn search_folder_contents(
     }
     result.cancelled = !active();
     Ok(result)
+}
+
+/// The plain case-insensitive literal scan, kept for every caller that has no options to offer.
+pub fn search_folder_contents(
+    root: &Path,
+    term: &str,
+    generation: u64,
+    current_gen: &AtomicU64,
+    hit_found: impl FnMut(&SearchHit) -> Result<()>,
+) -> Result<SearchResult> {
+    search_folder_with_options(
+        root,
+        term,
+        &SearchOptions::default(),
+        &HashMap::new(),
+        generation,
+        current_gen,
+        hit_found,
+    )
 }
 
 /// Drop the verbatim `\\?\` prefix (`\\?\C:\...` -> `C:\...`, `\\?\UNC\...` -> `\\...`)
@@ -1047,6 +1185,210 @@ mod tests {
         fs::rename(&renamed, &root)?;
         watches.resume(&suspended);
         watches.release(&root);
+        Ok(())
+    }
+
+    fn search_with(
+        root: &Path,
+        term: &str,
+        options: SearchOptions,
+        overrides: &HashMap<String, String>,
+    ) -> Result<SearchResult> {
+        let generation = AtomicU64::new(1);
+        search_folder_with_options(root, term, &options, overrides, 1, &generation, |_| Ok(()))
+    }
+
+    #[test]
+    fn options_control_case_regex_whole_word_and_extensions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("one.md"), "Cat\ncat\nconcatenate\n")?;
+        fs::write(root.path().join("two.txt"), "dog cat\n")?;
+        let empty = HashMap::new();
+
+        let all = search_with(root.path(), "cat", SearchOptions::default(), &empty)?;
+        // Every line that contains the letters, in either case, in both files.
+        assert_eq!(all.hits.len(), 4);
+
+        let cased = search_with(
+            root.path(),
+            "cat",
+            SearchOptions {
+                case_sensitive: true,
+                ..SearchOptions::default()
+            },
+            &empty,
+        )?;
+        assert_eq!(cased.hits.len(), 3, "only the lowercase occurrences match");
+        assert!(cased
+            .hits
+            .iter()
+            .all(|hit| !(hit.relative == Path::new("one.md") && hit.line == 1)));
+
+        let whole = search_with(
+            root.path(),
+            "cat",
+            SearchOptions {
+                whole_word: true,
+                ..SearchOptions::default()
+            },
+            &empty,
+        )?;
+        assert_eq!(whole.hits.len(), 3, "concatenate is not a whole word");
+        assert!(whole.hits.iter().all(|hit| hit.line != 3));
+
+        let regex_hit = search_with(
+            root.path(),
+            "c.t",
+            SearchOptions {
+                regex: true,
+                case_sensitive: true,
+                ..SearchOptions::default()
+            },
+            &empty,
+        )?;
+        // Lowercase `cat` in both files, plus `cat` inside `concatenate`; `Cat` is excluded.
+        assert_eq!(regex_hit.hits.len(), 3);
+        assert!(regex_hit
+            .hits
+            .iter()
+            .all(|hit| !(hit.relative == Path::new("one.md") && hit.line == 1)));
+
+        let markdown = search_with(
+            root.path(),
+            "cat",
+            SearchOptions {
+                extensions: Some(vec!["md".into()]),
+                ..SearchOptions::default()
+            },
+            &empty,
+        )?;
+        assert_eq!(markdown.hits.len(), 3);
+        assert!(markdown
+            .hits
+            .iter()
+            .all(|hit| hit.relative == Path::new("one.md")));
+        Ok(())
+    }
+
+    #[test]
+    fn unsaved_overrides_win_over_the_older_copy_on_disk() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("卷一"))?;
+        fs::write(root.path().join("卷一").join("章.md"), "磁盘旧稿")?;
+        let mut overrides = HashMap::new();
+        overrides.insert("卷一/章.md".to_owned(), "内存新稿".to_owned());
+        let generation = AtomicU64::new(1);
+
+        let stale = search_folder_with_options(
+            root.path(),
+            "旧稿",
+            &SearchOptions::default(),
+            &overrides,
+            1,
+            &generation,
+            |_| Ok(()),
+        )?;
+        assert!(stale.hits.is_empty(), "the disk copy must not be searched");
+
+        let fresh = search_folder_with_options(
+            root.path(),
+            "新稿",
+            &SearchOptions::default(),
+            &overrides,
+            1,
+            &generation,
+            |_| Ok(()),
+        )?;
+        assert_eq!(fresh.hits.len(), 1);
+        assert_eq!(fresh.hits[0].relative, Path::new("卷一").join("章.md"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_invalid_pattern_is_an_error_rather_than_a_panic() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("a.txt"), "text")?;
+        let invalid = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        for term in ["(", "[z-a]", "*"] {
+            let result = search_with(root.path(), term, invalid.clone(), &HashMap::new());
+            assert!(result.is_err(), "{term:?} must be rejected");
+        }
+        // A literal `(` is escaped and simply finds nothing.
+        assert!(
+            search_with(root.path(), "(", SearchOptions::default(), &HashMap::new())?
+                .hits
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replacements_keep_encodings_line_endings_and_refuse_escape_paths() -> Result<()> {
+        use crate::text::Encoding;
+
+        let root = tempfile::tempdir()?;
+        let gb_path = root.path().join("gb.txt");
+        fs::write(&gb_path, b"\xd6\xd0\xce\xc4\r\n")?;
+        let utf16_path = root.path().join("utf16.txt");
+        let mut utf16 = vec![0xff, 0xfe];
+        utf16.extend("中文\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+        fs::write(&utf16_path, &utf16)?;
+        let crlf_path = root.path().join("crlf.txt");
+        fs::write(&crlf_path, "旧\r\n行\r\n")?;
+
+        let options = SearchOptions::default();
+        let chinese = compile_pattern("中", &options)?;
+        for (path, expected, ending) in [
+            (&gb_path, Encoding::Gb18030, b"\r\n".as_slice()),
+            (&utf16_path, Encoding::Utf16Le, b"\r\x00\n\x00".as_slice()),
+        ] {
+            let text = Text::read(&fs::read(path)?)?;
+            assert_eq!(text.encoding, expected, "{}", path.display());
+            let (body, count) = replace_matches(&chinese, &text.body, "泉", true);
+            assert_eq!(count, 1);
+            let written = text.encode(&body)?;
+            let reread = Text::read(&written)?;
+            assert_eq!(reread.encoding, expected, "{}", path.display());
+            assert_eq!(reread.body, "泉文\n", "{}", path.display());
+            assert!(
+                written.ends_with(ending),
+                "{} lost its CRLF ending",
+                path.display()
+            );
+            assert_ne!(
+                written,
+                fs::read(path)?,
+                "{} must really change",
+                path.display()
+            );
+        }
+
+        let plain = Text::read(&fs::read(&crlf_path)?)?;
+        assert_eq!(plain.body, "旧\n行\n");
+        let old = compile_pattern("旧", &options)?;
+        let (body, count) = replace_matches(&old, &plain.body, "新", true);
+        assert_eq!(count, 1);
+        assert_eq!(plain.encode(&body)?, "新\r\n行\r\n".as_bytes());
+        // A literal replacement never expands `$1`; a regex search does.
+        let (verbatim, _) = replace_matches(&old, &plain.body, "$1", true);
+        assert_eq!(verbatim, "$1\n行\n");
+        let grouped = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let capture = compile_pattern("(旧)", &grouped)?;
+        let (expanded, _) = replace_matches(&capture, &plain.body, "[$1]", false);
+        assert_eq!(expanded, "[旧]\n行\n");
+
+        for relative in ["../outside.txt", "..\\outside.txt", "C:\\Windows\\win.txt"] {
+            assert!(
+                document_in_folder(root.path(), Path::new(relative)).is_err(),
+                "{relative:?} must be refused"
+            );
+        }
         Ok(())
     }
 }

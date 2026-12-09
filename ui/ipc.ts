@@ -111,6 +111,35 @@ export interface OutlineEntry { level: number; title: string; line: number }
 export interface CachedOutline { doc_id: DocId | null; doc_title: string; items: OutlineEntry[]; active_index: number }
 export interface SearchHit { relative: string; line: number; snippet: string; matches: number }
 /**
+ * How a folder search matches. Every field is optional on the wire; an older host ignores them
+ * and an omitted option keeps the plain case-insensitive literal scan.
+ */
+export interface SearchOptions {
+  case_sensitive?: boolean;
+  regex?: boolean;
+  whole_word?: boolean;
+  /** Lowercase extensions without the dot; `null` or empty means every supported format. */
+  extensions?: string[] | null;
+}
+export interface FolderReplaceRequest {
+  term: string;
+  replacement: string;
+  options: SearchOptions;
+  /** Exactly the files the reader ticked; the host refuses to touch anything else. */
+  relative_paths: string[];
+}
+export interface FolderReplaceFileResult {
+  relative: string;
+  replacements: number;
+  doc_id: DocId | null;
+  error: string | null;
+}
+export interface FolderReplaceReport {
+  files_changed: number;
+  total_replacements: number;
+  results: FolderReplaceFileResult[];
+}
+/**
  * What the front end may know about an external pipe: enough to build a menu row, and nothing
  * about the local command line behind it.
  */
@@ -309,9 +338,12 @@ export const ipc = {
   openWorkspaceDocument: (relative: string, read_only = false) => invoke<TabId>("open_workspace_document", { relative, read_only }),
   scanFolder: () => invoke<FolderView>("scan_folder"),
   waitFolderChange: (after: number | null) => invoke<number | null>("wait_folder_change", { after }),
-  searchFolder: (term: string, onHit: (hit: SearchHit) => void) =>
-    invoke<SearchResult>("search_folder_contents", { term, on_hit: new Channel(onHit) }),
+  searchFolder: (term: string, onHit: (hit: SearchHit) => void, options: SearchOptions | null = null) =>
+    invoke<SearchResult>("search_folder_contents", { term, options, on_hit: new Channel(onHit) }),
   cancelSearch: () => invoke<void>("cancel_folder_search"),
+  /** Replace across the ticked files only, snapshotting every open document first. */
+  replaceInFolder: (request: FolderReplaceRequest) =>
+    invoke<FolderReplaceReport>("replace_in_folder", { request }),
   revisions: (doc_id: DocId) => invoke<Revision[]>("list_revisions", { doc_id }),
   readRevision: (doc_id: DocId, seq: number) => invoke<string>("read_revision", { doc_id, seq }),
   /** Read-only: the body of the linked file as it is on disk right now, decoded with its own encoding. */

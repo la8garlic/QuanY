@@ -59,7 +59,7 @@ pub use windows::{
 pub use workspace::{
     cancel_folder_search, choose_document_path, choose_folder, create_directory_in_folder,
     create_file_in_folder, delete_workspace_path, move_workspace_path, open_external_url,
-    open_paths, open_workspace_document, rename_workspace_path, scan_folder,
+    open_paths, open_workspace_document, rename_workspace_path, replace_in_folder, scan_folder,
     search_folder_contents, set_workspace_folder, wait_folder_change,
 };
 

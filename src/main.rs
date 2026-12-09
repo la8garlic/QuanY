@@ -202,6 +202,7 @@ fn main() {
             commands::wait_folder_change,
             commands::search_folder_contents,
             commands::cancel_folder_search,
+            commands::replace_in_folder,
             commands::close_tab,
             commands::close_editor_window,
             commands::set_window_pinned,
