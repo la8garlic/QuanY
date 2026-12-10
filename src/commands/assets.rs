@@ -520,7 +520,8 @@ mod asset_cleanup_tests {
             // A window with no session row in this test simply has no document to clean.
             assert!(markdown_dir(db, tracked, "editor-1", first).is_err());
 
-            let bodies = markdown_bodies(db, root.path())?;
+            let index = markdown_body_index(db, root.path())?;
+            let bodies = markdown_bodies_from_index(root.path(), &index)?;
             assert_eq!(bodies.len(), 2);
             assert_eq!(
                 files::unused_assets(root.path(), &bodies)?,

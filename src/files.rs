@@ -1037,6 +1037,8 @@ pub use assets::{
     read_scratch_asset, remove_scratch_assets, rewrite_asset_references, save_document_image,
     save_scratch_image, unused_assets,
 };
+#[cfg(test)]
+use assets::{numbered_asset_name, ASSET_LIMIT};
 /// Resolve a relative document link against `base`, confined to `scope`.
 ///
 /// `./ch02.md` and `.\\ch02.md` are the usual way to write a sibling link, so the leading current

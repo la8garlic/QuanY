@@ -10,7 +10,7 @@ use std::{
 /// Markdown image assets are limited to a whitelist and a hard size ceiling. Anything that
 /// could execute is refused, and SVG is only ever handed out as an inert `image/svg+xml`
 /// data URL, which the WebView renders inside `<img>` where scripts cannot run.
-const ASSET_LIMIT: u64 = 10 * 1024 * 1024;
+pub(super) const ASSET_LIMIT: u64 = 10 * 1024 * 1024;
 
 fn asset_mime(extension: &str) -> Option<&'static str> {
     Some(match extension.to_ascii_lowercase().as_str() {
@@ -265,7 +265,7 @@ pub fn is_asset_file_name(name: &str) -> bool {
         .is_some_and(|extension| asset_mime(extension).is_some())
 }
 
-fn numbered_asset_name(name: &str, attempt: u32) -> String {
+pub(super) fn numbered_asset_name(name: &str, attempt: u32) -> String {
     let path = Path::new(name);
     let stem = path
         .file_stem()

@@ -20,7 +20,7 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 
 mod process;
 #[cfg(test)]
-use process::{clip, decode_output, execute, failure, read_limited};
+use process::{decode_output, execute, failure, read_limited};
 
 /// A menu of a dozen tools is already more than anyone reads.
 const MAX_PIPES: usize = 12;
@@ -549,7 +549,7 @@ pub async fn run_external_pipe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, time::Duration};
 
     fn write(dir: &tempfile::TempDir, body: &str) -> PathBuf {
         let path = dir.path().join("pipes.json");
