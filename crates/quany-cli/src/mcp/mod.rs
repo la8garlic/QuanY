@@ -304,10 +304,6 @@ fn handle_message<C: BridgeClient>(
         "initialize" => Ok(initialize(&params, session)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools::definitions(&session.options)})),
-        "tools/call" if !session.initialized => Err(RpcError {
-            code: -32002,
-            message: "Server not initialized".to_string(),
-        }),
         "tools/call" => tools::call(&params, session, client),
         "resources/list" => Ok(json!({"resources": resources::list()})),
         "resources/templates/list" => Ok(json!({"resourceTemplates": resources::templates()})),
