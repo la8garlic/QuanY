@@ -4,6 +4,18 @@ param([switch]$InstallerOnly, [switch]$CliBuilt)
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
+$packageVersion = (Get-Content -Raw -LiteralPath (Join-Path $PWD 'package.json') | ConvertFrom-Json).version
+$tauriVersion = (Get-Content -Raw -LiteralPath (Join-Path $PWD 'tauri.conf.json') | ConvertFrom-Json).version
+$cargoFiles = @('Cargo.toml') + @(Get-ChildItem -LiteralPath (Join-Path $PWD 'crates') -Filter Cargo.toml -File -Recurse | ForEach-Object { $_.FullName })
+$cargoVersions = foreach ($file in $cargoFiles) {
+    $cargoText = Get-Content -Raw -LiteralPath $file
+    if ($cargoText -notmatch '(?ms)^\[package\]\s*.*?^version\s*=\s*"([^"]+)"') { throw "Missing package version in $file" }
+    [pscustomobject]@{ File = $file; Version = $Matches[1] }
+}
+$versions = @($packageVersion, $tauriVersion) + @($cargoVersions | ForEach-Object { $_.Version })
+if ($versions.Count -ne 6 -or @($versions | Select-Object -Unique).Count -ne 1) {
+    throw "package.json, tauri.conf.json, and all four Cargo.toml package versions must match: $($versions -join ', ')"
+}
 $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $version = ($meta.packages | Where-Object name -eq 'quany').version
