@@ -10,10 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     env, fs, io,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::Command,
     sync::Mutex,
+    thread,
 };
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -127,17 +126,6 @@ fn startup_dir() -> Option<PathBuf> {
     env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join(STARTUP_FOLDER))
 }
 
-fn powershell() -> io::Result<PathBuf> {
-    env::var_os("SystemRoot")
-        .map(|root| PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-        .ok_or_else(|| {
-            io::Error::other(tr(
-                "缺少 SystemRoot 环境变量",
-                "Missing SystemRoot environment",
-            ))
-        })
-}
-
 fn run_values() -> io::Result<Vec<(String, String)>> {
     let key = match RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN, KEY_READ) {
         Ok(key) => key,
@@ -215,63 +203,94 @@ fn registry_entries(current_exe: &Path) -> io::Result<Vec<AutostartEntry>> {
     Ok(entries)
 }
 
-/// One PowerShell call resolves every shortcut target; the directory travels as an environment
-/// variable so no path ever becomes part of the script text.
-const SHORTCUT_SCRIPT: &str = r"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$OutputEncoding = [System.Text.Encoding]::UTF8
-$ErrorActionPreference = 'Stop'
-$shell = New-Object -ComObject WScript.Shell
-$items = @()
-Get-ChildItem -LiteralPath $env:QUANY_STARTUP_DIR -Filter *.lnk -File -ErrorAction SilentlyContinue | ForEach-Object {
-    $target = $(try { $shell.CreateShortcut($_.FullName).TargetPath } catch { '' })
-    $items += [pscustomobject]@{ name = $_.Name; path = $_.FullName; target = $target }
-}
-ConvertTo-Json -InputObject $items -Compress
-";
-
-#[derive(Deserialize)]
 struct ShortcutTarget {
     name: String,
     path: String,
     target: String,
 }
 
+/// Read the target path stored inside one `.lnk` shortcut via native COM (`IShellLink` +
+/// `IPersistFile`), never spawning `powershell.exe` or `WScript.Shell`.
+fn resolve_lnk_target(path: &Path) -> io::Result<String> {
+    use winsafe::{co, prelude::*};
+
+    let clean = dunce::simplified(path);
+    let path_str = clean.to_string_lossy();
+    let link = winsafe::CoCreateInstance::<winsafe::IShellLink>(
+        &co::CLSID::ShellLink,
+        None::<&winsafe::IUnknown>,
+        co::CLSCTX::INPROC_SERVER,
+    )
+    .map_err(|error| io::Error::other(error.to_string()))?;
+    let persist = link
+        .QueryInterface::<winsafe::IPersistFile>()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    persist
+        .Load(&path_str, co::STGM::READ)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let raw = link
+        .GetPath(None, co::SLGP::RAWPATH)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if !raw.is_empty() {
+        return Ok(raw);
+    }
+    let resolved = link
+        .GetPath(None, co::SLGP::default())
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    Ok(resolved)
+}
+
+/// Resolve every `.lnk` shortcut in `dir` on a dedicated STA thread so COM apartment mode never
+/// collides with Tauri/WebView2.
 fn shortcut_targets(dir: &Path) -> io::Result<Vec<ShortcutTarget>> {
-    let output = Command::new(powershell()?)
-        .args(["-NoProfile", "-NonInteractive", "-Command", SHORTCUT_SCRIPT])
-        .env("QUANY_STARTUP_DIR", dir)
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "{} {}",
-            tr(
-                "无法读取启动文件夹快捷方式：",
-                "Could not read startup folder shortcuts:"
-            ),
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let text = text.trim().trim_start_matches('\u{feff}');
-    if text.is_empty() {
-        return Ok(Vec::new());
-    }
-    if let Ok(list) = serde_json::from_str::<Vec<ShortcutTarget>>(text) {
-        return Ok(list);
-    }
-    // A single shortcut makes PowerShell emit one object instead of an array.
-    if let Ok(single) = serde_json::from_str::<ShortcutTarget>(text) {
-        return Ok(vec![single]);
-    }
-    Err(io::Error::other(format!(
-        "{} {text}",
-        tr(
-            "无法解析启动文件夹快捷方式：",
-            "Could not parse startup folder shortcuts:"
-        )
-    )))
+    let dir = dir.to_path_buf();
+    let handle = thread::spawn(move || -> io::Result<Vec<ShortcutTarget>> {
+        use winsafe::co;
+
+        let _com =
+            winsafe::CoInitializeEx(co::COINIT::APARTMENTTHREADED | co::COINIT::DISABLE_OLE1DDE)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+        let mut items = Vec::new();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(items),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            if !path.is_file()
+                || !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+            {
+                continue;
+            }
+            let Some(name) = path
+                .file_name()
+                .map(|file| file.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+            let target = resolve_lnk_target(&path).unwrap_or_default();
+            items.push(ShortcutTarget {
+                name,
+                path: path.to_string_lossy().into_owned(),
+                target,
+            });
+        }
+        Ok(items)
+    });
+    handle.join().map_err(|_| {
+        io::Error::other(tr(
+            "读取启动文件夹快捷方式时线程异常终止",
+            "Shortcut inspection worker panicked",
+        ))
+    })?
 }
 
 fn target_map(resolved: Vec<ShortcutTarget>) -> HashMap<String, String> {
@@ -922,5 +941,54 @@ mod tests {
             launch_command(Path::new(r"C:\Program Files\QuanY\QuanY.exe")),
             r#""C:\Program Files\QuanY\QuanY.exe" --background"#
         );
+    }
+
+    #[test]
+    fn native_shortcut_targets_round_trip_a_real_lnk_file() -> io::Result<()> {
+        use winsafe::{co, prelude::*};
+
+        let dir = tempfile::tempdir()?;
+        let target_exe = dir.path().join("QuanY.exe");
+        fs::write(&target_exe, b"stub")?;
+        let lnk_path = dir.path().join("QuanY.lnk");
+        let lnk_str = dunce::simplified(&lnk_path).to_string_lossy().into_owned();
+        let target_str = dunce::simplified(&target_exe)
+            .to_string_lossy()
+            .into_owned();
+
+        // Create the test `.lnk` via native COM on a clean STA thread.
+        let created = thread::spawn(move || -> io::Result<()> {
+            let _com = winsafe::CoInitializeEx(
+                co::COINIT::APARTMENTTHREADED | co::COINIT::DISABLE_OLE1DDE,
+            )
+            .map_err(|error| io::Error::other(error.to_string()))?;
+            let link = winsafe::CoCreateInstance::<winsafe::IShellLink>(
+                &co::CLSID::ShellLink,
+                None::<&winsafe::IUnknown>,
+                co::CLSCTX::INPROC_SERVER,
+            )
+            .map_err(|error| io::Error::other(error.to_string()))?;
+            link.SetPath(&target_str)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            let persist = link
+                .QueryInterface::<winsafe::IPersistFile>()
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            persist
+                .Save(Some(&lnk_str), true)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            Ok(())
+        })
+        .join()
+        .map_err(|_| io::Error::other("worker panicked"))?;
+        created?;
+
+        let resolved = shortcut_targets(dir.path())?;
+        assert_eq!(resolved.len(), 1);
+        assert!(resolved[0].name.eq_ignore_ascii_case("QuanY.lnk"));
+        assert!(crate::association::same_executable(
+            Path::new(&resolved[0].target),
+            &target_exe
+        ));
+        Ok(())
     }
 }

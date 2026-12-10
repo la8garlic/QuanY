@@ -14,16 +14,15 @@ use crate::{association, language::tr, standby};
 use rusqlite::OpenFlags;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     env, fs, io,
-    os::windows::{fs::MetadataExt, process::CommandExt},
+    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::Command,
+    thread,
     time::{Duration, Instant, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// A version resource larger than this is malformed; stop reading rather than trust it.
 const MAX_VERSION_BLOCK: usize = 256 * 1024;
 /// Never read a candidate executable bigger than this just to inspect its resources.
@@ -945,80 +944,49 @@ impl Scanner {
 }
 
 // ---------------------------------------------------------------------------
-// Processes and the Recycle Bin (PowerShell, always through environment variables)
+// Processes and the Recycle Bin (native Win32 / COM, never spawning PowerShell)
 // ---------------------------------------------------------------------------
 
-fn powershell() -> io::Result<PathBuf> {
-    let root = env::var_os("SystemRoot")
-        .ok_or_else(|| io::Error::other("SystemRoot is not set / 未设置 SystemRoot"))?;
-    Ok(PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-}
-
-fn run_powershell(script: &str, environment: &[(&str, &str)]) -> io::Result<String> {
-    let mut command = Command::new(powershell()?);
-    command
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            script,
-        ])
-        .creation_flags(CREATE_NO_WINDOW);
-    for (key, value) in environment {
-        command.env(key, value);
-    }
-    let output = command.output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ProcessRows {
-    One(ProcessRow),
-    Many(Vec<ProcessRow>),
-}
-
-#[derive(Deserialize)]
-struct ProcessRow {
-    #[serde(rename = "ProcessId")]
-    pid: u32,
-    #[serde(rename = "ExecutablePath", default)]
-    executable: Option<String>,
+fn is_quany_process_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("quany") || name.contains("泉涌") || name.contains("笺记")
 }
 
 /// The running QuanY processes, never including this one.
-const PROCESS_QUERY: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
-$rows = @(Get-CimInstance Win32_Process -Filter "Name LIKE '%quany%' OR Name LIKE '%泉涌%' OR Name LIKE '%笺记%'" | Select-Object ProcessId, ExecutablePath)
-if ($rows.Count -eq 0) {
-  $rows = @(Get-Process | Where-Object { $_.ProcessName -like '*quany*' -or $_.ProcessName -like '*泉涌*' -or $_.ProcessName -like '*笺记*' } | ForEach-Object { [pscustomobject]@{ ProcessId = $_.Id; ExecutablePath = $_.Path } })
-}
-ConvertTo-Json -InputObject @($rows) -Compress -Depth 3"#;
-
 fn running_processes() -> Vec<(u32, String)> {
-    let Ok(output) = run_powershell(PROCESS_QUERY, &[]) else {
+    use winsafe::co;
+
+    let Ok(mut snapshot) =
+        winsafe::HPROCESSLIST::CreateToolhelp32Snapshot(co::TH32CS::SNAPPROCESS, None)
+    else {
         return Vec::new();
     };
-    let rows = match serde_json::from_str::<ProcessRows>(output.trim()) {
-        Ok(ProcessRows::One(row)) => vec![row],
-        Ok(ProcessRows::Many(rows)) => rows,
-        Err(_) => return Vec::new(),
-    };
-    rows.into_iter()
-        .filter_map(|row| {
-            let executable = row.executable?;
-            let executable = executable.trim().to_owned();
-            (!executable.is_empty() && row.pid != std::process::id())
-                .then_some((row.pid, executable))
-        })
-        .collect()
+    let current_pid = std::process::id();
+    let mut found = Vec::new();
+    for entry in snapshot.iter_processes() {
+        let Ok(entry) = entry else { continue };
+        let pid = entry.th32ProcessID;
+        if pid == 0 || pid == current_pid {
+            continue;
+        }
+        let exe_name = entry.szExeFile();
+        if !is_quany_process_name(&exe_name) {
+            continue;
+        }
+        let Ok(process) =
+            winsafe::HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, pid)
+        else {
+            continue;
+        };
+        let Ok(full_path) = process.QueryFullProcessImageName(co::PROCESS_NAME::WIN32) else {
+            continue;
+        };
+        let trimmed = full_path.trim().to_owned();
+        if !trimmed.is_empty() {
+            found.push((pid, trimmed));
+        }
+    }
+    found
 }
 
 fn pids_for_executable(executable: &Path) -> Vec<u32> {
@@ -1032,41 +1000,113 @@ fn pids_for_executable(executable: &Path) -> Vec<u32> {
     pids
 }
 
-const STOP_PROCESSES: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
-$ids = @($env:QUANY_STOP_PIDS.Split(',') | Where-Object { $_ } | ForEach-Object { [int]$_ })
-foreach ($id in $ids) { $process = Get-Process -Id $id; if ($process) { [void]$process.CloseMainWindow() } }
-$deadline = (Get-Date).AddSeconds(2)
-while ((Get-Date) -lt $deadline -and @($ids | Where-Object { Get-Process -Id $_ }).Count -gt 0) { Start-Sleep -Milliseconds 100 }
-foreach ($id in $ids) { if (Get-Process -Id $id) { Stop-Process -Id $id -Force } }
-$deadline = (Get-Date).AddSeconds(2)
-while ((Get-Date) -lt $deadline -and @($ids | Where-Object { Get-Process -Id $_ }).Count -gt 0) { Start-Sleep -Milliseconds 100 }"#;
+fn process_alive(pid: u32) -> bool {
+    use winsafe::co;
 
-fn stop_processes(pids: &[u32]) -> io::Result<()> {
-    let list = pids
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    run_powershell(STOP_PROCESSES, &[("QUANY_STOP_PIDS", &list)]).map(|_| ())
+    let Ok(process) = winsafe::HPROCESS::OpenProcess(co::PROCESS::SYNCHRONIZE, false, pid) else {
+        return false;
+    };
+    matches!(process.WaitForSingleObject(Some(0)), Ok(co::WAIT::TIMEOUT))
 }
 
-/// The only deletion primitive in this module: the shell's own Recycle Bin API.
-const RECYCLE: &str = r#"$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
-Add-Type -AssemblyName Microsoft.VisualBasic
-$target = $env:QUANY_TRASH_TARGET
-if (Test-Path -LiteralPath $target -PathType Leaf) {
-  [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($target, 'OnlyErrorDialogs', 'SendToRecycleBin')
-} elseif (Test-Path -LiteralPath $target -PathType Container) {
-  [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($target, 'OnlyErrorDialogs', 'SendToRecycleBin')
-} else {
-  throw 'The path no longer exists'
-}"#;
+fn wait_until_exited(pids: &[u32], budget: Duration) {
+    let deadline = Instant::now() + budget;
+    while Instant::now() < deadline && pids.iter().any(|&pid| process_alive(pid)) {
+        thread::sleep(Duration::from_millis(100));
+    }
+}
 
+fn stop_processes(pids: &[u32]) -> io::Result<()> {
+    use winsafe::co;
+
+    let current_pid = std::process::id();
+    let targets: Vec<u32> = pids
+        .iter()
+        .copied()
+        .filter(|&pid| pid != 0 && pid != current_pid)
+        .collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let target_set: HashSet<u32> = targets.iter().copied().collect();
+
+    // Ask every top-level window owned by the legacy process to close cleanly first.
+    let _ = winsafe::EnumWindows(|hwnd| {
+        let (_, owner_pid) = hwnd.GetWindowThreadProcessId();
+        if target_set.contains(&owner_pid) {
+            quany_win::post_wm_close(hwnd.ptr() as isize);
+        }
+        true
+    });
+    wait_until_exited(&targets, Duration::from_secs(2));
+
+    // Any process still alive after the grace window is terminated via Win32 directly.
+    for &pid in &targets {
+        if !process_alive(pid) {
+            continue;
+        }
+        if let Ok(process) = winsafe::HPROCESS::OpenProcess(
+            co::PROCESS::TERMINATE | co::PROCESS::SYNCHRONIZE,
+            false,
+            pid,
+        ) {
+            let _ = process.TerminateProcess(1);
+            let _ = process.WaitForSingleObject(Some(2000));
+        }
+    }
+    Ok(())
+}
+
+/// The only deletion primitive in this module: Windows Shell's native `IFileOperation` Recycle Bin
+/// API, run on a dedicated STA thread so COM never collides with Tauri/WebView2.
 fn move_to_recycle_bin(path: &Path) -> io::Result<()> {
-    let target = path.to_string_lossy().into_owned();
-    run_powershell(RECYCLE, &[("QUANY_TRASH_TARGET", &target)]).map(|_| ())
+    if fs::symlink_metadata(path).is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "The path no longer exists",
+        ));
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()?.join(path)
+    };
+    let target = dunce::simplified(&absolute).to_string_lossy().into_owned();
+
+    let handle = thread::spawn(move || -> io::Result<()> {
+        use winsafe::{co, prelude::*};
+
+        let _com =
+            winsafe::CoInitializeEx(co::COINIT::APARTMENTTHREADED | co::COINIT::DISABLE_OLE1DDE)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+        let op = winsafe::CoCreateInstance::<winsafe::IFileOperation>(
+            &co::CLSID::FileOperation,
+            None::<&winsafe::IUnknown>,
+            co::CLSCTX::ALL,
+        )
+        .map_err(|error| io::Error::other(error.to_string()))?;
+        op.SetOperationFlags(co::FOF::ALLOWUNDO | co::FOF::NO_UI)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let item = winsafe::SHCreateItemFromParsingName::<winsafe::IShellItem>(
+            &target,
+            None::<&winsafe::IBindCtx>,
+        )
+        .map_err(|error| io::Error::other(error.to_string()))?;
+        op.DeleteItem(&item, None)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        op.PerformOperations()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        if op
+            .GetAnyOperationsAborted()
+            .map_err(|error| io::Error::other(error.to_string()))?
+        {
+            return Err(io::Error::other("Recycle Bin operation was aborted"));
+        }
+        Ok(())
+    });
+    handle
+        .join()
+        .map_err(|_| io::Error::other("Recycle Bin worker panicked"))?
 }
 
 // ---------------------------------------------------------------------------
@@ -1739,5 +1779,29 @@ mod tests {
         };
         assert!(validate_target(&target, &current, &live_data).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn process_name_filter_matches_quany_and_legacy_names_only() {
+        assert!(is_quany_process_name("quany.exe"));
+        assert!(is_quany_process_name("QuanY.Portable.exe"));
+        assert!(is_quany_process_name("泉涌.exe"));
+        assert!(is_quany_process_name("笺记.exe"));
+        assert!(!is_quany_process_name("notepad.exe"));
+        assert!(!is_quany_process_name("powershell.exe"));
+    }
+
+    #[test]
+    fn move_to_recycle_bin_rejects_missing_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("does-not-exist.txt");
+        let err = move_to_recycle_bin(&missing).expect_err("missing path must fail");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn running_processes_never_includes_current_process() {
+        let current = std::process::id();
+        assert!(running_processes().iter().all(|&(pid, _)| pid != current));
     }
 }
