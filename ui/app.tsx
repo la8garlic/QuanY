@@ -1,5 +1,6 @@
 
 import { isolateHistory } from "@codemirror/commands";
+import { Text } from "@codemirror/state";
 import { FileText } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { buildCommands, moreMenuItems, paletteCommands, type CommandContext } from "./commands/registry";
@@ -8,6 +9,8 @@ import { DefaultAppDialog } from "./components/default-app-dialog";
 import { StatsPopup, StatusBar } from "./components/status-bar";
 import { ConvertCard, DiskConflictBanner, NoticeBanner, RemotePill, ToastNote, type Failure } from "./components/workspace-banners";
 import { useDocumentActions, useToast } from "./hooks/use-document-actions";
+import { useDocumentExport } from "./hooks/use-document-export";
+import { useContextMenus } from "./hooks/use-context-menus";
 import { useEvent } from "./hooks/use-event";
 import { useHotkeys, useZoom } from "./hooks/use-hotkeys";
 import { useOverlayStack } from "./hooks/use-overlay-stack";
@@ -15,14 +18,13 @@ import { usePrintExpand } from "./hooks/use-print-expand";
 import { useReadingView } from "./hooks/use-reading-view";
 import { useWindowSession } from "./hooks/use-window-session";
 import { findAnchorLine } from "./editor/context-detect";
-import { editorContextMenu } from "./editor/editor-context-menu";
-import { refreshPipes, runSelectionPipe } from "./editor/pipe-runner";
+import { refreshPipes } from "./editor/pipe-runner";
 import { documentExtension, fileName, stripExtension } from "./formats";
+import { snapshotDiff } from "./diff";
 import { errorText, locale, t } from "./i18n";
 import { desktop, ipc, OPEN_DOCUMENT_EVENT, setAssetDocument, type DefaultAppStatus, type DocId, type TabId } from "./ipc";
-import { buildTreeRows, type TreeRow } from "./navigation/folder-tree";
-import { MarginOutline } from "./navigation/margin-outline";
-import { useOutline, usePublishOutline, type OutlineState } from "./navigation/use-outline";
+import { buildTreeRows, type TreeFile, type TreeRow } from "./navigation/folder-tree";
+import { WorkspaceOutlineLayer } from "./navigation/workspace-outline-layer";
 import { useOutlineWindow } from "./navigation/use-outline-window";
 import { useWorkspaceTree } from "./navigation/use-workspace-tree";
 import { defaultPrefs, usePreferences, type FontPreset, type Preferences, type StatusMetric } from "./preferences";
@@ -151,32 +153,19 @@ export function App() {
    * body or the caret, otherwise plain typing re-renders this whole shell.
    */
   const outlineNeeded = prefs.margin_outline || outlineOpen || overlays.control === "hub";
+  const outlinePublisher = useRef<(force?: boolean) => void>(() => {});
   /** The headings of the visible document, shared by the margin ruler, the hub and the outline window. */
-  const outline = useOutline(editor ?? null, activeFormat, outlineNeeded);
   /**
    * The heading the reader is actually showing. The caret does not move while the reader scrolls,
    * so the caret-derived `outline.currentIndex` would freeze on whatever line was last edited;
    * while reading, the visible heading wins everywhere the outline is drawn or published.
    */
-  const [readerLine, setReaderLine] = useState<number | null>(null);
-  const effectiveOutline = useMemo<OutlineState>(() => {
-    if (!overlays.reading || !outline.items.length) return outline;
-    let currentIndex = -1;
-    if (readerLine !== null) {
-      for (let index = 0; index < outline.items.length; index++) {
-        if (outline.items[index]!.line > readerLine) break;
-        currentIndex = index;
-      }
-    }
-    return currentIndex === outline.currentIndex ? outline : { items: outline.items, currentIndex };
-  }, [outline, overlays.reading, readerLine]);
   /** What the standalone outline window shows as "the document it follows". */
   const activeDocTitle = activeSummary
     ? (activeSummary.path
       ? stripExtension(activeSummary.name ?? fileName(activeSummary.path))
       : activeSummary.name ?? t("未命名草稿", "Untitled draft"))
     : "";
-  const publishOutlineNow = usePublishOutline(effectiveOutline, activeId, activeDocTitle, outlineOpen);
   const diskConflict = useSyncExternalStore(
     useCallback((receive: () => void) => editor ? editor.subscribeConflicts(receive) : () => {}, [editor]),
     useCallback(() => activeId !== null && editor ? editor.conflict(activeId) : undefined, [editor, activeId]),
@@ -201,7 +190,6 @@ export function App() {
   useEffect(() => { if (!markdownActive) overlays.setReading(false); }, [markdownActive, overlays]);
   // A scroll position belongs to one document and one visit: a new tab, or leaving the reader,
   // must not leave a stale heading lit in the outline or published to the outline window.
-  useEffect(() => { setReaderLine(null); }, [activeId, overlays.reading]);
   // A draft's screenshots live in the host's sandbox, so images resolve against whatever document
   // is visible rather than only against a file that already exists on disk.
   useEffect(() => { setAssetDocument(activeId); }, [activeId]);
@@ -277,16 +265,17 @@ export function App() {
     pool, reading: overlays.reading, setReading: overlays.setReading,
     setFind: overlays.setFind, markdownActive,
   });
-  const {
-    activate, create, chooseFile, chooseFolder, bindParent, save, rename, closeTab, readOnly,
-    dropTab, detach, openElsewhere, openFile, openInNewWindow, goto, jump, openHit, checkpoint, reopen,
-    openFolder, newWindow, openAdjacent, formatProse,
-  } = useDocumentActions({
+  const documentActions = useDocumentActions({
     pool, layout, windows, documents, windowState, currentPrefs, overlays, readingRef,
     focus, receiveLayout, jumpTarget: session.jumpTarget, run, notify,
     noticeCleared: id => setNotice(previous => previous?.docId === id ? null : previous),
     dropPaths: incomingDrops,
   });
+  const {
+    activate, create, chooseFile, chooseFolder, bindParent, save, rename, closeTab, readOnly,
+    dropTab, detach, openElsewhere, openFile, openInNewWindow, goto, jump, openHit, checkpoint, reopen,
+    openFolder, newWindow, openAdjacent, formatProse,
+  } = documentActions;
 
   /* -------------------------------------------------------- menu & shortcuts */
 
@@ -327,44 +316,9 @@ export function App() {
     overlays.openControl("folder-search");
   }
 
-  /**
-   * The editor's right-click menu.
-   *
-   * `posAtCoords` says where the pointer is without moving the caret, so right-clicking a link
-   * offers to open it without disturbing a selection made elsewhere. The pipe list is refreshed
-   * before the menu is built, so the pipe submenu is already there on the very first right-click.
-   */
-  function editorMenu(event: MouseEvent<HTMLDivElement>) {
-    event.preventDefault();
-    const view = pool.current?.view;
-    const tabId = activeTabId, docId = activeId;
-    if (!editor || !view || !layout || tabId === null || docId === null) return;
-    const pos = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.head;
-    const x = event.clientX, y = event.clientY;
-    void refreshPipes().then(() => overlays.openMenu(editorContextMenu({
-      editor, view, pos, tabId, docId, layout,
-      format: editor.getFormat(docId), readOnly: view.state.readOnly,
-      openFind: replace => overlays.openFind(replace),
-      openSnapshots: () => overlays.openControl("snapshots"),
-      openFolderSearch,
-      openLinkTarget: target => editor.openLinkTarget(target, docId),
-      // Open a standard mergeable editor window landed right on the clicked offset.
-      cloneToWindowAt: at => run(async () => {
-        await pool.current!.save(tabId, null, false);
-        await ipc.newWindow({
-          kind: "document",
-          doc_id: docId,
-          read_only: Boolean(activeTab?.read_only),
-          place: { cursor_start: at, cursor_end: at, scroll_top: 0, scroll_pos: at },
-        });
-      }, docId),
-      setReadOnly: (id, value) => readOnly(id, value),
-      runPipe: pipe => void runSelectionPipe({
-        editor, view, tabId, docId, pipe, notify, report: error => report(error, docId),
-      }),
-      run, notify,
-    }, x, y)));
-  }
+  const contextMenus = useContextMenus({ pool, editor, layout, activeTabId, activeId, activeTab, overlays,
+    preferences: prefs, openFolderSearch, run, notify, report, actions: documentActions,
+    focus, windowState: session.windowState });
 
   /**
    * The document id images resolve against. A draft keeps its screenshots in the host's sandbox,
@@ -372,41 +326,9 @@ export function App() {
    */
   const assetDocId = active ? active.docId : null;
 
-  /**
-   * Print. A Markdown page is rendered into the hidden print sheet first, so paper carries the
-   * page the reader sees rather than its source; a `.txt` keeps the plain-text expansion.
-   */
-  async function printDocument() {
-    if (markdownActive && !overlays.reading && editor) {
-      const body = editor.getBody();
-      const sheet = document.getElementById("md-print-sheet");
-      if (body && sheet) {
-        const { prepareMarkdownPrint } = await import("./markdown/export");
-        await prepareMarkdownPrint(sheet, { body: body.toString(), docId: assetDocId });
-      }
-    }
-    window.print();
-  }
-
-  /** Copy the rendered page to the clipboard as rich HTML. */
-  async function copyRichHtml() {
-    const body = editor?.getBody();
-    if (!body) return;
-    const { copyRichHtml: copy } = await import("./markdown/export");
-    await copy({ body: body.toString(), docId: assetDocId });
-    notify(t("已复制为富文本 HTML", "Copied as rich HTML"));
-  }
-
-  /** Write the rendered page to a standalone, offline `<!doctype html>` file. */
-  async function exportHtml() {
-    const body = editor?.getBody();
-    if (!body) return;
-    const { buildStandaloneHtml } = await import("./markdown/export");
-    const title = activeDocTitle || t("泉涌导出", "QuanY export");
-    const html = await buildStandaloneHtml({ title, body: body.toString(), docId: assetDocId });
-    const path = await ipc.exportHtmlFile(title + ".html", html);
-    notify(path ? t("已导出：", "Exported: ") + path : t("已取消导出", "Export cancelled"));
-  }
+  const { printDocument, copyRichHtml, exportHtml } = useDocumentExport({
+    editor, markdownActive, reading: overlays.reading, docId: assetDocId, title: activeDocTitle, notify,
+  });
 
   /**
    * Open the standalone outline panel.
@@ -415,8 +337,8 @@ export function App() {
    * is seeded synchronously first — otherwise the panel would open on whatever an earlier
    * document left behind, or on nothing at all.
    */
-  function openOutlinePanel(open: () => Promise<unknown>) {
-    if (!outlineOpen) publishOutlineNow(true);
+  function openOutlinePanel(open: () => Promise<unknown>, publish = outlinePublisher.current) {
+    if (!outlineOpen) publish(true);
     run(open);
   }
 
@@ -448,32 +370,6 @@ export function App() {
   };
   // The catalog is rebuilt on every render, exactly like the palette list it replaces.
   const commands = layout ? buildCommands(commandContext) : [];
-
-  function tabMenu(event: MouseEvent<HTMLDivElement>, tab: TabLabel) {
-    event.preventDefault();
-    const tabId = tab.id;
-    const docId = tab.docId;
-    overlays.openMenu({ x: event.clientX, y: event.clientY, items: [
-      { label: t("重命名", "Rename"), shortcut: prefs.shortcuts.rename, run: () => overlays.beginRename(tabId) },
-      { label: t("克隆为新窗口（同步对照）", "Clone to a new window (synced)"), run: () => openElsewhere(tabId, tab.readOnly) },
-      { label: t("移出为新窗口", "Move out to a new window"), disabled: layout!.tabs.length < 2, run: () => run(() => detach(tabId), docId) },
-      { label: tab.readOnly ? t("恢复编辑", "Resume editing") : t("只读阅读", "Read-only reading"), run: () => readOnly(tabId, !tab.readOnly) },
-      { label: t("在资源管理器中显示", "Show in Explorer"), disabled: !tab.path, run: () => run(() => ipc.reveal(docId), docId) },
-      null,
-      { label: t("关闭标签", "Close tab"), shortcut: prefs.shortcuts.close, run: () => closeTab(tabId) },
-      { label: t("关闭其他标签", "Close other tabs"), disabled: layout!.tabs.length < 2, run: () => run(async () => {
-        const others = windowState.current!.tabs.filter(entry => entry.tab_id !== tabId);
-        await ipc.activateTab(tabId);
-        for (const other of others) {
-          await pool.current!.withLockedTab(other.tab_id, async () => {
-            await pool.current!.save(other.tab_id, null, true, true);
-            await ipc.closeTab(other.tab_id);
-          });
-        }
-        focus(tabId);
-      }) },
-    ] });
-  }
 
   function more(event: MouseEvent<HTMLButtonElement>) {
     if (overlays.menu?.kind === "more") { overlays.closeMenu(); return; }
@@ -539,7 +435,7 @@ export function App() {
     folderTrigger: useEvent(toggleHub),
     togglePinned: useEvent(() => run(() => ipc.pin(!layout!.pinned))),
     more: useEvent(more),
-    tabMenu: useEvent(tabMenu),
+    tabMenu: useEvent(contextMenus.tabMenu),
     beginRename: overlays.beginRename,
     cancelRename: useEvent(overlays.cancelRename),
     rename: useEvent(rename),
@@ -550,26 +446,55 @@ export function App() {
   };
 
   /** Only the open hub pays for the row list; the tree itself stays warm either way. */
-  const rows = layout && overlays.control === "hub"
+  const rows = useMemo(() => layout && overlays.control === "hub"
     ? buildTreeRows({
       tree, documents, windows: currentWindows, selfWindow: desktop.label, activeDoc: activeId,
       recentDocuments: prefs.recent_documents, locale,
     })
-    : noRows;
+    : noRows, [layout, overlays.control, tree, documents, currentWindows, activeId, prefs.recent_documents, prefs.language]);
 
   // Only the reader needs the whole body as a string, so it is subscribed lazily and the string
   // is memoised on the Text identity to keep useSyncExternalStore cheap.
   const bodyCache = useRef<{ source: unknown; text: string }>({ source: null, text: "" });
   const readerBody = useSyncExternalStore(
-    useCallback((receive: () => void) => (editor ? editor.subscribeBody(receive) : () => {}), [editor]),
+    useCallback((receive: () => void) => (overlays.reading && editor ? editor.subscribeBody(receive) : () => {}), [editor, overlays.reading]),
     useCallback(() => {
       const source = overlays.reading && editor ? editor.getBody() : null;
       if (bodyCache.current.source !== source) bodyCache.current = { source, text: source ? String(source) : "" };
       return bodyCache.current.text;
     }, [editor, overlays.reading]),
   );
+  const toggleMdMode = useCallback(() => run(() => changePreference("md_edit_mode", prefs.md_edit_mode === "split" ? "live" : "split")), [run, changePreference, prefs.md_edit_mode]);
+  const resumeTabEditing = useCallback((tabId: TabId) => readOnly(tabId, false), [readOnly]);
+  const toggleTypewriter = useCallback(() => run(() => changePreference("typewriter", !prefs.typewriter)), [run, changePreference, prefs.typewriter]);
+  const toggleDraftFormat = useCallback((docId: DocId) => editor?.toggleDraftFormat(docId), [editor]);
+  const closeHub = overlays.closeControl;
+  const openTreeFile = useCallback((file: TreeFile) => { closeHub(); run(() => openFile(file), file.document?.id ?? null); }, [closeHub, run, openFile]);
+  const openTreeInNewWindow = useCallback((file: TreeFile, readOnlyFile: boolean) => {
+    closeHub(); run(() => openInNewWindow(file, readOnlyFile), file.document?.id ?? null);
+  }, [closeHub, run, openInNewWindow]);
+  const createTreeFile = useCallback(async (name: string, relativeDir: string) => {
+    focus(await ipc.createFile(name, relativeDir)); closeHub();
+  }, [focus, closeHub]);
+  const bindTreeFolder = useCallback(() => run(chooseFolder), [run, chooseFolder]);
+  const bindParentFolder = useCallback(() => run(bindParent), [run, bindParent]);
+  const treeProps = useMemo(() => ({
+    tree, documents, windows: currentWindows, selfWindow: desktop.label, activeDoc: activeId,
+    recentDocuments: prefs.recent_documents, locale, open: openTreeFile,
+    openInNewWindow: openTreeInNewWindow, createFile: createTreeFile, bindFolder: bindTreeFolder,
+    bindParent: activeSummary?.path ? bindParentFolder : undefined, report,
+  }), [tree, documents, currentWindows, activeId, prefs.recent_documents, prefs.language, openTreeFile,
+    openTreeInNewWindow, createTreeFile, bindTreeFolder, activeSummary?.path, bindParentFolder, report]);
 
   return (
+    <WorkspaceOutlineLayer body={editor} format={activeFormat} enabled={outlineNeeded} reading={overlays.reading}
+      docId={activeId} docTitle={activeDocTitle} open={outlineOpen} margin={prefs.margin_outline}
+      suppressed={outlineOpen} avoidTop={Boolean(overlays.find) || overlays.reading}
+      avoidBottom={Boolean(notice) || Boolean(diskConflict) || (!overlays.reading && Boolean(remoteChanges?.showPill))}
+      jump={jump} openOutline={() => openOutlinePanel(ipc.openOutlineWindow)}>
+    {({ effectiveOutline, setReaderLine, publishNow }) => {
+    outlinePublisher.current = publishNow;
+    return (
     <main className={"shell" + (externalDrag ? " os-drop" : "") + (focusMode ? " focus-mode" : "")}
       onPointerDown={event => {
         const target = event.target as Element;
@@ -585,7 +510,7 @@ export function App() {
         {...titlebarActions} />
         : <header className="titlebar starting" data-tauri-drag-region data-chrome>{t("泉涌", "QuanY")}</header>}
       <section className={"workspace" + (splitMode ? " md-split" : "")}>
-        <div className={"writing" + (!active ? " writing-empty" : "")} ref={host} onContextMenu={editorMenu} />
+        <div className={"writing" + (!active ? " writing-empty" : "")} ref={host} onContextMenu={contextMenus.editorMenu} />
         {/* Filled only while printing a Markdown page; `print.css` swaps it in for `.writing`. */}
         <div id="md-print-sheet" aria-hidden="true" />
         {splitMode && active && editor && (
@@ -598,19 +523,13 @@ export function App() {
           <Suspense fallback={null}>
             <MarkdownReader key={active.tabId} body={readerBody} docId={active.docId} scrollFraction={reading.scroll.current}
               shortcut={prefs.shortcuts.toggleReading} outlineOpen={outlineOpen}
-              onToggleOutline={() => openOutlinePanel(ipc.toggleOutlineWindow)}
+              onToggleOutline={() => openOutlinePanel(ipc.toggleOutlineWindow, publishNow)}
               onActiveLineChange={setReaderLine}
               exit={reading.toggle} />
           </Suspense>
         )}
         {/* The paper-edge ruler stays during the reading view — the reader needs it most — but
             steps below the reader's toolbar and above any bottom banner. */}
-        {prefs.margin_outline && (
-          <MarginOutline outline={effectiveOutline} suppressed={outlineOpen}
-            avoidTop={Boolean(overlays.find) || overlays.reading}
-            avoidBottom={Boolean(notice) || Boolean(diskConflict) || (!overlays.reading && Boolean(remoteChanges?.showPill))}
-            jump={jump} openOutline={() => openOutlinePanel(ipc.openOutlineWindow)} />
-        )}
         <Suspense fallback={null}>
           {overlays.control === "snapshots" && active && <Snapshots key={active.docId} docId={active.docId}
             body={editor!} readOnly={editor!.view.state.readOnly}
@@ -622,7 +541,7 @@ export function App() {
             }}
             restore={body => {
               const view = editor!.view;
-              view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: body }, annotations: isolateHistory.of("full"), userEvent: "input.restore" });
+              view.dispatch({ changes: snapshotDiff(view.state.doc, Text.of(body.split("\n"))), annotations: isolateHistory.of("full"), userEvent: "input.restore" });
             }} close={() => { setDiskCompare(null); overlays.closeControl(); }} />}
           {overlays.control === "layouts" && <Layouts close={overlays.closeControl} />}
           {overlays.find && active && !overlays.reading && <FindBar view={editor!.view} request={overlays.find} close={overlays.closeFind}
@@ -645,9 +564,9 @@ export function App() {
         typewriter={prefs.typewriter}
         syncCount={syncCount} pathLabel={pathLabel}
         toggleReadingHint={prefs.shortcuts.toggleReading} statsOpen={overlays.statsOpen}
-        onToggleReading={reading.toggle} onToggleMdMode={() => run(() => changePreference("md_edit_mode", prefs.md_edit_mode === "split" ? "live" : "split"))} onResumeEditing={tabId => readOnly(tabId, false)}
-        onToggleTypewriter={() => run(() => changePreference("typewriter", !prefs.typewriter))}
-        onConvert={overlays.openConvert} onToggleDraftFormat={docId => editor.toggleDraftFormat(docId)}
+        onToggleReading={reading.toggle} onToggleMdMode={toggleMdMode} onResumeEditing={resumeTabEditing}
+        onToggleTypewriter={toggleTypewriter}
+        onConvert={overlays.openConvert} onToggleDraftFormat={toggleDraftFormat}
         onToggleStats={overlays.toggleStats} />}
       {overlays.statsOpen && editor && <StatsPopup editor={editor} metric={prefs.status_metric}
         goal={prefs.daily_word_goal}
@@ -661,17 +580,7 @@ export function App() {
             chooseFolder={() => run(chooseFolder)}
             unbindFolder={() => run(() => ipc.setFolder(null))}
             openFolderSearch={() => overlays.openControl("folder-search")}
-            treeProps={{
-              tree, documents, windows: currentWindows, selfWindow: desktop.label, activeDoc: activeId,
-              recentDocuments: prefs.recent_documents, locale,
-              open: file => { overlays.closeControl(); run(() => openFile(file), file.document?.id ?? null); },
-              openInNewWindow: (file, ro) => { overlays.closeControl(); run(() => openInNewWindow(file, ro), file.document?.id ?? null); },
-              createFile: async (name, relativeDir) => { focus(await ipc.createFile(name, relativeDir)); overlays.closeControl(); },
-              bindFolder: () => run(chooseFolder),
-              // Only a document that really lives on disk has a folder to bind.
-              bindParent: activeSummary?.path ? () => run(bindParent) : undefined,
-              report,
-            }} />
+            treeProps={treeProps} />
         )}
         {layout && overlays.control === "folder-search" && <FolderSearch key={searchSeed} folder={layout.folder} initialQuery={searchSeed}
           choose={chooseFolder} browse={() => overlays.openControl("hub")} open={openHit} close={overlays.closeControl}
@@ -697,5 +606,8 @@ export function App() {
           close={overlays.closeDefaultApp} />}
       </Suspense>
     </main>
+    );
+    }}
+    </WorkspaceOutlineLayer>
   );
 }

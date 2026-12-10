@@ -21,6 +21,8 @@ const outlineBlocks = new WeakMap<Text, readonly OutlineItem[]>();
  */
 const plainNodes = new WeakMap<Text, readonly RawOutlineItem[]>();
 const markdownOutlines = new WeakMap<Text, readonly OutlineItem[]>();
+interface MarkdownAtom { text: string; heading: ReturnType<typeof markdownHeading>; opener: Fence | null }
+const markdownAtoms = new WeakMap<Text, readonly MarkdownAtom[]>();
 const chineseNumber = "[\\d０-９〇零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+";
 const chapter = new RegExp("^第\\s*" + chineseNumber + "\\s*[章节回卷幕]");
 const section = new RegExp("^" + chineseNumber + "、");
@@ -78,11 +80,26 @@ function plainOutline(doc: Text): readonly OutlineItem[] {
 
 /** 1-based closing line of a closed YAML frontmatter block starting on line 1, or 0. */
 function frontmatterEndLine(doc: Text): number {
-  if (doc.lines < 2 || !/^---[ \t]*$/.test(doc.line(1).text)) return 0;
-  for (let n = 2; n <= doc.lines; n++) {
-    if (/^(?:---|\.\.\.)[ \t]*$/.test(doc.line(n).text)) return n;
+  const lines = markdownLines(doc);
+  if (lines.length < 2 || !/^---[ \t]*$/.test(lines[0]!.text)) return 0;
+  for (let n = 1; n < lines.length; n++) {
+    if (/^(?:---|\.\.\.)[ \t]*$/.test(lines[n]!.text)) return n + 1;
   }
   return 0;
+}
+
+/** Parsed line blocks inherit identity from unchanged CM Text children. */
+function markdownLines(doc: Text): readonly MarkdownAtom[] {
+  const cached = markdownAtoms.get(doc);
+  if (cached) return cached;
+  const lines: MarkdownAtom[] = [];
+  if (doc.children) {
+    for (const child of doc.children) for (const line of markdownLines(child)) lines.push(line);
+  } else {
+    for (const text of doc.iterLines()) lines.push({ text, heading: markdownHeading(text), opener: openFence(text) });
+  }
+  markdownAtoms.set(doc, lines);
+  return lines;
 }
 
 /**
@@ -96,7 +113,8 @@ function markdownOutline(doc: Text): readonly OutlineItem[] {
   const skipUntilLine = frontmatterEndLine(doc);
   let pos = 0, line = 1;
   let fence: Fence | null = null;
-  for (const raw of doc.iterLines()) {
+  for (const atom of markdownLines(doc)) {
+    const raw = atom.text;
     if (line <= skipUntilLine) {
       pos += raw.length + 1;
       line++;
@@ -105,9 +123,9 @@ function markdownOutline(doc: Text): readonly OutlineItem[] {
     if (fence) {
       if (closesFence(raw, fence)) fence = null;
     } else {
-      fence = openFence(raw);
+      fence = atom.opener;
       if (!fence) {
-        const heading = markdownHeading(raw);
+        const heading = atom.heading;
         if (heading) items.push({ level: heading.level as OutlineItem["level"], title: heading.title, pos, line });
       }
     }

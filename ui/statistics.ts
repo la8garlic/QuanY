@@ -9,10 +9,7 @@ import type { EditorState, Text } from "@codemirror/state";
  *    kana or Hangul syllable is one word, every run of Latin letters and digits is one word,
  *    and punctuation and whitespace count for nothing.
  *
- * Both are maintained incrementally over the CodeMirror document tree, so typing in a very long
- * manuscript only rescans the lines that actually changed. The full breakdown behind the status
- * bar popover is deliberately *not* incremental: `detailedStats` walks the text on demand and is
- * only ever called while that popover is open.
+ * All document metrics are maintained incrementally over the CodeMirror document tree.
  */
 
 /** Han, kana (including prolonged sound mark) and Hangul: each of these characters is a word on its own. */
@@ -29,8 +26,7 @@ const TOKEN = new RegExp(
   "gu",
 );
 
-const WHITESPACE = /\s+/g;
-const SURROGATE_PAIR = /[\uD800-\uDBFF][\uDC00-\uDFFF]/g;
+const SPACE_OR_PAIR = /(\s+)|[\u{10000}-\u{10FFFF}]/gu;
 
 export interface Counts {
   /** Non-whitespace characters, counted in Unicode code points. */
@@ -39,47 +35,42 @@ export interface Counts {
   words: number;
 }
 
-/** Non-whitespace characters, counted in Unicode code points. */
-function nonSpaceCodePoints(text: string) {
-  // Ordinary CJK and ASCII need no code-point correction; only surrogate pairs and whitespace
-  // have to be discounted from the UTF-16 length.
-  let characters = text.length, match: RegExpExecArray | null;
-  WHITESPACE.lastIndex = 0;
-  while ((match = WHITESPACE.exec(text)) !== null) characters -= match[0].length;
-  SURROGATE_PAIR.lastIndex = 0;
-  while ((match = SURROGATE_PAIR.exec(text)) !== null) characters -= 1;
-  return characters;
-}
-
 /** Count both metrics. Both figures are cached per document node by `summary`. */
-function countText(text: string): Counts {
-  let words = 0, match: RegExpExecArray | null;
+type TextCounts = Counts & { cjk: number; latinWords: number; codePoints: number };
+
+function countText(text: string): TextCounts {
+  let cjk = 0, latinWords = 0, match: RegExpExecArray | null;
   TOKEN.lastIndex = 0;
-  while ((match = TOKEN.exec(text)) !== null) words++;
-  return { characters: nonSpaceCodePoints(text), words };
+  while ((match = TOKEN.exec(text)) !== null) {
+    if (match[1] !== undefined) cjk++;
+    else latinWords++;
+  }
+  let characters = text.length, codePoints = text.length;
+  SPACE_OR_PAIR.lastIndex = 0;
+  while ((match = SPACE_OR_PAIR.exec(text)) !== null) {
+    if (match[1] !== undefined) characters -= match[1].length;
+    else { characters--; codePoints--; }
+  }
+  return { characters, words: cjk + latinWords, cjk, latinWords, codePoints };
 }
 
-/** Code points in `text`, whitespace included. */
-function codePointLength(text: string) {
-  let length = text.length, match: RegExpExecArray | null;
-  SURROGATE_PAIR.lastIndex = 0;
-  while ((match = SURROGATE_PAIR.exec(text)) !== null) length -= 1;
-  return length;
-}
-
-type Summary = Counts & { paragraphs: number; firstHasText: boolean; lastHasText: boolean };
+type Summary = Counts & { cjk: number; latinWords: number; codePoints: number; paragraphs: number; firstHasText: boolean; lastHasText: boolean };
 const summaries = new WeakMap<Text, Summary>();
 
 function summary(node: Text): Summary {
   const cached = summaries.get(node);
   if (cached) return cached;
-  const stats = { characters: 0, words: 0, paragraphs: 0, firstHasText: false, lastHasText: false };
+  const stats = { characters: 0, words: 0, cjk: 0, latinWords: 0, codePoints: 0, paragraphs: 0, firstHasText: false, lastHasText: false };
   if (node.children) {
-    for (const child of node.children) {
+    for (const [index, child] of node.children.entries()) {
       const part = summary(child);
+      if (index) stats.codePoints++;
       if (child === node.children[0]) stats.firstHasText = part.firstHasText;
       stats.characters += part.characters;
       stats.words += part.words;
+      stats.cjk += part.cjk;
+      stats.latinWords += part.latinWords;
+      stats.codePoints += part.codePoints;
       // 子树之间是一处换行；两侧都是非空行时，计作同一个自然段。
       stats.paragraphs += part.paragraphs - Number(stats.lastHasText && part.firstHasText);
       stats.lastHasText = part.lastHasText;
@@ -90,8 +81,12 @@ function summary(node: Text): Summary {
       const count = countText(line), hasText = count.characters > 0;
       if (first) stats.firstHasText = hasText;
       if (hasText && !stats.lastHasText) stats.paragraphs++;
+      if (!first) stats.codePoints++;
       stats.characters += count.characters;
       stats.words += count.words;
+      stats.cjk += count.cjk;
+      stats.latinWords += count.latinWords;
+      stats.codePoints += count.codePoints;
       stats.lastHasText = hasText;
       first = false;
     }
@@ -135,6 +130,11 @@ export function manuscriptStats(state: EditorState) {
   };
 }
 
+/** Mixed-script writing word count for a document, without touching selection state. */
+export function docWordCount(doc: Text) {
+  return summary(doc).words;
+}
+
 /* ------------------------------------------------------------------ on-demand breakdown */
 
 export interface DetailedStats {
@@ -154,40 +154,43 @@ export interface DetailedStats {
   readingMinutes: number;
 }
 
-function measure(text: string, lines: number, paragraphs: number): DetailedStats {
-  let cjk = 0, latinWords = 0, match: RegExpExecArray | null;
-  TOKEN.lastIndex = 0;
-  while ((match = TOKEN.exec(text)) !== null) {
-    if (match[1] !== undefined) cjk++;
-    else latinWords++;
-  }
-  const words = cjk + latinWords;
-  return {
-    words, cjk, latinWords,
-    charsNoSpace: nonSpaceCodePoints(text),
-    charsWithSpace: codePointLength(text),
-    lines, paragraphs,
-    readingMinutes: words === 0 ? 0 : Math.max(1, Math.ceil(cjk / 400 + latinWords / 200)),
-  };
-}
-
 /**
  * The full breakdown behind the status-bar popover. Walks the text, so it is only called while
  * the popover is open — never on the typing path.
  */
+function measureSummary(whole: Summary, lines: number, paragraphs: number): DetailedStats {
+  const { cjk, latinWords } = whole;
+  const words = cjk + latinWords;
+  return {
+    words, cjk, latinWords, charsNoSpace: whole.characters, charsWithSpace: whole.codePoints,
+    lines, paragraphs, readingMinutes: words === 0 ? 0 : Math.max(1, Math.ceil(cjk / 400 + latinWords / 200)),
+  };
+}
+
 export function detailedStats(state: EditorState) {
   const { doc, selection } = state;
   const whole = summary(doc);
-  const document = measure(doc.toString(), doc.length ? doc.lines : 0, whole.paragraphs);
+  const document = measureSummary(whole, doc.length ? doc.lines : 0, whole.paragraphs);
   const from = selection.main.from, to = selection.main.to;
   if (from === to) return { document, selection: null };
   const text = doc.sliceString(from, to);
   let paragraphs = 0, previousHasText = false;
-  for (const line of text.split("\n")) {
-    const hasText = countText(line).characters > 0;
+  const selected = { characters: 0, words: 0, cjk: 0, latinWords: 0, codePoints: 0 };
+  for (const [index, line] of text.split("\n").entries()) {
+    const part = countText(line), hasText = part.characters > 0;
     if (hasText && !previousHasText) paragraphs++;
     previousHasText = hasText;
+    selected.characters += part.characters;
+    selected.words += part.words;
+    selected.cjk += part.cjk;
+    selected.latinWords += part.latinWords;
+    selected.codePoints += part.codePoints + Number(index > 0);
   }
   const lines = doc.lineAt(to).number - doc.lineAt(from).number + 1;
-  return { document, selection: measure(text, lines, paragraphs) };
+  return { document, selection: {
+    words: selected.words, cjk: selected.cjk, latinWords: selected.latinWords,
+    charsNoSpace: selected.characters, charsWithSpace: selected.codePoints,
+    lines, paragraphs,
+    readingMinutes: selected.words === 0 ? 0 : Math.max(1, Math.ceil(selected.cjk / 400 + selected.latinWords / 200)),
+  } };
 }

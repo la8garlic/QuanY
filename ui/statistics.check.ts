@@ -3,7 +3,7 @@ import test from "node:test";
 import { EditorState } from "@codemirror/state";
 import "./test-hooks.mjs";
 
-const { detailedStats, manuscriptStats } = await import("./statistics.ts");
+const { detailedStats, docWordCount, manuscriptStats } = await import("./statistics.ts");
 
 test("detailedStats counts extension B-I Han characters as CJK words rather than Latin words", () => {
   const state = EditorState.create({ doc: "𠮷𠮷A" });
@@ -40,4 +40,15 @@ test("statistics handles mixed CJK, kana prolonged sound mark, hyphenated/apostr
   assert.equal(details.selection!.latinWords, 1);
   assert.equal(details.selection!.words, 3);
   assert.equal(details.selection!.charsNoSpace, 8);
+});
+
+test("docWordCount matches manuscriptStats and detailedStats stays accurate across multi-chunk Rope edits", () => {
+  const lines = Array.from({ length: 120 }, (_, i) => `第${i + 1}行 hello-world 测试`);
+  const base = EditorState.create({ doc: lines.join("\n") });
+  assert.equal(docWordCount(base.doc), manuscriptStats(base).词数);
+  const edited = base.update({ changes: { from: 0, to: 0, insert: "新增字 alpha " } }).state;
+  assert.equal(docWordCount(edited.doc), docWordCount(base.doc) + 4);
+  const details = detailedStats(edited);
+  assert.equal(details.document.words, docWordCount(edited.doc));
+  assert.equal(details.document.cjk + details.document.latinWords, details.document.words);
 });

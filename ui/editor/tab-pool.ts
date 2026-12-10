@@ -17,7 +17,7 @@ import {
   type FlushRequest, type Place, type TabId, type WindowSession,
 } from "../ipc";
 import type { Preferences } from "../preferences";
-import { manuscriptStats } from "../statistics";
+import { docWordCount, manuscriptStats } from "../statistics";
 import { clearFindHighlightEffect, remoteSync, setFindScope, writingConfiguration, writingState } from "../writing";
 import { ConflictStore } from "./conflict-store";
 import type { LinkTarget } from "./context-detect";
@@ -119,7 +119,7 @@ export class TabPool implements EditorPort {
           let delta = 0;
           for (const tr of update.transactions) {
             if (!tr.docChanged || tr.annotation(remoteSync) || tr.isUserEvent("input.restore")) continue;
-            delta += manuscriptStats(tr.state).词数 - manuscriptStats(tr.startState).词数;
+            delta += docWordCount(tr.state.doc) - docWordCount(tr.startState.doc);
           }
           if (delta !== 0) recordDailyDelta(delta);
         }
