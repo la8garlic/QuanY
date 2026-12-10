@@ -31,7 +31,7 @@ impl ExitPhase {
 #[derive(Default)]
 pub(super) struct ExitDrain {
     phase: AtomicU8,
-    pending: Mutex<HashSet<String>>,
+    pub(super) pending: Mutex<HashSet<String>>,
     drained: Notify,
 }
 
