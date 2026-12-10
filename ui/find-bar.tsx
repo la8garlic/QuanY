@@ -48,6 +48,7 @@ export function FindBar({ view, request, close, subscribeBody, subscribeMeta, ta
   const [truncated, setTruncated] = useState(false);
   const field = useRef<HTMLInputElement>(null);
   const replacement = useRef<HTMLInputElement>(null);
+  const skipNextCount = useRef(false);
   /**
    * The shell does not re-render while typing or while a replacement lands, so the document is
    * not a fresh object here. Counting is driven by this tick instead: the body listener bumps it
@@ -56,7 +57,7 @@ export function FindBar({ view, request, close, subscribeBody, subscribeMeta, ta
    */
   const [docTick, setDocTick] = useState(0);
   const [, setMetaTick] = useState(0);
-  const [, setSelectionTick] = useState(0);
+  const [hasSelection, setHasSelection] = useState(() => view.state.selection.main.to > view.state.selection.main.from);
   const bumpDoc = () => {
     const mapped = view.state.field(findScopeField, false);
     if (mapped !== undefined) {
@@ -83,10 +84,13 @@ export function FindBar({ view, request, close, subscribeBody, subscribeMeta, ta
    * wake up the moment the user drags over a passage, so the bar follows the native selection.
    */
   useEffect(() => {
-    const onSelectionChange = () => setSelectionTick(tick => tick + 1);
+    const onSelectionChange = () => {
+      const selection = view.state.selection.main;
+      setHasSelection(selection.to > selection.from);
+    };
     document.addEventListener("selectionchange", onSelectionChange);
     return () => document.removeEventListener("selectionchange", onSelectionChange);
-  }, []);
+  }, [view]);
 
   const options = useMemo<FindOptions>(() => ({ regex, caseSensitive, wholeWord, inSelection: scope }),
     [regex, caseSensitive, wholeWord, scope]);
@@ -100,6 +104,7 @@ export function FindBar({ view, request, close, subscribeBody, subscribeMeta, ta
   }, [request, view]);
 
   useEffect(() => {
+    if (skipNextCount.current) { skipNextCount.current = false; return; }
     if (!query) { setStats({ current: 0, total: 0 }); setInvalid(false); setTimedOut(false); setTruncated(false); return; }
     setStats(null);
     const timer = window.setTimeout(() => {
@@ -156,6 +161,7 @@ export function FindBar({ view, request, close, subscribeBody, subscribeMeta, ta
       : clampScope(scope && { from: scope.from, to: scope.to + (length - before) }, length);
     setScope(next);
     setStats(find.currentIndex(query, { ...options, inSelection: next }));
+    skipNextCount.current = true;
     bumpDoc();
   };
 
@@ -197,7 +203,7 @@ export function FindBar({ view, request, close, subscribeBody, subscribeMeta, ta
       : t(`${total.toLocaleString(locale)} 处`, `${total.toLocaleString(locale)} matches`);
 
   const selection = view.state.selection.main;
-  const canScope = scope !== null || selection.to - selection.from > 1;
+  const canScope = scope !== null || hasSelection;
 
   return (
     <section className="findbar" aria-label={t("查找和替换", "Find and replace")} data-chrome>

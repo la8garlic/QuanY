@@ -49,12 +49,18 @@ interface CacheEntry {
 
 /** Survives the panel that reads it, keyed by the bound folder. */
 const cache = new Map<string, CacheEntry>();
+const CACHE_LIMIT = 16;
 
 function entryFor(key: string): CacheEntry {
   const existing = cache.get(key);
-  if (existing) return existing;
+  if (existing) {
+    cache.delete(key);
+    cache.set(key, existing);
+    return existing;
+  }
   const created: CacheEntry = { view: null, expanded: new Set() };
   cache.set(key, created);
+  if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value!);
   return created;
 }
 
@@ -118,20 +124,28 @@ export function useWorkspaceTree(source: WorkspaceTreeSource, locale: string): W
   const [revision, setRevision] = useState(0);
   const [state, setState] = useState(() => {
     const entry = entryFor(key);
-    return { key, view: entry.view, expanded: entry.expanded, loading: false, error: "" };
+    return { key, view: entry.view, expanded: entry.expanded, tree: null as TreeNode[] | null, treeLocale: "", loading: false, error: "" };
   });
-  // The bound folder changed: adopt whatever the previous panel left behind for it.
-  if (state.key !== key) {
+  const currentState = state.key === key ? state : (() => {
     const entry = entryFor(key);
-    setState({ key, view: entry.view, expanded: entry.expanded, loading: false, error: "" });
-  }
+    return { key, view: entry.view, expanded: entry.expanded, tree: null, treeLocale: "", loading: false, error: "" };
+  })();
 
   const collator = useMemo(() => new Intl.Collator(locale, { numeric: true, sensitivity: "base" }), [locale]);
-  const tree = useMemo(() => (state.view ? buildTree(state.view, collator) : []), [state.view, collator]);
+  const tree = useMemo(() => currentState.tree && currentState.treeLocale === locale
+    ? currentState.tree
+    : currentState.view ? buildTree(currentState.view, collator) : [], [currentState.tree, currentState.treeLocale, currentState.view, collator, locale]);
+
+  useEffect(() => {
+    if (state.key === key) return;
+    const entry = entryFor(key);
+    setState({ key, view: entry.view, expanded: entry.expanded, tree: null, treeLocale: "", loading: false, error: "" });
+  }, [key, state.key]);
 
   useEffect(() => {
     const folder = latest.current.folder;
     if (!folder) return;
+    const entry = entryFor(key);
     let current = true;
     const watch = async () => {
       let version = await latest.current.wait(null);
@@ -142,37 +156,44 @@ export function useWorkspaceTree(source: WorkspaceTreeSource, locale: string): W
         if (listing.root && pathKey(listing.root) === pathKey(folder)) {
           const entry = entryFor(key);
           const first = entry.view === null;
+          const builtTree = buildTree(listing, collator);
           entry.view = listing;
-          if (first) allDirectories(buildTree(listing, collator), entry.expanded);
-          setState({ key, view: listing, expanded: entry.expanded, loading: false, error: "" });
+          if (first) allDirectories(builtTree, entry.expanded);
+          setState({ key, view: listing, expanded: entry.expanded, tree: builtTree, treeLocale: locale, loading: false, error: "" });
         }
         if (version === null) return;
         version = await latest.current.wait(version);
       }
     };
-    setState(previous => ({ ...previous, loading: previous.view === null, error: "" }));
+    setState(previous => previous.key === key
+      ? { ...previous, loading: entry.view === null, error: "" }
+      : { key, view: entry.view, expanded: entry.expanded, tree: null, treeLocale: "", loading: entry.view === null, error: "" });
     void watch().catch(error => {
-      if (current) setState(previous => ({ ...previous, loading: false, error: errorText(error) }));
+      if (current) setState(previous => previous.key === key
+        ? { ...previous, loading: false, error: errorText(error) }
+        : { key, view: entry.view, expanded: entry.expanded, tree: null, treeLocale: "", loading: false, error: errorText(error) });
     });
     return () => { current = false; };
-  }, [key, revision, collator]);
+  }, [key, revision, collator, locale]);
 
   const toggle = useCallback((path: string) => {
     const entry = entryFor(key);
     if (entry.expanded.has(path)) entry.expanded.delete(path);
     else entry.expanded.add(path);
-    setState(previous => ({ ...previous, expanded: new Set(entry.expanded) }));
+    setState(previous => previous.key === key
+      ? { ...previous, expanded: new Set(entry.expanded) }
+      : { key, view: entry.view, expanded: new Set(entry.expanded), tree: null, treeLocale: "", loading: false, error: "" });
   }, [key]);
 
   const refresh = useCallback(() => setRevision(value => value + 1), []);
 
   return {
     folder: source.folder,
-    view: state.view,
+    view: currentState.view,
     tree,
-    expanded: state.expanded,
-    loading: state.loading,
-    error: state.error,
+    expanded: currentState.expanded,
+    loading: currentState.loading,
+    error: currentState.error,
     toggle,
     refresh,
   };

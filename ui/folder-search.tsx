@@ -1,6 +1,6 @@
 
 import { FolderOpen, Search, X } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { errorText, locale, t } from "./i18n";
 import { ipc, type FolderReplaceReport, type SearchHit, type SearchOptions, type SearchResult } from "./ipc";
 import { Overlay } from "./overlay";
@@ -9,33 +9,18 @@ function isAsciiWord(ch: string | undefined) {
   return ch !== undefined && /^[A-Za-z0-9_]$/.test(ch);
 }
 
-function Highlight({ snippet, term, regex, caseSensitive, wholeWord }: {
-  snippet: string;
-  term: string;
-  regex: boolean;
-  caseSensitive: boolean;
-  wholeWord: boolean;
-}) {
-  if (!term) return snippet;
-  const body = regex ? term : term.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&");
-  const chars = Array.from(term);
-  const startBoundary = wholeWord && (regex || isAsciiWord(chars[0])) ? "\\b" : "";
-  const endBoundary = wholeWord && (regex || isAsciiWord(chars[chars.length - 1])) ? "\\b" : "";
-  let expr: RegExp;
-  try {
-    expr = new RegExp(`${startBoundary}(?:${body})${endBoundary}`, caseSensitive ? "gu" : "giu");
-  } catch {
-    return snippet;
-  }
+function Highlight({ snippet, expression }: { snippet: string; expression: RegExp | null }) {
+  if (!expression) return snippet;
+  expression.lastIndex = 0;
   const parts: ReactNode[] = [];
   let cursor = 0;
   let key = 0;
-  for (let match = expr.exec(snippet); match !== null; match = expr.exec(snippet)) {
+  for (let match = expression.exec(snippet); match !== null; match = expression.exec(snippet)) {
     const hit = match[0];
     if (hit.length === 0) {
       if (match.index >= snippet.length) break;
       const cp = snippet.codePointAt(match.index)!;
-      expr.lastIndex = match.index + (cp > 0xffff ? 2 : 1);
+      expression.lastIndex = match.index + (cp > 0xffff ? 2 : 1);
       continue;
     }
     if (match.index > cursor) parts.push(snippet.slice(cursor, match.index));
@@ -80,14 +65,25 @@ export function FolderSearch({ folder, choose, browse, open, close, initialQuery
   const [showReplace, setShowReplace] = useState(false);
   const [replacement, setReplacement] = useState("");
   /** Files the reader unticked; everything else counts as selected by default. */
-  const [excluded, setExcluded] = useState<string[]>([]);
+  const [excluded, setExcluded] = useState<Set<string>>(() => new Set());
   const [confirming, setConfirming] = useState(false);
   const [replacing, setReplacing] = useState(false);
   const [report, setReport] = useState<FolderReplaceReport | null>(null);
   /** Bumped after a replacement so the same query runs again against the new bodies. */
   const [revision, setRevision] = useState(0);
   const input = useRef<HTMLInputElement>(null);
+  const hitBuffer = useRef<SearchHit[]>([]);
+  const flushFrame = useRef<number | null>(null);
   const term = query.trim();
+  const highlightExpression = useMemo(() => {
+    if (!term) return null;
+    const body = regex ? term : term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const chars = Array.from(term);
+    const startBoundary = wholeWord && (regex || isAsciiWord(chars[0])) ? "\\b" : "";
+    const endBoundary = wholeWord && (regex || isAsciiWord(chars[chars.length - 1])) ? "\\b" : "";
+    try { return new RegExp(`${startBoundary}(?:${body})${endBoundary}`, caseSensitive ? "gu" : "giu"); }
+    catch { return null; }
+  }, [term, regex, caseSensitive, wholeWord]);
   const options: SearchOptions = {
     case_sensitive: caseSensitive,
     regex,
@@ -99,13 +95,23 @@ export function FolderSearch({ folder, choose, browse, open, close, initialQuery
 
   useEffect(() => { input.current?.focus(); }, [folder]);
   useEffect(() => {
-    setExcluded([]);
+    setExcluded(new Set());
     setConfirming(false);
     setReport(null);
   }, [folder, term, optionsKey]);
   useEffect(() => {
     if (!folder) return;
     let current = true;
+    hitBuffer.current = [];
+    if (flushFrame.current !== null) cancelAnimationFrame(flushFrame.current);
+    flushFrame.current = null;
+    const flushHits = () => {
+      flushFrame.current = null;
+      if (!current || !hitBuffer.current.length) return;
+      const batch = hitBuffer.current;
+      hitBuffer.current = [];
+      setHits(previous => [...previous, ...batch]);
+    };
     setHits([]);
     setResult(null);
     setError("");
@@ -119,10 +125,17 @@ export function FolderSearch({ folder, choose, browse, open, close, initialQuery
         if (!current) return;
         const found = await ipc.searchFolder(
           term,
-          hit => { if (current) setHits(previous => [...previous, hit]); },
+          hit => {
+            if (!current) return;
+            hitBuffer.current.push(hit);
+            if (flushFrame.current === null) flushFrame.current = requestAnimationFrame(flushHits);
+          },
           options,
         );
         if (!current) return;
+        if (flushFrame.current !== null) cancelAnimationFrame(flushFrame.current);
+        flushFrame.current = null;
+        hitBuffer.current = [];
         setHits(found.hits);
         setResult(found);
         setWorking(false);
@@ -133,6 +146,9 @@ export function FolderSearch({ folder, choose, browse, open, close, initialQuery
     return () => {
       current = false;
       clearTimeout(timer);
+      if (flushFrame.current !== null) cancelAnimationFrame(flushFrame.current);
+      flushFrame.current = null;
+      hitBuffer.current = [];
       void ipc.cancelSearch().catch(error => console.error(error));
     };
     // `optionsKey` stands in for `options`, which is a fresh object on every render.
@@ -144,7 +160,7 @@ export function FolderSearch({ folder, choose, browse, open, close, initialQuery
     if (group) group.push(hit);
     else groups.set(hit.relative, [hit]);
   }
-  const selected = [...groups.keys()].filter(relative => !excluded.includes(relative));
+  const selected = [...groups.keys()].filter(relative => !excluded.has(relative));
   const reportIssues = report?.results.filter(entry => entry.error) ?? [];
   const title = t("文件夹正文全文搜索", "Search folder contents");
 
@@ -153,8 +169,12 @@ export function FolderSearch({ folder, choose, browse, open, close, initialQuery
   }
 
   function toggleFile(relative: string) {
-    setExcluded(previous =>
-      previous.includes(relative) ? previous.filter(entry => entry !== relative) : [...previous, relative]);
+    setExcluded(previous => {
+      const next = new Set(previous);
+      if (next.has(relative)) next.delete(relative);
+      else next.add(relative);
+      return next;
+    });
   }
 
   function replaceSelected() {
@@ -235,7 +255,7 @@ export function FolderSearch({ folder, choose, browse, open, close, initialQuery
         <div className="search-results" aria-busy={working}>
           {[...groups].map(([relative, rows]) => <section key={relative}>
             <header className="search-group">
-              {showReplace && <input type="checkbox" checked={!excluded.includes(relative)}
+              {showReplace && <input type="checkbox" checked={!excluded.has(relative)}
                 aria-label={t(`替换 ${relative}`, `Replace in ${relative}`)}
                 onChange={() => toggleFile(relative)} />}
               <h3 title={relative}>{relative}</h3>
@@ -243,7 +263,7 @@ export function FolderSearch({ folder, choose, browse, open, close, initialQuery
             {rows.map(hit => <button className="search-hit" type="button" key={hit.line} onClick={() => run(() => open(hit))}>
               <span className="search-line">{hit.line.toLocaleString(locale)}</span>
               <span className="search-snippet">
-                <Highlight snippet={hit.snippet} term={term} regex={regex} caseSensitive={caseSensitive} wholeWord={wholeWord} />
+                <Highlight snippet={hit.snippet} expression={highlightExpression} />
               </span>
               <small>{hit.matches.toLocaleString(locale)}{t(" 处", " hits")}</small>
             </button>)}

@@ -115,13 +115,16 @@ function wordChar(char: string | undefined) {
  */
 function boundaryOk(doc: Text, at: number, width: number, query: string) {
   const chars = Array.from(query);
-  const first = chars[0], last = chars[chars.length - 1];
-  if (wordChar(first)) {
+  return boundaryOkFlags(doc, at, width, wordChar(chars[0]), wordChar(chars[chars.length - 1]));
+}
+
+function boundaryOkFlags(doc: Text, at: number, width: number, firstIsWord: boolean, lastIsWord: boolean) {
+  if (firstIsWord) {
     // Two units, so a surrogate pair arrives whole.
     const before = Array.from(doc.sliceString(Math.max(0, at - 2), at)).pop();
     if (wordChar(before)) return false;
   }
-  if (wordChar(last)) {
+  if (lastIsWord) {
     const after = Array.from(doc.sliceString(at + width, Math.min(doc.length, at + width + 2)))[0];
     if (wordChar(after)) return false;
   }
@@ -213,7 +216,7 @@ export function findRanges(doc: Text, query: string, options: boolean | FindOpti
     return found;
   }
   const index = new LiteralIndex(query, settings.caseSensitive);
-  for (const at of index.matchesIn(doc, start, end)) {
+  for (const at of index.matchesIn(doc, start, end, MAX_VISIBLE_MATCHES)) {
     const range = { from: at, to: at + query.length };
     if (!keep(range)) continue;
     if (settings.wholeWord && !boundaryOk(doc, at, query.length, query)) continue;
@@ -234,6 +237,7 @@ interface RegexScan {
 /** The index reuses unchanged CodeMirror document nodes across edits and replacements. */
 export class FindSession {
   private literalCache: { key: string; index: LiteralIndex } | null = null;
+  private literalHitsCache: { doc: Text; key: string; hits: number[] } | null = null;
   private scan: RegexScan | null = null;
   private invalid = false;
   private timedOut = false;
@@ -334,14 +338,69 @@ export class FindSession {
     return scope ? matches.filter(match => inside(match, scope)) : matches;
   }
 
+  /** Counts regex hits without building RegexMatch objects or copying capture arrays. */
+  private regexCount(query: string, settings: Settings): number {
+    const doc = this.view.state.doc;
+    const expression = compile(query, settings);
+    if (!expression) { this.invalid = true; return 0; }
+    this.invalid = false;
+    this.timedOut = false;
+    this.truncated = false;
+    const started = performance.now();
+    const scope = settings.scope;
+    let count = 0, offset = 0, checks = 0, lines = 0;
+    const scan = (text: string, base: number) => {
+      expression.lastIndex = 0;
+      for (let match = expression.exec(text); match !== null; match = expression.exec(text)) {
+        const from = base + match.index, to = from + match[0].length;
+        if ((!scope || inside({ from, to }, scope))
+          && (!settings.wholeWord || boundaryOk(doc, from, match[0].length, match[0]))) {
+          if (count === MAX_REGEX_MATCHES) { this.truncated = true; return false; }
+          count++;
+        }
+        if ((++checks & 63) === 0 && performance.now() - started > this.budgetMs) {
+          this.timedOut = true;
+          return false;
+        }
+        if (match[0].length === 0) {
+          const next = advancePastZeroWidth(text, match.index);
+          if (next === null) break;
+          expression.lastIndex = next;
+        }
+      }
+      return true;
+    };
+    if (!isLineLocalRegex(query)) scan(doc.toString(), 0);
+    else {
+      for (const line of doc.iterLines()) {
+        if ((++lines & 63) === 0 && performance.now() - started > this.budgetMs) {
+          this.timedOut = true;
+          break;
+        }
+        if (!scan(line, offset)) break;
+        offset += line.length + 1;
+      }
+    }
+    return count;
+  }
+
   /** Literal hits of `query` inside the scope, whole-word filtered, in document order. */
   private literalHits(query: string, settings: Settings): number[] {
     const doc = this.view.state.doc;
     const scope = settings.scope;
     const from = scope ? Math.max(0, Math.min(scope.from, doc.length)) : 0;
     const to = scope ? Math.max(from, Math.min(scope.to, doc.length)) : doc.length;
+    const key = `${settings.caseSensitive ? 1 : 0}${settings.wholeWord ? 1 : 0}:${from}:${to}:${query}`;
+    if (this.literalHitsCache?.doc === doc && this.literalHitsCache.key === key) return this.literalHitsCache.hits;
+    const chars = Array.from(query);
+    const firstIsWord = wordChar(chars[0]);
+    const lastIsWord = wordChar(chars[chars.length - 1]);
     const hits = this.literal(query, settings).matchesIn(doc, from, to);
-    return settings.wholeWord ? hits.filter(at => boundaryOk(doc, at, query.length, query)) : hits;
+    const filtered = settings.wholeWord
+      ? hits.filter(at => boundaryOkFlags(doc, at, query.length, firstIsWord, lastIsWord))
+      : hits;
+    this.literalHitsCache = { doc, key, hits: filtered };
+    return filtered;
   }
 
   private ranges(query: string, settings: Settings): FindRange[] {
@@ -357,13 +416,7 @@ export class FindSession {
       return 0;
     }
     if (settings.regex) {
-      const matches = this.regexMatches(query, settings);
-      if (!matches) return 0;
-      const scope = settings.scope;
-      if (!scope) return matches.length;
-      let total = 0;
-      for (const match of matches) if (inside(match, scope)) total++;
-      return total;
+      return this.regexCount(query, settings);
     }
     this.invalid = false;
     this.timedOut = false;
