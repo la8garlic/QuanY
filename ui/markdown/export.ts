@@ -248,17 +248,6 @@ function sanitizeExportHtml(html: string): string {
   return sanitizeBodyFallback(html);
 }
 
-function sanitizeSheet(sheet: HTMLElement): void {
-  const purify = getExportPurify();
-  if (!purify) return;
-  const clean = purify.sanitize(sheet.innerHTML, {
-    ...EXPORT_PURIFY_CONFIG,
-    RETURN_DOM_FRAGMENT: true,
-  });
-  if (clean) sheet.replaceChildren(clean);
-  else sheet.replaceChildren();
-}
-
 /**
  * Neutralise `<` inside `<style>` as the very last step so no sequence (even split tags like
  * `</st<script></script>yle>`) can ever close `<style>` early or inject HTML.
@@ -585,7 +574,6 @@ async function renderSheet(source: MarkdownSource) {
  */
 export async function buildStandaloneHtml(options: MarkdownSource & { title: string }): Promise<string> {
   const sheet = await renderSheet(options);
-  sanitizeSheet(sheet);
   const body = sheet.innerHTML;
   const css = [themeVariablesCss(), EXPORT_CSS, katexCss()].join("\n");
   // Drop the off-screen tree (and with it every detached widget) before returning.
@@ -621,7 +609,6 @@ function scopedCopyCss(): string {
  */
 export async function copyRichHtml(source: MarkdownSource): Promise<void> {
   const sheet = await renderSheet(source);
-  sanitizeSheet(sheet);
   const fragment = '<div class="quany-copy-host md-reader-sheet" style="' + FRAGMENT_STYLE + '"><style>'
     + sanitizeStyleCss(scopedCopyCss()) + "</style>" + sheet.innerHTML + "</div>";
   const plain = sheet.textContent ?? "";

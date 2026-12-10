@@ -172,7 +172,7 @@ export interface SharedFootnotes {
   readonly counts: Map<number, number>;
 }
 
-export function renderMarkdown(source: string, startLine = 1, sharedFootnotes?: SharedFootnotes) {
+function renderMarkdownImpl(source: string, startLine: number, sharedFootnotes: SharedFootnotes | undefined, sanitizeOutput: boolean) {
   const atxLines = atxHeadingLines(source, startLine);
   // Footnote definitions leave the body (per-document when `sharedFootnotes` is passed, or
   // locally for standalone slices) and math is extracted before `applyHighlights` so `==` inside
@@ -202,7 +202,11 @@ export function renderMarkdown(source: string, startLine = 1, sharedFootnotes?: 
     return "<h" + token.depth + ">" + marker + this.parser.parseInline(token.tokens) + "</h" + token.depth + ">\n";
   };
   const html = marked.parser(tokens, { renderer, gfm: true, breaks: false });
-  const cleaned = sanitize(html);
+  const cleaned = sanitizeOutput ? sanitize(html) : (() => {
+    const fragment = document.createDocumentFragment();
+    fragment.append(...new DOMParser().parseFromString(html, "text/html").body.childNodes);
+    return fragment;
+  })();
   for (const image of cleaned.querySelectorAll("img")) {
     const source = image.getAttribute("src");
     if (source && !/^(data:|https?:)/i.test(source)) {
@@ -213,6 +217,10 @@ export function renderMarkdown(source: string, startLine = 1, sharedFootnotes?: 
   restoreHeadingLines(cleaned);
   restoreFootnotes(cleaned, footnotes, counts, !sharedFootnotes);
   return restoreMath(cleaned, slots);
+}
+
+export function renderMarkdown(source: string, startLine = 1, sharedFootnotes?: SharedFootnotes) {
+  return renderMarkdownImpl(source, startLine, sharedFootnotes, true);
 }
 
 /**
@@ -571,6 +579,20 @@ function openLightbox(content: HTMLElement, onClose: () => void) {
 
 interface Live { dispose(): void }
 
+interface PreviewSlot {
+  readonly key: string;
+  readonly nodes: Node[];
+  readonly live: Live[];
+}
+
+function contentKey(value: string): string {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index++) {
+    hash = Math.imul(hash ^ value.charCodeAt(index), 16777619);
+  }
+  return (hash >>> 0).toString(36) + ":" + value.length;
+}
+
 /**
  * Resolve one image reference to a `data:` URL.
  *
@@ -700,7 +722,7 @@ export async function renderStandalone(body: string, docId: DocId | null, theme 
 
   for (const segment of splitRichBlocks(footnoteScan.body)) {
     if (segment.kind === "markdown") {
-      const holder = renderMarkdown(segment.text, segment.startLine + split.startLine - 1, sharedFootnotes);
+      const holder = renderMarkdownImpl(segment.text, segment.startLine + split.startLine - 1, sharedFootnotes, false);
       decorateCodeBlocks(holder);
       decorateTaskLists(holder);
       decorateTables(holder);
@@ -743,6 +765,7 @@ export async function renderStandalone(body: string, docId: DocId | null, theme 
     }
   }));
   for (const button of [...root.querySelectorAll("button")]) button.remove();
+  root.replaceChildren(sanitize(root.innerHTML));
   return root;
 }
 
@@ -803,6 +826,7 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
   const host = useRef<HTMLDivElement | null>(null);
   const scroller = useRef<HTMLDivElement | null>(null);
   const live = useRef<Live[]>([]);
+  const slots = useRef<PreviewSlot[]>([]);
   const rendered = useRef(onRendered);
   rendered.current = onRendered;
   const placed = useRef(false);
@@ -837,36 +861,100 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
       const box = scroller.current;
       const span = box ? box.scrollHeight - box.clientHeight : 0;
       const fraction = box && span > 0 ? box.scrollTop / span : null;
-      // Clearing `node` clamps `box.scrollTop` to 0 before restoring it; suppress scroll echo across the whole paint.
+      // Reconciliation can move nodes and clamp scroll, so suppress its scroll echo.
       if (box && box.scrollTop > 0) guardProgrammaticScroll();
-      for (const item of [...live.current]) item.dispose();
-      live.current = [];
-      node.textContent = "";
-      const handles: Live[] = [];
-      live.current = handles;
       // Frontmatter is a metadata card, never an `<hr>` plus a paragraph of YAML.
       const split = splitFrontmatter(body);
-      if (split.frontmatter) node.append(frontmatterDetails(split.frontmatter));
       const footnoteScan = extractFootnotes(split.body);
       const sharedFootnotes: SharedFootnotes = { footnotes: footnoteScan.footnotes, counts: new Map() };
+      const oldSlots = new Map<string, PreviewSlot[]>();
+      for (const slot of slots.current) {
+        const queue = oldSlots.get(slot.key) ?? [];
+        queue.push(slot);
+        oldSlots.set(slot.key, queue);
+      }
+      const nextSlots: PreviewSlot[] = [];
+      const contextKey = docId + ":" + theme + ":";
+      const takeSlot = (key: string, create: (root: HTMLElement, handles: Live[]) => void,
+        headingLines?: number[], onReuse?: () => void) => {
+        const slotKey = contextKey + key;
+        const old = oldSlots.get(slotKey)?.shift();
+        if (old) {
+          if (headingLines) {
+            const headings = old.nodes.flatMap(root => root instanceof Element
+              ? [...root.querySelectorAll<HTMLElement>("h1,h2,h3,h4,h5,h6")]
+              : []);
+            headings.forEach((heading, index) => {
+              const line = headingLines[index];
+              if (line === undefined) delete heading.dataset.sourceLine;
+              else heading.dataset.sourceLine = String(line);
+            });
+          }
+          onReuse?.();
+          nextSlots.push(old);
+          return;
+        }
+        const root = document.createElement("div");
+        const handles: Live[] = [];
+        create(root, handles);
+        const slot: PreviewSlot = { key: slotKey, nodes: [...root.childNodes], live: handles };
+        nextSlots.push(slot);
+      };
+      if (split.frontmatter) {
+        const raw = JSON.stringify(split.frontmatter.entries);
+        takeSlot("frontmatter:" + contentKey(raw), root => root.append(frontmatterDetails(split.frontmatter!)));
+      }
       for (const segment of splitRichBlocks(footnoteScan.body)) {
         if (segment.kind === "markdown") {
-          const holder = renderMarkdown(segment.text, segment.startLine + split.startLine - 1, sharedFootnotes);
-          decorateCodeBlocks(holder);
-          decorateTaskLists(holder);
-          decorateTables(holder);
-          decorateCallouts(holder);
-          node.append(holder);
+          let line = segment.startLine + split.startLine - 1;
+          for (const token of marked.lexer(segment.text, { gfm: true, breaks: false })) {
+            const tokenLine = line;
+            line += (token.raw.match(/\n/g) ?? []).length;
+            const key = "markdown:" + contentKey(token.raw);
+            const headingLines = atxHeadingLines(token.raw, tokenLine);
+            takeSlot(key, (root, handles) => {
+              const holder = renderMarkdown(token.raw, tokenLine, sharedFootnotes);
+              decorateCodeBlocks(holder);
+              decorateTaskLists(holder);
+              decorateTables(holder);
+              decorateCallouts(holder);
+              root.append(holder);
+              hydrate(root, docId, theme, handles, () => !root.firstChild?.isConnected);
+            }, headingLines, () => {
+              for (const match of token.raw.matchAll(FOOTNOTE_TOKEN)) {
+                const number = Number(match[1]);
+                if (sharedFootnotes.footnotes.some(footnote => footnote.number === number)) {
+                  sharedFootnotes.counts.set(number, (sharedFootnotes.counts.get(number) ?? 0) + 1);
+                }
+              }
+            });
+          }
         } else {
-          const placeholder = document.createElement("div");
-          placeholder.dataset.mdBlock = segment.lang;
-          placeholder.hidden = true;
-          placeholder.textContent = segment.text;
-          node.append(placeholder);
+          takeSlot("rich:" + segment.lang + ":" + contentKey(segment.text), (root, handles) => {
+            const placeholder = document.createElement("div");
+            placeholder.dataset.mdBlock = segment.lang;
+            placeholder.hidden = true;
+            placeholder.textContent = segment.text;
+            root.append(placeholder);
+            hydrate(root, docId, theme, handles, () => !root.firstChild?.isConnected);
+          });
         }
       }
-      if (footnoteScan.footnotes.length) node.append(buildFootnotesSection(footnoteScan.footnotes));
-      hydrate(node, docId, theme, handles, () => cancelled);
+      if (footnoteScan.footnotes.length) {
+        const key = "footnotes:" + contentKey(JSON.stringify(footnoteScan.footnotes));
+        takeSlot(key, root => root.append(buildFootnotesSection(footnoteScan.footnotes)));
+      }
+      for (const queue of oldSlots.values()) for (const slot of queue) {
+        for (const item of slot.live) item.dispose();
+        for (const child of slot.nodes) child.parentNode?.removeChild(child);
+      }
+      const orderedNodes = nextSlots.flatMap(slot => slot.nodes);
+      orderedNodes.forEach((child, index) => {
+        if (node.childNodes[index] !== child) node.insertBefore(child, node.childNodes[index] ?? null);
+      });
+      while (node.childNodes.length > orderedNodes.length) node.lastChild!.remove();
+      slots.current = nextSlots;
+      live.current = nextSlots.flatMap(slot => slot.live);
       if (!placed.current) {
         placed.current = true;
         if (box && initialFraction > 0) {

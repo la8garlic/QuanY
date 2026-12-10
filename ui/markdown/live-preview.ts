@@ -474,16 +474,42 @@ function scanContent(state: EditorState) {
   let cursor = frontmatter ? frontmatter.to : 0;
   const scanMath = (end: number) => {
     if (cursor >= end) return;
-    for (const { from, to, tex, display } of mathSpans(doc.sliceString(cursor, end))) {
-      if (!tex) continue;
-      const start = cursor + from;
-      const finish = cursor + to;
-      const first = doc.lineAt(start);
-      const last = doc.lineAt(finish);
-      const block = first.number !== last.number || (display && start === first.from && finish === last.to);
-      if (block) displayMath.push({ from: start, to: finish });
-      const ranges = block ? blocks : inlineMath;
-      ranges.push(Decoration.replace({ widget: new MathWidget(tex, display), block }).range(start, finish));
+    let opening = -1;
+    let position = cursor;
+    while (position < end) {
+      const line = doc.lineAt(position);
+      const from = Math.max(position, line.from);
+      const to = Math.min(end, line.to);
+      const text = doc.sliceString(from, to);
+      let search = 0;
+      while ((search = text.indexOf("$$", search)) >= 0) {
+        let slashes = 0;
+        for (let back = search - 1; back >= 0 && text[back] === "\\"; back--) slashes++;
+        search += 2;
+        if (slashes % 2) continue;
+        const delimiter = from + search - 2;
+        if (opening < 0) {
+          opening = delimiter;
+          continue;
+        }
+        const candidate = doc.sliceString(opening, delimiter + 2);
+        const math = [...mathSpans(candidate)].find(span => span.display);
+        if (!math?.tex) {
+          opening = -1;
+          continue;
+        }
+        const start = opening + math.from;
+        const finish = opening + math.to;
+        const first = doc.lineAt(start);
+        const last = doc.lineAt(finish);
+        const block = first.number !== last.number || (start === first.from && finish === last.to);
+        if (block) {
+          displayMath.push({ from: start, to: finish });
+          blocks.push(Decoration.replace({ widget: new MathWidget(math.tex, true), block: true }).range(start, finish));
+        }
+        opening = -1;
+      }
+      position = line.to + 1;
     }
   };
 
@@ -891,12 +917,25 @@ function buildInlineDecorations(view: EditorView, docId: DocId | null, pointerSe
         }
       },
     });
-    inlineMath.between(from, to, (start, end, decoration) => {
-      const line = doc.lineAt(start);
-      if (mathStarts.has(start) || shouldRevealInlineNode(spans, start, end, line.from, line.to, pointerSelecting)) return;
+    const protectedMath: { from: number; to: number }[] = [];
+    tree.iterate({ from, to, enter(node) {
+      if (node.name === "FencedCode" || node.name === "CodeBlock" || node.name === "InlineCode" || node.name === "Image") {
+        protectedMath.push({ from: node.from, to: node.to });
+        return false;
+      }
+      return true;
+    } });
+    const visibleText = doc.sliceString(from, to);
+    for (const math of mathSpans(visibleText)) {
+      const start = from + math.from;
+      const end = from + math.to;
+      if (protectedMath.some(range => start < range.to && end > range.from)) continue;
+      if (mathStarts.has(start) || math.display || frontmatter && start < frontmatter.to) continue;
       mathStarts.add(start);
-      ranges.push(decoration.range(start, end));
-    });
+      const line = doc.lineAt(start);
+      if (shouldRevealInlineNode(spans, start, end, line.from, line.to, pointerSelecting)) continue;
+      ranges.push(Decoration.replace({ widget: new MathWidget(math.tex, false) }).range(start, end));
+    }
 
     // `==text==`: the delimiters hide while the caret is elsewhere and the text keeps the wash,
     // exactly like `**bold**` keeps its weight with the asterisks revealed on the active line.
