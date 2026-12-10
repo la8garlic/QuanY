@@ -313,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_batches_merge_into_the_next_base() -> Result<()> {
+    fn consecutive_batches_stay_in_pieces_until_the_compaction_limit() -> Result<()> {
         let db = library()?;
         let id = scratch(&db, "")?;
 
@@ -325,16 +325,26 @@ mod tests {
             "the base is untouched by the first batch"
         );
 
-        // 第二次批次到来时旧片段先合并，基稿随之前进。
         apply(&db, id, 1, &[edit(1, 1, "二")])?;
         assert_eq!(read_body(&db, id)?, "一二");
-        assert_eq!(stored_base(&db, id)?, "一");
+        assert_eq!(stored_base(&db, id)?, "");
 
         apply(&db, id, 2, &[edit(0, 1, "甲"), edit(1, 2, "乙")])?;
         assert_eq!(read_body(&db, id)?, "甲乙");
-        // 合并后的基稿是「一二」，本批次的片段仍留在表里等待导出。
-        assert_eq!(stored_base(&db, id)?, "一二");
+        assert_eq!(stored_base(&db, id)?, "");
         assert_eq!(pieces(&db, id)?, 2);
+
+        for offset in 2..31 {
+            apply(&db, id, offset, &[edit(offset, offset, "字")])?;
+        }
+        assert_eq!(stored_base(&db, id)?, "");
+        assert_eq!(pieces(&db, id)?, 31);
+
+        apply(&db, id, 31, &[edit(31, 31, "字")])?;
+        let compacted = format!("甲乙{}", "字".repeat(30));
+        assert_eq!(read_body(&db, id)?, compacted);
+        assert_eq!(stored_base(&db, id)?, compacted);
+        assert_eq!(pieces(&db, id)?, 0);
         Ok(())
     }
 

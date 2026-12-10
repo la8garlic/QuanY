@@ -43,49 +43,6 @@ fn align4_checked(value: usize) -> Option<usize> {
     value.checked_add(3).map(|v| v & !3)
 }
 
-#[cfg(test)]
-fn optional_header(bytes: &[u8]) -> Option<(usize, u16, usize)> {
-    if !bytes.starts_with(b"MZ") {
-        return None;
-    }
-    let pe_offset = u32_at(bytes, 0x3c)? as usize;
-    if bytes.get(pe_offset..pe_offset.checked_add(4)?)? != b"PE\0\0" {
-        return None;
-    }
-    let coff = pe_offset.checked_add(4)?;
-    let optional_size = u16_at(bytes, coff.checked_add(16)?)? as usize;
-    let optional = coff.checked_add(20)?;
-    let magic = u16_at(bytes, optional)?;
-    (magic == 0x10b || magic == 0x20b).then_some((optional, magic, optional_size))
-}
-
-/// `IMAGE_OPTIONAL_HEADER.Subsystem`: 2 is a Windows GUI program, 3 a console program. The CLI
-/// (`bin\quany.exe`) is a console build, so this one field already excludes it.
-#[cfg(test)]
-fn pe_subsystem(bytes: &[u8]) -> Option<u16> {
-    let (optional, _, _) = optional_header(bytes)?;
-    u16_at(bytes, optional.checked_add(68)?)
-}
-
-#[cfg(test)]
-fn sections(bytes: &[u8]) -> Option<Vec<Section>> {
-    let (optional, _, optional_size) = optional_header(bytes)?;
-    let coff = optional.checked_sub(20)?;
-    let count = u16_at(bytes, coff.checked_add(2)?)? as usize;
-    let start = optional.checked_add(optional_size)?;
-    (0..count)
-        .map(|index| {
-            let base = start.checked_add(index.checked_mul(40)?)?;
-            Some(Section {
-                virtual_size: u32_at(bytes, base.checked_add(8)?)?,
-                virtual_address: u32_at(bytes, base.checked_add(12)?)?,
-                raw_size: u32_at(bytes, base.checked_add(16)?)?,
-                raw_pointer: u32_at(bytes, base.checked_add(20)?)?,
-            })
-        })
-        .collect()
-}
-
 fn rva_to_offset(sections: &[Section], rva: u32) -> Option<usize> {
     for section in sections {
         let span = section.virtual_size.max(section.raw_size);
@@ -130,36 +87,6 @@ fn version_directory(bytes: &[u8], root: usize, limit: usize) -> Option<u32> {
         }
     }
     None
-}
-
-/// The bytes of the `RT_VERSION` resource, or `None` when this file has no usable resource tree.
-#[cfg(test)]
-fn version_resource(bytes: &[u8]) -> Option<&[u8]> {
-    let (optional, magic, _) = optional_header(bytes)?;
-    let directory_offset = optional.checked_add(if magic == 0x20b { 128 } else { 112 })?;
-    let resource_rva = u32_at(bytes, directory_offset)?;
-    let resource_size = u32_at(bytes, directory_offset.checked_add(4)?)? as usize;
-    if resource_rva == 0 || resource_size == 0 {
-        return None;
-    }
-    let sections = sections(bytes)?;
-    let base = rva_to_offset(&sections, resource_rva)?;
-    let limit = base.checked_add(resource_size)?.min(bytes.len());
-    let type_dir = version_directory(bytes, base, limit)? & 0x7fff_ffff;
-    let name_dir =
-        first_resource_entry(bytes, base.checked_add(type_dir as usize)?, limit)? & 0x7fff_ffff;
-    let data_entry = first_resource_entry(bytes, base.checked_add(name_dir as usize)?, limit)?;
-    if data_entry & 0x8000_0000 != 0 {
-        return None;
-    }
-    let entry = base.checked_add(data_entry as usize)?;
-    let data_rva = u32_at(bytes, entry)?;
-    let data_size = u32_at(bytes, entry.checked_add(4)?)? as usize;
-    if data_size == 0 || data_size > MAX_VERSION_BLOCK {
-        return None;
-    }
-    let offset = rva_to_offset(&sections, data_rva)?;
-    bytes.get(offset..offset.checked_add(data_size)?)
 }
 
 struct VersionBlock {
@@ -495,16 +422,8 @@ fn read_version_resource(
     let Some(name_dir) = read_resource_directory(file, name_at, limit)? else {
         return Ok(None);
     };
-    let Some(language_offset) = first_resource_entry(&name_dir, 0, name_dir.len()) else {
-        return Ok(None);
-    };
-    let Some(language_at) = base.checked_add(u64::from(language_offset & 0x7fff_ffff)) else {
-        return Ok(None);
-    };
-    let Some(language_dir) = read_resource_directory(file, language_at, limit)? else {
-        return Ok(None);
-    };
-    let Some(data_entry) = first_resource_entry(&language_dir, 0, language_dir.len()) else {
+    // The name directory contains the language entries, which point directly to resource data.
+    let Some(data_entry) = first_resource_entry(&name_dir, 0, name_dir.len()) else {
         return Ok(None);
     };
     if data_entry & 0x8000_0000 != 0 {
