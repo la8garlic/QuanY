@@ -233,8 +233,34 @@ pub fn list(db: &Connection) -> rusqlite::Result<Vec<WindowSession>> {
     let mut sessions = statement
         .query_map([], row_session)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut tabs_by_window = std::collections::HashMap::<String, Vec<WindowTab>>::new();
+    let mut tabs = db.prepare(
+        "SELECT window_id,tab_id,doc_id,read_only,cursor_start,cursor_end,scroll_top,scroll_pos
+         FROM window_tabs ORDER BY window_id,position",
+    )?;
+    let rows = tabs.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            WindowTab {
+                tab_id: row.get(1)?,
+                doc_id: row.get(2)?,
+                read_only: row.get(3)?,
+                place: storage::Place {
+                    cursor_start: row.get(4)?,
+                    cursor_end: row.get(5)?,
+                    scroll_top: row.get(6)?,
+                    scroll_pos: row.get(7)?,
+                },
+            },
+        ))
+    })?;
+    for row in rows {
+        let (window_id, tab) = row?;
+        tabs_by_window.entry(window_id).or_default().push(tab);
+    }
     for session in &mut sessions {
-        load_tabs(db, session)?;
+        session.tabs = tabs_by_window.remove(&session.id).unwrap_or_default();
+        session.sync_active();
     }
     Ok(sessions)
 }

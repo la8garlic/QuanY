@@ -303,25 +303,10 @@ pub(super) fn raise_without_focus(window: &WebviewWindow) -> Result<()> {
     if !window.is_visible()? || window.is_minimized()? {
         return Ok(());
     }
-    let raw = window.hwnd()?.0 as usize;
-    let mut raised = Ok(());
-    enum_windows_until(|candidate| {
-        if candidate.ptr() as usize == raw {
-            raised = candidate
-                .SetWindowPos(
-                    winsafe::HwndPlace::Place(winsafe::co::HWND_PLACE::TOP),
-                    winsafe::POINT::default(),
-                    winsafe::SIZE::default(),
-                    winsafe::co::SWP::NOMOVE
-                        | winsafe::co::SWP::NOSIZE
-                        | winsafe::co::SWP::NOACTIVATE,
-                )
-                .map_err(Into::into);
-            return false;
-        }
-        true
-    })?;
-    raised
+    if !quany_win::set_window_pos_top_noactivate(window.hwnd()?.0 as isize) {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
 }
 
 /// Geometry read straight from a live native window, without touching [`crate::storage::Library`].
@@ -372,33 +357,21 @@ pub(super) fn capture_window_geometry(window: &WebviewWindow) -> Result<Captured
     let from_placement = maximized || window.is_minimized()?;
     let (position, size) = if from_placement {
         // WINDOWPLACEMENT reports the normal rectangle in work-area coordinates.
-        let raw = window.hwnd()?.0 as usize;
-        let mut placement = None;
-        enum_windows_until(|candidate| {
-            if candidate.ptr() as usize == raw {
-                let mut normal = winsafe::WINDOWPLACEMENT::default();
-                placement = Some(
-                    candidate
-                        .GetWindowPlacement(&mut normal)
-                        .map(|()| normal.rcNormalPosition),
-                );
-                return false;
-            }
-            true
-        })?;
-        let normal = placement.ok_or("Native editor window missing during geometry capture")??;
+        let (left, top, right, bottom) =
+            quany_win::get_window_placement_normal_rect(window.hwnd()?.0 as isize)
+                .ok_or_else(std::io::Error::last_os_error)?;
         let monitor = window
             .current_monitor()?
             .ok_or("Editor window has no display")?;
         let dx = monitor.work_area().position.x - monitor.position().x;
         let dy = monitor.work_area().position.y - monitor.position().y;
-        let x = normal.left + dx;
-        let y = normal.top + dy;
+        let x = left + dx;
+        let y = top + dy;
         (
             PhysicalPosition::new(x, y),
             PhysicalSize::new(
-                normal.right.saturating_sub(normal.left).max(1) as u32,
-                normal.bottom.saturating_sub(normal.top).max(1) as u32,
+                right.saturating_sub(left).max(1) as u32,
+                bottom.saturating_sub(top).max(1) as u32,
             ),
         )
     } else {
@@ -479,28 +452,40 @@ pub(super) fn persist_geometry(app: &AppHandle, id: &str, ticket: u64) -> Result
         return Ok(());
     }
     let manager = app.state::<WindowManager>();
-    if !manager.geometry().claim(id, ticket) {
+    if !manager.geometry().is_current(id, ticket) {
         return Ok(());
     }
     let Some(window) = app.get_webview_window(id) else {
         return Ok(());
     };
     let captured = capture_window_geometry(&window)?;
-    app.state::<crate::storage::Library>()
-        .access(|crate::storage::Session { db, .. }| {
-            if app
-                .state::<super::lifecycle::Coordinator>()
-                .writes_blocked()
-            {
-                return Ok(());
-            }
-            let tx = db.transaction()?;
-            let mut layout = super::session::require(&tx, id)?;
-            apply_captured_geometry(&mut layout, captured);
-            super::session::save(&tx, &mut layout)?;
-            tx.commit()?;
-            Ok(())
-        })
+    let app = app.clone();
+    let id = id.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = app.state::<crate::storage::Library>().access(
+            |crate::storage::Session { db, .. }| {
+                if app
+                    .state::<super::lifecycle::Coordinator>()
+                    .writes_blocked()
+                {
+                    return Ok(());
+                }
+                if !app.state::<WindowManager>().geometry().claim(&id, ticket) {
+                    return Ok(());
+                }
+                let tx = db.transaction()?;
+                let mut layout = super::session::require(&tx, &id)?;
+                apply_captured_geometry(&mut layout, captured);
+                super::session::save(&tx, &mut layout)?;
+                tx.commit()?;
+                Ok(())
+            },
+        );
+        if let Err(error) = result {
+            eprintln!("Could not persist window geometry: {error}");
+        }
+    });
+    Ok(())
 }
 
 /// Ask the debounce scheduler to persist geometry after the window settles.

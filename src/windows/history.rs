@@ -196,8 +196,7 @@ fn save_rebuilt_in_tx(db: &rusqlite::Connection, plan: RebuildWindow) -> Result<
         mut layout,
         active_pos,
     } = plan;
-    // The first save hands every viewport its real row id; the second records which of them
-    // is active now that those ids exist.
+    // The save hands every viewport its real row id; the active row can then be selected directly.
     session::save(db, &mut layout)?;
     if let Some(tab_id) = active_pos
         .and_then(|pos| layout.tabs.get(pos))
@@ -205,7 +204,10 @@ fn save_rebuilt_in_tx(db: &rusqlite::Connection, plan: RebuildWindow) -> Result<
     {
         layout.activate(tab_id)?;
     }
-    session::save(db, &mut layout)?;
+    db.execute(
+        "UPDATE windows SET active_tab=?2 WHERE id=?1",
+        rusqlite::params![layout.id, layout.active_tab],
+    )?;
     session::raise(db, &layout.id)?;
     Ok(layout)
 }
