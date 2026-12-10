@@ -73,6 +73,22 @@ export function contentKey(input: string) {
 
 let katexPromise: Promise<typeof import("katex")> | null = null;
 const mathCache = new Map<string, string>();
+const RENDER_CACHE_LIMIT = 400;
+
+function rememberLru(cache: Map<string, string>, key: string, value: string, limit: number) {
+  cache.delete(key);
+  cache.set(key, value);
+  if (cache.size > limit) cache.delete(cache.keys().next().value!);
+}
+
+async function sanitizeMermaidSvg(svg: string) {
+  const DOMPurify = (await import("dompurify")).default;
+  return DOMPurify(window).sanitize(svg, {
+    USE_PROFILES: { svg: true, svgFilters: true },
+    FORBID_TAGS: ["script", "foreignobject", "style", "iframe", "object", "embed", "form"],
+    FORBID_ATTR: ["srcset", "formaction", "srcdoc"],
+  });
+}
 
 async function loadKatex() {
   katexPromise ??= Promise.all([
@@ -91,23 +107,25 @@ function escapeHtml(text: string) {
 export async function renderMath(tex: string, displayMode: boolean): Promise<string> {
   const key = (displayMode ? "d:" : "i:") + tex;
   const cached = mathCache.get(key);
-  if (cached !== undefined) return cached;
-  let html: string;
+  if (cached !== undefined) {
+    mathCache.delete(key);
+    mathCache.set(key, cached);
+    return cached;
+  }
   try {
     const katex = await loadKatex();
-    html = katex.renderToString(tex, {
+    const html = katex.renderToString(tex, {
       displayMode,
       throwOnError: false,
       strict: "ignore",
       trust: false,
       output: "html",
     });
+    rememberLru(mathCache, key, html, RENDER_CACHE_LIMIT);
+    return html;
   } catch (error) {
-    html = `<span class="md-render-error">${escapeHtml(String((error as Error)?.message ?? error))}</span>`;
+    return `<span class="md-render-error">${escapeHtml(String((error as Error)?.message ?? error))}</span>`;
   }
-  if (mathCache.size > 400) mathCache.clear();
-  mathCache.set(key, html);
-  return html;
 }
 
 /* ------------------------------------------------------------------ Mermaid */
@@ -156,20 +174,23 @@ export function renderMermaid(code: string, theme = currentTheme()): Promise<str
   const colors = palette(theme);
   const render = mermaidQueue.then(async () => {
     const cached = mermaidCache.get(key);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      mermaidCache.delete(key);
+      mermaidCache.set(key, cached);
+      return cached;
+    }
     const id = "md-mermaid-" + (++mermaidSerial);
     let svg: string;
     try {
       const mermaid = await loadMermaid(theme, colors);
-      svg = (await mermaid.render(id, code)).svg;
+      svg = await sanitizeMermaidSvg((await mermaid.render(id, code)).svg);
+      rememberLru(mermaidCache, key, svg, 200);
     } catch (error) {
       const message = String(error instanceof Error ? error.message : error).split("\n")[0]!;
       svg = '<span class="md-render-error">' + escapeHtml(message) + "</span>";
     } finally {
       for (const temporaryId of [id, "d" + id, "i" + id]) document.getElementById(temporaryId)?.remove();
     }
-    if (mermaidCache.size > 200) mermaidCache.clear();
-    mermaidCache.set(key, svg);
     return svg;
   });
   mermaidQueue = render.then(() => undefined, () => undefined);
@@ -182,25 +203,7 @@ type EChartsModule = typeof import("echarts/core");
 let echartsPromise: Promise<EChartsModule> | null = null;
 
 async function loadECharts() {
-  echartsPromise ??= (async () => {
-    const [
-      core,
-      { LineChart, BarChart, PieChart, ScatterChart },
-      { GridComponent, TooltipComponent, LegendComponent, TitleComponent },
-      { CanvasRenderer },
-    ] = await Promise.all([
-      import("echarts/core"),
-      import("echarts/charts"),
-      import("echarts/components"),
-      import("echarts/renderers"),
-    ]);
-    core.use([
-      LineChart, BarChart, PieChart, ScatterChart,
-      GridComponent, TooltipComponent, LegendComponent, TitleComponent,
-      CanvasRenderer,
-    ]);
-    return core;
-  })()
+  echartsPromise ??= import("./echarts-bundle").then(module => module.default)
     // A failed download must not poison the module forever: let the next chart retry.
     .catch(error => { echartsPromise = null; throw error; });
   return echartsPromise;
@@ -400,7 +403,7 @@ export function mountChart(container: HTMLElement, lang: ChartLang, code: string
       const parsed: unknown = JSON.parse(next);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("expected a JSON object");
       if (lang === "chart") {
-        const built = sanitizeEChartsOption(simpleChartToOption(parsed as SimpleChart, nextTheme)) as Record<string, unknown>;
+        const built = simpleChartToOption(parsed as SimpleChart, nextTheme);
         if (built.tooltip && typeof built.tooltip === "object" && !Array.isArray(built.tooltip)) {
           (built.tooltip as Record<string, unknown>).renderMode = "richText";
         }

@@ -5,7 +5,7 @@ const allowedHtmlAssignments = new Map([
   ["markdown/live-preview.ts", [/^host\.innerHTML\s*=\s*html\s*;/, /^box\.innerHTML\s*=\s*`<svg[\s\S]*ICONS\.check[\s\S]*`;/, /^codeEl\.innerHTML\s*=\s*html\s*;/, /^body\.innerHTML\s*=\s*svg\s*;/]],
   ["markdown/renderers.ts", [/^button\.innerHTML\s*=\s*`<svg[\s\S]*path[\s\S]*`;/]],
   ["markdown/export.ts", [/^host\.innerHTML\s*=\s*html\s*;/]],
-  ["markdown/preview.tsx", [/^node\.innerHTML\s*=\s*html\s*;/, /^code\.innerHTML\s*=\s*html\s*;/]],
+  ["markdown/preview.tsx", [/^node\.innerHTML\s*=\s*(?:html|await renderMath\([\s\S]*\))\s*;/, /^code\.innerHTML\s*=\s*html\s*;/, /holder\.innerHTML\s*=\s*(?:svg|await renderMermaid\([\s\S]*\))\s*;/]],
 ]);
 
 function sourceFiles(directory) {

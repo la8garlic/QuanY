@@ -13,13 +13,14 @@ import { markdownLanguage } from "@codemirror/lang-markdown";
 import { marked, type Tokens } from "marked";
 import { useEffect, useRef, useState, type MouseEventHandler, type ReactNode, type RefObject, type UIEventHandler } from "react";
 import type { DocId } from "../ipc";
-import { assetDocument, ipc, OPEN_DOCUMENT_EVENT } from "../ipc";
+import { OPEN_DOCUMENT_EVENT } from "../ipc";
 import { normalizeHeading, parseRelativeLink } from "../editor/context-detect";
 import { markdownHeading } from "../formats";
 import { t } from "../i18n";
 import { closesFence, openFence, type Fence } from "../markdown-syntax";
 import { mathSpans } from "./math";
 import { highlightCode } from "./highlight";
+import { imageSource as cachedImageSource } from "./image-source";
 import { READER_RENDERED_EVENT } from "./reader-nav";
 import {
   applyHighlights, calloutMatch, extractFootnotes, FOOTNOTE_TOKEN, splitFrontmatter,
@@ -33,13 +34,6 @@ const PURIFY_CONFIG = {
   FORBID_TAGS: ["script", "style", "iframe", "object", "embed", "form", "button", "link", "meta", "base"],
   FORBID_ATTR: ["srcset", "onerror", "onload", "onclick", "onmouseover", "onfocus", "formaction", "srcdoc"],
   ALLOW_DATA_ATTR: false,
-  RETURN_DOM_FRAGMENT: true as const,
-};
-
-const MERMAID_PURIFY_CONFIG = {
-  USE_PROFILES: { html: true, svg: true, svgFilters: true },
-  FORBID_TAGS: ["script", "foreignobject", "iframe", "object", "embed", "form", "link", "meta", "base"],
-  FORBID_ATTR: ["srcset", "formaction", "srcdoc"],
   RETURN_DOM_FRAGMENT: true as const,
 };
 
@@ -59,10 +53,6 @@ function sanitize(html: string) {
   return clean;
 }
 
-function sanitizeMermaidSvg(svg: string) {
-  return purify.sanitize(svg, MERMAID_PURIFY_CONFIG)!;
-}
-
 /* ------------------------------------------------------------------ markdown */
 
 /** Fenced blocks we render ourselves. Everything else falls through to marked. */
@@ -70,16 +60,10 @@ const RICH_LANGS = new Set(["mermaid", "echarts", "chart"]);
 
 type Segment = { kind: "markdown"; text: string; startLine: number } | { kind: "rich"; text: string; lang: string };
 
-/** 1-based source line of `offset`, so each slice knows the lines its headings really sit on. */
-function lineAt(source: string, offset: number) {
-  let line = 1;
-  for (let at = source.indexOf("\n"); at >= 0 && at < offset; at = source.indexOf("\n", at + 1)) line++;
-  return line;
-}
-
 function splitRichBlocks(source: string): Segment[] {
   const result: Segment[] = [];
   let copied = 0;
+  let copiedLine = 1;
   const tree = markdownLanguage.parser.parse(source);
   for (let node = tree.topNode.firstChild; node; node = node.nextSibling) {
     if (node.name !== "FencedCode") continue;
@@ -89,12 +73,16 @@ function splitRichBlocks(source: string): Segment[] {
     if (!RICH_LANGS.has(lang)) continue;
     // Unclosed rich fences must not swallow the rest of the page into a broken chart.
     if (node.getChildren("CodeMark").length < 2) continue;
-    result.push({ kind: "markdown", text: source.slice(copied, node.from), startLine: lineAt(source, copied) });
-    const lines = source.slice(node.from, node.to).split("\n");
+    const markdown = source.slice(copied, node.from);
+    result.push({ kind: "markdown", text: markdown, startLine: copiedLine });
+    copiedLine += (markdown.match(/\n/g) ?? []).length;
+    const richSource = source.slice(node.from, node.to);
+    const lines = richSource.split("\n");
     result.push({ kind: "rich", lang, text: lines.slice(1, -1).join("\n") });
+    copiedLine += (richSource.match(/\n/g) ?? []).length;
     copied = node.to;
   }
-  result.push({ kind: "markdown", text: source.slice(copied), startLine: lineAt(source, copied) });
+  result.push({ kind: "markdown", text: source.slice(copied), startLine: copiedLine });
   return result;
 }
 
@@ -590,10 +578,7 @@ interface Live { dispose(): void }
  * pasted screenshots live in the host's per-document sandbox and must still render.
  */
 export function imageSource(docId: DocId | null, src: string) {
-  if (/^(data:|https?:)/i.test(src)) return Promise.resolve(src);
-  const id = docId ?? assetDocument();
-  if (id === null) return Promise.resolve(null);
-  return ipc.readDocumentAsset(id, safeDecodeURIComponent(src).replace(/^\.\//, "")).catch(() => null);
+  return cachedImageSource(docId, src);
 }
 
 export function hydrateInline(root: HTMLElement, docId: DocId | null, cancelled: () => boolean,
@@ -633,8 +618,14 @@ export function hydrateInline(root: HTMLElement, docId: DocId | null, cancelled:
 
 function hydrate(root: HTMLElement, docId: DocId | null, theme: string, live: Live[], cancelled: () => boolean) {
   const showOverlay = (content: HTMLElement, onClose: () => void) => {
-    const close = openLightbox(content, onClose);
-    live.push({ dispose: () => { if (content.isConnected) close(); } });
+    let entry: Live;
+    const close = openLightbox(content, () => {
+      onClose();
+      const index = live.indexOf(entry);
+      if (index >= 0) live.splice(index, 1);
+    });
+    entry = { dispose: () => { if (content.isConnected) close(); } };
+    live.push(entry);
   };
   hydrateInline(root, docId, cancelled, undefined,
     image => { if (image.complete && image.naturalWidth) showOverlay(image.cloneNode(true) as HTMLImageElement, () => {}); });
@@ -656,7 +647,7 @@ function hydrate(root: HTMLElement, docId: DocId | null, theme: string, live: Li
     const holder = document.createElement("div");
     if (lang === "mermaid") {
       holder.className = "md-mermaid-body";
-      void renderMermaid(code, theme).then(svg => { if (!cancelled()) holder.replaceChildren(sanitizeMermaidSvg(svg)); });
+      void renderMermaid(code, theme).then(svg => { if (!cancelled()) holder.innerHTML = svg; });
       node.replaceWith(figureCard("mermaid", holder, code, expandButton(() => {
         if (holder.querySelector("svg")) showOverlay(holder.cloneNode(true) as HTMLElement, () => {});
       })));
@@ -666,8 +657,8 @@ function hydrate(root: HTMLElement, docId: DocId | null, theme: string, live: Li
       node.replaceWith(figureCard(lang, holder, code, expandButton(() => {
         const clone = document.createElement("div");
         clone.className = "md-echarts-body";
-        showOverlay(clone, () => zoom.dispose());
         const zoom = mountChart(clone, lang as ChartLang, code, theme);
+        showOverlay(clone, () => zoom.dispose());
       })));
     }
   }
@@ -720,7 +711,7 @@ export async function renderStandalone(body: string, docId: DocId | null, theme 
       figure.className = "md-figure";
       const holder = document.createElement("div");
       holder.className = "md-mermaid-body";
-      holder.replaceChildren(sanitizeMermaidSvg(await renderMermaid(segment.text, theme)));
+      holder.innerHTML = await renderMermaid(segment.text, theme);
       figure.append(holder);
       root.append(figure);
     } else {
@@ -729,19 +720,18 @@ export async function renderStandalone(body: string, docId: DocId | null, theme 
   }
   if (footnoteScan.footnotes.length) root.append(buildFootnotesSection(footnoteScan.footnotes));
 
-  for (const node of root.querySelectorAll<HTMLElement>("[data-math]")) {
-    const html = await renderMath(safeDecodeURIComponent(node.dataset.math!), node.dataset.display === "1");
-    node.innerHTML = html;
-  }
-  for (const code of root.querySelectorAll<HTMLElement>("pre > code")) {
+  await Promise.all([...root.querySelectorAll<HTMLElement>("[data-math]")].map(async node => {
+    node.innerHTML = await renderMath(safeDecodeURIComponent(node.dataset.math!), node.dataset.display === "1");
+  }));
+  await Promise.all([...root.querySelectorAll<HTMLElement>("pre > code")].map(async code => {
     const language = LANGUAGE_CLASS.exec(code.className)?.[1] ?? "";
-    if (!language) continue;
+    if (!language) return;
     const html = await highlightCode(code.textContent ?? "", language);
-    if (!html) continue;
+    if (!html) return;
     code.classList.add("hljs");
     code.innerHTML = html;
-  }
-  for (const image of [...root.querySelectorAll("img")]) {
+  }));
+  await Promise.all([...root.querySelectorAll("img")].map(async image => {
     const source = image.dataset.mdSrc;
     if (source) {
       delete image.dataset.mdSrc;
@@ -751,7 +741,7 @@ export async function renderStandalone(body: string, docId: DocId | null, theme 
     } else if (!image.getAttribute("src")) {
       image.replaceWith(missingImage(image.alt));
     }
-  }
+  }));
   for (const button of [...root.querySelectorAll("button")]) button.remove();
   return root;
 }
@@ -849,7 +839,7 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
       const fraction = box && span > 0 ? box.scrollTop / span : null;
       // Clearing `node` clamps `box.scrollTop` to 0 before restoring it; suppress scroll echo across the whole paint.
       if (box && box.scrollTop > 0) guardProgrammaticScroll();
-      for (const item of live.current) item.dispose();
+      for (const item of [...live.current]) item.dispose();
       live.current = [];
       node.textContent = "";
       const handles: Live[] = [];
@@ -902,7 +892,7 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
   // Dispose chart handles and timers when the preview itself goes away.
   useEffect(() => () => {
     window.clearTimeout(programmaticTimer.current);
-    for (const item of live.current) item.dispose();
+    for (const item of [...live.current]) item.dispose();
     live.current = [];
   }, []);
 

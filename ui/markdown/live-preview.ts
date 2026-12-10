@@ -20,7 +20,7 @@ import { Decoration, type DecorationSet, EditorView, ViewPlugin, WidgetType, typ
 import { t } from "../i18n";
 import type { DocId } from "../ipc";
 import { remoteSync } from "../writing";
-import { hydrateInline, imageSource, renderMarkdown } from "./preview";
+import { imageSource } from "./image-source";
 import { highlightCode } from "./highlight";
 import {
   blockRevealFootprint, isNonEmptyAtxHeading, shouldRevealBlock, shouldRevealInlineNode,
@@ -224,7 +224,7 @@ class CodeBlockWidget extends WidgetType {
       void copyText(this.code).then(copied => {
         if (!copied) return;
         copy.textContent = t("已复制", "Copied");
-        window.setTimeout(() => { copy.textContent = t("复制", "Copy"); }, 1400);
+        window.setTimeout(() => { if (copy.isConnected) copy.textContent = t("复制", "Copy"); }, 1400);
       });
     });
     bar.append(label, copy);
@@ -262,7 +262,6 @@ class TableWidget extends WidgetType {
     shell.className = "md-widget md-widget-block";
     const table = document.createElement("div");
     table.className = "md-table-scroll";
-    table.append(renderMarkdown(this.source));
     shell.append(table);
     shell.addEventListener("mousedown", enterSource(view, shell, event => {
       const row = (event.target as Element | null)?.closest("tr");
@@ -272,7 +271,11 @@ class TableWidget extends WidgetType {
       return { lineOffset: index <= 0 ? 0 : index + 1, colOffset: 0 };
     }));
     this.live.add(shell);
-    hydrateInline(table, this.docId, () => !this.live.has(shell), () => view.requestMeasure());
+    void import("./preview").then(({ hydrateInline, renderMarkdown }) => {
+      if (!this.live.has(shell)) return;
+      table.replaceChildren(renderMarkdown(this.source));
+      hydrateInline(table, this.docId, () => !this.live.has(shell), () => view.requestMeasure());
+    });
     return shell;
   }
   destroy(dom: HTMLElement) { this.live.delete(dom); }
@@ -382,7 +385,7 @@ interface FrontmatterRange {
 function frontmatterRange(doc: Text): FrontmatterRange | null {
   const first = doc.line(1);
   if (!/^---[ \t]*$/.test(first.text)) return null;
-  for (let number = 2; number <= doc.lines; number++) {
+  for (let number = 2; number <= Math.min(doc.lines, 201); number++) {
     const line = doc.line(number);
     if (!/^(?:---|\.\.\.)[ \t]*$/.test(line.text)) continue;
     const raw = doc.sliceString(first.from, line.to);
@@ -538,7 +541,7 @@ function scanContent(state: EditorState) {
     },
   });
   scanMath(Math.min(doc.length, tree.length));
-  return { tree, blocks, inlineMath: Decoration.set(inlineMath), displayMath };
+  return { tree, blocks, inlineMath: Decoration.set(inlineMath), displayMath, frontmatter };
 }
 
 const content = StateField.define({
@@ -559,6 +562,14 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
     !shouldRevealBlock(lineRanges, state.doc.lineAt(from).number, state.doc.lineAt(to).number)));
 }
 
+function blockFootprint(state: EditorState) {
+  const blocks = state.field(content).blocks.map(({ from, to }) => ({
+    first: state.doc.lineAt(from).number,
+    last: state.doc.lineAt(to).number,
+  }));
+  return blockRevealFootprint(selectionLineRanges(state), blocks);
+}
+
 const blockDecorations = StateField.define<DecorationSet>({
   create: buildBlockDecorations,
   update(value, transaction) {
@@ -569,8 +580,8 @@ const blockDecorations = StateField.define<DecorationSet>({
       return buildBlockDecorations(transaction.state);
     }
     if (!transaction.selection) return value;
-    return blockRevealFootprint(selectionLineRanges(transaction.startState))
-      === blockRevealFootprint(selectionLineRanges(transaction.state))
+    return blockFootprint(transaction.startState)
+      === blockFootprint(transaction.state)
       ? value
       : buildBlockDecorations(transaction.state);
   },
@@ -597,7 +608,7 @@ function activeRevealSignature(
   const firstLine = doc.lineAt(main.from);
   const lastLine = doc.lineAt(main.to);
   if (firstLine.number !== lastLine.number) return "none";
-  const fm = frontmatterRange(doc);
+  const fm = state.field(content).frontmatter;
   if (fm && firstLine.number <= fm.lastLine) return "none";
 
   const spans = selectionSpans(state);
@@ -688,8 +699,8 @@ function buildInlineDecorations(view: EditorView, docId: DocId | null, pointerSe
   const ranges: Range<Decoration>[] = [];
   const quoted = new Set<number>();
   const mathStarts = new Set<number>();
-  const frontmatterEnd = frontmatterRange(doc)?.to ?? 0;
-  const { tree, inlineMath, displayMath } = state.field(content);
+  const { tree, inlineMath, displayMath, frontmatter } = state.field(content);
+  const frontmatterEnd = frontmatter?.to ?? 0;
 
   for (const { from, to } of view.visibleRanges) {
     const firstVisible = doc.lineAt(from).number;
