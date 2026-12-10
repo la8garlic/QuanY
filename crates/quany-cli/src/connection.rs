@@ -18,28 +18,14 @@ use std::{
 
 const INSTALLED_ID: &str = "cn.quany.writer";
 const BACKOFF: Duration = Duration::from_millis(35);
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-// ShellExecute starts the GUI without the calling terminal's inheritable capture handles.
-const LAUNCH: &str = r#"
-$ErrorActionPreference = 'Stop'
-$start = [Diagnostics.ProcessStartInfo]::new($env:QUANY_CLI_LAUNCH_EXE)
-$start.UseShellExecute = $true
-$start.Arguments = $env:QUANY_CLI_LAUNCH_ARGS
-[void][Diagnostics.Process]::Start($start)
-"#;
-
-fn format_launch_args(workspace: Option<&Path>) -> String {
-    let mut args = String::from("--background");
+fn build_launch_args(workspace: Option<&Path>) -> Vec<std::ffi::OsString> {
+    let mut args = vec![std::ffi::OsString::from("--background")];
     if let Some(dir) = workspace {
-        let raw = dir.to_string_lossy();
-        let trailing = raw.bytes().rev().take_while(|&b| b == b'\\').count();
-        args.push_str(" --workspace \"");
-        args.push_str(&raw);
-        for _ in 0..trailing {
-            args.push('\\');
-        }
-        args.push('"');
+        args.push(std::ffi::OsString::from("--workspace"));
+        args.push(dir.as_os_str().to_os_string());
     }
     args
 }
@@ -497,21 +483,17 @@ impl Subscription {
 }
 
 fn launch_gui(profile: &Profile, exe: &Path) -> Result<(), Failure> {
-    let windows = env::var_os("SystemRoot")
-        .ok_or_else(|| Failure::new("io_error", "SystemRoot is not set"))?;
-    let shell = PathBuf::from(windows).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let mut launcher = Command::new(shell);
+    // Launch the GUI executable directly with NUL stdio handles and detached console flags so we
+    // never inherit the caller's stdout/stderr pipes and never spawn `powershell.exe`.
+    let mut launcher = Command::new(exe);
     launcher
-        .args(["-NoProfile", "-NonInteractive", "-Command", LAUNCH])
-        .env("QUANY_CLI_LAUNCH_EXE", exe)
-        .env(
-            "QUANY_CLI_LAUNCH_ARGS",
-            format_launch_args((profile.mode == Mode::Workspace).then_some(profile.data.as_path())),
-        )
+        .args(build_launch_args(
+            (profile.mode == Mode::Workspace).then_some(profile.data.as_path()),
+        ))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     match profile.mode {
         // The workspace already travels in `--workspace`; a separate variable was never read.
         Mode::Workspace => (),
@@ -522,13 +504,9 @@ fn launch_gui(profile: &Profile, exe: &Path) -> Result<(), Failure> {
             launcher.env_remove("QUANY_ENV");
         }
     }
-    let status = launcher.status().map_err(io_error)?;
-    if !status.success() {
-        return Err(Failure::new(
-            "not_running",
-            format!("Could not launch QuanY ({status})"),
-        ));
-    }
+    launcher.spawn().map_err(|error| {
+        Failure::new("not_running", format!("Could not launch QuanY ({error})"))
+    })?;
     Ok(())
 }
 
@@ -562,16 +540,16 @@ mod tests {
     }
 
     #[test]
-    fn workspace_argument_escapes_trailing_backslashes_only() {
+    fn launch_args_carry_workspace_verbatim_without_shell_escaping() {
         assert_eq!(
-            format_launch_args(Some(Path::new(r"C:\ws\"))),
-            r#"--background --workspace "C:\ws\\""#
+            build_launch_args(Some(Path::new(r"C:\ws\"))),
+            vec!["--background", "--workspace", r"C:\ws\"]
         );
         assert_eq!(
-            format_launch_args(Some(Path::new(r"C:\notes\c++"))),
-            r#"--background --workspace "C:\notes\c++""#
+            build_launch_args(Some(Path::new(r"C:\notes\c++"))),
+            vec!["--background", "--workspace", r"C:\notes\c++"]
         );
-        assert_eq!(format_launch_args(None), "--background");
+        assert_eq!(build_launch_args(None), vec!["--background"]);
     }
 
     struct TestDir(PathBuf);

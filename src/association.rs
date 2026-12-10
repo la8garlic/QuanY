@@ -9,7 +9,6 @@ use crate::language::tr;
 use serde::{Deserialize, Serialize};
 use std::{
     env, io,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -396,23 +395,9 @@ fn register_extensions(txt: bool, md: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Ask Explorer to re-read its file-association cache.
+/// Ask Explorer to re-read its file-association cache directly via `SHChangeNotify`.
 fn notify_shell() -> io::Result<()> {
-    let result =
-        Command::new(windows_dir()?.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                include_str!("../scripts/notify-shell.ps1"),
-            ])
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .output()?;
-    if !result.status.success() {
-        return Err(io::Error::other(
-            String::from_utf8_lossy(&result.stderr).into_owned(),
-        ));
-    }
+    quany_win::notify_shell_associations_changed();
     Ok(())
 }
 

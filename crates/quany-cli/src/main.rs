@@ -1,5 +1,6 @@
 mod connection;
 mod mcp;
+mod user_path;
 
 use quany_protocol::{
     AgentCommand, EventTopic, Failure, PatchEdit, Target, BODY_LIMIT, FRAME_LIMIT,
@@ -874,6 +875,15 @@ fn json_requested(args: &[OsString]) -> bool {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.first().and_then(|arg| arg.to_str()) == Some("_user-path") {
+        return match user_path::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                let _ = writeln!(io::stderr().lock(), "quany: {message}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let json = json_requested(&args);
     match parse(args).and_then(run) {
         Ok(()) => ExitCode::SUCCESS,

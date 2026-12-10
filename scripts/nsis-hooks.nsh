@@ -1,19 +1,24 @@
-!define QUANY_PATH_SCRIPT "${__FILEDIR__}\user-path.ps1"
-
 !macro QuanYUserPath Action
-  InitPluginsDir
-  File "/oname=$PLUGINSDIR\quany-user-path.ps1" "${QUANY_PATH_SCRIPT}"
-  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\quany-user-path.ps1" -Bin "$INSTDIR\bin" -Action "${Action}"'
-  Pop $0
-  ${If} $0 == "0"
-    System::Call 'user32::SendMessageTimeoutW(p 0xffff, i 0x001a, p 0, w "Environment", i 2, i 5000, *p .r1) p.r1'
-  ${Else}
-    DetailPrint "QuanY could not update the user PATH ($0)."
+  ${If} ${FileExists} "$INSTDIR\bin\quany.exe"
+    nsExec::ExecToLog '"$INSTDIR\bin\quany.exe" _user-path "${Action}" "$INSTDIR\bin"'
+    Pop $0
+    ${If} $0 == "0"
+      System::Call 'user32::SendMessageTimeoutW(p 0xffff, i 0x001a, p 0, w "Environment", i 2, i 5000, *p .r1) p.r1'
+    ${Else}
+      DetailPrint "QuanY could not update the user PATH ($0)."
+    ${EndIf}
   ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
   !insertmacro QuanYUserPath "install"
+!macroend
+
+; 在卸载删除 `$INSTDIR\bin\quany.exe` 之前清理用户级 PATH，避免调用外部 PowerShell。
+!macro NSIS_HOOK_PREUNINSTALL
+  ${If} $UpdateMode <> 1
+    !insertmacro QuanYUserPath "uninstall"
+  ${EndIf}
 !macroend
 
 !macro QuanYRemoveAssociation ProgId Extension
@@ -31,7 +36,6 @@
 ; 仅在完全卸载（而非覆盖升级）且注册表指向当前安装目录时，清理泉涌写入的用户级启动项和文档关联。
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
-    !insertmacro QuanYUserPath "uninstall"
     ClearErrors
     ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "QuanY"
     ${IfNot} ${Errors}
