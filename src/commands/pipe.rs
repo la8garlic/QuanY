@@ -16,10 +16,14 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::OnceLock,
     time::Duration,
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    sync::{Notify, Semaphore},
+};
 
 /// A menu of a dozen tools is already more than anyone reads.
 const MAX_PIPES: usize = 12;
@@ -39,8 +43,12 @@ const STDERR_LIMIT: usize = 64 * 1024;
 const FORMATS: [&str; 2] = ["txt", "md"];
 /// `CREATE_NO_WINDOW`: without it a console tool such as `python` flashes a black window.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
 /// How much of a failing tool's first stderr line is worth showing.
 const FAILURE_LIMIT: usize = 200;
+const PIPE_CONCURRENCY: usize = 4;
+static PIPE_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
 
 /// One validated row of `pipes.json`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -117,6 +125,39 @@ pub fn inspect_pipes(path: &Path) -> PipeListing {
 /// diagnostics can never disagree about which rows are valid.
 fn scan_pipes(path: &Path) -> (Vec<PipeConfig>, Vec<PipeIssue>) {
     let mut issues: Vec<PipeIssue> = Vec::new();
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => match crate::folders::is_disallowed_reparse_point_with_meta(path, &meta) {
+            Ok(true) => {
+                note(
+                    &mut issues,
+                    None,
+                    None,
+                    "pipes.json is a symlink or junction; no external pipe is available".to_owned(),
+                );
+                return (Vec::new(), issues);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                note(
+                    &mut issues,
+                    None,
+                    None,
+                    format!("pipes.json could not be inspected: {error}"),
+                );
+                return (Vec::new(), issues);
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), issues),
+        Err(error) => {
+            note(
+                &mut issues,
+                None,
+                None,
+                format!("pipes.json could not be inspected: {error}"),
+            );
+            return (Vec::new(), issues);
+        }
+    }
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) => {
@@ -320,6 +361,9 @@ fn validate_pipe(raw: &RawPipe, taken: &[PipeConfig]) -> Result<PipeConfig, Stri
     if command.is_empty() {
         return Err("The pipe names no command".to_owned());
     }
+    if command.contains('\0') || raw.args.iter().any(|arg| arg.contains('\0')) {
+        return Err("The command and arguments must not contain NUL bytes".to_owned());
+    }
     Ok(PipeConfig {
         id: id.to_owned(),
         name: name.to_owned(),
@@ -354,30 +398,41 @@ fn formats_of(raw: Option<Vec<String>>) -> Vec<String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn list_external_pipes(app: AppHandle, window: WebviewWindow) -> Ipc<Vec<PipeSummary>> {
+pub async fn list_external_pipes(app: AppHandle, window: WebviewWindow) -> Ipc<Vec<PipeSummary>> {
     windows::require_editor(&window)?;
-    Ok(inspect_pipes(&pipes_path(&app)).pipes)
+    let path = pipes_path(&app);
+    tokio::task::spawn_blocking(move || inspect_pipes(&path).pipes)
+        .await
+        .map_err(|error| format!("Could not list external pipes: {error}"))
 }
 
 /// What the settings panel shows: the menu rows plus one readable note per skipped row.
 #[tauri::command(rename_all = "snake_case")]
-pub fn inspect_external_pipes(app: AppHandle, window: WebviewWindow) -> Ipc<PipeListing> {
+pub async fn inspect_external_pipes(app: AppHandle, window: WebviewWindow) -> Ipc<PipeListing> {
     windows::require_app_window(&window)?;
-    Ok(inspect_pipes(&pipes_path(&app)))
+    let path = pipes_path(&app);
+    tokio::task::spawn_blocking(move || inspect_pipes(&path))
+        .await
+        .map_err(|error| format!("Could not inspect external pipes: {error}"))
 }
 
 /// Reveal `pipes.json` in Explorer, or its folder when the file has not been created yet.
 #[tauri::command(rename_all = "snake_case")]
-pub fn open_pipes_config_dir(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+pub async fn open_pipes_config_dir(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
     windows::require_app_window(&window)?;
     let profile = app.state::<RuntimeProfile>();
     let path = pipes_path(&app);
-    let (target, select) = if path.is_file() {
-        (path, true)
-    } else {
-        (profile.data_dir.clone(), false)
-    };
-    super::explorer(&target, select).map_err(|error| error.to_string())
+    let data_dir = profile.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let (target, select) = if path.is_file() {
+            (path, true)
+        } else {
+            (data_dir, false)
+        };
+        super::explorer(&target, select).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("Could not open the pipes config directory: {error}"))?
 }
 
 /// A safe, ready-to-edit example written only when there is nothing to lose.
@@ -396,9 +451,12 @@ const TEMPLATE: &str = r#"[
 
 /// Write the example `pipes.json`, but never over a file the reader already filled in.
 #[tauri::command(rename_all = "snake_case")]
-pub fn create_pipes_template(app: AppHandle, window: WebviewWindow) -> Ipc<String> {
+pub async fn create_pipes_template(app: AppHandle, window: WebviewWindow) -> Ipc<String> {
     windows::require_app_window(&window)?;
-    write_pipes_template(&pipes_path(&app))
+    let path = pipes_path(&app);
+    tokio::task::spawn_blocking(move || write_pipes_template(&path))
+        .await
+        .map_err(|error| format!("Could not create the pipes template: {error}"))?
 }
 
 fn write_pipes_template(path: &Path) -> Result<String, String> {
@@ -491,7 +549,11 @@ pub async fn run_external_pipe(
         ));
     }
     // The front end names a pipe and nothing else: the command line comes from the file only.
-    let config = load_pipes(&pipes_path(&app))
+    let path = pipes_path(&app);
+    let pipes = tokio::task::spawn_blocking(move || load_pipes(&path))
+        .await
+        .map_err(|error| format!("Could not load external pipes: {error}"))?;
+    let config = pipes
         .into_iter()
         .find(|pipe| pipe.id == pipe_id)
         .ok_or_else(|| format!("No external pipe is named {pipe_id}"))?;
@@ -500,9 +562,15 @@ pub async fn run_external_pipe(
 
 /// Feed a selection to a pipe on stdin and hand back what it wrote on stdout.
 async fn execute(config: &PipeConfig, input: String) -> Ipc<String> {
+    let _permit = PIPE_SEMAPHORE
+        .get_or_init(|| Semaphore::new(PIPE_CONCURRENCY))
+        .acquire()
+        .await
+        .map_err(|error| format!("Could not schedule the pipe {}: {error}", config.name))?;
     let mut command = tokio::process::Command::new(&config.command);
     command
         .args(&config.args)
+        .current_dir(std::env::temp_dir())
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::piped())
@@ -511,10 +579,30 @@ async fn execute(config: &PipeConfig, input: String) -> Ipc<String> {
         .kill_on_drop(true);
     // A console tool would otherwise flash a black window for the length of the run.
     #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW);
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+    #[cfg(windows)]
+    let process_job = quany_win::ProcessJob::new()
+        .map_err(|error| format!("Could not prepare the pipe {} job: {error}", config.name))?;
     let mut child = command
         .spawn()
         .map_err(|error| format!("Could not start the pipe {}: {error}", config.name))?;
+    #[cfg(windows)]
+    {
+        let assigned = match child.raw_handle() {
+            Some(handle) => process_job.assign_suspended_raw_handle(handle as isize),
+            None => Err(std::io::Error::other(
+                "Tokio did not expose the spawned process handle",
+            )),
+        };
+        if let Err(error) = assigned {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!(
+                "Could not contain the pipe {}: {error}",
+                config.name
+            ));
+        }
+    }
     let mut stdin = child.stdin.take().ok_or("The pipe has no standard input")?;
     let mut stdout = child
         .stdout
@@ -536,18 +624,33 @@ async fn execute(config: &PipeConfig, input: String) -> Ipc<String> {
     });
     let out_buf = std::sync::Arc::new(std::sync::Mutex::new(ReadBuffer::default()));
     let err_buf = std::sync::Arc::new(std::sync::Mutex::new(ReadBuffer::default()));
+    let out_overflow = std::sync::Arc::new(Notify::new());
     let out_shared = out_buf.clone();
     let err_shared = err_buf.clone();
+    let overflow_signal = out_overflow.clone();
     let mut out = tauri::async_runtime::spawn(async move {
-        read_limited_into(&mut stdout, STDOUT_LIMIT, out_shared).await;
+        read_limited_into(&mut stdout, STDOUT_LIMIT, out_shared, Some(overflow_signal)).await;
     });
     let mut err = tauri::async_runtime::spawn(async move {
-        read_limited_into(&mut stderr, STDERR_LIMIT, err_shared).await;
+        read_limited_into(&mut stderr, STDERR_LIMIT, err_shared, None).await;
     });
 
     // The handles are awaited by reference so that a timeout leaves them ours to abort.
     let collected = tokio::time::timeout(Duration::from_millis(config.timeout_ms), async {
-        let status = child.wait().await;
+        let (status, output_overflow) = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break (Ok(status), false),
+                Ok(None) => {}
+                Err(error) => break (Err(error), false),
+            }
+            if tokio::time::timeout(Duration::from_millis(10), out_overflow.notified())
+                .await
+                .is_ok()
+            {
+                let _ = child.kill().await;
+                break (child.wait().await, true);
+            }
+        };
         let _ = tokio::time::timeout(Duration::from_millis(100), &mut writer).await;
         writer.abort();
         // Give stdout/stderr a short grace period to drain after child exit; if a grandchild
@@ -559,11 +662,11 @@ async fn execute(config: &PipeConfig, input: String) -> Ipc<String> {
         .await;
         out.abort();
         err.abort();
-        status
+        (status, output_overflow)
     })
     .await;
-    let status = match collected {
-        Ok(status) => status,
+    let (status, output_overflow) = match collected {
+        Ok(result) => result,
         Err(_) => {
             // The timeout dropped the wait, so the child is still ours to stop, and so are
             // the three readers: without an explicit abort they would outlive the run.
@@ -578,6 +681,12 @@ async fn execute(config: &PipeConfig, input: String) -> Ipc<String> {
             ));
         }
     };
+    if output_overflow {
+        return Err(format!(
+            "The pipe {} output exceeded the {STDOUT_LIMIT} byte limit",
+            config.name
+        ));
+    }
     let status = status.map_err(|error| format!("The pipe {} failed: {error}", config.name))?;
     let (out, out_truncated, out_error) = out_buf
         .lock()
@@ -637,6 +746,7 @@ async fn read_limited_into<R: AsyncRead + Unpin>(
     reader: &mut R,
     limit: usize,
     shared: std::sync::Arc<std::sync::Mutex<ReadBuffer>>,
+    overflow: Option<std::sync::Arc<Notify>>,
 ) {
     let mut chunk = [0u8; 4096];
     loop {
@@ -646,13 +756,14 @@ async fn read_limited_into<R: AsyncRead + Unpin>(
                 let mut guard = shared
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let remaining = (limit + 1).saturating_sub(guard.bytes.len());
+                let remaining = limit.saturating_sub(guard.bytes.len());
                 let take = n.min(remaining);
                 guard.bytes.extend_from_slice(&chunk[..take]);
-                if guard.bytes.len() > limit {
-                    guard.bytes.truncate(limit);
+                if take < n && !guard.truncated {
                     guard.truncated = true;
-                    return;
+                    if let Some(overflow) = &overflow {
+                        overflow.notify_one();
+                    }
                 }
             }
             Err(error) => {
@@ -675,7 +786,7 @@ async fn read_limited<R: AsyncRead + Unpin>(
     limit: usize,
 ) -> std::io::Result<(Vec<u8>, bool)> {
     let shared = std::sync::Arc::new(std::sync::Mutex::new(ReadBuffer::default()));
-    read_limited_into(reader, limit, shared.clone()).await;
+    read_limited_into(reader, limit, shared.clone(), None).await;
     let (bytes, truncated, error) = shared
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -20,7 +20,7 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
 quany-protocol = { path = "crates/quany-protocol" }
-quany-win = { path = "crates/quany-win" }
+quany-win = { path = "crates/quany-win", features = ["named-pipe"] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"

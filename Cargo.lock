@@ -3173,6 +3173,9 @@ dependencies = [
 [[package]]
 name = "quany-win"
 version = "3.3.2"
+dependencies = [
+ "tokio",
+]
 
 [[package]]
 name = "quick-xml"
