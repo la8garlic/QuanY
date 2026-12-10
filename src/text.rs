@@ -41,15 +41,15 @@ impl Encoding {
         }
     }
 
-    pub fn from_str(name: &str) -> Self {
-        match name {
+    pub fn from_str(name: &str) -> Result<Self> {
+        Ok(match name {
             "utf-8" => Self::Utf8,
             "utf-8-bom" => Self::Utf8Bom,
             "utf-16-le" => Self::Utf16Le,
             "utf-16-be" => Self::Utf16Be,
             "gb18030" => Self::Gb18030,
-            _ => panic!("Unknown stored encoding: {name}"),
-        }
+            _ => return Err(format!("Unknown stored encoding: {name}").into()),
+        })
     }
 
     pub fn is_utf8(self) -> bool {
@@ -82,6 +82,30 @@ impl Ending {
 }
 
 impl Text {
+    /// Decode text for read-only searches, borrowing normalized UTF-8 when possible.
+    pub fn decode_for_search(raw: &[u8]) -> Result<Cow<'_, str>> {
+        let utf8 = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
+        if let Ok(text) = std::str::from_utf8(utf8) {
+            if !text.contains('\r') {
+                return Ok(Cow::Borrowed(text));
+            }
+            let mut normalized = String::with_capacity(text.len());
+            let mut chars = text.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if ch == '\r' {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    normalized.push('\n');
+                } else {
+                    normalized.push(ch);
+                }
+            }
+            return Ok(Cow::Owned(normalized));
+        }
+        Ok(Cow::Owned(Text::read(raw)?.body))
+    }
+
     pub fn read(raw: &[u8]) -> Result<Self> {
         let unsupported = || {
             tr(
@@ -269,17 +293,29 @@ impl Text {
         let text = self.restore_endings(body);
         Ok(match self.encoding {
             Encoding::Utf8 => text.into_owned().into_bytes(),
-            Encoding::Utf8Bom => [b"\xef\xbb\xbf".as_slice(), text.as_bytes()].concat(),
-            Encoding::Utf16Le => [
-                vec![0xff, 0xfe],
-                text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
-            ]
-            .concat(),
-            Encoding::Utf16Be => [
-                vec![0xfe, 0xff],
-                text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
-            ]
-            .concat(),
+            Encoding::Utf8Bom => {
+                let mut bytes = Vec::with_capacity(3 + text.len());
+                bytes.extend_from_slice(b"\xef\xbb\xbf");
+                bytes.extend_from_slice(text.as_bytes());
+                bytes
+            }
+            Encoding::Utf16Le | Encoding::Utf16Be => {
+                let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+                let (bom, little_endian) = if self.encoding == Encoding::Utf16Le {
+                    (&[0xff, 0xfe][..], true)
+                } else {
+                    (&[0xfe, 0xff][..], false)
+                };
+                bytes.extend_from_slice(bom);
+                for unit in text.encode_utf16() {
+                    if little_endian {
+                        bytes.extend_from_slice(&unit.to_le_bytes());
+                    } else {
+                        bytes.extend_from_slice(&unit.to_be_bytes());
+                    }
+                }
+                bytes
+            }
             Encoding::Gb18030 => {
                 let (bytes, _, had_errors) = encoding_rs::GB18030.encode(&text);
                 if had_errors
@@ -322,7 +358,7 @@ mod tests {
             assert_eq!(text.body, "中文\n");
             assert_eq!(text.encode(&text.body)?, raw);
             assert_eq!(text.encode_utf8(&text.body), "中文\n".as_bytes());
-            assert_eq!(Encoding::from_str(encoding.as_str()), encoding);
+            assert_eq!(Encoding::from_str(encoding.as_str())?, encoding);
         }
         Ok(())
     }
@@ -387,5 +423,21 @@ mod tests {
         assert_eq!(text.body, "\u{feff}hello\nworld");
         assert_eq!(text.encode(&text.body)?, raw);
         Ok(())
+    }
+
+    #[test]
+    fn search_decode_borrows_utf8_and_normalizes_line_endings() -> Result<()> {
+        let plain = b"plain\ntext";
+        let decoded = Text::decode_for_search(plain)?;
+        assert!(matches!(decoded, Cow::Borrowed(_)));
+        assert_eq!(decoded, "plain\ntext");
+        assert_eq!(Text::decode_for_search(b"a\r\nb\rc\n")?, "a\nb\nc\n");
+        assert_eq!(Text::decode_for_search(b"\xff\xfeN\0")?, "N");
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_persisted_encoding_is_an_error() {
+        assert!(Encoding::from_str("legacy-unknown").is_err());
     }
 }

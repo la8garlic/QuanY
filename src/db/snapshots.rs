@@ -42,15 +42,12 @@ pub fn insert(
 }
 
 pub fn list(db: &Connection) -> rusqlite::Result<Vec<LayoutSnapshotSummary>> {
-    let mut statement = db.prepare(
-        "SELECT id,name,kind,created,payload FROM layout_snapshots ORDER BY created DESC,id DESC",
+    let mut statement = db.prepare_cached(
+        "SELECT id,name,kind,created,json_array_length(payload) FROM layout_snapshots ORDER BY created DESC,id DESC",
     )?;
     let rows = statement
         .query_map([], |row| {
-            let payload: String = row.get(4)?;
-            let windows = serde_json::from_str::<Vec<serde_json::Value>>(&payload)
-                .map(|layouts| layouts.len())
-                .unwrap_or(0);
+            let windows: usize = row.get(4)?;
             Ok(LayoutSnapshotSummary {
                 id: row.get(0)?,
                 name: row.get(1)?,

@@ -1,5 +1,5 @@
 use crate::{error::Result, tracking::TrackedFiles};
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
@@ -9,6 +9,8 @@ use std::{
 
 pub struct Library {
     session: Mutex<Session>,
+    reader: Mutex<Option<Connection>>,
+    db_path: PathBuf,
     _writer: File,
 }
 
@@ -65,18 +67,37 @@ impl Library {
         // Refuse a library written by a newer build before any pragma or schema statement can
         // touch it, so "nothing was written" is literally true.
         refuse_newer_library(read_schema_version(&db)?)?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-16384; PRAGMA temp_store=MEMORY;")?;
         set_journal_mode(&db, "wal")?;
         db.execute_batch("PRAGMA synchronous=NORMAL;")?;
         db.set_transaction_behavior(TransactionBehavior::Immediate);
         initialize(&mut db, &db_path, default_folder)?;
+        let reader = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        reader.execute_batch(
+            "PRAGMA busy_timeout=5000; PRAGMA cache_size=-16384; PRAGMA temp_store=MEMORY;",
+        )?;
         Ok(Self {
             session: Mutex::new(Session {
                 db,
                 tracked: TrackedFiles::default(),
             }),
+            reader: Mutex::new(Some(reader)),
+            db_path,
             _writer: writer,
         })
+    }
+
+    /// Run a read-only query on a separate WAL connection, independently of the writer lock.
+    pub fn access_read<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let reader = self
+            .reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        operation(
+            reader
+                .as_ref()
+                .ok_or("The read-only library connection is unavailable")?,
+        )
     }
 
     pub fn access<T>(&self, operation: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
@@ -116,9 +137,25 @@ impl Library {
     }
 
     pub fn set_wal(&self, enabled: bool) -> Result<()> {
-        self.access(|Session { db, .. }| {
+        let mut reader = self
+            .reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(
+            reader
+                .take()
+                .ok_or("The read-only library connection is unavailable")?,
+        );
+        let result = self.access(|Session { db, .. }| {
             set_journal_mode(db, if enabled { "wal" } else { "delete" })
-        })
+        });
+        let replacement =
+            Connection::open_with_flags(&self.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        replacement.execute_batch(
+            "PRAGMA busy_timeout=5000; PRAGMA cache_size=-16384; PRAGMA temp_store=MEMORY;",
+        )?;
+        *reader = Some(replacement);
+        result
     }
 
     /// Apply one staged batch. The version check and the chunk bookkeeping live in
@@ -393,6 +430,19 @@ fn initialize(db: &mut Connection, db_path: &Path, default_folder: &Path) -> Res
     } else {
         migrate(db, db_path, version)?;
     }
+    let has_prefs: bool =
+        db.query_row("SELECT count(*)=10 FROM prefs WHERE key IN ('default_folder','language','ui_scale','restore_session','close_to_tray','silent_empty_draft','margin_outline','suppress_default_app_hint','daily_word_goal','recent_documents')", [], |row| {
+            row.get(0)
+        })?;
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS documents_pending ON documents(pending) WHERE pending=1;
+         CREATE INDEX IF NOT EXISTS documents_modified ON documents(modified DESC,id DESC);
+         CREATE INDEX IF NOT EXISTS window_tabs_window_doc_readonly ON window_tabs(window_id,doc_id,read_only);
+         CREATE INDEX IF NOT EXISTS revisions_doc_pinned_seq ON revisions(doc_id,pinned,seq DESC);",
+    )?;
+    if version == SCHEMA_VERSION && has_prefs {
+        return Ok(());
+    }
     let tx = db.transaction()?;
     for (key, value) in [
         ("default_folder", serde_json::to_value(default_folder)?),
@@ -501,6 +551,31 @@ mod tests {
             assert_eq!(db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, u32>(0))?, 1);
             Ok(())
         })
+    }
+
+    #[test]
+    fn read_only_connection_observes_committed_writer_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path(), dir.path())?;
+        let before = library.access_read(|db| {
+            Ok(db.query_row("SELECT count(*) FROM documents", [], |row| {
+                row.get::<_, i64>(0)
+            })?)
+        })?;
+        library.access(|Session { db, .. }| {
+            insert_scratch(db)?;
+            Ok(())
+        })?;
+        let after = library.access_read(|db| {
+            assert!(db
+                .execute("INSERT INTO documents(body,modified) VALUES('',0)", [])
+                .is_err());
+            Ok(db.query_row("SELECT count(*) FROM documents", [], |row| {
+                row.get::<_, i64>(0)
+            })?)
+        })?;
+        assert_eq!((before, after), (0, 1));
+        Ok(())
     }
 
     /// A library left behind by an older build is not migrated: it is rebuilt as a clean library

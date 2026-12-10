@@ -95,7 +95,7 @@ pub fn latest_seq(db: &Connection, id: i64) -> rusqlite::Result<Option<i64>> {
 }
 
 pub fn list(db: &Connection, id: i64) -> rusqlite::Result<Vec<Revision>> {
-    let mut statement = db.prepare(
+    let mut statement = db.prepare_cached(
         "SELECT seq,written,created,label,source,pinned FROM revisions WHERE doc_id=?1 ORDER BY seq DESC",
     )?;
     let revisions = statement

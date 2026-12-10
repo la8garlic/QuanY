@@ -355,146 +355,175 @@ fn run(app: &AppHandle, receive: mpsc::Receiver<Request>, watch: Arc<DocumentWat
             };
             request = next;
         }
+        if paths.len() > 512 {
+            rescan = true;
+            paths.clear();
+        } else {
+            let unique: HashSet<_> = paths.drain(..).collect();
+            paths.extend(unique);
+        }
         if app.state::<Coordinator>().writes_blocked() {
-            return;
+            let send = watch.send.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(IDLE_BACKOFF).await;
+                let _ = send.send(Request::Rescan);
+            });
+            continue;
         }
         let library = app.state::<Library>();
-        let result = library.access(|Session { db, tracked }| {
-            if app.state::<Coordinator>().writes_blocked() {
-                return Ok(());
-            }
-            let current = documents::open_documents(db)?;
-            stamps.retain(|id, _| current.contains_key(id));
-            watch
-                .conflicts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|id, _| current.contains_key(id));
-            let mut focused = HashSet::new();
-            if app.state::<Coordinator>().ensure_idle().is_err() {
-                if app.state::<Coordinator>().writes_blocked() {
-                    return Ok(());
-                }
-                // Keep the established `previous` mapping: dropping it would force a full
-                // disk comparison of every open document once the round ends. Replay the
-                // whole batch after a longer backoff so nothing is lost either.
-                let send = watch.send.clone();
-                let pending = std::mem::take(&mut paths);
-                let pending_focus = std::mem::take(&mut focus);
-                let pending_retries = std::mem::take(&mut retries);
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(IDLE_BACKOFF).await;
-                    let _ = send.send(if rescan {
-                        Request::Rescan
-                    } else {
-                        Request::Sync
-                    });
-                    if !pending.is_empty() {
-                        let _ = send.send(Request::Paths(pending));
+        let result = library
+            .access_read(|db| Ok(documents::open_documents(db)?))
+            .and_then(|current| {
+                library.access(|Session { db, tracked }| {
+                    if app.state::<Coordinator>().writes_blocked() {
+                        return Ok(());
                     }
-                    for window in pending_focus {
-                        let _ = send.send(Request::Focus(window));
+                    stamps.retain(|id, _| current.contains_key(id));
+                    watch
+                        .conflicts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .retain(|id, _| current.contains_key(id));
+                    let mut focused = HashSet::new();
+                    if app.state::<Coordinator>().ensure_idle().is_err() {
+                        if app.state::<Coordinator>().writes_blocked() {
+                            let send = watch.send.clone();
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(IDLE_BACKOFF).await;
+                                let _ = send.send(Request::Rescan);
+                            });
+                            return Ok(());
+                        }
+                        // Keep the established `previous` mapping: dropping it would force a full
+                        // disk comparison of every open document once the round ends. Replay the
+                        // whole batch after a longer backoff so nothing is lost either.
+                        let send = watch.send.clone();
+                        let pending = std::mem::take(&mut paths);
+                        let pending_focus = std::mem::take(&mut focus);
+                        let pending_retries = std::mem::take(&mut retries);
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(IDLE_BACKOFF).await;
+                            let _ = send.send(if rescan {
+                                Request::Rescan
+                            } else {
+                                Request::Sync
+                            });
+                            if !pending.is_empty() {
+                                let _ = send.send(Request::Paths(pending));
+                            }
+                            for window in pending_focus {
+                                let _ = send.send(Request::Focus(window));
+                            }
+                            for (id, attempt) in pending_retries {
+                                let _ = send.send(Request::Retry(id, attempt));
+                            }
+                        });
+                        return Ok(());
                     }
-                    for (id, attempt) in pending_retries {
-                        let _ = send.send(Request::Retry(id, attempt));
+                    for window in focus {
+                        if let Some(layout) = crate::windows::session::find(db, &window)? {
+                            focused.extend(layout.tabs.into_iter().map(|tab| tab.doc_id));
+                        }
                     }
-                });
-                return Ok(());
-            }
-            for window in focus {
-                if let Some(layout) = crate::windows::session::find(db, &window)? {
-                    focused.extend(layout.tabs.into_iter().map(|tab| tab.doc_id));
-                }
-            }
-            for (&id, path) in &current {
-                let changed = event_touches_document(&paths, path);
-                let retrying = retries.contains_key(&id);
-                let path_changed = sync && previous.get(&id) != Some(path);
-                if focused.contains(&id) && !changed && !retrying && !path_changed && !rescan {
-                    let current_stamp = files::disk_stamp(path).ok();
-                    if should_skip_focus_check(
-                        changed,
-                        retrying,
-                        watch.conflict(id).is_some(),
-                        stamps.get(&id),
-                        path,
-                        current_stamp,
-                    ) {
-                        continue;
-                    }
-                }
-                if focused.contains(&id) || changed || retrying || path_changed || rescan {
-                    let effect = files::check_disk(db, tracked, id, false);
-                    let summary = storage::document_summary(db, id)?;
-                    if summary.path.as_deref().map(Path::new) != Some(path) {
-                        emit_metadata(app, db, &summary)?;
-                    }
-                    let active_path = summary
-                        .path
-                        .as_deref()
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| path.clone());
-                    match effect {
-                        Ok(DiskCheck::Reloaded(version)) => {
-                            watch.clear(app, db, id)?;
-                            emit_document_reload(app, db, id, version)?;
-                            if let Ok(stamp) = files::disk_stamp(&active_path) {
-                                stamps.insert(id, (active_path, stamp));
+                    for (&id, path) in &current {
+                        let changed = event_touches_document(&paths, path);
+                        let retrying = retries.contains_key(&id);
+                        let path_changed = sync && previous.get(&id) != Some(path);
+                        if focused.contains(&id)
+                            && !changed
+                            && !retrying
+                            && !path_changed
+                            && !rescan
+                        {
+                            let current_stamp = files::disk_stamp(path).ok();
+                            if should_skip_focus_check(
+                                changed,
+                                retrying,
+                                watch.conflict(id).is_some(),
+                                stamps.get(&id),
+                                path,
+                                current_stamp,
+                            ) {
+                                continue;
                             }
                         }
-                        Ok(DiskCheck::Conflict(conflict)) => {
-                            stamps.remove(&id);
-                            watch.set(app, db, conflict)?
-                        }
-                        Ok(DiskCheck::Unchanged) if files::has_external_hold(db, id)? => {
-                            stamps.remove(&id);
-                            watch.set(app, db, ExternalConflict::changed(id, path.clone()))?;
-                        }
-                        Ok(DiskCheck::Unchanged) if watch.conflict(id).is_some() => {
-                            watch.clear(app, db, id)?;
-                            if let Ok(stamp) = files::disk_stamp(&active_path) {
-                                stamps.insert(id, (active_path, stamp));
+                        if focused.contains(&id) || changed || retrying || path_changed || rescan {
+                            let effect = files::check_disk(db, tracked, id, false);
+                            let summary = storage::document_summary(db, id)?;
+                            if summary.path.as_deref().map(Path::new) != Some(path) {
+                                emit_metadata(app, db, &summary)?;
                             }
-                        }
-                        Ok(DiskCheck::Unchanged) => {
-                            if let Ok(stamp) = files::disk_stamp(&active_path) {
-                                stamps.insert(id, (active_path, stamp));
+                            let active_path = summary
+                                .path
+                                .as_deref()
+                                .map(PathBuf::from)
+                                .unwrap_or_else(|| path.clone());
+                            match effect {
+                                Ok(DiskCheck::Reloaded(version)) => {
+                                    watch.clear(app, db, id)?;
+                                    emit_document_reload(app, db, id, version)?;
+                                    if let Ok(stamp) = files::disk_stamp(&active_path) {
+                                        stamps.insert(id, (active_path, stamp));
+                                    }
+                                }
+                                Ok(DiskCheck::Conflict(conflict)) => {
+                                    stamps.remove(&id);
+                                    watch.set(app, db, conflict)?
+                                }
+                                Ok(DiskCheck::Unchanged) if files::has_external_hold(db, id)? => {
+                                    stamps.remove(&id);
+                                    watch.set(
+                                        app,
+                                        db,
+                                        ExternalConflict::changed(id, path.clone()),
+                                    )?;
+                                }
+                                Ok(DiskCheck::Unchanged) if watch.conflict(id).is_some() => {
+                                    watch.clear(app, db, id)?;
+                                    if let Ok(stamp) = files::disk_stamp(&active_path) {
+                                        stamps.insert(id, (active_path, stamp));
+                                    }
+                                }
+                                Ok(DiskCheck::Unchanged) => {
+                                    if let Ok(stamp) = files::disk_stamp(&active_path) {
+                                        stamps.insert(id, (active_path, stamp));
+                                    }
+                                }
+                                Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
+                                    stamps.remove(&id);
+                                    let next = retries.get(&id).copied().unwrap_or(0) + 1;
+                                    if next <= 3 && !app.state::<Coordinator>().writes_blocked() {
+                                        let send = watch.send.clone();
+                                        tauri::async_runtime::spawn(async move {
+                                            tokio::time::sleep(Duration::from_millis(250)).await;
+                                            let _ = send.send(Request::Retry(id, next));
+                                        });
+                                    }
+                                }
+                                Err(error) => {
+                                    stamps.remove(&id);
+                                    eprintln!("Checking open document {}: {error}", path.display())
+                                }
                             }
-                        }
-                        Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
-                            stamps.remove(&id);
-                            let next = retries.get(&id).copied().unwrap_or(0) + 1;
-                            if next <= 3 && !app.state::<Coordinator>().writes_blocked() {
-                                let send = watch.send.clone();
-                                tauri::async_runtime::spawn(async move {
-                                    tokio::time::sleep(Duration::from_millis(250)).await;
-                                    let _ = send.send(Request::Retry(id, next));
-                                });
-                            }
-                        }
-                        Err(error) => {
-                            stamps.remove(&id);
-                            eprintln!("Checking open document {}: {error}", path.display())
                         }
                     }
-                }
-            }
-            let current = crate::db::documents::open_documents(db)?;
-            let parents: HashSet<_> = current
-                .values()
-                .filter_map(|path| path.parent().map(Path::to_owned))
-                .collect();
-            let recreated = watch
-                .watcher
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .sync_watches(&parents);
-            if recreated {
-                let _ = watch.send.send(Request::Rescan);
-            }
-            previous = current;
-            Ok(())
-        });
+                    let current = crate::db::documents::open_documents(db)?;
+                    let parents: HashSet<_> = current
+                        .values()
+                        .filter_map(|path| path.parent().map(Path::to_owned))
+                        .collect();
+                    let recreated = watch
+                        .watcher
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .sync_watches(&parents);
+                    if recreated {
+                        let _ = watch.send.send(Request::Rescan);
+                    }
+                    previous = current;
+                    Ok(())
+                })
+            });
         if let Err(error) = result {
             eprintln!("Checking open documents: {error}");
         }

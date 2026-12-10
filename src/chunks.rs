@@ -5,14 +5,14 @@ use rusqlite::{params, Connection};
 
 /// 每个基稿只读取一次，避免许多离散修改让 SQLite 为每段重复截取大 BLOB。
 pub fn read_body(db: &Connection, id: i64) -> Result<String> {
-    let mut source = db.prepare("SELECT body FROM documents WHERE id=?1")?;
+    let mut source = db.prepare_cached("SELECT body FROM documents WHERE id=?1")?;
     let mut rows = source.query([id])?;
     let base = rows
         .next()?
         .ok_or(rusqlite::Error::QueryReturnedNoRows)?
         .get_ref(0)?
         .as_str()?;
-    let mut pieces = db.prepare(
+    let mut pieces = db.prepare_cached(
         "SELECT start_byte,keep_bytes,addition FROM draft_pieces WHERE doc_id=?1 ORDER BY part",
     )?;
     let mut rows = pieces.query([id])?;
@@ -57,7 +57,7 @@ pub fn apply(db: &Connection, id: i64, expected: usize, edits: &[Edit]) -> Resul
         replace_body(db, id, &merged)?;
         merged
     } else {
-        let mut source = db.prepare("SELECT body FROM documents WHERE id=?1")?;
+        let mut source = db.prepare_cached("SELECT body FROM documents WHERE id=?1")?;
         let mut rows = source.query([id])?;
         let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         row.get_ref(0)?.as_str()?.to_owned()
@@ -65,7 +65,7 @@ pub fn apply(db: &Connection, id: i64, expected: usize, edits: &[Edit]) -> Resul
     if base.encode_utf16().count() != expected {
         return Err("Draft length changed. Reopen the recovery copy.".into());
     }
-    let mut add = db.prepare(
+    let mut add = db.prepare_cached(
         "INSERT INTO draft_pieces(doc_id,part,start_byte,keep_bytes,addition) VALUES(?1,?2,?3,?4,?5)",
     )?;
     let mut units = 0;

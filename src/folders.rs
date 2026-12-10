@@ -618,25 +618,28 @@ pub fn search_folder_with_options(
             continue;
         }
         let path = root.join(&relative);
+        let mut raw = Vec::new();
         let body: Cow<'_, str> = match overrides.get(&override_key(&relative)) {
             Some(pending) => Cow::Borrowed(pending.as_str()),
             None => {
-                let read = || -> Result<Option<Text>> {
+                let mut read = || -> Result<bool> {
                     let file = fs::File::open(&path)?;
                     if file.metadata()?.len() > MAX_FILE_BYTES {
-                        return Ok(None);
+                        return Ok(false);
                     }
                     // Bound the read even when an external writer grows the file after metadata.
-                    let mut bytes = Vec::new();
-                    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-                    if bytes.len() as u64 > MAX_FILE_BYTES {
-                        return Ok(None);
-                    }
-                    Ok(Some(Text::read(&bytes)?))
+                    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut raw)?;
+                    Ok(raw.len() as u64 <= MAX_FILE_BYTES)
                 };
                 match read() {
-                    Ok(Some(text)) => Cow::Owned(text.body),
-                    Ok(None) => {
+                    Ok(true) => match Text::decode_for_search(&raw) {
+                        Ok(text) => text,
+                        Err(error) => {
+                            result.errors.push(format!("{}: {error}", path.display()));
+                            continue;
+                        }
+                    },
+                    Ok(false) => {
                         result.skipped_large += 1;
                         continue;
                     }

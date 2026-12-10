@@ -29,6 +29,8 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+const MAX_DOCUMENT_BYTES: u64 = 20 * 1024 * 1024;
+
 pub struct OpenedFile {
     pub id: i64,
     pub reloaded_version: Option<u64>,
@@ -41,10 +43,8 @@ pub fn open_disk_file(
 ) -> Result<OpenedFile> {
     format::ensure_supported_extension(path)?;
     let path = dunce::canonicalize(path)?;
-    tracked.resolve_all(db)?;
     let mut file = File::open(&path)?;
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)?;
+    let raw = read_bounded(&mut file)?;
     let existing = documents::find_linked(db, &path)?;
     let tx = db.transaction()?;
     let (id, reloaded_version) = match existing {
@@ -55,9 +55,9 @@ pub fn open_disk_file(
         }) if baseline != raw => (id, Some(reload(&tx, id, &raw, false)?)),
         Some(linked) => (linked.id, None),
         None => {
-            let text = Text::read(&raw)?;
+            let decoded = Text::read(&raw)?;
             (
-                documents::insert_linked(&tx, &path, &raw, text.encoding, &text.body)?,
+                documents::insert_linked(&tx, &path, &raw, decoded.encoding, &decoded.body)?,
                 None,
             )
         }
@@ -211,8 +211,7 @@ fn write_document(
             }
             result => result?,
         };
-        let mut disk = Vec::new();
-        original.read_to_end(&mut disk)?;
+        let disk = read_bounded(&mut original)?;
         if tracked
             .resolve(db, id)?
             .as_deref()
@@ -338,11 +337,30 @@ fn open_for_read(path: &Path) -> io::Result<File> {
     File::options().read(true).share_mode(1 | 4).open(path)
 }
 
+fn read_bounded(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_DOCUMENT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The document exceeds the 20 MiB size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
 fn read_disk(path: &Path) -> io::Result<(File, Vec<u8>)> {
     let read = || -> io::Result<(File, Vec<u8>)> {
         let mut file = open_for_read(path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        if file.metadata()?.len() > MAX_DOCUMENT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The document exceeds the 20 MiB size limit",
+            ));
+        }
+        let bytes = read_bounded(&mut file)?;
         Ok((file, bytes))
     };
     match read() {
@@ -575,10 +593,17 @@ pub fn delete_document_permanently(
         } else {
             None
         };
-        if let Err(error) = fs::remove_file(&parked) {
+        if let Err(error) = tx.commit() {
             return restore_parked_file(&parked, &path, restore_attrs, temporary, error.into());
         }
-        tx.commit()?;
+        if let Err(error) = fs::remove_file(&parked) {
+            let preserved = temporary.keep();
+            return Err(format!(
+                "The document was removed from the library, but its parked file remains at {}: {error}",
+                preserved.display()
+            )
+            .into());
+        }
         let _ = temporary.close();
     }
     tracked.untrack(id);
@@ -1417,7 +1442,14 @@ pub fn adopt_scratch_assets(
         if !is_asset_file_name(&name) {
             continue;
         }
-        let bytes = fs::read(&source_path)?;
+        if entry_meta.len() > MAX_DOCUMENT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The document asset exceeds the 20 MiB size limit",
+            )
+            .into());
+        }
+        let bytes = read_bounded(&mut File::open(&source_path)?)?;
         let mut attempt = 1u32;
         let mut candidate_name = name.clone();
         let mut renamed_to = None;
