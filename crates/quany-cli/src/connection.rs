@@ -1,6 +1,6 @@
 use quany_protocol::{
-    AgentCommand, BridgeEvent, EventTopic, Failure, Manifest, Request, Response, FRAME_LIMIT,
-    MANIFEST, PIPE_PREFIX, VERSION,
+    is_unc_path, AgentCommand, BridgeEvent, EventTopic, Failure, Manifest, Request, Response,
+    APP_IDENTIFIER, DEV_DATA_DIR, FRAME_LIMIT, MANIFEST, PIPE_PREFIX, REPO_MARKERS, VERSION,
 };
 use serde_json::Value;
 use std::{
@@ -11,13 +11,21 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
 
-const INSTALLED_ID: &str = "cn.quany.writer";
 const BACKOFF: Duration = Duration::from_millis(35);
+const PIPE_BUSY_BACKOFF: Duration = Duration::from_millis(10);
+const PIPE_BUSY_BACKOFF_MAX: Duration = Duration::from_millis(80);
+const MAX_BOUNDED_WORKERS: usize = 8;
+static BOUNDED_WORKERS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+const INSTALLED_ID: &str = APP_IDENTIFIER;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
@@ -79,10 +87,14 @@ fn io_error(error: io::Error) -> Failure {
 
 fn repo_root(cwd: &Path) -> Option<&Path> {
     cwd.ancestors().find(|path| {
-        path.join(".git").exists()
-            && path.join("Cargo.toml").is_file()
-            && path.join("tauri.conf.json").is_file()
-            && path.join("ui/index.html").is_file()
+        REPO_MARKERS.iter().all(|marker| {
+            let marker = path.join(marker);
+            if marker.file_name().is_some_and(|name| name == ".git") {
+                marker.exists()
+            } else {
+                marker.is_file()
+            }
+        })
     })
 }
 
@@ -132,7 +144,7 @@ fn profiles(
             let index = profiles.len();
             profiles.push(Profile {
                 mode: Mode::Dev,
-                data: repo.join(".quany-dev/data"),
+                data: repo.join(DEV_DATA_DIR).join("data"),
                 gui: dev_gui,
             });
             index
@@ -143,7 +155,7 @@ fn profiles(
             let index = profiles.len();
             profiles.push(Profile {
                 mode: Mode::Installed,
-                data: local.join(INSTALLED_ID),
+                data: local.join(APP_IDENTIFIER),
                 gui: installed_gui,
             });
             index
@@ -227,6 +239,7 @@ fn connect(
             ),
         );
     }
+    let mut backoff = PIPE_BUSY_BACKOFF;
     loop {
         match OpenOptions::new().read(true).write(true).open(&info.pipe) {
             Ok(pipe) if info.protocol_version == VERSION => return Ok(Some((pipe, info))),
@@ -236,7 +249,10 @@ fn connect(
                     "QuanY and the CLI use different bridge versions",
                 ))
             }
-            Err(error) if error.raw_os_error() == Some(231) => pause(started, limit)?,
+            Err(error) if error.raw_os_error() == Some(231) => {
+                pause_for(started, limit, backoff)?;
+                backoff = (backoff * 2).min(PIPE_BUSY_BACKOFF_MAX);
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(io_error(error)),
         }
@@ -244,11 +260,15 @@ fn connect(
 }
 
 fn pause(started: Instant, limit: Duration) -> Result<(), Failure> {
+    pause_for(started, limit, BACKOFF)
+}
+
+fn pause_for(started: Instant, limit: Duration, duration: Duration) -> Result<(), Failure> {
     let remaining = limit.saturating_sub(started.elapsed());
     if remaining.is_zero() {
         return Err(timeout());
     }
-    thread::sleep(remaining.min(BACKOFF));
+    thread::sleep(remaining.min(duration));
     Ok(())
 }
 
@@ -295,6 +315,12 @@ fn discover(workspace: Option<PathBuf>, dev: bool) -> Result<(Instant, Discovery
         .map(std::path::absolute)
         .transpose()
         .map_err(io_error)?;
+    if workspace.as_deref().is_some_and(is_unc_path) {
+        return Err(Failure::new(
+            "invalid_request",
+            "Workspace path must not use a UNC or device namespace",
+        ));
+    }
     let cli = fs::canonicalize(env::current_exe().map_err(io_error)?).map_err(io_error)?;
     let cwd = env::current_dir().map_err(io_error)?;
     let discovery = profiles(
@@ -382,10 +408,12 @@ pub fn request_bounded(
     limit: Duration,
     command: AgentCommand,
 ) -> Result<Value, Failure> {
+    let permit = reserve_bounded_worker()?;
     let (send, receive) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("quany-request".into())
         .spawn(move || {
+            let _permit = permit;
             let _ = send.send(request(workspace, dev, limit, command));
         })
         .map_err(io_error)?;
@@ -395,6 +423,35 @@ pub fn request_bounded(
             Failure::new("io_error", "QuanY request worker stopped")
         }
     })?
+}
+
+struct BoundedWorkerPermit;
+
+impl Drop for BoundedWorkerPermit {
+    fn drop(&mut self) {
+        BOUNDED_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn reserve_bounded_worker() -> Result<BoundedWorkerPermit, Failure> {
+    let mut active = BOUNDED_WORKERS.load(Ordering::Acquire);
+    loop {
+        if active >= MAX_BOUNDED_WORKERS {
+            return Err(Failure::new(
+                "busy",
+                "Too many timed-out QuanY requests are still completing",
+            ));
+        }
+        match BOUNDED_WORKERS.compare_exchange_weak(
+            active,
+            active + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Ok(BoundedWorkerPermit),
+            Err(current) => active = current,
+        }
+    }
 }
 
 /// A live event stream. Unlike [`request`], subscribing never starts the GUI: a watcher has

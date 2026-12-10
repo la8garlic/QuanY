@@ -1,4 +1,5 @@
 use crate::language::tr;
+use quany_protocol::{APP_IDENTIFIER, DEV_APP_IDENTIFIER, DEV_DATA_DIR, REPO_MARKERS};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -6,10 +7,12 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
-use tauri::{utils::config::BundleType, Manager, State, WebviewWindow};
+use tauri::{utils::config::BundleType, AppHandle, Manager, State, WebviewWindow};
 
-const INSTALLED_ID: &str = "cn.quany.writer";
-const DEV_ID: &str = "cn.quany.writer.dev";
+#[cfg(test)]
+const INSTALLED_ID: &str = APP_IDENTIFIER;
+#[cfg(test)]
+const DEV_ID: &str = DEV_APP_IDENTIFIER;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeMode {
@@ -36,7 +39,10 @@ impl RuntimeMode {
     ) -> Self {
         if let Some(path) = workspace {
             Self::Workspace(path)
-        } else if debug || identifier == DEV_ID || environment == Some(OsStr::new("dev")) {
+        } else if debug
+            || identifier == DEV_APP_IDENTIFIER
+            || environment == Some(OsStr::new("dev"))
+        {
             Self::Dev
         } else if bundle == Some(BundleType::Nsis) {
             Self::Installed
@@ -101,7 +107,7 @@ impl RuntimeProfile {
     ) -> io::Result<Self> {
         let (identifier, data_dir, default_folder) = match &mode {
             RuntimeMode::Workspace(dir) => (
-                format!("{INSTALLED_ID}.workspace"),
+                format!("{APP_IDENTIFIER}.workspace"),
                 dir.clone(),
                 dir.join("文本"),
             ),
@@ -112,22 +118,30 @@ impl RuntimeProfile {
                     .ancestors()
                     .chain(exe_dir.ancestors())
                     .find(|path| {
-                        path.join(".git").exists()
-                            && path.join("Cargo.toml").is_file()
-                            && path.join("tauri.conf.json").is_file()
-                            && path.join("ui/index.html").is_file()
+                        REPO_MARKERS.iter().all(|marker| {
+                            let marker = path.join(marker);
+                            if marker.file_name().is_some_and(|name| name == ".git") {
+                                marker.exists()
+                            } else {
+                                marker.is_file()
+                            }
+                        })
                     })
                     .map_or_else(
                         || exe_dir.join("QuanY-DevData"),
-                        |repo| repo.join(".quany-dev").join("data"),
+                        |repo| repo.join(DEV_DATA_DIR).join("data"),
                     );
-                (DEV_ID.into(), data_dir.clone(), data_dir.join("drafts"))
+                (
+                    DEV_APP_IDENTIFIER.into(),
+                    data_dir.clone(),
+                    data_dir.join("drafts"),
+                )
             }
             RuntimeMode::Installed => {
                 let (local, documents) = installed_paths()?;
                 (
-                    INSTALLED_ID.into(),
-                    local.join(INSTALLED_ID),
+                    APP_IDENTIFIER.into(),
+                    local.join(APP_IDENTIFIER),
                     documents.join("泉涌"),
                 )
             }
@@ -175,19 +189,21 @@ impl RuntimeProfile {
 }
 
 #[tauri::command]
-pub fn runtime_info(
+pub async fn runtime_info(
+    app: AppHandle,
     window: WebviewWindow,
     profile: State<'_, RuntimeProfile>,
-    library: State<'_, crate::storage::Library>,
 ) -> Result<RuntimeInfo, String> {
     crate::windows::require_app_window(&window)?;
-    let default_folder = library
-        .access(|session| crate::storage::pref(&session.db, "default_folder"))
-        .map_err(|error| error.to_string())?;
+    let profile = profile.inner().clone();
+    let default_folder = crate::events::emit::with_library(app, |_, _, session| {
+        crate::storage::pref(&session.db, "default_folder")
+    })
+    .await?;
     Ok(RuntimeInfo {
         mode: profile.mode.as_str().into(),
         version: window.package_info().version.to_string(),
-        data_dir: profile.data_dir.clone(),
+        data_dir: profile.data_dir,
         default_folder,
         capabilities: profile.capabilities,
     })

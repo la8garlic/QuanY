@@ -1,12 +1,50 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const VERSION: u32 = 1;
 pub const MANIFEST: &str = "agent-bridge.json";
 pub const PIPE_PREFIX: &str = r"\\.\pipe\quany-bridge-";
 pub const BODY_LIMIT: usize = 4 * 1024 * 1024;
 pub const FRAME_LIMIT: usize = 24 * 1024 * 1024 + 65536;
+pub const APP_IDENTIFIER: &str = "cn.quany.writer";
+pub const DEV_APP_IDENTIFIER: &str = "cn.quany.writer.dev";
+pub const DEV_DATA_DIR: &str = ".quany-dev";
+pub const REPO_MARKERS: &[&str] = &[".git", "Cargo.toml", "tauri.conf.json", "ui/index.html"];
+
+/// Validate the shared source slug used by status slots and agent-authored edits.
+pub fn valid_source(source: &str) -> bool {
+    let mut bytes = source.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && source.len() <= 32
+        && bytes.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+        })
+}
+
+/// Identify network UNC and device namespace paths while allowing local verbatim drive paths.
+pub fn is_unc_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let normalized = text.replace('/', "\\");
+    let lower = normalized.to_ascii_lowercase();
+    if let Some(remainder) = lower.strip_prefix(r"\\?\") {
+        if remainder.starts_with("unc\\") {
+            return true;
+        }
+        let bytes = remainder.as_bytes();
+        return !(bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\');
+    }
+    if lower.starts_with(r"\\.\") {
+        return true;
+    }
+    normalized.starts_with(r"\\")
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Manifest {

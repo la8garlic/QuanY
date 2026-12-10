@@ -8,9 +8,9 @@ use super::{
     boolean_argument, integer_argument, positive_argument, pretty, required_integer,
     required_string, string_argument, string_array, BridgeClient, McpOptions, RpcError, Session,
 };
-use quany_protocol::{AgentCommand, Failure, PatchEdit, Target, BODY_LIMIT};
+use quany_protocol::{is_unc_path, AgentCommand, Failure, PatchEdit, Target, BODY_LIMIT};
 use serde_json::{json, Value};
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::{Path, PathBuf};
 
 const OVERVIEW: &str = "get_workspace_overview";
 const READ: &str = "read_document";
@@ -586,7 +586,15 @@ fn document_target(args: &Value, allow_active: bool) -> Result<Target, RpcError>
         (Some(_), None) => Err(RpcError::invalid_params(
             "'doc_id' must be a positive integer",
         )),
-        (None, Some(path)) => Ok(Target::Path(resolve_path(&path, "path")?)),
+        (None, Some(path)) => {
+            let resolved = resolve_path(&path, "path")?;
+            if is_network_path(&path, &resolved) {
+                return Err(RpcError::invalid_params(
+                    "'path' must not be a UNC network path",
+                ));
+            }
+            Ok(Target::Path(resolved))
+        }
         (None, None) if allow_active => Ok(Target::Active),
         (None, None) => Err(RpcError::invalid_params("A document selector is required")),
     }
@@ -770,6 +778,12 @@ fn search<C: BridgeClient>(args: &Value, client: &C) -> Result<(String, Value), 
     let path = string_argument(args, "path")?;
     let active = boolean_argument(args, "active_document")?.unwrap_or(false);
     let window = string_argument(args, "window_id")?;
+    if window
+        .as_deref()
+        .is_some_and(|value| value.trim().is_empty())
+    {
+        return Err(RpcError::invalid_params("'window_id' must not be empty").into());
+    }
     let max_hits = positive_argument(args, "max_hits")?;
     let selectors = u8::from(doc_id.is_some()) + u8::from(path.is_some()) + u8::from(active);
     if selectors > 1 {
@@ -893,13 +907,7 @@ fn patch<C: BridgeClient>(
     session: &Session,
     client: &C,
 ) -> Result<(String, Value), ToolError> {
-    let target = match integer_argument(args, "doc_id")? {
-        Some(id) if id >= 1 => Target::Doc(id),
-        Some(_) => {
-            return Err(RpcError::invalid_params("'doc_id' must be a positive integer").into())
-        }
-        None => Target::Active,
-    };
+    let target = optional_doc_target(args)?;
     let base_version = required_integer(args, "base_version")?;
     if base_version < 0 {
         return Err(RpcError::invalid_params("'base_version' must not be negative").into());
@@ -967,13 +975,7 @@ fn write_document<C: BridgeClient>(
     session: &Session,
     client: &C,
 ) -> Result<(String, Value), ToolError> {
-    let target = match integer_argument(args, "doc_id")? {
-        Some(id) if id >= 1 => Target::Doc(id),
-        Some(_) => {
-            return Err(RpcError::invalid_params("'doc_id' must be a positive integer").into())
-        }
-        None => Target::Active,
-    };
+    let target = optional_doc_target(args)?;
     let base_version = required_integer(args, "base_version")?;
     if base_version < 0 {
         return Err(RpcError::invalid_params("'base_version' must not be negative").into());
@@ -1012,15 +1014,18 @@ fn create_draft<C: BridgeClient>(args: &Value, client: &C) -> Result<(String, Va
     Ok((text, response))
 }
 
-fn is_unc_path(raw: &str, resolved: &Path) -> bool {
-    if raw.starts_with(r"\\") || raw.starts_with("//") {
-        return true;
+fn is_network_path(raw: &str, resolved: &Path) -> bool {
+    is_unc_path(Path::new(raw)) || is_unc_path(resolved)
+}
+
+fn optional_doc_target(args: &Value) -> Result<Target, RpcError> {
+    match integer_argument(args, "doc_id")? {
+        Some(id) if id >= 1 => Ok(Target::Doc(id)),
+        Some(_) => Err(RpcError::invalid_params(
+            "'doc_id' must be a positive integer",
+        )),
+        None => Ok(Target::Active),
     }
-    matches!(
-        resolved.components().next(),
-        Some(Component::Prefix(prefix))
-            if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
-    )
 }
 
 fn open_or_focus<C: BridgeClient>(
@@ -1051,7 +1056,7 @@ fn open_or_focus<C: BridgeClient>(
         let mut absolute = Vec::with_capacity(paths.len());
         for path in &paths {
             let resolved = resolve_path(path, "paths")?;
-            if is_unc_path(path, &resolved) {
+            if is_network_path(path, &resolved) {
                 return Err(Failure::new(
                     "permission_denied",
                     format!("出于安全边界限制，MCP open_or_focus 不允许打开 UNC 网络路径：{path}"),
@@ -1140,13 +1145,7 @@ fn set_status<C: BridgeClient>(
 }
 
 fn publish<C: BridgeClient>(args: &Value, client: &C) -> Result<(String, Value), ToolError> {
-    let target = match integer_argument(args, "doc_id")? {
-        Some(id) if id >= 1 => Target::Doc(id),
-        Some(_) => {
-            return Err(RpcError::invalid_params("'doc_id' must be a positive integer").into())
-        }
-        None => Target::Active,
-    };
+    let target = optional_doc_target(args)?;
     let response = client.call(AgentCommand::Publish { target })?;
     let doc_id = field(&response, "doc_id");
     let version = field(&response, "doc_version");

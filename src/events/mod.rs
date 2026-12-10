@@ -10,6 +10,7 @@
 //! never applies backpressure, so a slow or dead subscriber can never stall an editor write.
 pub mod emit;
 
+pub(crate) use quany_protocol::valid_source;
 use quany_protocol::{BridgeEvent, Failure, StatusSlot};
 use std::{
     collections::BTreeMap,
@@ -302,18 +303,6 @@ fn sanitize(text: &str) -> String {
 
 /// One safe identifier, shared by status slots and agent-authored patch sources so both surfaces
 /// accept exactly the same slugs and nothing that could smuggle markup or a control character.
-pub(crate) fn valid_source(source: &str) -> bool {
-    let mut bytes = source.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (first.is_ascii_lowercase() || first.is_ascii_digit())
-        && source.len() <= 32
-        && bytes.all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
