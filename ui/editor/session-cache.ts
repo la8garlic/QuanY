@@ -10,7 +10,7 @@ import { t } from "../i18n";
 import { ipc, type DocId, type DocumentData, type TabId, type WindowSession } from "../ipc";
 import { capacity, maxCachedChars, type Remote, type TabSession } from "./session";
 
-interface LoadingTab { promise: Promise<TabSession>; remote: Remote[] }
+interface LoadingTab { promise: Promise<TabSession>; remote: Remote[]; generation: { value: number } }
 
 /** What the cache may ask of the pool while it loads or evicts a viewport. */
 export interface CachePort {
@@ -34,6 +34,7 @@ export class SessionCache {
   private readonly views = new Map<TabId, TabSession>();
   private readonly loading = new Map<TabId, LoadingTab>();
   private tail = Promise.resolve();
+  private activation = 0;
 
   constructor(private readonly port: CachePort) {}
 
@@ -52,18 +53,30 @@ export class SessionCache {
   }
 
   load(tabId: TabId) {
+    const generation = ++this.activation;
     const cached = this.views.get(tabId);
     if (cached) return Promise.resolve(cached);
     const current = this.loading.get(tabId);
-    if (current) return current.promise;
+    if (current) {
+      current.generation.value = generation;
+      return current.promise;
+    }
     const remote: Remote[] = [];
-    const promise = this.tail.then(async () => {
+    const activation = { value: generation };
+    const makeRoom = this.tail.then(async () => {
+      if (activation.value !== this.activation) return;
       await this.makeRoom();
+    });
+    this.tail = makeRoom.then(() => {}, () => {});
+    const promise = (async () => {
+      await makeRoom;
+      if (activation.value !== this.activation) return undefined as unknown as TabSession;
       const already = this.views.get(tabId);
       if (already) return already;
       const tab = this.port.layout()?.tabs.find(entry => entry.tab_id === tabId);
       if (!tab) throw new Error(t("标签已关闭。", "That tab is no longer open."));
       const data = await ipc.readDocument(tab.doc_id);
+      if (activation.value !== this.activation) return undefined as unknown as TabSession;
       const loadedDuringRead = this.views.get(tabId);
       if (loadedDuringRead) return loadedDuringRead;
       // A clone or a read-only toggle may have landed while the body was in flight.
@@ -81,9 +94,11 @@ export class SessionCache {
         await this.port.loaded(session, data);
       }
       return session;
-    }).finally(() => this.loading.delete(tabId));
-    this.loading.set(tabId, { promise, remote });
-    this.tail = promise.then(() => {}, () => {});
+    })().finally(() => {
+      if (this.loading.get(tabId) === loading) this.loading.delete(tabId);
+    });
+    const loading = { promise, remote, generation: activation };
+    this.loading.set(tabId, loading);
     return promise;
   }
 

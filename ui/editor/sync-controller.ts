@@ -30,6 +30,8 @@ function toEdits(changes: ChangeSet) {
 export class DocumentSyncController {
   private readonly states = new Map<TabId, SyncState>();
   private readonly locks = new Map<TabId, number>();
+  private readonly docLocks = new Map<DocId, number>();
+  private readonly missedRefreshTimers = new Map<TabId, number>();
   private readonly activeFlushes = new Map<number, DocId | null>();
 
   constructor(private readonly port: EditorPort) {}
@@ -52,7 +54,10 @@ export class DocumentSyncController {
     return false;
   }
 
-  isLocked(tabId: TabId) { return this.locks.has(tabId); }
+  isLocked(tabId: TabId) {
+    const docId = this.port.docIdOf(tabId);
+    return this.locks.has(tabId) || (docId !== null && this.docLocks.has(docId));
+  }
 
   /** Create the protocol state of a freshly loaded viewport. */
   attach(session: TabSession, data: DocumentData, remote: Remote[]) {
@@ -62,7 +67,26 @@ export class DocumentSyncController {
   detach(tabId: TabId) {
     const state = this.states.get(tabId);
     if (state) clearTimeout(state.timer);
+    const missedRefreshTimer = this.missedRefreshTimers.get(tabId);
+    if (missedRefreshTimer !== undefined) clearTimeout(missedRefreshTimer);
+    this.missedRefreshTimers.delete(tabId);
     this.states.delete(tabId);
+  }
+
+  private clearMissedRefresh(tabId: TabId, state: SyncState) {
+    const timer = this.missedRefreshTimers.get(tabId);
+    if (timer !== undefined) clearTimeout(timer);
+    this.missedRefreshTimers.delete(tabId);
+    state.missedRefresh = null;
+  }
+
+  private expireMissedRefresh(tabId: TabId, state: SyncState) {
+    const timer = this.missedRefreshTimers.get(tabId);
+    if (timer !== undefined) clearTimeout(timer);
+    this.missedRefreshTimers.set(tabId, window.setTimeout(() => {
+      this.missedRefreshTimers.delete(tabId);
+      if (this.states.get(tabId) === state) state.missedRefresh = null;
+    }, 8000));
   }
 
   dirty(tabId: TabId) {
@@ -165,7 +189,7 @@ export class DocumentSyncController {
         state.pending = batch.tail;
         state.docVersion = result.doc_version;
         state.sending = null;
-        this.port.updateMetadata({ ...session.summary, pending: true });
+        if (!session.summary.pending) this.port.updateMetadata({ ...session.summary, pending: true });
         if (batch.tail.empty) this.port.structureChanged();
       } catch (error) {
         // A batch that failed is no longer in flight. Leaving `sending` set would make
@@ -204,7 +228,10 @@ export class DocumentSyncController {
     await this.queue(session, async () => {
       await this.stage(session);
       if (!this.port.exists(session)) return;
-      if (publish) await this.writeBack(session, destination, automatic);
+      if (publish) {
+        await this.writeBack(session, destination, automatic);
+        this.clearMissedRefresh(tabId, state);
+      }
       if (!this.port.exists(session)) return;
       await ipc.bookmarkTab(tabId, this.port.place(session));
     });
@@ -255,7 +282,7 @@ export class DocumentSyncController {
     try {
       return await action();
     } finally {
-      const count = this.locks.get(tabId)! - 1;
+      const count = (this.locks.get(tabId) ?? 1) - 1;
       if (count) this.locks.set(tabId, count);
       else this.locks.delete(tabId);
       const session = this.port.sessionOf(tabId);
@@ -266,8 +293,7 @@ export class DocumentSyncController {
 
   /** Freeze every viewport of a document while a document-level action runs. */
   async withLockedDoc<T>(docId: DocId, action: () => Promise<T>) {
-    const tabIds = (this.port.layout()?.tabs ?? []).filter(tab => tab.doc_id === docId).map(tab => tab.tab_id);
-    for (const tabId of tabIds) this.locks.set(tabId, (this.locks.get(tabId) ?? 0) + 1);
+    this.docLocks.set(docId, (this.docLocks.get(docId) ?? 0) + 1);
     for (const session of this.port.sessions()) {
       if (session.docId === docId) this.port.configure(session);
     }
@@ -275,13 +301,10 @@ export class DocumentSyncController {
     try {
       return await action();
     } finally {
-      for (const tabId of tabIds) {
-        const count = this.locks.get(tabId)! - 1;
-        if (count) this.locks.set(tabId, count);
-        else this.locks.delete(tabId);
-        const session = this.port.sessionOf(tabId);
-        if (session) this.port.configure(session);
-      }
+      const count = (this.docLocks.get(docId) ?? 1) - 1;
+      if (count) this.docLocks.set(docId, count);
+      else this.docLocks.delete(docId);
+      for (const session of this.port.sessions()) if (session.docId === docId) this.port.configure(session);
       this.port.structureChanged();
     }
   }
@@ -392,7 +415,7 @@ export class DocumentSyncController {
       state.pending = snapshotDiff(body, session.editorState.doc);
       state.savedBody = body;
       state.docVersion = current.doc_version;
-      state.missedRefresh = null;
+      this.clearMissedRefresh(session.tabId, state);
       this.port.addHold(session.docId);
       this.port.externalConflict({ doc_id: session.docId, path: current.summary.path!, disk_modified: null, missing: false });
       void this.save(session.tabId, null, false).catch(error => this.port.report(error, session.docId));
@@ -409,7 +432,7 @@ export class DocumentSyncController {
         state.savedBody = body;
         state.pending = ChangeSet.empty(body.length);
         state.docVersion = current.doc_version;
-        state.missedRefresh = null;
+        this.clearMissedRefresh(session.tabId, state);
         session.scrollSnapshot = null;
         if (session.scrollPos !== null) session.scrollPos = Math.min(session.scrollPos, body.length);
         if (this.port.shown() === session) {
@@ -443,8 +466,9 @@ export class DocumentSyncController {
             tail: ChangeSet.empty(this.docOf(session).length),
             patches: [],
           };
+          this.expireMissedRefresh(session.tabId, state);
         } else {
-          state.missedRefresh = null;
+          this.clearMissedRefresh(session.tabId, state);
         }
       }
     }
@@ -459,6 +483,7 @@ export class DocumentSyncController {
       const next = state.incoming[0]!;
       const version = next.record.doc_version;
       try {
+        if (version > state.docVersion && state.missedRefresh) this.clearMissedRefresh(session.tabId, state);
         if (version > state.docVersion) {
           const meta = remoteMeta(next);
           if (next.kind === "patch" && version === state.docVersion + 1) {
@@ -499,15 +524,15 @@ export class DocumentSyncController {
                 if (missed.patches.length > 0) {
                   this.port.replayMissedRemote(session, missed.patches, missed.tail);
                 }
-                state.missedRefresh = null;
+                this.clearMissedRefresh(session.tabId, state);
               }
             } else {
               if (meta.origin !== "viewport") this.port.promoteRemoteMeta(session, meta);
-              state.missedRefresh = null;
+              this.clearMissedRefresh(session.tabId, state);
             }
           } else {
             if (meta.origin !== "viewport") this.port.promoteRemoteMeta(session, meta);
-            state.missedRefresh = null;
+            this.clearMissedRefresh(session.tabId, state);
           }
         }
       } finally {
