@@ -295,8 +295,7 @@ impl Text {
             Encoding::Utf8 => text.into_owned().into_bytes(),
             Encoding::Utf8Bom => {
                 let mut bytes = Vec::with_capacity(3 + text.len());
-                bytes.extend_from_slice(b"\xef\xbb\xbf");
-                bytes.extend_from_slice(text.as_bytes());
+                bytes.extend(b"\xef\xbb\xbf".iter().chain(text.as_bytes()).copied());
                 bytes
             }
             Encoding::Utf16Le | Encoding::Utf16Be => {
@@ -307,13 +306,13 @@ impl Text {
                     (&[0xfe, 0xff][..], false)
                 };
                 bytes.extend_from_slice(bom);
-                for unit in text.encode_utf16() {
+                bytes.extend(text.encode_utf16().flat_map(|unit| {
                     if little_endian {
-                        bytes.extend_from_slice(&unit.to_le_bytes());
+                        unit.to_le_bytes()
                     } else {
-                        bytes.extend_from_slice(&unit.to_be_bytes());
+                        unit.to_be_bytes()
                     }
-                }
+                }));
                 bytes
             }
             Encoding::Gb18030 => {

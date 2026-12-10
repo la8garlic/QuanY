@@ -98,6 +98,9 @@ fn patch_text(text: &str) -> std::result::Result<String, Failure> {
             "Patch text must not contain NUL characters",
         ));
     }
+    if !text.contains('\r') {
+        return Ok(text.to_owned());
+    }
     Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
@@ -465,7 +468,13 @@ pub fn plan_patch(text: &str, edits: &[PatchEdit]) -> std::result::Result<Planne
             "A patch carries between 1 and {MAX_PATCH_EDITS} edits"
         )));
     }
-    let index = LineIndex::new(text);
+    let has_lines = edits
+        .iter()
+        .any(|edit| matches!(edit, PatchEdit::Lines { .. }));
+    let index = has_lines.then(|| LineIndex::new(text));
+    let total = index
+        .as_ref()
+        .map_or_else(|| text.encode_utf16().count(), |index| index.total);
     let mut raw_lines = Vec::new();
     let mut planned = Vec::with_capacity(edits.len());
     for edit in edits {
@@ -476,11 +485,13 @@ pub fn plan_patch(text: &str, edits: &[PatchEdit]) -> std::result::Result<Planne
                 insert,
             } => raw_lines.push((*start_line, *end_line, insert.as_deref())),
             PatchEdit::Range { from, to, insert } => {
-                planned.push(plan_range(index.total, *from, *to, insert)?);
+                planned.push(plan_range(total, *from, *to, insert)?);
             }
         }
     }
-    planned.extend(plan_line_batch(text, &index, &raw_lines)?);
+    if let Some(index) = &index {
+        planned.extend(plan_line_batch(text, index, &raw_lines)?);
+    }
     planned.sort_by(|a, b| a.from.cmp(&b.from).then(a.to.cmp(&b.to)));
     for pair in planned.windows(2) {
         let (previous, next) = (&pair[0], &pair[1]);
@@ -496,20 +507,8 @@ pub fn plan_patch(text: &str, edits: &[PatchEdit]) -> std::result::Result<Planne
     let mut cursor_byte = 0;
     let mut bytes = text.len();
     for edit in &planned {
-        let from = advance_to(
-            text,
-            index.total,
-            &mut cursor_u16,
-            &mut cursor_byte,
-            edit.from,
-        )?;
-        let to = advance_to(
-            text,
-            index.total,
-            &mut cursor_u16,
-            &mut cursor_byte,
-            edit.to,
-        )?;
+        let from = advance_to(text, total, &mut cursor_u16, &mut cursor_byte, edit.from)?;
+        let to = advance_to(text, total, &mut cursor_u16, &mut cursor_byte, edit.to)?;
         bytes = bytes.saturating_sub(to - from) + edit.insert.len();
     }
     if bytes > BODY_LIMIT {
@@ -519,7 +518,7 @@ pub fn plan_patch(text: &str, edits: &[PatchEdit]) -> std::result::Result<Planne
     }
     Ok(Planned {
         edits: planned,
-        length: index.total,
+        length: total,
     })
 }
 

@@ -2,6 +2,121 @@
 pub use crate::patch::Edit;
 use crate::{error::Result, patch};
 use rusqlite::{params, Connection};
+use std::borrow::Cow;
+
+enum Piece {
+    Base(usize, usize),
+    Added(String),
+}
+
+fn load_pieces(db: &Connection, id: i64, base: &str) -> Result<(Vec<Piece>, usize)> {
+    let mut pieces = Vec::new();
+    let mut has_rows = false;
+    let mut units = 0;
+    let mut statement = db.prepare_cached(
+        "SELECT start_byte,keep_bytes,addition FROM draft_pieces WHERE doc_id=?1 ORDER BY part",
+    )?;
+    let mut rows = statement.query([id])?;
+    while let Some(row) = rows.next()? {
+        has_rows = true;
+        let from: usize = row.get(0)?;
+        let keep: usize = row.get(1)?;
+        let end = from
+            .checked_add(keep)
+            .ok_or_else(|| format!("Draft piece {from}+{keep} overflows the base body"))?;
+        let kept = base.get(from..end).ok_or_else(|| {
+            format!(
+                "Draft piece {from}..{end} is outside the {}-byte base body or splits a character",
+                base.len()
+            )
+        })?;
+        if !kept.is_empty() {
+            pieces.push(Piece::Base(from, end));
+            units += kept.encode_utf16().count();
+        }
+        let addition = row.get_ref(2)?.as_str()?;
+        if !addition.is_empty() {
+            pieces.push(Piece::Added(addition.to_owned()));
+            units += addition.encode_utf16().count();
+        }
+    }
+    if has_rows && pieces.is_empty() {
+        pieces.push(Piece::Added(String::new()));
+    }
+    Ok((pieces, units))
+}
+
+fn render_pieces(pieces: &[Piece], base: &str) -> String {
+    let capacity = pieces
+        .iter()
+        .map(|piece| match piece {
+            Piece::Base(from, to) => to - from,
+            Piece::Added(text) => text.len(),
+        })
+        .sum();
+    let mut body = String::with_capacity(capacity);
+    for piece in pieces {
+        match piece {
+            Piece::Base(from, to) => body.push_str(&base[*from..*to]),
+            Piece::Added(text) => body.push_str(text),
+        }
+    }
+    body
+}
+
+fn append_piece_range(
+    output: &mut Vec<Piece>,
+    pieces: &[Piece],
+    base: &str,
+    from: usize,
+    to: usize,
+) {
+    let mut cursor = 0;
+    for piece in pieces {
+        let text = match piece {
+            Piece::Base(start, end) => &base[*start..*end],
+            Piece::Added(text) => text,
+        };
+        let end = cursor + text.len();
+        let keep_from = from.max(cursor);
+        let keep_to = to.min(end);
+        if keep_from < keep_to {
+            let local_from = keep_from - cursor;
+            let local_to = keep_to - cursor;
+            match piece {
+                Piece::Base(start, _) => {
+                    output.push(Piece::Base(start + local_from, start + local_to));
+                }
+                Piece::Added(text) => {
+                    output.push(Piece::Added(text[local_from..local_to].to_owned()))
+                }
+            }
+        }
+        cursor = end;
+        if cursor >= to {
+            break;
+        }
+    }
+}
+
+fn write_pieces(db: &Connection, id: i64, pieces: &[Piece]) -> Result<()> {
+    db.execute("DELETE FROM draft_pieces WHERE doc_id=?1", [id])?;
+    let mut insert = db.prepare_cached(
+        "INSERT INTO draft_pieces(doc_id,part,start_byte,keep_bytes,addition) VALUES(?1,?2,?3,?4,?5)",
+    )?;
+    if pieces.is_empty() {
+        insert.execute(params![id, 0, 0, 0, ""])?;
+        return Ok(());
+    }
+    for (part, piece) in pieces.iter().enumerate() {
+        let (from, keep, addition) = match piece {
+            Piece::Base(from, to) => (*from, to - from, ""),
+            Piece::Added(text) => (0, 0, text.as_str()),
+        };
+        insert.execute(params![id, part, from, keep, addition])?;
+    }
+    Ok(())
+}
 
 /// 每个基稿只读取一次，避免许多离散修改让 SQLite 为每段重复截取大 BLOB。
 pub fn read_body(db: &Connection, id: i64) -> Result<String> {
@@ -46,54 +161,60 @@ pub fn apply(db: &Connection, id: i64, expected: usize, edits: &[Edit]) -> Resul
     if edits.is_empty() {
         return Ok(());
     }
-    // 在上一次导出前又收到新批次时，先在同一个事务中合并旧批次。合并结果已经在内存里，
-    // 直接当作新基稿用，不必再从 documents 读一遍正文。
-    let base = if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM draft_pieces WHERE doc_id=?1)",
-        [id],
-        |r| r.get(0),
-    )? {
-        let merged = read_body(db, id)?;
-        replace_body(db, id, &merged)?;
-        merged
+    let mut source = db.prepare_cached("SELECT body FROM documents WHERE id=?1")?;
+    let mut rows = source.query([id])?;
+    let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let base = row.get_ref(0)?.as_str()?.to_owned();
+    let (mut existing, piece_units) = load_pieces(db, id, &base)?;
+    let (current, actual_units) = if existing.is_empty() {
+        existing.push(Piece::Base(0, base.len()));
+        (Cow::Borrowed(base.as_str()), base.encode_utf16().count())
     } else {
-        let mut source = db.prepare_cached("SELECT body FROM documents WHERE id=?1")?;
-        let mut rows = source.query([id])?;
-        let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        row.get_ref(0)?.as_str()?.to_owned()
+        (Cow::Owned(render_pieces(&existing, &base)), piece_units)
     };
-    if base.encode_utf16().count() != expected {
+    if actual_units != expected {
         return Err("Draft length changed. Reopen the recovery copy.".into());
     }
-    let mut add = db.prepare_cached(
-        "INSERT INTO draft_pieces(doc_id,part,start_byte,keep_bytes,addition) VALUES(?1,?2,?3,?4,?5)",
-    )?;
+    let mut output = Vec::with_capacity(existing.len() + edits.len() * 2);
     let mut units = 0;
-    let mut start = 0;
-    for (i, edit) in edits.iter().enumerate() {
+    let mut byte_cursor = 0;
+    for edit in edits {
         if edit.from < units || edit.from > edit.to || edit.to > expected {
             return Err("Invalid edit range".into());
         }
-        // 文末追加与整篇替换直接使用已知边界；其余端点只扫描一次。
         let from = if edit.from == expected {
-            base.len()
+            current.len()
         } else {
-            start
-                + patch::byte_offset(&base[start..], edit.from - units)
+            byte_cursor
+                + patch::byte_offset(&current[byte_cursor..], edit.from - units)
                     .ok_or("Edit offset is outside the text or splits a surrogate pair")?
         };
         let to = if edit.to == expected {
-            base.len()
+            current.len()
         } else {
-            from + patch::byte_offset(&base[from..], edit.to - edit.from)
+            from + patch::byte_offset(&current[from..], edit.to - edit.from)
                 .ok_or("Edit offset is outside the text or splits a surrogate pair")?
         };
-        add.execute(params![id, i, start, from - start, edit.insert])?;
+        append_piece_range(&mut output, &existing, &base, byte_cursor, from);
+        if !edit.insert.is_empty() {
+            output.push(Piece::Added(edit.insert.clone()));
+        }
         units = edit.to;
-        start = to;
+        byte_cursor = to;
     }
-    if start < base.len() {
-        add.execute(params![id, edits.len(), start, base.len() - start, ""])?;
+    append_piece_range(&mut output, &existing, &base, byte_cursor, current.len());
+    let added = output
+        .iter()
+        .map(|piece| match piece {
+            Piece::Base(..) => 0,
+            Piece::Added(text) => text.len(),
+        })
+        .sum::<usize>();
+    if output.len() >= 32 || added >= 1024 * 1024 {
+        let merged = render_pieces(&output, &base);
+        replace_body(db, id, &merged)?;
+    } else {
+        write_pieces(db, id, &output)?;
     }
     Ok(())
 }
