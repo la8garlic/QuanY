@@ -24,6 +24,7 @@ use windows_namespace_request_sys::query::{FileInformationClass, QueryFileInform
 
 pub(crate) const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_HITS: usize = 200;
+const SEARCH_BATCH_SIZE: usize = 4;
 /// Upper bound on a compiled pattern's program size, so a pathological (or adversarial) regex
 /// cannot turn one search — or one replacement pass — into an out-of-memory abort.
 const REGEX_SIZE_LIMIT: usize = 2 * 1024 * 1024;
@@ -89,7 +90,7 @@ pub(crate) fn is_disallowed_reparse_point_with_meta(
 }
 
 #[derive(Default)]
-pub struct WorkspaceWatch(Mutex<HashMap<String, Subscription>>);
+pub struct WorkspaceWatch(Arc<Mutex<HashMap<String, Subscription>>>);
 
 struct Subscription {
     root: PathBuf,
@@ -265,33 +266,41 @@ impl WorkspaceWatch {
     }
 
     pub async fn wait_folder_change(&self, root: &Path, after: Option<u64>) -> Option<u64> {
-        let (mut changes, interval, reconnect, native) = {
-            let mut subscriptions = self
-                .0
+        let subscriptions = Arc::clone(&self.0);
+        let key = root_key(root);
+        let watched_root = root.to_path_buf();
+        let setup = tokio::task::spawn_blocking(move || {
+            let mut subscriptions = subscriptions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let subscription = subscriptions.get_mut(&root_key(root))?;
+            let subscription = subscriptions.get_mut(&key)?;
             if subscription.suspended == 0 {
                 if subscription.reconnect.swap(false, Ordering::AcqRel) {
                     subscription.native.take();
                 }
                 if subscription.native.is_none() {
-                    if let Err(error) = subscription.connect(root) {
+                    if let Err(error) = subscription.connect(&watched_root) {
                         eprintln!(
                             "Folder notifications unavailable for {}: {error}",
-                            root.display()
+                            watched_root.display()
                         );
                     }
                 }
             }
             let native = subscription.native.is_some();
             let interval = Duration::from_secs(if native { 60 } else { 3 });
-            (
+            Some((
                 subscription.changes.subscribe(),
                 interval,
                 subscription.reconnect.clone(),
                 native,
-            )
+            ))
+        })
+        .await;
+        let (mut changes, interval, reconnect, native) = match setup {
+            Ok(Some(setup)) => setup,
+            Ok(None) => return None,
+            Err(error) => panic!("folder watcher setup task panicked: {error}"),
         };
         let revision = *changes.borrow_and_update();
         if after == Some(revision) {
@@ -363,31 +372,40 @@ impl Iterator for Walk<'_> {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(error) => {
-                        return Some(Entry::Error(format!("{}: {error}", self.root.display())))
+                        return Some(Entry::Error(format!("{}: {error}", self.root.display())));
                     }
                 };
                 let path = entry.path();
-                if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                let kind = match entry.file_type() {
+                    Ok(kind) => kind,
+                    Err(error) => {
+                        return Some(Entry::Error(format!("{}: {error}", path.display())));
+                    }
+                };
+                if kind.is_symlink() {
+                    continue;
+                }
+                if kind.is_dir() && path.file_name().is_some_and(is_ignored_directory_name) {
+                    continue;
+                }
+                if kind.is_file() && !format::is_supported_path(&path) {
                     continue;
                 }
                 let metadata = match fs::symlink_metadata(&path) {
                     Ok(metadata) => metadata,
                     Err(error) => {
-                        return Some(Entry::Error(format!("{}: {error}", path.display())))
+                        return Some(Entry::Error(format!("{}: {error}", path.display())));
                     }
                 };
                 match is_disallowed_reparse_point_with_meta(&path, &metadata) {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(error) => {
-                        return Some(Entry::Error(format!("{}: {error}", path.display())))
+                        return Some(Entry::Error(format!("{}: {error}", path.display())));
                     }
                 }
                 let relative = path.strip_prefix(self.root).expect("workspace descendant");
                 if metadata.is_dir() {
-                    if path.file_name().is_some_and(is_ignored_directory_name) {
-                        continue;
-                    }
                     if relative.components().count() > MAX_WALK_DEPTH {
                         continue;
                     }
@@ -395,7 +413,7 @@ impl Iterator for Walk<'_> {
                     self.directories.push(path);
                     return Some(Entry::Directory(relative));
                 }
-                if metadata.is_file() && format::is_supported_path(&path) {
+                if metadata.is_file() {
                     let meta = FileMeta {
                         modified: metadata
                             .modified()
@@ -411,7 +429,7 @@ impl Iterator for Walk<'_> {
                 match fs::read_dir(&directory) {
                     Ok(children) => self.entries = Some(children),
                     Err(error) => {
-                        return Some(Entry::Error(format!("{}: {error}", directory.display())))
+                        return Some(Entry::Error(format!("{}: {error}", directory.display())));
                     }
                 }
             }
@@ -529,25 +547,34 @@ pub fn replace_matches<'t>(
     let mut out: Option<String> = None;
     let mut offset = 0usize;
     for line in body.split('\n') {
-        let count = regex.find_iter(line).count();
-        if count > 0 {
-            total += count;
-            let replaced = if literal {
-                regex.replace_all(line, regex::NoExpand(replacement))
-            } else {
-                regex.replace_all(line, replacement)
-            };
-            if let Some(buf) = out.as_mut() {
-                buf.push('\n');
-                buf.push_str(&replaced);
-            } else {
+        let mut matches = regex.captures_iter(line).peekable();
+        if matches.peek().is_some() {
+            let first_replaced_line = out.is_none();
+            let buf = out.get_or_insert_with(|| {
                 let mut buf = String::with_capacity(body.len());
                 buf.push_str(&body[..offset]);
-                buf.push_str(&replaced);
-                out = Some(buf);
+                buf
+            });
+            if offset > 0 && !first_replaced_line {
+                buf.push('\n');
             }
+            let mut copied = 0;
+            for captures in matches {
+                let whole = captures.get_match();
+                buf.push_str(&line[copied..whole.start()]);
+                if literal {
+                    buf.push_str(replacement);
+                } else {
+                    captures.expand(replacement, buf);
+                }
+                copied = whole.end();
+                total += 1;
+            }
+            buf.push_str(&line[copied..]);
         } else if let Some(buf) = out.as_mut() {
-            buf.push('\n');
+            if offset > 0 {
+                buf.push('\n');
+            }
             buf.push_str(line);
         }
         offset += line.len() + 1;
@@ -582,6 +609,94 @@ fn extension_allowed(relative: &Path, options: &SearchOptions) -> bool {
     })
 }
 
+struct FileSearchResult {
+    hits: Vec<SearchHit>,
+    truncated: bool,
+    skipped_large: usize,
+    errors: Vec<String>,
+}
+
+fn search_one_file(
+    root: &Path,
+    relative: &Path,
+    metadata: &FileMeta,
+    regex: &regex::Regex,
+    overrides: &HashMap<String, String>,
+    active: &impl Fn() -> bool,
+) -> FileSearchResult {
+    let mut result = FileSearchResult {
+        hits: Vec::new(),
+        truncated: false,
+        skipped_large: 0,
+        errors: Vec::new(),
+    };
+    if !active() {
+        return result;
+    }
+    let path = root.join(relative);
+    let mut raw = Vec::new();
+    let body: Cow<'_, str> = match overrides.get(&override_key(relative)) {
+        Some(pending) => Cow::Borrowed(pending.as_str()),
+        None => {
+            raw.reserve(metadata.size_bytes.min(MAX_FILE_BYTES) as usize);
+            let mut read = || -> Result<bool> {
+                let file = fs::File::open(&path)?;
+                if file.metadata()?.len() > MAX_FILE_BYTES {
+                    return Ok(false);
+                }
+                file.take(MAX_FILE_BYTES + 1).read_to_end(&mut raw)?;
+                Ok(raw.len() as u64 <= MAX_FILE_BYTES)
+            };
+            match read() {
+                Ok(true) => match Text::decode_for_search(&raw) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        result.errors.push(format!("{}: {error}", path.display()));
+                        return result;
+                    }
+                },
+                Ok(false) => {
+                    result.skipped_large = 1;
+                    return result;
+                }
+                Err(error) => {
+                    result.errors.push(format!("{}: {error}", path.display()));
+                    return result;
+                }
+            }
+        }
+    };
+    for (index, line) in body.split('\n').enumerate() {
+        if !active() {
+            break;
+        }
+        let mut matches = regex.find_iter(line);
+        let Some(first) = matches.next() else {
+            continue;
+        };
+        if result.hits.len() == MAX_HITS {
+            result.truncated = true;
+            break;
+        }
+        let before = line[..first.start()]
+            .char_indices()
+            .rev()
+            .nth(59)
+            .map_or(0, |(at, _)| at);
+        let after = line[first.end()..]
+            .char_indices()
+            .nth(100)
+            .map_or(line.len(), |(at, _)| first.end() + at);
+        result.hits.push(SearchHit {
+            relative: relative.to_owned(),
+            line: index + 1,
+            snippet: line[before..after].chars().take(240).collect(),
+            matches: 1 + matches.count(),
+        });
+    }
+    result
+}
+
 /// Search the folder with the requested matching rules.
 ///
 /// `overrides` maps a normalised relative path to the newest body SQLite holds for a document
@@ -602,90 +717,109 @@ pub fn search_folder_with_options(
     }
     let regex = compile_pattern(term, options)?;
     let active = || generation == current_gen.load(Ordering::Acquire);
-    for entry in Walk::new(root) {
-        if !active() {
-            break;
-        }
-        let relative = match entry {
-            Entry::File(relative, _) => relative,
-            Entry::Directory(_) => continue,
-            Entry::Error(error) => {
-                result.errors.push(error);
-                continue;
-            }
-        };
-        if !extension_allowed(&relative, options) {
-            continue;
-        }
-        let path = root.join(&relative);
-        let mut raw = Vec::new();
-        let body: Cow<'_, str> = match overrides.get(&override_key(&relative)) {
-            Some(pending) => Cow::Borrowed(pending.as_str()),
-            None => {
-                let mut read = || -> Result<bool> {
-                    let file = fs::File::open(&path)?;
-                    if file.metadata()?.len() > MAX_FILE_BYTES {
-                        return Ok(false);
-                    }
-                    // Bound the read even when an external writer grows the file after metadata.
-                    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut raw)?;
-                    Ok(raw.len() as u64 <= MAX_FILE_BYTES)
-                };
-                match read() {
-                    Ok(true) => match Text::decode_for_search(&raw) {
-                        Ok(text) => text,
-                        Err(error) => {
-                            result.errors.push(format!("{}: {error}", path.display()));
-                            continue;
+    let mut walk = Walk::new(root);
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(SEARCH_BATCH_SIZE);
+    let (job_sender, job_receiver) = std::sync::mpsc::channel();
+    let job_receiver = std::sync::Mutex::new(job_receiver);
+    let (result_sender, result_receiver) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| -> Result<()> {
+        for _ in 0..workers {
+            let job_receiver = &job_receiver;
+            let result_sender = result_sender.clone();
+            let active = &active;
+            let regex = &regex;
+            scope.spawn(move || loop {
+                let job = job_receiver
+                    .lock()
+                    .expect("search job receiver lock")
+                    .recv();
+                let Ok((index, entry)) = job else { break };
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match entry {
+                        Entry::File(relative, metadata) => {
+                            search_one_file(root, &relative, &metadata, regex, overrides, active)
                         }
-                    },
-                    Ok(false) => {
-                        result.skipped_large += 1;
-                        continue;
+                        Entry::Error(error) => FileSearchResult {
+                            hits: Vec::new(),
+                            truncated: false,
+                            skipped_large: 0,
+                            errors: vec![error],
+                        },
+                        Entry::Directory(_) => unreachable!(),
+                    }));
+                match outcome {
+                    Ok(file_result) => {
+                        let _ = result_sender.send(Ok((index, file_result)));
                     }
-                    Err(error) => {
-                        result.errors.push(format!("{}: {error}", path.display()));
-                        continue;
+                    Err(panic) => {
+                        let _ = result_sender.send(Err(panic));
+                        break;
                     }
                 }
+            });
+        }
+        drop(result_sender);
+
+        while active() {
+            let mut batch_size = 0;
+            while batch_size < SEARCH_BATCH_SIZE && active() {
+                let Some(entry) = walk.next() else { break };
+                match &entry {
+                    Entry::File(relative, _) if !extension_allowed(relative, options) => continue,
+                    Entry::Directory(_) => continue,
+                    _ => {}
+                }
+                job_sender
+                    .send((batch_size, entry))
+                    .expect("search worker queue");
+                batch_size += 1;
             }
-        };
-        for (index, line) in body.split('\n').enumerate() {
-            if !active() {
+            if batch_size == 0 {
                 break;
             }
-            let mut matches = regex.find_iter(line);
-            let Some(first) = matches.next() else {
-                continue;
-            };
-            if result.hits.len() == MAX_HITS {
-                result.truncated = true;
-                return Ok(result);
+            let mut completed = (0..batch_size).map(|_| None).collect::<Vec<_>>();
+            for _ in 0..batch_size {
+                let (index, file_result) =
+                    match result_receiver.recv().expect("search worker result") {
+                        Ok(result) => result,
+                        Err(panic) => std::panic::resume_unwind(panic),
+                    };
+                completed[index] = Some(file_result);
             }
-            let before = line[..first.start()]
-                .char_indices()
-                .rev()
-                .nth(59)
-                .map_or(0, |(at, _)| at);
-            let after = line[first.end()..]
-                .char_indices()
-                .nth(100)
-                .map_or(line.len(), |(at, _)| first.end() + at);
-            let hit = SearchHit {
-                relative: relative.clone(),
-                line: index + 1,
-                snippet: line[before..after].chars().take(240).collect(),
-                matches: 1 + matches.count(),
-            };
-            hit_found(&hit)?;
-            result.hits.push(hit);
+            for file_result in completed {
+                let file_result = file_result.expect("search result index");
+                result.skipped_large += file_result.skipped_large;
+                result.errors.extend(file_result.errors);
+                for hit in file_result.hits {
+                    if !active() {
+                        return Ok(());
+                    }
+                    if result.hits.len() == MAX_HITS {
+                        result.truncated = true;
+                        return Ok(());
+                    }
+                    hit_found(&hit)?;
+                    result.hits.push(hit);
+                }
+                if file_result.truncated {
+                    result.truncated = true;
+                }
+                if result.truncated || !active() {
+                    return Ok(());
+                }
+            }
         }
-    }
+        drop(job_sender);
+        Ok(())
+    })?;
     result.cancelled = !active();
     Ok(result)
 }
 
 /// The plain case-insensitive literal scan, kept for every caller that has no options to offer.
+#[cfg(test)]
 pub fn search_folder_contents(
     root: &Path,
     term: &str,
@@ -718,8 +852,13 @@ pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn same_component(left: &Component<'_>, right: &Component<'_>) -> bool {
-    left.as_os_str().to_string_lossy().to_lowercase()
-        == right.as_os_str().to_string_lossy().to_lowercase()
+    if left.as_os_str() == right.as_os_str() {
+        return true;
+    }
+    let left = left.as_os_str().to_string_lossy();
+    let right = right.as_os_str().to_string_lossy();
+    left.eq_ignore_ascii_case(&right)
+        || (!left.is_ascii() && !right.is_ascii() && left.to_lowercase() == right.to_lowercase())
 }
 
 /// Strip `prefix` from `path` comparing one component at a time, case-insensitively and
@@ -743,6 +882,9 @@ pub(crate) fn strip_prefix_ci(path: &Path, prefix: &Path) -> Option<PathBuf> {
 
 /// Whether both paths name the same location, ignoring case and `\\?\` verbatim prefixes.
 pub(crate) fn same_path_ci(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
     strip_prefix_ci(left, right).is_some_and(|rest| rest.as_os_str().is_empty())
 }
 
@@ -767,6 +909,9 @@ pub(crate) fn path_in_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
 
 /// Whether `path` is strictly below `dir`. Windows paths are case-insensitive, so is this.
 pub(crate) fn is_within(path: &Path, dir: &Path) -> bool {
+    if path == dir {
+        return false;
+    }
     strip_prefix_ci(path, dir).is_some_and(|rest| !rest.as_os_str().is_empty())
 }
 
