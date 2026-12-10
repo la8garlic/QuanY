@@ -15,7 +15,8 @@ use rusqlite::OpenFlags;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
-    env, fs, io,
+    env, fs,
+    io::{self, Read, Seek, SeekFrom},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     thread,
@@ -174,6 +175,7 @@ fn align4_checked(value: usize) -> Option<usize> {
     value.checked_add(3).map(|v| v & !3)
 }
 
+#[cfg(test)]
 fn optional_header(bytes: &[u8]) -> Option<(usize, u16, usize)> {
     if !bytes.starts_with(b"MZ") {
         return None;
@@ -191,11 +193,13 @@ fn optional_header(bytes: &[u8]) -> Option<(usize, u16, usize)> {
 
 /// `IMAGE_OPTIONAL_HEADER.Subsystem`: 2 is a Windows GUI program, 3 a console program. The CLI
 /// (`bin\quany.exe`) is a console build, so this one field already excludes it.
+#[cfg(test)]
 fn pe_subsystem(bytes: &[u8]) -> Option<u16> {
     let (optional, _, _) = optional_header(bytes)?;
     u16_at(bytes, optional.checked_add(68)?)
 }
 
+#[cfg(test)]
 fn sections(bytes: &[u8]) -> Option<Vec<Section>> {
     let (optional, _, optional_size) = optional_header(bytes)?;
     let coff = optional.checked_sub(20)?;
@@ -261,6 +265,7 @@ fn version_directory(bytes: &[u8], root: usize, limit: usize) -> Option<u32> {
 }
 
 /// The bytes of the `RT_VERSION` resource, or `None` when this file has no usable resource tree.
+#[cfg(test)]
 fn version_resource(bytes: &[u8]) -> Option<&[u8]> {
     let (optional, magic, _) = optional_header(bytes)?;
     let directory_offset = optional.checked_add(if magic == 0x20b { 128 } else { 112 })?;
@@ -493,14 +498,101 @@ fn read_executable(path: &Path) -> io::Result<Option<ExecutableInfo>> {
     if !metadata.is_file() || metadata.len() < 0x40 || metadata.len() > MAX_EXECUTABLE_BYTES {
         return Ok(None);
     }
-    let bytes = fs::read(path)?;
-    if pe_subsystem(&bytes) != Some(2) {
+    let mut file = fs::File::open(path)?;
+    let mut dos = [0u8; 0x40];
+    file.read_exact(&mut dos)?;
+    if !dos.starts_with(b"MZ") {
         return Ok(None);
     }
-    let Some(resource) = version_resource(&bytes) else {
+    let Some(pe_offset) = u32_at(&dos, 0x3c).map(u64::from) else {
         return Ok(None);
     };
-    let Some(strings) = parse_version_strings(resource) else {
+    let Some(coff_offset) = pe_offset.checked_add(4) else {
+        return Ok(None);
+    };
+    if pe_offset
+        .checked_add(24)
+        .is_none_or(|end| end > metadata.len())
+    {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(pe_offset))?;
+    let mut signature = [0u8; 4];
+    file.read_exact(&mut signature)?;
+    if &signature != b"PE\0\0" {
+        return Ok(None);
+    }
+    let mut coff = [0u8; 20];
+    file.read_exact(&mut coff)?;
+    let Some(section_count) = u16_at(&coff, 2).map(usize::from) else {
+        return Ok(None);
+    };
+    let Some(optional_size) = u16_at(&coff, 16).map(usize::from) else {
+        return Ok(None);
+    };
+    let Some(optional_offset) = coff_offset.checked_add(20) else {
+        return Ok(None);
+    };
+    let Some(section_offset) = optional_offset.checked_add(optional_size as u64) else {
+        return Ok(None);
+    };
+    let Some(table_size) = section_count.checked_mul(40) else {
+        return Ok(None);
+    };
+    let Some(header_end) = section_offset.checked_add(table_size as u64) else {
+        return Ok(None);
+    };
+    if header_end > metadata.len() {
+        return Ok(None);
+    }
+    let mut optional = vec![0u8; optional_size];
+    file.seek(SeekFrom::Start(optional_offset))?;
+    file.read_exact(&mut optional)?;
+    let directory = match u16_at(&optional, 0) {
+        Some(0x10b) => 112,
+        Some(0x20b) => 128,
+        _ => return Ok(None),
+    };
+    if u16_at(&optional, 68) != Some(2) {
+        return Ok(None);
+    }
+    let Some(resource_rva) = u32_at(&optional, directory) else {
+        return Ok(None);
+    };
+    let Some(resource_size) = u32_at(&optional, directory + 4) else {
+        return Ok(None);
+    };
+    if resource_rva == 0 || resource_size == 0 {
+        return Ok(None);
+    }
+    let mut table = vec![0u8; table_size];
+    file.seek(SeekFrom::Start(section_offset))?;
+    file.read_exact(&mut table)?;
+    let sections = table
+        .as_chunks::<40>()
+        .0
+        .iter()
+        .map(|section| Section {
+            virtual_size: u32_at(section, 8).unwrap_or(0),
+            virtual_address: u32_at(section, 12).unwrap_or(0),
+            raw_size: u32_at(section, 16).unwrap_or(0),
+            raw_pointer: u32_at(section, 20).unwrap_or(0),
+        })
+        .collect::<Vec<_>>();
+    let Some(resource_base) = rva_to_offset(&sections, resource_rva) else {
+        return Ok(None);
+    };
+    let Some(resource) = read_version_resource(
+        &mut file,
+        metadata.len(),
+        resource_base as u64,
+        resource_size,
+        &sections,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(strings) = parse_version_strings(&resource) else {
         return Ok(None);
     };
     if !is_quany_executable(path, &strings) {
@@ -509,6 +601,116 @@ fn read_executable(path: &Path) -> io::Result<Option<ExecutableInfo>> {
     Ok(Some(ExecutableInfo {
         version: strings.product_version.or(strings.file_version),
     }))
+}
+
+fn read_range(file: &mut fs::File, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; length];
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn read_resource_directory(
+    file: &mut fs::File,
+    offset: u64,
+    limit: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    if offset.checked_add(16).is_none_or(|end| end > limit) {
+        return Ok(None);
+    }
+    let header = read_range(file, offset, 16)?;
+    let count =
+        u16_at(&header, 12).unwrap_or(0) as usize + u16_at(&header, 14).unwrap_or(0) as usize;
+    let Some(length) = count
+        .checked_mul(8)
+        .and_then(|entries| entries.checked_add(16))
+    else {
+        return Ok(None);
+    };
+    if offset
+        .checked_add(length as u64)
+        .is_none_or(|end| end > limit)
+    {
+        return Ok(None);
+    }
+    Ok(Some(read_range(file, offset, length)?))
+}
+
+fn read_version_resource(
+    file: &mut fs::File,
+    file_len: u64,
+    base: u64,
+    size: u32,
+    sections: &[Section],
+) -> io::Result<Option<Vec<u8>>> {
+    let Some(limit) = base
+        .checked_add(u64::from(size))
+        .map(|end| end.min(file_len))
+    else {
+        return Ok(None);
+    };
+    let Some(root) = read_resource_directory(file, base, limit)? else {
+        return Ok(None);
+    };
+    let Some(type_offset) = version_directory(&root, 0, root.len()) else {
+        return Ok(None);
+    };
+    let Some(type_at) = base.checked_add(u64::from(type_offset & 0x7fff_ffff)) else {
+        return Ok(None);
+    };
+    let Some(type_dir) = read_resource_directory(file, type_at, limit)? else {
+        return Ok(None);
+    };
+    let Some(name_offset) = first_resource_entry(&type_dir, 0, type_dir.len()) else {
+        return Ok(None);
+    };
+    let Some(name_at) = base.checked_add(u64::from(name_offset & 0x7fff_ffff)) else {
+        return Ok(None);
+    };
+    let Some(name_dir) = read_resource_directory(file, name_at, limit)? else {
+        return Ok(None);
+    };
+    let Some(language_offset) = first_resource_entry(&name_dir, 0, name_dir.len()) else {
+        return Ok(None);
+    };
+    let Some(language_at) = base.checked_add(u64::from(language_offset & 0x7fff_ffff)) else {
+        return Ok(None);
+    };
+    let Some(language_dir) = read_resource_directory(file, language_at, limit)? else {
+        return Ok(None);
+    };
+    let Some(data_entry) = first_resource_entry(&language_dir, 0, language_dir.len()) else {
+        return Ok(None);
+    };
+    if data_entry & 0x8000_0000 != 0 {
+        return Ok(None);
+    }
+    let Some(entry_at) = base.checked_add(u64::from(data_entry)) else {
+        return Ok(None);
+    };
+    if entry_at.checked_add(16).is_none_or(|end| end > limit) {
+        return Ok(None);
+    }
+    let entry = read_range(file, entry_at, 16)?;
+    let Some(data_rva) = u32_at(&entry, 0) else {
+        return Ok(None);
+    };
+    let Some(data_size) = u32_at(&entry, 4).map(|value| value as usize) else {
+        return Ok(None);
+    };
+    if data_size == 0 || data_size > MAX_VERSION_BLOCK {
+        return Ok(None);
+    }
+    let Some(data_offset) = rva_to_offset(sections, data_rva) else {
+        return Ok(None);
+    };
+    if (data_offset as u64)
+        .checked_add(data_size as u64)
+        .is_none_or(|end| end > file_len)
+    {
+        return Ok(None);
+    }
+    Ok(Some(read_range(file, data_offset as u64, data_size)?))
 }
 
 // ---------------------------------------------------------------------------
@@ -1016,7 +1218,7 @@ fn wait_until_exited(pids: &[u32], budget: Duration) {
     }
 }
 
-fn stop_processes(pids: &[u32]) -> io::Result<()> {
+fn stop_processes(pids: &[u32], expected_executable: &Path) -> io::Result<()> {
     use winsafe::co;
 
     let current_pid = std::process::id();
@@ -1046,10 +1248,18 @@ fn stop_processes(pids: &[u32]) -> io::Result<()> {
             continue;
         }
         if let Ok(process) = winsafe::HPROCESS::OpenProcess(
-            co::PROCESS::TERMINATE | co::PROCESS::SYNCHRONIZE,
+            co::PROCESS::TERMINATE
+                | co::PROCESS::SYNCHRONIZE
+                | co::PROCESS::QUERY_LIMITED_INFORMATION,
             false,
             pid,
         ) {
+            let Ok(image_path) = process.QueryFullProcessImageName(co::PROCESS_NAME::WIN32) else {
+                continue;
+            };
+            if !association::same_executable(Path::new(image_path.trim()), expected_executable) {
+                continue;
+            }
             let _ = process.TerminateProcess(1);
             let _ = process.WaitForSingleObject(Some(2000));
         }
@@ -1317,7 +1527,7 @@ fn clean_one(
         if let Some(path) = &executable {
             let pids = pids_for_executable(path);
             if !pids.is_empty() {
-                stop_processes(&pids)?;
+                stop_processes(&pids, path)?;
                 result.stopped_pids = pids;
             }
         }

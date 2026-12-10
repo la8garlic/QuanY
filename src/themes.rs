@@ -10,6 +10,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 pub const SCHEMA_VERSION: u64 = 1;
@@ -74,6 +75,8 @@ pub const SYNTAX_TOKENS: [&str; 12] = [
     "addition",
     "deletion",
 ];
+
+static BUILTINS: OnceLock<Vec<(&'static str, Result<ResolvedTheme, String>)>> = OnceLock::new();
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ThemeName {
@@ -408,14 +411,24 @@ pub fn load(dir: &Path) -> ThemeListing {
     let mut themes: Vec<ResolvedTheme> = Vec::new();
     let mut issues: Vec<ThemeIssue> = Vec::new();
     let mut builtins: BTreeMap<String, ResolvedTheme> = BTreeMap::new();
-    for (id, source) in BUILTIN_SOURCES {
-        match parse(source).and_then(|parsed| finalize(parsed, None, true, None)) {
+    for (id, result) in BUILTINS.get_or_init(|| {
+        BUILTIN_SOURCES
+            .iter()
+            .map(|(id, source)| {
+                (
+                    *id,
+                    parse(source).and_then(|parsed| finalize(parsed, None, true, None)),
+                )
+            })
+            .collect()
+    }) {
+        match result {
             Ok(theme) => {
-                builtins.insert(id.to_owned(), theme);
+                builtins.insert(id.to_string(), theme.clone());
             }
             Err(message) => issues.push(ThemeIssue {
                 file: format!("themes/{id}.json"),
-                message,
+                message: message.clone(),
             }),
         }
     }

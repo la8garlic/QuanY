@@ -347,8 +347,8 @@ fn resolve_lnk_target(path: &Path) -> io::Result<String> {
 
 /// Resolve every `.lnk` shortcut in `dir` on a dedicated STA thread so COM apartment mode never
 /// collides with Tauri/WebView2.
-fn shortcut_targets(dir: &Path) -> io::Result<Vec<ShortcutTarget>> {
-    let dir = dir.to_path_buf();
+fn shortcut_targets_for_paths(paths: &[PathBuf]) -> io::Result<Vec<ShortcutTarget>> {
+    let paths = paths.to_vec();
     let handle = thread::spawn(move || -> io::Result<Vec<ShortcutTarget>> {
         use winsafe::co;
 
@@ -356,19 +356,8 @@ fn shortcut_targets(dir: &Path) -> io::Result<Vec<ShortcutTarget>> {
             winsafe::CoInitializeEx(co::COINIT::APARTMENTTHREADED | co::COINIT::DISABLE_OLE1DDE)
                 .map_err(|error| io::Error::other(error.to_string()))?;
         let mut items = Vec::new();
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(items),
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            let Ok(entry) = entry else { continue };
-            let path = entry.path();
-            if !path.is_file()
-                || !path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
-            {
+        for path in paths {
+            if !path.is_file() {
                 continue;
             }
             let Some(name) = path
@@ -392,6 +381,24 @@ fn shortcut_targets(dir: &Path) -> io::Result<Vec<ShortcutTarget>> {
             "Shortcut inspection worker panicked",
         ))
     })?
+}
+
+#[cfg(test)]
+fn shortcut_targets(dir: &Path) -> io::Result<Vec<ShortcutTarget>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let paths = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+        })
+        .collect::<Vec<_>>();
+    shortcut_targets_for_paths(&paths)
 }
 
 fn target_map(resolved: Vec<ShortcutTarget>) -> HashMap<String, String> {
@@ -447,7 +454,10 @@ fn startup_folder_entries(current_exe: &Path) -> Vec<AutostartEntry> {
         return Vec::new();
     }
     // An unreadable shortcut still counts as a leftover; it just has no known target.
-    let targets = shortcut_targets(&dir).map(target_map).unwrap_or_default();
+    let paths: Vec<PathBuf> = shortcuts.iter().map(|(_, path)| path.clone()).collect();
+    let targets = shortcut_targets_for_paths(&paths)
+        .map(target_map)
+        .unwrap_or_default();
     let mut entries = Vec::new();
     for (name, path) in shortcuts {
         let location = path.to_string_lossy().into_owned();
@@ -656,7 +666,8 @@ pub(crate) fn remove_autostart_entries_for_exe(target_exe: &Path) -> io::Result<
     if shortcuts.is_empty() {
         return Ok(removed);
     }
-    let targets = target_map(shortcut_targets(&dir)?);
+    let paths: Vec<PathBuf> = shortcuts.iter().map(|(_, path)| path.clone()).collect();
+    let targets = target_map(shortcut_targets_for_paths(&paths)?);
     for (name, path) in shortcuts {
         let location = path.to_string_lossy().into_owned();
         let target = targets
