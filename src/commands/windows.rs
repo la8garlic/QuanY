@@ -402,20 +402,33 @@ pub async fn request_app_exit(app: AppHandle, window: WebviewWindow) -> Ipc<()> 
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn report_window_crash(app: AppHandle, window: WebviewWindow, message: String) -> Ipc<()> {
+pub async fn report_window_crash(
+    app: AppHandle,
+    window: WebviewWindow,
+    message: String,
+) -> Ipc<()> {
     win::require_app_window(&window)?;
-    let id = window.label();
-    crate::crash::record_frontend_crash(id, &message);
-    app.state::<WindowManager>().mark_crashed(id);
-    app.state::<lifecycle::Coordinator>()
-        .cancel_pending_window(id);
+    let id = window.label().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::crash::record_frontend_crash(&id, &message);
+        app.state::<WindowManager>().mark_crashed(&id);
+        app.state::<lifecycle::Coordinator>()
+            .cancel_pending_window(&id);
+    })
+    .await
+    .map_err(|error| error.to_string())?;
     Ok(())
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn log_window_error(window: WebviewWindow, message: String) -> Ipc<()> {
+pub async fn log_window_error(window: WebviewWindow, message: String) -> Ipc<()> {
     win::require_app_window(&window)?;
-    crate::crash::record_frontend_error(window.label(), &message);
+    let id = window.label().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::crash::record_frontend_error(&id, &message)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
     Ok(())
 }
 

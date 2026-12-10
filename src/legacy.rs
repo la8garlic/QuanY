@@ -26,7 +26,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 mod pe;
 #[cfg(test)]
 use pe::format_fixed_version;
-use pe::{ExecutableInfo, VersionStrings, read_version_strings};
+use pe::{read_version_strings, ExecutableInfo, VersionStrings};
 
 /// Hard ceiling for one directory walk, so a wrong drive letter cannot turn into a full scan.
 const MAX_SCAN_ENTRIES: usize = 50_000;

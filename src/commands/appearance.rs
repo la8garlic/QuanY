@@ -35,11 +35,15 @@ pub async fn list_themes(app: AppHandle, window: WebviewWindow) -> Ipc<themes::T
 }
 
 #[tauri::command]
-pub fn open_themes_dir(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+pub async fn open_themes_dir(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
     windows::require_app_window(&window)?;
     let dir = themes_dir(&app);
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    explorer(&dir, false).map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        explorer(&dir, false).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Write a ready-to-edit template modelled on `base_id`. Existing files are never touched.
