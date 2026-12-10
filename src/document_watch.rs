@@ -195,7 +195,7 @@ impl DocumentWatch {
     pub fn conflict(&self, id: i64) -> Option<ExternalConflict> {
         self.conflicts
             .lock()
-            .expect("document conflicts lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&id)
             .cloned()
     }
@@ -204,7 +204,7 @@ impl DocumentWatch {
         let mut active = self
             .conflicts
             .lock()
-            .expect("document conflicts lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if active.get(&conflict.doc_id) != Some(&conflict) {
             emit_document(
                 app,
@@ -223,7 +223,7 @@ impl DocumentWatch {
         let removed = self
             .conflicts
             .lock()
-            .expect("document conflicts lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&id);
         if removed.is_some() {
             emit_document(app, db, id, None, "doc-external-cleared", id)?;
@@ -260,14 +260,14 @@ impl WatchAccess for DocumentWatch {
     fn suspend_under(&self, target: &Path) {
         self.watcher
             .lock()
-            .expect("document watcher lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .suspend_under(target);
     }
 
     fn resume_under(&self, target: &Path) {
         self.watcher
             .lock()
-            .expect("document watcher lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .resume_under(target);
         self.sync();
     }
@@ -368,7 +368,7 @@ fn run(app: &AppHandle, receive: mpsc::Receiver<Request>, watch: Arc<DocumentWat
             watch
                 .conflicts
                 .lock()
-                .expect("document conflicts lock poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|id, _| current.contains_key(id));
             let mut focused = HashSet::new();
             if app.state::<Coordinator>().ensure_idle().is_err() {
@@ -487,7 +487,7 @@ fn run(app: &AppHandle, receive: mpsc::Receiver<Request>, watch: Arc<DocumentWat
             let recreated = watch
                 .watcher
                 .lock()
-                .expect("document watcher lock poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .sync_watches(&parents);
             if recreated {
                 let _ = watch.send.send(Request::Rescan);

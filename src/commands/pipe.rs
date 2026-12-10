@@ -579,8 +579,14 @@ async fn execute(config: &PipeConfig, input: String) -> Ipc<String> {
         }
     };
     let status = status.map_err(|error| format!("The pipe {} failed: {error}", config.name))?;
-    let (out, out_truncated, out_error) = out_buf.lock().expect("pipe stdout buffer").take();
-    let (err, _err_truncated, err_error) = err_buf.lock().expect("pipe stderr buffer").take();
+    let (out, out_truncated, out_error) = out_buf
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let (err, _err_truncated, err_error) = err_buf
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     if let Some(error) = out_error {
         return Err(format!("Could not read the pipe output: {error}"));
     }
@@ -637,7 +643,9 @@ async fn read_limited_into<R: AsyncRead + Unpin>(
         match reader.read(&mut chunk).await {
             Ok(0) => return,
             Ok(n) => {
-                let mut guard = shared.lock().expect("pipe read buffer poisoned");
+                let mut guard = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let remaining = (limit + 1).saturating_sub(guard.bytes.len());
                 let take = n.min(remaining);
                 guard.bytes.extend_from_slice(&chunk[..take]);
@@ -648,7 +656,10 @@ async fn read_limited_into<R: AsyncRead + Unpin>(
                 }
             }
             Err(error) => {
-                shared.lock().expect("pipe read buffer poisoned").error = Some(error.to_string());
+                shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .error = Some(error.to_string());
                 return;
             }
         }
@@ -665,7 +676,10 @@ async fn read_limited<R: AsyncRead + Unpin>(
 ) -> std::io::Result<(Vec<u8>, bool)> {
     let shared = std::sync::Arc::new(std::sync::Mutex::new(ReadBuffer::default()));
     read_limited_into(reader, limit, shared.clone()).await;
-    let (bytes, truncated, error) = shared.lock().expect("pipe read buffer poisoned").take();
+    let (bytes, truncated, error) = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     if let Some(error) = error {
         return Err(std::io::Error::other(error));
     }

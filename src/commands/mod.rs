@@ -59,12 +59,13 @@ pub use prefs::{
 pub use windows::{
     acknowledge_window_flush, activate_tab, cancel_tab_drop, close_editor_window,
     close_outline_window, close_tab, create_scratch, delete_layout_snapshot, detach_tab,
-    focus_window_document, get_cached_outline, is_outline_window_open, jump_window_line,
-    list_layout_snapshots, list_windows, merge_all_windows, move_tab, new_standalone_window,
-    open_outline_window, open_settings, probe_tab_drop, publish_outline, reopen_last_closed,
-    request_app_exit, restore_layout_snapshot, save_layout_snapshot, set_tab_read_only,
-    set_window_pinned, summon_all_editors, summon_main, toggle_outline_window, transfer_tab,
-    window_bootstrap, window_first_frame,
+    focus_window_document, force_close_window, get_cached_outline, is_outline_window_open,
+    jump_window_line, list_layout_snapshots, list_windows, log_window_error, merge_all_windows,
+    move_tab, new_standalone_window, open_outline_window, open_settings, probe_tab_drop,
+    publish_outline, reopen_last_closed, report_window_crash, request_app_exit, request_force_exit,
+    restore_layout_snapshot, save_layout_snapshot, set_tab_read_only, set_window_pinned,
+    summon_all_editors, summon_main, toggle_outline_window, transfer_tab, window_bootstrap,
+    window_first_frame,
 };
 pub use workspace::{
     cancel_folder_search, choose_document_path, choose_folder, create_directory_in_folder,

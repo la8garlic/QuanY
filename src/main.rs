@@ -5,6 +5,7 @@ mod association;
 mod bridge;
 mod chunks;
 mod commands;
+mod crash;
 mod db;
 mod document_watch;
 mod error;
@@ -36,12 +37,14 @@ use tauri::{
 };
 
 fn main() {
+    crash::install_panic_hook();
     let cwd = env::current_dir().unwrap_or_else(|error| startup_error(&error));
     let launch =
         Launch::parse(env::args_os().skip(1), &cwd).unwrap_or_else(|error| startup_error(&error));
     let mut context = tauri::generate_context!();
     let profile = RuntimeProfile::resolve(launch.workspace, &context.config().identifier, &cwd)
         .unwrap_or_else(|error| startup_error(&error));
+    crash::set_log_dir(&profile.data_dir);
     context
         .config_mut()
         .identifier
@@ -230,7 +233,11 @@ fn main() {
             commands::merge_all_windows,
             commands::reopen_last_closed,
             commands::acknowledge_window_flush,
+            commands::report_window_crash,
+            commands::log_window_error,
+            commands::force_close_window,
             commands::request_app_exit,
+            commands::request_force_exit,
             commands::record_recent_document,
             commands::list_prefs,
             commands::set_pref,

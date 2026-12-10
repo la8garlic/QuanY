@@ -7,17 +7,14 @@
 //! chosen yet — the plain class default that a fresh system honours).
 use crate::language::tr;
 use serde::{Deserialize, Serialize};
-use std::{
-    env, io,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{env, io, path::Path};
 use tauri::WebviewWindow;
 use winreg::{
     enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_NONE},
     types::ToRegValue,
     RegKey, RegValue,
 };
+use winsafe::prelude::Handle;
 
 const APP_NAME: &str = "泉涌 QuanY";
 const CAPABILITIES: &str = r"Software\QuanY\Capabilities";
@@ -63,12 +60,6 @@ fn update(key: &RegKey, name: &str, value: RegValue<'_>) -> io::Result<bool> {
     }
     key.set_raw_value(name, &value)?;
     Ok(true)
-}
-
-fn windows_dir() -> io::Result<PathBuf> {
-    env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .ok_or_else(|| io::Error::other("Missing SystemRoot"))
 }
 
 // ---------------------------------------------------------------------------
@@ -401,19 +392,45 @@ fn notify_shell() -> io::Result<()> {
     Ok(())
 }
 
+/// RFC 3986 percent-encoding for URI query values (`%20` for spaces, never `+`, because
+/// `ms-settings:` uses standard URI decoding rather than HTML form decoding).
+fn percent_encode_uri_component(input: &str) -> String {
+    let mut encoded = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(*byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+fn default_apps_settings_uri(app_name: &str) -> String {
+    format!(
+        "ms-settings:defaultapps?registeredAppUser={}",
+        percent_encode_uri_component(app_name)
+    )
+}
+
+/// Launch a Windows URI (`ms-settings:`, `https:`, etc.) via `ShellExecuteW` rather than spawning
+/// `explorer.exe`: unquoted query characters (`?`, `=`) cause `explorer.exe` to fail argument
+/// parsing and fall back to opening the user's Documents folder.
+pub(crate) fn shell_open_uri(uri: &str) -> io::Result<()> {
+    let _com = winsafe::CoInitializeEx(
+        winsafe::co::COINIT::APARTMENTTHREADED | winsafe::co::COINIT::DISABLE_OLE1DDE,
+    );
+    winsafe::HWND::NULL
+        .ShellExecute("open", uri, None, None, winsafe::co::SW::SHOWNORMAL)
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
 /// Ask the Settings app to show QuanY's own default-apps page. The file type → app decision stays
 /// with the user; this only saves them from hunting through the whole list.
 fn open_windows_settings() -> io::Result<()> {
-    let mut settings = tauri::Url::parse("ms-settings:defaultapps")
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    // The app name is Chinese, so it must be percent-encoded rather than spliced in.
-    settings
-        .query_pairs_mut()
-        .append_pair("registeredAppUser", APP_NAME);
-    Command::new(windows_dir()?.join("explorer.exe"))
-        .arg(settings.as_str())
-        .spawn()?;
-    Ok(())
+    let deep_link = default_apps_settings_uri(APP_NAME);
+    shell_open_uri(&deep_link).or_else(|_| shell_open_uri("ms-settings:defaultapps"))
 }
 
 // ---------------------------------------------------------------------------
@@ -980,5 +997,15 @@ mod tests {
             registry_key_path(r"Software\Classes\QuanY.Text\shell\open\command"),
             r"HKCU\Software\Classes\QuanY.Text\shell\open\command"
         );
+    }
+
+    #[test]
+    fn default_apps_uri_uses_rfc3986_percent_encoding_for_spaces_and_chinese() {
+        let uri = default_apps_settings_uri(APP_NAME);
+        assert_eq!(
+            uri,
+            "ms-settings:defaultapps?registeredAppUser=%E6%B3%89%E6%B6%8C%20QuanY"
+        );
+        assert!(!uri.contains('+'));
     }
 }

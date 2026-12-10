@@ -47,6 +47,25 @@ pub fn update_titles(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
+fn build_webview_window(
+    app: &AppHandle,
+    config: &tauri::utils::config::WindowConfig,
+    data_dir: &std::path::Path,
+) -> Result<WebviewWindow> {
+    Ok(WebviewWindowBuilder::from_config(app, config)?
+        .data_directory(data_dir.to_path_buf())
+        .on_page_load(|window, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                let id = window.label();
+                window.state::<WindowManager>().mark_unready(id);
+                window
+                    .state::<super::lifecycle::Coordinator>()
+                    .cancel_pending_window(id);
+            }
+        })
+        .build()?)
+}
+
 pub fn open_settings(app: &AppHandle, source: &WebviewWindow) -> Result<()> {
     app.state::<super::lifecycle::Coordinator>().ensure_idle()?;
     if let Some(window) = app.get_webview_window(SETTINGS) {
@@ -75,9 +94,7 @@ pub fn open_settings(app: &AppHandle, source: &WebviewWindow) -> Result<()> {
     #[cfg(not(feature = "custom-protocol"))]
     let entry = "index.html#settings";
     config.url = tauri::WebviewUrl::App(entry.into());
-    let window = WebviewWindowBuilder::from_config(app, &config)?
-        .data_directory(profile.webview_dir.clone())
-        .build()?;
+    let window = build_webview_window(app, &config, &profile.webview_dir)?;
     let position = || -> Result<()> {
         window.set_position(area.position)?;
         window.set_size(size)?;
@@ -108,9 +125,7 @@ pub(super) fn construct(app: &AppHandle, layout: &WindowSession) -> Result<Webvi
         config.url = tauri::WebviewUrl::App(env!("QUANY_FRONTEND_ENTRY").into());
     }
     config.always_on_top = layout.pinned;
-    let window = WebviewWindowBuilder::from_config(app, &config)?
-        .data_directory(profile.webview_dir.clone())
-        .build()?;
+    let window = build_webview_window(app, &config, &profile.webview_dir)?;
     if let Err(error) = position_window(app, &window, layout) {
         window.destroy()?;
         return Err(error);
@@ -148,9 +163,7 @@ pub(super) fn construct_outline(app: &AppHandle) -> Result<WebviewWindow> {
     {
         config.url = tauri::WebviewUrl::App(format!("index.html#{TOOL_OUTLINE}").into());
     }
-    let window = WebviewWindowBuilder::from_config(app, &config)?
-        .data_directory(profile.webview_dir.clone())
-        .build()?;
+    let window = build_webview_window(app, &config, &profile.webview_dir)?;
     await_first_frame(app, &window, None);
     Ok(window)
 }
@@ -422,22 +435,38 @@ pub(super) fn capture_all_live_geometries(app: &AppHandle) -> HashMap<String, Ca
     captured
 }
 
+fn persist_captured_layouts(
+    db: &mut rusqlite::Connection,
+    captured: &HashMap<String, CapturedGeometry>,
+) -> Result<()> {
+    let tx = db.transaction()?;
+    for mut layout in super::session::list(&tx)? {
+        if let Some(geometry) = captured.get(&layout.id).cloned() {
+            apply_captured_geometry(&mut layout, geometry);
+            super::session::save(&tx, &mut layout)?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn save_layouts(app: &AppHandle) -> Result<()> {
     // Capture every live Win32 rect *before* taking the library mutex so no native call runs
     // under `Library::access`.
     let captured = capture_all_live_geometries(app);
     app.state::<crate::storage::Library>()
-        .access(|crate::storage::Session { db, .. }| {
-            let tx = db.transaction()?;
-            for mut layout in super::session::list(&tx)? {
-                if let Some(geometry) = captured.get(&layout.id).cloned() {
-                    apply_captured_geometry(&mut layout, geometry);
-                    super::session::save(&tx, &mut layout)?;
-                }
-            }
-            tx.commit()?;
-            Ok(())
-        })
+        .access(|crate::storage::Session { db, .. }| persist_captured_layouts(db, &captured))
+}
+
+/// Best-effort non-blocking layout save used during emergency force-exit.
+pub fn try_save_layouts(app: &AppHandle) {
+    let captured = capture_all_live_geometries(app);
+    if let Some(Err(error)) = app
+        .state::<crate::storage::Library>()
+        .try_access(|crate::storage::Session { db, .. }| persist_captured_layouts(db, &captured))
+    {
+        eprintln!("Could not save window layouts during force exit: {error}");
+    }
 }
 
 /// Write the live geometry of one window back without broadcasting `windows-changed`, so a

@@ -2,7 +2,7 @@
 use crate::language::tr;
 use crate::runtime::RuntimeProfile;
 use serde::{Deserialize, Serialize};
-use std::{env, io, path::PathBuf, process::Command, sync::Mutex, time::Duration};
+use std::{sync::Mutex, time::Duration};
 use tauri::{AppHandle, State, WebviewWindow};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
@@ -15,6 +15,14 @@ struct StagedUpdate {
 
 #[derive(Default)]
 pub struct PendingUpdate(Mutex<Option<StagedUpdate>>);
+
+impl PendingUpdate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<StagedUpdate>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
@@ -40,12 +48,6 @@ fn require_in_app_update(profile: &RuntimeProfile) -> Result<(), String> {
     }
 }
 
-fn windows_dir() -> io::Result<PathBuf> {
-    env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .ok_or_else(|| io::Error::other("Missing SystemRoot"))
-}
-
 #[tauri::command]
 pub async fn check_update(
     window: WebviewWindow,
@@ -54,7 +56,7 @@ pub async fn check_update(
     profile: State<'_, RuntimeProfile>,
 ) -> Result<UpdateCheck, String> {
     crate::windows::require_app_window(&window)?;
-    *state.0.lock().expect("更新状态锁损坏") = None;
+    *state.lock() = None;
     let current = app.package_info().version.to_string();
     let updater = app
         .updater_builder()
@@ -82,7 +84,7 @@ pub async fn check_update(
                 .filter(|text| !text.is_empty())
                 .map(str::to_owned);
             if profile.capabilities.in_app_update {
-                *state.0.lock().expect("更新状态锁损坏") = Some(StagedUpdate {
+                *state.lock() = Some(StagedUpdate {
                     update,
                     bytes: None,
                 });
@@ -103,23 +105,21 @@ pub async fn download_update(
     crate::windows::require_app_window(&window)?;
     require_in_app_update(&profile)?;
     let staged = state
-        .0
         .lock()
-        .expect("更新状态锁损坏")
         .take()
         .ok_or_else(|| tr("请先检查更新。", "Check for updates first."))?;
     let mut update = staged.update;
     update.timeout = Some(Duration::from_secs(300));
     match update.download(|_, _| {}, || {}).await {
         Ok(bytes) => {
-            *state.0.lock().expect("更新状态锁损坏") = Some(StagedUpdate {
+            *state.lock() = Some(StagedUpdate {
                 update,
                 bytes: Some(bytes),
             });
             Ok(())
         }
         Err(error) => {
-            *state.0.lock().expect("更新状态锁损坏") = Some(StagedUpdate {
+            *state.lock() = Some(StagedUpdate {
                 update,
                 bytes: None,
             });
@@ -145,7 +145,7 @@ pub async fn install_update(
     crate::windows::require_app_window(&window)?;
     require_in_app_update(&profile)?;
     {
-        let pending = state.0.lock().expect("更新状态锁损坏");
+        let pending = state.lock();
         if !pending
             .as_ref()
             .is_some_and(|staged| staged.bytes.is_some())
@@ -161,19 +161,14 @@ pub async fn install_update(
 }
 
 fn install_staged(state: &PendingUpdate) -> Result<(), String> {
-    let staged = state
-        .0
-        .lock()
-        .expect("更新状态锁损坏")
-        .take()
-        .ok_or_else(|| {
-            tr(
-                "更新包尚未下载，请重新检查更新。",
-                "Download the update first.",
-            )
-        })?;
+    let staged = state.lock().take().ok_or_else(|| {
+        tr(
+            "更新包尚未下载，请重新检查更新。",
+            "Download the update first.",
+        )
+    })?;
     let Some(bytes) = staged.bytes else {
-        *state.0.lock().expect("更新状态锁损坏") = Some(staged);
+        *state.lock() = Some(staged);
         return Err(tr(
             "更新包尚未下载完成。",
             "The update package has not finished downloading.",
@@ -181,7 +176,7 @@ fn install_staged(state: &PendingUpdate) -> Result<(), String> {
         .into());
     };
     if let Err(error) = staged.update.install(&bytes) {
-        *state.0.lock().expect("更新状态锁损坏") = Some(StagedUpdate {
+        *state.lock() = Some(StagedUpdate {
             update: staged.update,
             bytes: Some(bytes),
         });
@@ -199,13 +194,8 @@ fn install_staged(state: &PendingUpdate) -> Result<(), String> {
 #[tauri::command]
 pub async fn open_releases(window: WebviewWindow) -> Result<(), String> {
     crate::windows::require_app_window(&window)?;
-    Command::new(
-        windows_dir()
-            .map_err(|e| e.to_string())?
-            .join("explorer.exe"),
-    )
-    .arg(RELEASES_URL)
-    .spawn()
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(|| crate::association::shell_open_uri(RELEASES_URL))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }

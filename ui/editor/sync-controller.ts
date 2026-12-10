@@ -12,7 +12,7 @@
 import { ChangeSet, Text, Transaction } from "@codemirror/state";
 import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { snapshotDiff } from "../diff";
-import { errorText } from "../i18n";
+import { errorText, rawErrorText } from "../i18n";
 import { ipc, type DocId, type DocumentData, type Edit, type FlushRequest, type TabId } from "../ipc";
 import { remoteSync } from "../writing";
 import {
@@ -171,7 +171,7 @@ export class DocumentSyncController {
         // A batch that failed is no longer in flight. Leaving `sending` set would make
         // `reconcile()` skip every later remote patch forever, so it is cleared on *every*
         // failure — the unsent edits stay safe in `pending` and are simply staged again.
-        const conflict = errorText(error).includes("Document version conflict");
+        const conflict = rawErrorText(error).includes("Document version conflict");
         state.sending = null;
         if (!conflict) throw error;
         if (!this.port.exists(session)) return;

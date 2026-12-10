@@ -33,7 +33,9 @@ pub struct OutlineCache(Mutex<CachedOutline>);
 
 impl OutlineCache {
     fn lock(&self) -> MutexGuard<'_, CachedOutline> {
-        self.0.lock().expect("outline cache lock poisoned")
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn store(

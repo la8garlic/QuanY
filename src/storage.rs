@@ -80,8 +80,25 @@ impl Library {
     }
 
     pub fn access<T>(&self, operation: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
-        let mut session = self.session.lock().expect("library lock poisoned");
+        let mut session = self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         operation(&mut session)
+    }
+
+    /// Non-blocking variant of [`Self::access`] used during emergency shutdown so a held or
+    /// poisoned library lock can never stall process termination.
+    pub fn try_access<T>(
+        &self,
+        operation: impl FnOnce(&mut Session) -> Result<T>,
+    ) -> Option<Result<T>> {
+        let mut session = match self.session.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(operation(&mut session))
     }
 
     pub fn checkpoint_wal(&self) -> Result<()> {
@@ -129,6 +146,10 @@ fn set_journal_mode(db: &Connection, mode: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+pub fn set_journal_mode_best_effort(db: &Connection) {
+    let _ = set_journal_mode(db, "delete");
 }
 
 /// Document tables. A v3 library is upgraded in place by [`migrate_v3_to_v4`]; anything older is

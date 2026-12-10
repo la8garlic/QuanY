@@ -402,6 +402,58 @@ pub async fn request_app_exit(app: AppHandle, window: WebviewWindow) -> Ipc<()> 
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub fn report_window_crash(app: AppHandle, window: WebviewWindow, message: String) -> Ipc<()> {
+    win::require_app_window(&window)?;
+    let id = window.label();
+    crate::crash::record_frontend_crash(id, &message);
+    app.state::<WindowManager>().mark_crashed(id);
+    app.state::<lifecycle::Coordinator>()
+        .cancel_pending_window(id);
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn log_window_error(window: WebviewWindow, message: String) -> Ipc<()> {
+    win::require_app_window(&window)?;
+    crate::crash::record_frontend_error(window.label(), &message);
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn force_close_window(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+    win::require_app_window(&window)?;
+    let id = window.label().to_owned();
+    app.state::<WindowManager>().mark_crashed(&id);
+    app.state::<lifecycle::Coordinator>()
+        .cancel_pending_window(&id);
+    if win::is_main_editor(&id) {
+        lifecycle::force_close(app.clone(), id).await?;
+        if app.state::<lifecycle::Coordinator>().is_exiting() {
+            std::future::pending().await
+        }
+        return Ok(());
+    }
+    if win::is_outline_window(&id) {
+        win::on_main(&app, win::outline_window::close_outline).await?;
+        return Ok(());
+    }
+    win::on_main(&app, move |app| {
+        if let Some(target) = app.get_webview_window(&id) {
+            let _ = target.destroy();
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn request_force_exit(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+    win::require_app_window(&window)?;
+    lifecycle::force_exit(app).await?;
+    std::future::pending().await
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub async fn open_outline_window(app: AppHandle, window: WebviewWindow) -> Ipc<bool> {
     win::require_editor(&window)?;
     let host = window.label().to_owned();

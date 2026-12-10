@@ -35,7 +35,108 @@ const STARTUP_FOLDER: &str = r"Microsoft\Windows\Start Menu\Programs\Startup";
 const SOURCE_REGISTRY: &str = "registry_run";
 const SOURCE_FOLDER: &str = "startup_folder";
 
-pub struct Standby(Mutex<Bindings>);
+pub struct Standby(Mutex<StoredBindings>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ShortcutIssue {
+    AlreadyRegistered,
+    RegisterFailed,
+    UnregisterFailed,
+    Unsupported,
+    TypingShortcut,
+    MissingModifier,
+    MediaKeyFailed,
+    Other,
+}
+
+impl ShortcutIssue {
+    fn from_raw(raw: &str) -> Self {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("already registered") || lower.contains("os error 1409") {
+            Self::AlreadyRegistered
+        } else if lower.contains("failed to unregister") {
+            Self::UnregisterFailed
+        } else if lower.contains("unable to register") {
+            Self::RegisterFailed
+        } else if lower.contains("media key") {
+            Self::MediaKeyFailed
+        } else if lower.contains("couldn't recognize")
+            || lower.contains("unexpected empty token")
+            || lower.contains("unexpected hotkey string format")
+            || lower.contains("unsupported")
+            || lower.contains("parse")
+        {
+            Self::Unsupported
+        } else {
+            Self::Other
+        }
+    }
+
+    fn message(&self) -> &'static str {
+        match self {
+            Self::AlreadyRegistered => tr(
+                "该全局快捷键已被其他程序占用，请更换组合键。",
+                "This global shortcut is already in use by another app. Choose a different shortcut.",
+            ),
+            Self::RegisterFailed => tr(
+                "无法注册该全局快捷键，可能已被系统或其他程序占用。",
+                "Could not register this global shortcut. It may be reserved by Windows or another app.",
+            ),
+            Self::UnregisterFailed => tr(
+                "无法注销原全局快捷键，请重启泉涌后再试。",
+                "Could not unregister the previous global shortcut. Restart QuanY and try again.",
+            ),
+            Self::Unsupported => tr(
+                "不支持该快捷键组合，请重新录入。",
+                "This shortcut combination is not supported. Please record another one.",
+            ),
+            Self::TypingShortcut => tr(
+                "此组合键用于文字输入，不能作为全局快捷键。",
+                "This shortcut is used for typing and cannot be used globally.",
+            ),
+            Self::MissingModifier => tr(
+                "全局快捷键需要包含修饰键（如 Ctrl、Alt 或 Shift）。",
+                "A global shortcut needs a modifier key (such as Ctrl, Alt, or Shift).",
+            ),
+            Self::MediaKeyFailed => tr(
+                "无法监听媒体键事件，请换用其他组合键。",
+                "Could not watch media key events. Please choose another shortcut.",
+            ),
+            Self::Other => tr(
+                "无法启用该全局快捷键，请更换组合键后重试。",
+                "Could not enable this global shortcut. Try choosing a different shortcut.",
+            ),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StoredBinding {
+    key: String,
+    issue: Option<ShortcutIssue>,
+}
+
+impl StoredBinding {
+    fn to_public(&self) -> Binding {
+        Binding {
+            key: self.key.clone(),
+            issue: self.issue.as_ref().map(|issue| issue.message().to_owned()),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StoredBindings {
+    main: StoredBinding,
+}
+
+impl StoredBindings {
+    fn to_public(&self) -> Bindings {
+        Bindings {
+            main: self.main.to_public(),
+        }
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Binding {
@@ -83,7 +184,7 @@ pub struct AutostartStatus {
     pub legacy_entries: Vec<AutostartEntry>,
 }
 
-fn register(app: &AppHandle, shortcut: Shortcut) -> Result<()> {
+fn register(app: &AppHandle, shortcut: Shortcut) -> std::result::Result<(), ShortcutIssue> {
     // 安装旧设置和录入新设置都经过这里，避免全局键截走其他应用的大写输入。
     if shortcut.mods == Modifiers::SHIFT
         && !shortcut
@@ -92,19 +193,19 @@ fn register(app: &AppHandle, shortcut: Shortcut) -> Result<()> {
             .strip_prefix('F')
             .is_some_and(|n| n.parse::<u8>().is_ok())
     {
-        return Err(tr(
-            "此组合键用于文字输入。",
-            "This shortcut is used for typing.",
-        )
-        .into());
+        return Err(ShortcutIssue::TypingShortcut);
     }
     app.global_shortcut()
         .on_shortcut(shortcut, move |app, _, event| {
             if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
                 signal(app, "full");
             }
-        })?;
-    Ok(())
+        })
+        .map_err(|error| {
+            let raw = error.to_string();
+            eprintln!("Global shortcut registration failed: {raw}");
+            ShortcutIssue::from_raw(&raw)
+        })
 }
 
 fn launch_command(exe: &Path) -> String {
@@ -650,7 +751,11 @@ pub async fn standby_settings(
     profile: State<'_, RuntimeProfile>,
 ) -> std::result::Result<Preferences, String> {
     windows::require_app_window(&window)?;
-    let bindings = state.0.lock().expect("hotkey lock poisoned").clone();
+    let bindings = state
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .to_public();
     let snapshot = profile.inner().clone();
     let status = tauri::async_runtime::spawn_blocking(move || inspect_autostart(&snapshot))
         .await
@@ -663,36 +768,48 @@ pub async fn standby_settings(
     })
 }
 
-/// The shortcut crate keeps its parse error private, so fold it into a plain message.
-fn parse_shortcut(key: &str) -> Result<Shortcut> {
-    key.parse::<Shortcut>()
-        .map_err(|error| crate::error::Error::message(error.to_string()))
+/// The shortcut crate keeps its parse error private, so map it into a friendly [`ShortcutIssue`].
+fn parse_shortcut(key: &str) -> std::result::Result<Shortcut, ShortcutIssue> {
+    key.parse::<Shortcut>().map_err(|error| {
+        let raw = error.to_string();
+        eprintln!("Global shortcut parse failed for {key:?}: {raw}");
+        ShortcutIssue::from_raw(&raw)
+    })
+}
+
+fn unregister_shortcut(
+    app: &AppHandle,
+    shortcut: Shortcut,
+) -> std::result::Result<(), ShortcutIssue> {
+    app.global_shortcut().unregister(shortcut).map_err(|error| {
+        let raw = error.to_string();
+        eprintln!("Global shortcut unregister failed: {raw}");
+        ShortcutIssue::from_raw(&raw)
+    })
 }
 
 pub fn bind_main(app: &AppHandle, key: String) -> Result<Binding> {
-    let next = parse_shortcut(&key)?;
+    let next = parse_shortcut(&key).map_err(|issue| issue.message())?;
     if next.mods.is_empty() {
-        return Err(tr(
-            "全局快捷键需要修饰键。",
-            "A global shortcut needs a modifier key.",
-        )
-        .into());
+        return Err(ShortcutIssue::MissingModifier.message().into());
     }
     let state = app.state::<Standby>();
-    let mut bindings = state.0.lock().expect("hotkey lock poisoned");
+    let mut bindings = state
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let old = &bindings.main;
     let previous = if !old.key.is_empty() && old.issue.is_none() {
-        Some(parse_shortcut(&old.key)?)
+        Some(parse_shortcut(&old.key).map_err(|issue| issue.message())?)
     } else {
         None
     };
-    let manager = app.global_shortcut();
     if previous != Some(next) {
-        register(app, next)?;
+        register(app, next).map_err(|issue| issue.message())?;
         if let Some(previous) = previous {
-            if let Err(error) = manager.unregister(previous) {
-                manager.unregister(next)?;
-                return Err(error.into());
+            if let Err(issue) = unregister_shortcut(app, previous) {
+                let _ = unregister_shortcut(app, next);
+                return Err(issue.message().into());
             }
         }
     }
@@ -701,15 +818,16 @@ pub fn bind_main(app: &AppHandle, key: String) -> Result<Binding> {
         .access(|Session { db, .. }| storage::set_pref(db, "hotkey_main", &key))
     {
         if previous != Some(next) {
-            manager.unregister(next)?;
+            let _ = unregister_shortcut(app, next);
             if let Some(previous) = previous {
-                register(app, previous)?;
+                let _ = register(app, previous);
             }
         }
         return Err(error);
     }
-    let binding = Binding { key, issue: None };
-    bindings.main = binding.clone();
+    let stored = StoredBinding { key, issue: None };
+    let binding = stored.to_public();
+    bindings.main = stored;
     emit_pref(
         app,
         "hotkey_main".to_owned(),
@@ -724,7 +842,8 @@ pub fn signal(app: &AppHandle, action: &str) {
     tauri::async_runtime::spawn(async move {
         let result = match action.as_str() {
             "full" | "tray-click" => windows::on_main(&app, windows::summon_main).await,
-            "quit" => windows::lifecycle::exit(app).await,
+            "quit" => windows::lifecycle::exit_tray(app).await,
+            "force-quit" => windows::lifecycle::force_exit(app).await,
             _ => unreachable!("unknown tray action"),
         };
         if let Err(error) = result {
@@ -736,6 +855,7 @@ pub fn signal(app: &AppHandle, action: &str) {
 struct TrayItems {
     main: MenuItem<tauri::Wry>,
     quit: MenuItem<tauri::Wry>,
+    force_quit: MenuItem<tauri::Wry>,
 }
 
 fn tray_tooltip(profile: &RuntimeProfile) -> String {
@@ -748,13 +868,15 @@ fn tray_tooltip(profile: &RuntimeProfile) -> String {
 
 const TRAY_OPEN: &str = "full";
 const TRAY_QUIT: &str = "quit";
+const TRAY_FORCE_QUIT: &str = "force-quit";
 
 fn update_tray(app: &AppHandle) -> Result<()> {
     let items = app.state::<TrayItems>();
     items.main.set_text(tr("打开主窗口", "Open main window"))?;
     items.quit.set_text(tr("保存并退出", "Save and exit"))?;
+    items.force_quit.set_text(tr("强制退出", "Force quit"))?;
     app.tray_by_id("quany")
-        .expect("QuanY tray installed")
+        .ok_or("Missing QuanY tray")?
         .set_tooltip(Some(tray_tooltip(&app.state::<RuntimeProfile>())))?;
     Ok(())
 }
@@ -771,6 +893,8 @@ pub fn set_language(app: &AppHandle, name: String) -> Result<()> {
     update_tray(app)?;
     windows::update_titles(app)?;
     emit_pref(app, "language".to_owned(), serde_json::to_value(name)?)?;
+    // Refresh localized standby messages (e.g. shortcut conflict notices) in open Settings windows.
+    let _ = app.emit("standby-changed", ());
     Ok(())
 }
 
@@ -787,16 +911,21 @@ pub fn install(app: &tauri::App) -> Result<()> {
     language::set(english);
     let install_key = |key: String| {
         if key.is_empty() {
-            return Binding { key, issue: None };
+            return StoredBinding { key, issue: None };
         }
-        let registration =
-            parse_shortcut(&key).and_then(|shortcut| register(app.handle(), shortcut));
-        Binding {
+        let registration = parse_shortcut(&key).and_then(|shortcut| {
+            if shortcut.mods.is_empty() {
+                Err(ShortcutIssue::MissingModifier)
+            } else {
+                register(app.handle(), shortcut)
+            }
+        });
+        StoredBinding {
             key,
-            issue: registration.err().map(|error| error.to_string()),
+            issue: registration.err(),
         }
     };
-    app.manage(Standby(Mutex::new(Bindings {
+    app.manage(Standby(Mutex::new(StoredBindings {
         main: install_key(main),
     })));
     let main = MenuItem::with_id(
@@ -813,8 +942,19 @@ pub fn install(app: &tauri::App) -> Result<()> {
         true,
         None::<&str>,
     )?;
-    let menu = Menu::with_items(app, &[&main, &quit])?;
-    app.manage(TrayItems { main, quit });
+    let force_quit = MenuItem::with_id(
+        app,
+        TRAY_FORCE_QUIT,
+        tr("强制退出", "Force quit"),
+        true,
+        None::<&str>,
+    )?;
+    let menu = Menu::with_items(app, &[&main, &quit, &force_quit])?;
+    app.manage(TrayItems {
+        main,
+        quit,
+        force_quit,
+    });
     TrayIconBuilder::with_id("quany")
         .icon(
             app.default_window_icon()
@@ -990,5 +1130,55 @@ mod tests {
             &target_exe
         ));
         Ok(())
+    }
+
+    #[test]
+    fn raw_hotkey_errors_map_to_friendly_issues() {
+        assert_eq!(
+            ShortcutIssue::from_raw(
+                "HotKey already registered: HotKey { mods: Modifiers(ALT | CONTROL), key: KeyM, id: 589855 }"
+            ),
+            ShortcutIssue::AlreadyRegistered
+        );
+        assert_eq!(
+            ShortcutIssue::from_raw(
+                "Unable to register hotkey: RegisterHotKey failed (os error 1409)"
+            ),
+            ShortcutIssue::AlreadyRegistered
+        );
+        assert_eq!(
+            ShortcutIssue::from_raw("Unable to register hotkey: access denied"),
+            ShortcutIssue::RegisterFailed
+        );
+        assert_eq!(
+            ShortcutIssue::from_raw("Failed to unregister hotkey: HotKey { id: 1 }"),
+            ShortcutIssue::UnregisterFailed
+        );
+        assert_eq!(
+            ShortcutIssue::from_raw("Couldn't recognize \"Foo\" as a valid HotKey Code"),
+            ShortcutIssue::Unsupported
+        );
+        assert_eq!(
+            ShortcutIssue::from_raw("Failed to watch media key event"),
+            ShortcutIssue::MediaKeyFailed
+        );
+        assert_eq!(
+            ShortcutIssue::from_raw("unexpected plugin error"),
+            ShortcutIssue::Other
+        );
+        for issue in [
+            ShortcutIssue::AlreadyRegistered,
+            ShortcutIssue::RegisterFailed,
+            ShortcutIssue::UnregisterFailed,
+            ShortcutIssue::Unsupported,
+            ShortcutIssue::TypingShortcut,
+            ShortcutIssue::MissingModifier,
+            ShortcutIssue::MediaKeyFailed,
+            ShortcutIssue::Other,
+        ] {
+            let msg = issue.message();
+            assert!(!msg.is_empty());
+            assert!(!msg.contains("HotKey {"));
+        }
     }
 }
