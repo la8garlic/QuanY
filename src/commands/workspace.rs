@@ -25,7 +25,6 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::Command,
     sync::atomic::Ordering,
 };
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager, WebviewWindow};
@@ -68,19 +67,18 @@ pub fn validate_external_url(url: &str) -> Result<&str> {
     Ok(trimmed)
 }
 
-/// Open a link in the user's default browser. The URL is validated here and passed to Explorer
-/// as one argument of one process, so it never goes through a shell or a command line.
+/// Open a link in the user's default browser via `ShellExecuteW`. The URL is validated here and
+/// handed straight to the Windows Shell protocol handler, avoiding both command-shell injection
+/// and `explorer.exe`'s broken parsing of query strings (`?` / `=`).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn open_external_url(window: WebviewWindow, url: String) -> Ipc<()> {
     windows::require_app_window(&window)?;
-    let url = validate_external_url(&url).map_err(|error| error.to_string())?;
-    // Resolve Explorer from %SystemRoot% instead of trusting the PATH: a hijacked search order
-    // would otherwise let any directory drop its own `explorer.exe` in front of the real one.
-    let root = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
-    Command::new(PathBuf::from(root).join("explorer.exe"))
-        .arg(url)
-        .spawn()
-        .map(|_| ())
+    let url = validate_external_url(&url)
+        .map(str::to_owned)
+        .map_err(|error| error.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || crate::association::shell_open_uri(&url))
+        .await
+        .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())
 }
 

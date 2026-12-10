@@ -5,7 +5,7 @@
  * decide whether Escape closes the window instead, so this section only renders the current
  * state and asks for a recorder.
  */
-import { t } from "../i18n";
+import { errorText, t } from "../i18n";
 import { ipc, type RuntimeInfo, type StandbySettings } from "../ipc";
 import { shortcutActions, shortcutLabel, type ShortcutAction } from "../shortcuts";
 import { Keycaps, Row, Switch, type SectionProps } from "./controls";
@@ -97,7 +97,7 @@ export function ShortcutsSection(props: ShortcutsProps) {
       </div>
       <button className="legacy-link" type="button" onClick={goToLegacyCleanup}>{t("前往旧版清理 →", "Open legacy cleanup →")}</button>
     </div>}
-    {globalKeys.map(([key, label, binding]) => <Row key={key} label={label} help={binding?.issue ?? undefined}>
+    {globalKeys.map(([key, label, binding]) => <Row key={key} label={label} help={binding?.issue ? errorText(binding.issue) : undefined}>
       <Keycaps label={label} chord={binding?.key ?? "…"} disabled={!standby || busy} recording={key === recording}
         select={() => { clearError(); record(key); }} />
     </Row>)}

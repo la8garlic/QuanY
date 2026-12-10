@@ -54,6 +54,7 @@ pub struct WindowManager {
 #[derive(Default)]
 struct WindowState {
     ready: HashSet<String>,
+    crashed: HashSet<String>,
     visible: HashSet<String>,
     jumps: HashMap<String, DocumentJump>,
     /// The main editor that last held the focus. Tool windows follow it.
@@ -95,7 +96,9 @@ pub struct FirstFrameGate {
 
 impl FirstFrameGate {
     fn lock(&self) -> MutexGuard<'_, HashMap<String, FirstFrame>> {
-        self.pending.lock().expect("first frame lock poisoned")
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Start waiting for a freshly constructed window.
@@ -159,7 +162,9 @@ pub struct TabDragPreview(Mutex<HashMap<String, String>>);
 
 impl TabDragPreview {
     pub(super) fn lock(&self) -> MutexGuard<'_, HashMap<String, String>> {
-        self.0.lock().expect("tab previews lock poisoned")
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -169,7 +174,9 @@ pub struct SearchRegistry(Mutex<HashMap<String, Arc<AtomicU64>>>);
 
 impl SearchRegistry {
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<AtomicU64>>> {
-        self.0.lock().expect("search generations lock poisoned")
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(super) fn generation(&self, id: &str) -> Arc<AtomicU64> {
@@ -195,7 +202,9 @@ pub struct GeometryDebouncer(Mutex<HashMap<String, u64>>);
 
 impl GeometryDebouncer {
     fn lock(&self) -> MutexGuard<'_, HashMap<String, u64>> {
-        self.0.lock().expect("geometry ticket lock poisoned")
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(super) fn ticket(&self, id: &str) -> u64 {
@@ -246,7 +255,9 @@ impl WindowManager {
     }
 
     fn lock(&self) -> MutexGuard<'_, WindowState> {
-        self.state.lock().expect("window state lock poisoned")
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn is_ready(&self, window_id: &str) -> bool {
@@ -254,7 +265,24 @@ impl WindowManager {
     }
 
     pub(super) fn mark_ready(&self, window_id: &str) {
-        self.lock().ready.insert(window_id.to_owned());
+        let mut state = self.lock();
+        state.crashed.remove(window_id);
+        state.ready.insert(window_id.to_owned());
+    }
+
+    pub fn mark_unready(&self, window_id: &str) {
+        self.lock().ready.remove(window_id);
+    }
+
+    pub fn mark_crashed(&self, window_id: &str) {
+        let mut state = self.lock();
+        state.ready.remove(window_id);
+        state.crashed.insert(window_id.to_owned());
+    }
+
+    #[cfg(test)]
+    pub fn is_crashed(&self, window_id: &str) -> bool {
+        self.lock().crashed.contains(window_id)
     }
 
     /// A snapshot of the ready ids, so a caller never holds the manager lock while touching
@@ -328,6 +356,7 @@ impl WindowManager {
         state.visible.remove(window_id);
         state.jumps.remove(window_id);
         state.ready.remove(window_id);
+        state.crashed.remove(window_id);
         if state.active.as_deref() == Some(window_id) {
             state.active = None;
         }

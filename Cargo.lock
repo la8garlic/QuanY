@@ -3126,7 +3126,7 @@ dependencies = [
 
 [[package]]
 name = "quany"
-version = "3.3.1"
+version = "3.3.2"
 dependencies = [
  "dirs",
  "dunce",
@@ -3155,7 +3155,7 @@ dependencies = [
 
 [[package]]
 name = "quany-cli"
-version = "3.3.1"
+version = "3.3.2"
 dependencies = [
  "quany-protocol",
  "serde_json",
@@ -3164,7 +3164,7 @@ dependencies = [
 
 [[package]]
 name = "quany-protocol"
-version = "3.3.1"
+version = "3.3.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3172,7 +3172,7 @@ dependencies = [
 
 [[package]]
 name = "quany-win"
-version = "3.3.1"
+version = "3.3.2"
 
 [[package]]
 name = "quick-xml"

@@ -178,7 +178,10 @@ pub fn root_key(path: &Path) -> String {
 
 impl WorkspaceWatch {
     pub fn acquire(&self, root: &Path) {
-        let mut subscriptions = self.0.lock().expect("folder watches lock poisoned");
+        let mut subscriptions = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let subscription = subscriptions
             .entry(root_key(root))
             .or_insert_with(|| Subscription {
@@ -201,7 +204,10 @@ impl WorkspaceWatch {
     }
 
     pub fn release(&self, root: &Path) {
-        let mut subscriptions = self.0.lock().expect("folder watches lock poisoned");
+        let mut subscriptions = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = root_key(root);
         let subscription = subscriptions
             .get_mut(&key)
@@ -216,7 +222,10 @@ impl WorkspaceWatch {
     /// Temporarily release any recursive directory watch covering or inside `target` so Win32
     /// directory renames/moves/deletes cannot be blocked by an open `ReadDirectoryChangesW` handle.
     pub fn suspend_under(&self, target: &Path) -> Vec<PathBuf> {
-        let mut subscriptions = self.0.lock().expect("folder watches lock poisoned");
+        let mut subscriptions = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut suspended = Vec::new();
         for subscription in subscriptions.values_mut() {
             if same_path_ci(&subscription.root, target)
@@ -232,7 +241,10 @@ impl WorkspaceWatch {
     }
 
     pub fn resume(&self, roots: &[PathBuf]) {
-        let mut subscriptions = self.0.lock().expect("folder watches lock poisoned");
+        let mut subscriptions = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for root in roots {
             if let Some(subscription) = subscriptions.get_mut(&root_key(root)) {
                 subscription.suspended = subscription.suspended.saturating_sub(1);
@@ -254,7 +266,10 @@ impl WorkspaceWatch {
 
     pub async fn wait_folder_change(&self, root: &Path, after: Option<u64>) -> Option<u64> {
         let (mut changes, interval, reconnect, native) = {
-            let mut subscriptions = self.0.lock().expect("folder watches lock poisoned");
+            let mut subscriptions = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let subscription = subscriptions.get_mut(&root_key(root))?;
             if subscription.suspended == 0 {
                 if subscription.reconnect.swap(false, Ordering::AcqRel) {

@@ -353,7 +353,10 @@ pub(super) fn guard_burst_with_geometries(
     geometries: &HashMap<String, CapturedGeometry>,
 ) -> Result<()> {
     let manager = app.state::<WindowManager>();
-    let mut guard = manager.burst().lock().expect("burst guard lock poisoned");
+    let mut guard = manager
+        .burst()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !closing && !guard.within_burst(Instant::now()) {
         return Ok(());
     }

@@ -1,6 +1,9 @@
 import { createRoot } from "react-dom/client";
 import { suppressBrowserAccelerators } from "./browser-accelerators";
+import { CrashFallback, ErrorBoundary, installGlobalErrorHooks } from "./components/error-boundary";
 import "./style.css";
+
+installGlobalErrorHooks();
 
 /**
  * Which window this WebView is.
@@ -21,5 +24,16 @@ const entry = hash === "#settings"
     ? import("./panels/outline-window").then(module => module.OutlineWindow)
     : import("./app").then(module => module.App);
 
-// Resolve the entry before mounting so the initial commit has no Suspense fallback.
-void entry.then(Window => createRoot(document.getElementById("root")!).render(<Window />));
+const rootElement = document.getElementById("root")!;
+const root = createRoot(rootElement);
+
+// Resolve the entry before mounting so the initial commit has no Suspense fallback,
+// while still catching chunk/module load failures inside the recovery shell.
+void entry.then(
+  Window => root.render(
+    <ErrorBoundary>
+      <Window />
+    </ErrorBoundary>,
+  ),
+  error => root.render(<CrashFallback error={error} />),
+);
