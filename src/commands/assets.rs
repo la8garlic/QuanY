@@ -328,11 +328,14 @@ fn markdown_body_index(
     db: &rusqlite::Connection,
     dir: &Path,
 ) -> crate::error::Result<Vec<(std::path::PathBuf, String)>> {
+    let dir = dunce::canonicalize(dir)?;
     let mut bodies = Vec::new();
     for document in crate::storage::list_documents(db)? {
         let Some(path) = document.path else { continue };
         let path = std::path::PathBuf::from(path);
-        if folders::strip_prefix_ci(&path, dir).is_none()
+        if !path
+            .parent()
+            .is_some_and(|parent| folders::same_path_ci(parent, &dir))
             || path
                 .extension()
                 .and_then(|ext| ext.to_str())
