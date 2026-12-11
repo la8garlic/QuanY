@@ -1,8 +1,14 @@
 [package]
 name = "quany-win"
-version = "3.3.2"
+version = "3.3.3"
 edition = "2021"
 license = "AGPL-3.0-only"
+
+[features]
+named-pipe = ["dep:tokio"]
+
+[target.'cfg(windows)'.dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["net"], optional = true }
 
 [lints.clippy]
 unwrap_used = "deny"

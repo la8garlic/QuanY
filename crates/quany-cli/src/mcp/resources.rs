@@ -79,14 +79,7 @@ pub(crate) fn read<C: BridgeClient>(params: &Value, client: &C) -> Result<Value,
             "application/json",
             encode(&client.call(AgentCommand::List)?),
         ),
-        "quany://doc/active" => (
-            "text/plain",
-            document_body(&client.call(AgentCommand::Read {
-                target: Target::Active,
-                start_line: None,
-                end_line: None,
-            })?)?,
-        ),
+        "quany://doc/active" => ("text/plain", read_body(client, Target::Active)?),
         "quany://workspace/tree" => (
             "application/json",
             encode(&client.call(AgentCommand::Tree { window_id: None })?),
@@ -127,15 +120,28 @@ fn document_resource<C: BridgeClient>(
                 seq: None,
             })?),
         )),
-        Kind::Body => Ok((
-            "text/plain",
-            document_body(&client.call(AgentCommand::Read {
-                target: Target::Doc(doc_id),
-                start_line: None,
-                end_line: None,
-            })?)?,
-        )),
+        Kind::Body => Ok(("text/plain", read_body(client, Target::Doc(doc_id))?)),
     }
+}
+
+fn read_body<C: BridgeClient>(client: &C, target: Target) -> Result<String, RpcError> {
+    let value = client
+        .call(AgentCommand::Read {
+            target,
+            start_line: None,
+            end_line: None,
+        })
+        .map_err(|failure| {
+            if failure.error == "body_too_large" {
+                RpcError {
+                    code: -32001,
+                    message: "body_too_large: This document is too large for a single resource read; use read_document with start_line and end_line to read it in sections.".to_string(),
+                }
+            } else {
+                failure.into()
+            }
+        })?;
+    document_body(&value)
 }
 
 fn parse_doc_id(text: &str) -> Result<i64, RpcError> {

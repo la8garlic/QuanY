@@ -13,19 +13,17 @@ import { snapshotDiff } from "../diff";
 import { documentExtension, type DocumentExtension } from "../formats";
 import { t } from "../i18n";
 import {
-  desktop, ipc, type DocId, type DocPatched, type DocReloaded, type DocumentData, type DocumentSummary, type ExternalConflict,
+  ipc, type DocId, type DocPatched, type DocReloaded, type DocumentData, type DocumentSummary, type ExternalConflict,
   type FlushRequest, type Place, type TabId, type WindowSession,
 } from "../ipc";
 import type { Preferences } from "../preferences";
-import { chordKey } from "../shortcut-chords";
-import { manuscriptStats } from "../statistics";
-import { cleanPastedText } from "../text-tools";
+import { docWordCount, manuscriptStats } from "../statistics";
 import { clearFindHighlightEffect, remoteSync, setFindScope, writingConfiguration, writingState } from "../writing";
 import { ConflictStore } from "./conflict-store";
-import { detectLinkTargetAt, findAnchorLine, type LinkTarget } from "./context-detect";
+import type { LinkTarget } from "./context-detect";
+import { EditorInteractions } from "./editor-interactions";
 import { EditorPump } from "./editor-pump";
 import { MarkdownHost } from "./markdown-host";
-import { moveToLine } from "./reveal";
 import { RemoteReviewTracker, type RemoteChangesSummary } from "./remote-review";
 import { emptyPlace, noMarkdown, type EditorPort, type Remote, type RemoteMeta, type TabSession } from "./session";
 import { SessionCache } from "./session-cache";
@@ -46,6 +44,7 @@ export class TabPool implements EditorPort {
   private readonly review: RemoteReviewTracker;
   private readonly sync: DocumentSyncController;
   private readonly cache: SessionCache;
+  private readonly interactions: EditorInteractions;
   private readonly markdown: MarkdownHost;
   private readonly pump: EditorPump;
   private metaRevision = 0;
@@ -120,7 +119,7 @@ export class TabPool implements EditorPort {
           let delta = 0;
           for (const tr of update.transactions) {
             if (!tr.docChanged || tr.annotation(remoteSync) || tr.isUserEvent("input.restore")) continue;
-            delta += manuscriptStats(tr.state).词数 - manuscriptStats(tr.startState).词数;
+            delta += docWordCount(tr.state.doc) - docWordCount(tr.startState.doc);
           }
           if (delta !== 0) recordDailyDelta(delta);
         }
@@ -133,12 +132,25 @@ export class TabPool implements EditorPort {
     });
     if (!this.passive) recordDailyDelta(0);
     this.view.scrollDOM.addEventListener("scroll", this.pump.onScroll, { passive: true });
-    this.view.contentDOM.addEventListener("paste", this.onPaste, true);
+    const pool = this;
+    this.interactions = new EditorInteractions({
+      view: this.view,
+      get active() { return pool.active; },
+      visibleSession: () => this.visible,
+      getFormat: docId => this.getFormat(docId),
+      bodyFor: docId => this.bodyFor(docId),
+      exists: session => this.exists(session),
+      disposed: () => this.disposed(),
+      pasteMarkdown: (event, session) => this.markdown.paste(event, session),
+      jumpError: (error, docId) => this.onError(error, docId),
+      insertAllowed: session => this.writable(session),
+    });
+    this.view.contentDOM.addEventListener("paste", this.interactions.onPaste, true);
     // Capture phase, so the clean paste claims Ctrl+Shift+V before CodeMirror's own keymap and
     // before the window-level shortcut dispatcher ever see the key.
-    this.view.contentDOM.addEventListener("keydown", this.onKeyDown, true);
+    this.view.contentDOM.addEventListener("keydown", this.interactions.onKeyDown, true);
     // Ctrl+click opens a link where the pointer is; it never moves the caret first.
-    this.view.contentDOM.addEventListener("click", this.onLinkClick, true);
+    this.view.contentDOM.addEventListener("click", this.interactions.onLinkClick, true);
   }
 
   /* -------------------------------------------------------------- editor port */
@@ -372,90 +384,10 @@ export class TabPool implements EditorPort {
       && !this.sync.isLocked(session.tabId);
   }
 
-  /** A pasted screenshot becomes `![](…)` beside a writable `.md`; a draft keeps it in its sandbox. */
-  private readonly onPaste = (event: ClipboardEvent) => {
-    const session = this.visible;
-    if (!session || this.getFormat(session.docId) !== "md") return;
-    this.markdown.paste(event, session);
-  };
-
-  /**
-   * Ctrl+click follows the link under the pointer, in a `.md` viewport only.
-   *
-   * The three destinations are the three things a reader means: a browser for an address, a
-   * scroll for an in-page `#heading`, and another QuanY tab for a relative document — never a
-   * blank external window. A plain-text manuscript has no link syntax, so it is left alone.
-   */
-  private readonly onLinkClick = (event: MouseEvent) => {
-    if (!event.ctrlKey || event.button !== 0) return;
-    const session = this.visible;
-    if (!session || this.getFormat(session.docId) !== "md") return;
-    const pos = this.view.posAtCoords({ x: event.clientX, y: event.clientY });
-    if (pos === null) return;
-    const target = detectLinkTargetAt(this.view.state, pos, "md");
-    if (!target) return;
-    event.preventDefault();
-    event.stopPropagation();
-    this.openLinkTarget(target, session.docId);
-  };
-
   /** Follow one classified link. */
   openLinkTarget(target: LinkTarget, docId: DocId) {
-    if (target.kind === "external") {
-      void ipc.openExternalUrl(target.url).catch(error => this.onError(error, docId));
-      return;
-    }
-    if (target.kind === "anchor") {
-      this.jumpToHeading(target.heading);
-      return;
-    }
-    void (async () => {
-      const opened = await ipc.openRelativeDocument(docId, target.path);
-      if (!target.anchor) return;
-      const body = this.bodyFor(opened)?.toString() ?? (await ipc.readDocument(opened)).body;
-      const line = findAnchorLine(body, target.anchor);
-      if (line === null) return;
-      await ipc.jumpWindowLine(desktop.label, opened, line);
-    })().catch(error => this.onError(error, docId));
+    this.interactions.openLinkTarget(target, docId);
   }
-
-  /** Scroll this viewport to the heading an `#anchor` names and flash the line. */
-  private jumpToHeading(heading: string) {
-    const tabId = this.visible?.tabId;
-    if (tabId === undefined) return;
-    const line = findAnchorLine(this.view.state.doc.toString(), heading);
-    if (line === null) {
-      this.onError(new Error(t("本文没有该标题。", "This document has no such heading.")), this.visible?.docId ?? null);
-      return;
-    }
-    moveToLine(this, tabId, line);
-  }
-
-  /**
-   * Ctrl+Shift+V pastes without the source's formatting noise.
-   *
-   * The clipboard is read and cleaned asynchronously, so the key is claimed synchronously and
-   * the insert lands as one transaction — which is also what makes a single Ctrl+Z take it back.
-   * The key is read through `chordKey` so a non-Latin layout (which changes `key` but not `code`)
-   * and a synthetic event (which has no `code` at all) both still paste as plain text.
-   */
-  private readonly onKeyDown = (event: KeyboardEvent) => {
-    if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return;
-    if (chordKey(event) !== "V") return;
-    const view = this.view;
-    const session = this.visible;
-    if (!session || view.state.readOnly) return;
-    const docId = session.docId;
-    event.preventDefault();
-    event.stopPropagation();
-    void navigator.clipboard.readText().then(raw => {
-      if (this.dead || this.visible !== session || session.docId !== docId || !this.exists(session) || this.locked(session) || view.state.readOnly) return;
-      const text = cleanPastedText(raw);
-      if (!text) return;
-      const { from, to } = view.state.selection.main;
-      view.dispatch({ changes: { from, to, insert: text }, userEvent: "input.paste" });
-    }).catch(error => { if (!this.dead) this.onError(error, docId); });
-  };
 
   configure(session: TabSession, relabel = false) {
     applyConfiguration(this.view, this.visible === session, this.prefs, session, this.locked(session), relabel, this.getFormat(session.docId));
@@ -493,12 +425,19 @@ export class TabPool implements EditorPort {
     for (const id of [...this.conflicts.ids()]) {
       if (!openDocs.has(id)) this.clearConflict(id);
     }
+    for (const docId of this.summaries.keys()) {
+      if (!openDocs.has(docId)) {
+        this.summaries.delete(docId);
+        this.draftFormats.delete(docId);
+      }
+    }
     if (data) {
       const tab = layout.tabs.find(entry => entry.tab_id === layout.active_tab);
       if (tab && tab.doc_id === data.summary.id) {
         const place = { ...data, place: tab.place };
         const session = createSession(this.prefs, this.updates, tab.tab_id, place, tab.read_only, this.formatOf(data.summary));
         this.cache.push(session);
+        void this.cache["makeRoom"]();
         this.summaries.set(session.docId, session.summary);
         this.review.attach(session.tabId);
         this.sync.attach(session, place, []);
@@ -526,18 +465,34 @@ export class TabPool implements EditorPort {
     const generation = ++this.activation;
     const id = layout.active_tab;
     if (id === this.visible?.tabId) return;
-    if (id === null) {
+    void this.activateTarget(id, generation);
+  }
+
+  private async activateTarget(tabId: TabId | null, generation: number) {
+    const target = this.windowLayout?.tabs.find(tab => tab.tab_id === tabId);
+    const previous = this.visible;
+    if (!this.passive && previous && target?.doc_id === previous.docId && this.sync.hasPending(previous.tabId)) {
+      try {
+        await this.sync.stageOnly(previous);
+      } catch (error) {
+        this.onError(error, previous.docId);
+        return;
+      }
+    }
+    if (generation !== this.activation || this.dead) return;
+    if (tabId === null) {
       this.show(null);
       return;
     }
-    const cached = this.cache.get(id);
-    if (cached) this.show(cached);
-    else {
-      this.show(null);
-      void this.cache.load(id).then(session => {
-        if (generation === this.activation && !this.dead) this.show(session);
-      }).catch(error => this.onError(error, null));
+    const cached = this.cache.get(tabId);
+    if (cached) {
+      this.show(cached);
+      return;
     }
+    this.show(null);
+    void this.cache.load(tabId).then(session => {
+      if (generation === this.activation && !this.dead) this.show(session);
+    }).catch(error => this.onError(error, null));
   }
 
   private forget(tabId: TabId) {
@@ -556,11 +511,6 @@ export class TabPool implements EditorPort {
       if (!this.passive && this.windowLayout?.tabs.some(tab => tab.tab_id === previous.tabId)) {
         void this.sync.queue(previous, () => ipc.bookmarkTab(previous.tabId, this.place(previous)))
           .catch(error => this.onError(error, previous.docId));
-      }
-      // Switching between two viewports of the same document must never reveal stale text, so
-      // the outgoing viewport stages before the incoming one paints.
-      if (!this.passive && session && session.docId === previous.docId && this.sync.hasPending(previous.tabId)) {
-        void this.sync.stageOnly(previous).catch(error => this.onError(error, previous.docId));
       }
       this.dispatchEffects(previous, [clearFindHighlightEffect(), setFindScope.of(null)]);
     }
@@ -666,9 +616,9 @@ export class TabPool implements EditorPort {
       this.review.stopTimers(session.tabId);
     }
     this.view.scrollDOM.removeEventListener("scroll", this.pump.onScroll);
-    this.view.contentDOM.removeEventListener("paste", this.onPaste, true);
-    this.view.contentDOM.removeEventListener("keydown", this.onKeyDown, true);
-    this.view.contentDOM.removeEventListener("click", this.onLinkClick, true);
+    this.view.contentDOM.removeEventListener("paste", this.interactions.onPaste, true);
+    this.view.contentDOM.removeEventListener("keydown", this.interactions.onKeyDown, true);
+    this.view.contentDOM.removeEventListener("click", this.interactions.onLinkClick, true);
     this.view.destroy();
   }
 }

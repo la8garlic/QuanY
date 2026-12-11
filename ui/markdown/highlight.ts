@@ -116,7 +116,11 @@ export async function highlightCode(code: string, lang: string): Promise<string 
   const source = requested + "\0" + code;
   const key = contentKey(source);
   const cached = cache.get(key);
-  if (cached !== undefined && cached.source === source) return cached.html;
+  if (cached !== undefined && cached.source === source) {
+    cache.delete(key);
+    cache.set(key, cached);
+    return cached.html;
+  }
 
   try {
     const language = await register(name);
@@ -124,8 +128,9 @@ export async function highlightCode(code: string, lang: string): Promise<string 
     // highlight.js escapes & < > " ' in its output and only ever emits <span class="hljs-…">,
     // so the result is safe to assign as innerHTML.
     const html = hljs.highlight(code, { language, ignoreIllegals: true }).value;
-    if (cache.size >= CACHE_LIMIT) cache.clear();
+    cache.delete(key);
     cache.set(key, { source, html });
+    if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value!);
     return html;
   } catch {
     return null;

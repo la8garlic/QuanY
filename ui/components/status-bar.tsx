@@ -7,7 +7,7 @@
  * the same five props through `App` for no gain.
  */
 import { AlignVerticalJustifyCenter, BookOpen, Columns2, LockKeyhole, PencilLine, X } from "lucide-react";
-import { Fragment, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, memo, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { DocumentExtension } from "../formats";
 import { encodingName, locale, t } from "../i18n";
 import { ExternalStatus } from "../external-status";
@@ -54,6 +54,7 @@ function readDaily(): DailyRecord {
 }
 
 let daily = readDaily();
+let storedBase = daily;
 let pendingDelta = 0;
 let dailyWriteDirty = false;
 let dailyWriteTimer: number | undefined;
@@ -67,11 +68,13 @@ function flushDaily() {
   if (!pendingDelta && !dailyWriteDirty) return;
   const today = todayStamp();
   const stored = readDaily();
+  storedBase = stored;
   const base = stored.date === today ? stored.words : 0;
   const words = Math.max(0, base + pendingDelta);
   daily = { date: today, words };
   pendingDelta = 0;
   dailyWriteDirty = false;
+  storedBase = daily;
   try {
     window.localStorage.setItem(DAILY_KEY, JSON.stringify(daily));
   } catch {
@@ -88,6 +91,7 @@ if (typeof window !== "undefined") {
   window.addEventListener("storage", event => {
     if (event.key !== DAILY_KEY && event.key !== null) return;
     const stored = readDaily();
+    storedBase = stored;
     const localPending = daily.date === stored.date ? pendingDelta : 0;
     daily = { date: stored.date, words: Math.max(0, stored.words + localPending) };
     for (const listener of dailyListeners) listener();
@@ -99,7 +103,8 @@ if (typeof window !== "undefined") {
 function dailyWords(): number {
   const today = todayStamp();
   if (daily.date !== today) {
-    daily = { date: today, words: 0 };
+    storedBase = readDaily();
+    daily = { date: today, words: storedBase.date === today ? storedBase.words : 0 };
     pendingDelta = 0;
     dailyWriteDirty = false;
   }
@@ -114,9 +119,9 @@ function recordDailyWords(delta: number) {
   const today = todayStamp();
   if (daily.date !== today) {
     pendingDelta = 0;
+    storedBase = readDaily();
   }
-  const stored = readDaily();
-  const base = stored.date === today ? stored.words : 0;
+  const base = storedBase.date === today ? storedBase.words : 0;
   pendingDelta += rounded;
   const words = Math.max(0, base + pendingDelta);
   if (words === 0) pendingDelta = -base;
@@ -331,7 +336,7 @@ function compactPath(path: string): { dir: string; file: string } | null {
   return { dir: parent && !parent.endsWith(":") ? parent + " / " : "", file };
 }
 
-export function StatusBar(props: StatusBarProps) {
+export const StatusBar = memo(function StatusBar(props: StatusBarProps) {
   const { editor, active, metric, activeFormat, markdownActive, reading, dirty, syncCount, pathLabel } = props;
   const showEncoding = active !== null && active.summary.encoding !== "utf-8";
   // Typewriter centring is a writing aid, so it only earns a slot while writing: the reading view
@@ -371,4 +376,4 @@ export function StatusBar(props: StatusBarProps) {
       <WordCount editor={editor} metric={metric} goal={props.goal} open={props.statsOpen} toggle={props.onToggleStats} />
     </footer>
   );
-}
+});

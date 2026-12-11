@@ -167,12 +167,20 @@ fn read_frame(reader: &mut impl BufRead, buffer: &mut Vec<u8>) -> Result<usize, 
         }
         match available.iter().position(|&byte| byte == b'\n') {
             Some(index) => {
+                if total + index + 1 > FRAME_LIMIT {
+                    reader.consume(index + 1);
+                    return Ok(total + index + 1);
+                }
                 buffer.extend_from_slice(&available[..=index]);
                 reader.consume(index + 1);
                 return Ok(total + index + 1);
             }
             None => {
                 let taken = available.len();
+                if total + taken > FRAME_LIMIT {
+                    reader.consume(taken);
+                    return Ok(total + taken);
+                }
                 buffer.extend_from_slice(available);
                 reader.consume(taken);
                 total += taken;
@@ -207,7 +215,7 @@ pub(crate) fn serve_io<R: BufRead, W: Write, C: BridgeClient>(
         if read == 0 {
             return Ok(());
         }
-        if buffer.len() > FRAME_LIMIT {
+        if read > FRAME_LIMIT {
             // A frame this large means the stream is unusable; answer once and stop.
             let frame = error_frame(
                 Value::Null,
@@ -273,7 +281,13 @@ fn handle_message<C: BridgeClient>(
             RpcError::invalid_request("A JSON-RPC message must be an object"),
         ));
     };
-    let id = object.get("id").filter(|value| !value.is_null()).cloned();
+    let id = object.get("id").cloned();
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(error_frame(
+            id.unwrap_or(Value::Null),
+            RpcError::invalid_request("'jsonrpc' must be '2.0'"),
+        ));
+    }
     let Some(method) = object.get("method").and_then(Value::as_str) else {
         // An envelope without a method is a broken request, not a notification: report it even
         // when it carries no id.

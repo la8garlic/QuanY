@@ -9,7 +9,7 @@
  * here keeps its own copy of the folder, so two windows never disagree about what is on disk.
  */
 import { ChevronRight, File, FileText, MoreHorizontal } from "lucide-react";
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent, type UIEvent } from "react";
 import { Popup, type Menu } from "../components/popup-menu";
 import { DeleteFile } from "../delete-file";
 import { documentExtension, fileName, joinPath, pathKey, stripExtension, suggestNextSequentialName, type DocumentExtension } from "../formats";
@@ -59,6 +59,9 @@ export interface TreeRowsInput {
 
 /** How many entries the "recently used" group may show. */
 const RECENT_LIMIT = 8;
+const VIRTUAL_ROW_HEIGHT = 32;
+const VIRTUAL_THRESHOLD = 150;
+const VIRTUAL_OVERSCAN = 6;
 
 /** "2 分钟前" / "3 天前", from the host's Unix seconds. `0` means the filesystem said nothing. */
 export function relativeTime(seconds: number, now = Math.floor(Date.now() / 1000)) {
@@ -79,25 +82,30 @@ export function formatSize(bytes: number) {
   return (bytes / 1024 / 1024).toFixed(1) + " MB";
 }
 
-function fileMeta(view: WorkspaceTree["view"], relative: string | null, locale: string) {
+function fileMeta(view: WorkspaceTree["view"], relative: string | null, locale: string, now: number) {
   const meta = relative === null ? undefined : view?.file_meta[relative];
   if (!meta) return "";
-  const parts = [relativeTime(meta.modified), formatSize(meta.size_bytes)].filter(Boolean);
+  const parts = [relativeTime(meta.modified, now), formatSize(meta.size_bytes)].filter(Boolean);
   return parts.length ? parts.join(" · ") : "";
 }
 
 /** The rows the hub renders, in display order. */
 export function buildTreeRows({ tree, documents, windows, selfWindow, activeDoc, recentDocuments, locale }: TreeRowsInput): TreeRow[] {
   const rows: TreeRow[] = [];
+  const now = Math.floor(Date.now() / 1000);
   const root = tree.view?.root ?? tree.folder ?? "";
   const byPath = new Map([...documents.values()].flatMap(doc => doc.path ? [[pathKey(doc.path), doc] as const] : []));
-  const openElsewhere = (id: DocId) => windows.some(window => window.id !== selfWindow
-    && window.tabs.some(tab => tab.doc_id === id));
+  const elsewhereDocIds = new Set<DocId>();
+  const selfDocIds = new Set<DocId>();
+  for (const window of windows) for (const tab of window.tabs) {
+    if (window.id === selfWindow) selfDocIds.add(tab.doc_id);
+    else elsewhereDocIds.add(tab.doc_id);
+  }
   const fileRow = (depth: number, name: string, path: string | null, relative: string | null, document: DocumentSummary | undefined): TreeRow => ({
     key: "file:" + (relative ?? path ?? (document ? "doc:" + document.id : name)),
     kind: "file", depth, title: stripExtension(name), name, path, relative, nodePath: "",
-    document, format: documentExtension(name), meta: fileMeta(tree.view, relative, locale),
-    elsewhere: document !== undefined && openElsewhere(document.id),
+    document, format: documentExtension(name), meta: fileMeta(tree.view, relative, locale, now),
+    elsewhere: document !== undefined && elsewhereDocIds.has(document.id),
     active: document !== undefined && document.id === activeDoc,
     expanded: false, selectable: true,
   });
@@ -122,8 +130,7 @@ export function buildTreeRows({ tree, documents, windows, selfWindow, activeDoc,
 
   const drafts = [...documents.values()].filter(doc => doc.is_draft);
   if (!root) {
-    const opened = [...documents.values()].filter(doc => !doc.is_draft
-      && windows.some(window => window.id === selfWindow && window.tabs.some(tab => tab.doc_id === doc.id)))
+    const opened = [...documents.values()].filter(doc => !doc.is_draft && selfDocIds.has(doc.id))
       .sort((a, b) => (a.name ?? "").localeCompare(b.name ?? "", locale, { numeric: true }));
     const header = (key: string, title: string): TreeRow => ({
       key, kind: "header", depth: 0, title, name: "", path: null, relative: null, nodePath: "",
@@ -178,6 +185,9 @@ export const FolderTree = memo(function FolderTree(props: FolderTreeProps) {
   const [menu, setMenu] = useState<Menu | null>(null);
   const [busy, setBusy] = useState(false);
   const field = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(384);
   /** Where the last row menu was opened, so a nested menu lands beside it. */
   const pointer = useRef({ x: 140, y: 140 });
 
@@ -200,6 +210,31 @@ export const FolderTree = memo(function FolderTree(props: FolderTreeProps) {
   };
 
   const directories = useMemo(() => rows.filter(row => row.kind === "directory"), [rows]);
+  const virtualized = rows.length > VIRTUAL_THRESHOLD;
+  const selectedIndex = props.selected == null ? -1 : rows.findIndex(row => row.key === props.selected);
+
+  useLayoutEffect(() => {
+    if (!virtualized) return;
+    const element = list.current!;
+    const measure = () => setViewportHeight(element.clientHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [virtualized]);
+
+  useLayoutEffect(() => {
+    if (!virtualized || selectedIndex < 0) return;
+    const element = list.current!;
+    const top = selectedIndex * VIRTUAL_ROW_HEIGHT;
+    const bottom = top + VIRTUAL_ROW_HEIGHT;
+    if (top < element.scrollTop) element.scrollTop = top;
+    else if (bottom > element.scrollTop + element.clientHeight) element.scrollTop = bottom - element.clientHeight;
+  }, [virtualized, selectedIndex]);
+
+  function scrollRows(event: UIEvent<HTMLDivElement>) {
+    setScrollTop(event.currentTarget.scrollTop);
+  }
 
   function commitRename(event: FormEvent) {
     event.preventDefault();
@@ -295,15 +330,18 @@ export const FolderTree = memo(function FolderTree(props: FolderTreeProps) {
     </form>
   );
 
-  return (
-    <div className="folder-tree" data-chrome>
-      {rows.map(row => {
-        if (row.kind === "header") return <p className="tree-header" key={row.key}>{row.title}</p>;
+  const firstVisible = Math.max(0, Math.floor(scrollTop / VIRTUAL_ROW_HEIGHT) - VIRTUAL_OVERSCAN);
+  const lastVisible = Math.min(rows.length, Math.ceil((scrollTop + viewportHeight) / VIRTUAL_ROW_HEIGHT) + VIRTUAL_OVERSCAN);
+  const renderedRows = (virtualized ? rows.slice(firstVisible, lastVisible) : rows).map((row, offset) => {
+        const index = virtualized ? firstVisible + offset : offset;
+        if (row.kind === "header") return virtualized
+          ? <div key={row.key} style={{ position: "absolute", top: index * VIRTUAL_ROW_HEIGHT, left: 0, width: "100%", height: VIRTUAL_ROW_HEIGHT }}><p className="tree-header" style={{ margin: 0 }}>{row.title}</p></div>
+          : <p className="tree-header" key={row.key}>{row.title}</p>;
         const isRenaming = renaming?.key === row.key;
         const file: TreeFile = { name: row.name, path: row.path, relative: row.relative, document: row.document };
-        return (
+        const content = (
           <div key={row.key} className={"tree-row" + (row.active ? " active" : "") + (props.selected === row.key ? " current" : "")}
-            style={{ paddingLeft: `calc(.4375rem + ${row.depth} * .875rem)` }}
+            style={{ paddingLeft: `calc(.4375rem + ${row.depth} * .875rem)`, ...(virtualized ? { height: "100%" } : {}) }}
             onMouseEnter={() => props.onSelect?.(row.key)}
             onContextMenu={event => rowMenu(event, row)}>
             {isRenaming
@@ -343,7 +381,17 @@ export const FolderTree = memo(function FolderTree(props: FolderTreeProps) {
               </>}
           </div>
         );
-      })}
+        return virtualized
+          ? <div key={row.key} style={{ position: "absolute", top: index * VIRTUAL_ROW_HEIGHT, left: 0, width: "100%", height: VIRTUAL_ROW_HEIGHT }}>{content}</div>
+          : content;
+      });
+
+  return (
+    <div ref={list} className="folder-tree" data-chrome
+      onScroll={virtualized ? scrollRows : undefined}
+      style={virtualized ? { position: "relative", height: "min(24rem, 56vh)", maxHeight: "min(24rem, 56vh)", overflowY: "auto" } : undefined}>
+      {virtualized && <div aria-hidden="true" style={{ height: rows.length * VIRTUAL_ROW_HEIGHT, flex: "none" }} />}
+      {renderedRows}
       {creating && inlineField(creating.value, value => setCreating({ ...creating, value }), () => setCreating(null), commitCreate,
         creating.kind === "file" ? t("新文件名称", "New filename") : t("新目录名称", "New folder name"),
         creating.kind === "file" ? t("文件名，回车创建", "Filename, then Enter") : t("目录名，回车创建", "Folder name, then Enter"))}

@@ -5,7 +5,7 @@ resolver = "2"
 [package]
 name = "quany"
 default-run = "quany"
-version = "3.3.2"
+version = "3.3.3"
 edition = "2021"
 description = "泉涌（QuanY）· Windows TXT 与 Markdown 本地写作编辑器"
 license = "AGPL-3.0-only"
@@ -20,7 +20,7 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
 quany-protocol = { path = "crates/quany-protocol" }
-quany-win = { path = "crates/quany-win" }
+quany-win = { path = "crates/quany-win", features = ["named-pipe"] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"

@@ -3,7 +3,7 @@ mod mcp;
 mod user_path;
 
 use quany_protocol::{
-    AgentCommand, EventTopic, Failure, PatchEdit, Target, BODY_LIMIT, FRAME_LIMIT,
+    valid_source, AgentCommand, EventTopic, Failure, PatchEdit, Target, BODY_LIMIT, FRAME_LIMIT,
 };
 use serde_json::Value;
 use std::{
@@ -261,19 +261,6 @@ fn topics(value: OsString) -> Result<Vec<EventTopic>, Failure> {
             other => Err(usage(format!("Unknown event topic {other}"))),
         })
         .collect()
-}
-
-/// Mirrors the bridge-side rule so a typo fails fast without a round trip.
-fn valid_source(source: &str) -> bool {
-    let mut bytes = source.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (first.is_ascii_lowercase() || first.is_ascii_digit())
-        && source.len() <= 32
-        && bytes.all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
-        })
 }
 
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, Failure> {

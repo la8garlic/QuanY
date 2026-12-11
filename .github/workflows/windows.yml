@@ -28,14 +28,25 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24.12.0'
-          package-manager-cache: false
+          cache: 'npm'
       - name: Install Rust components
         run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+      - name: Cache Cargo dependencies and build outputs
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
       - run: npm ci
       - run: cargo fmt --check
       - run: npm run build:ui
       - run: npm run test:ui
-      - run: cargo clippy --workspace --release --locked --features custom-protocol -- -D warnings
+      - run: npm run typecheck:test
+      - run: npm run lint:ui
+      - run: cargo clippy --workspace --locked --features custom-protocol -- -D warnings
       - run: cargo test --workspace --locked --features custom-protocol
       - run: cargo build --release --locked --features custom-protocol
       - run: cargo build -p quany-cli --release --locked

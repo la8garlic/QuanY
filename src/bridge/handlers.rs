@@ -19,12 +19,13 @@ use crate::{
     storage::{self, Library, Session},
     windows::{self, lifecycle, session::WindowSession},
 };
-use quany_protocol::{AgentCommand, Failure, Manifest, PatchEdit, Target, BODY_LIMIT};
+use quany_protocol::{is_unc_path, AgentCommand, Failure, Manifest, PatchEdit, Target, BODY_LIMIT};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     fs, io,
-    path::{Component, Path, PathBuf, Prefix},
+    path::{Component, Path, PathBuf},
 };
 use tauri::{AppHandle, Manager};
 
@@ -82,14 +83,22 @@ pub(super) fn target_doc(
             .or_else(|| layouts.first())
             .and_then(|(layout, _)| layout.active_doc),
         Target::Path(path) => {
-            let path = dunce::canonicalize(&path).or_else(|error| {
-                if error.kind() == io::ErrorKind::NotFound {
-                    std::path::absolute(path)
-                } else {
-                    Err(error)
-                }
-            })?;
-            documents::find_id_by_path(db, &path)?
+            if is_unc_path(&path) {
+                return Err("UNC and device namespace paths are not valid document targets".into());
+            }
+            let normalized = normalize_path(&std::path::absolute(&path)?);
+            if let Some(id) = documents::find_id_by_path(db, &normalized)? {
+                Some(id)
+            } else {
+                let canonical = dunce::canonicalize(&path).or_else(|error| {
+                    if error.kind() == io::ErrorKind::NotFound {
+                        Ok(normalized)
+                    } else {
+                        Err(error)
+                    }
+                })?;
+                documents::find_id_by_path(db, &canonical)?
+            }
         }
     };
     id.ok_or_else(|| "No document matches the selector".into())
@@ -235,6 +244,28 @@ pub(super) fn resolve_workspace_folder(
         )
     })?;
     Ok((chosen.0.id.clone(), root))
+}
+
+fn pending_overrides(db: &Connection, root: &Path) -> Result<HashMap<String, String>> {
+    let mut overrides = HashMap::new();
+    for document in storage::list_documents(db)? {
+        if !document.pending {
+            continue;
+        }
+        let Some(path) = document.path else {
+            continue;
+        };
+        let Some(relative) = folders::strip_prefix_ci(Path::new(&path), root) else {
+            continue;
+        };
+        if !relative.as_os_str().is_empty() {
+            overrides.insert(
+                folders::override_key(&relative),
+                chunks::read_body(db, document.id)?,
+            );
+        }
+    }
+    Ok(overrides)
 }
 
 /// Agent-facing paths always use forward slashes, whatever separator the platform stores.
@@ -474,6 +505,27 @@ pub(super) fn ensure_open_writable(
     })
 }
 
+async fn with_flushed_writable_doc<T, F>(
+    app: &AppHandle,
+    id: i64,
+    operation: F,
+) -> std::result::Result<std::result::Result<T, Failure>, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppHandle, &mut Session) -> Result<std::result::Result<T, Failure>> + Send + 'static,
+{
+    let _guard = lifecycle::flush_document(app, id)
+        .await
+        .map_err(|error| error.to_string())?;
+    with_library(app.clone(), move |app, _, session| {
+        if let Err(failure) = ensure_open_writable(&session.db, id)? {
+            return Ok(Err(failure));
+        }
+        operation(app, session)
+    })
+    .await
+}
+
 pub(super) fn outline_reply(library: &Library, db: &Connection, id: i64) -> Result<Value> {
     let doc = library.document(db, id)?;
     let format = doc
@@ -558,16 +610,21 @@ pub(super) fn validate_open_request(
     Ok(())
 }
 
-pub(super) fn is_unc_path(path: &Path) -> bool {
-    let text = path.to_string_lossy();
-    if (text.starts_with(r"\\") && !text.starts_with(r"\\?\")) || text.starts_with("//") {
-        return true;
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    let absolute = path.is_absolute();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() && !absolute {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
     }
-    matches!(
-        path.components().next(),
-        Some(Component::Prefix(prefix))
-            if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
-    )
+    normalized
 }
 
 fn check_no_reparse_between(root: &Path, target: &Path) -> std::result::Result<(), Failure> {
@@ -857,7 +914,10 @@ pub(super) async fn dispatch(
             )
             .await
             .map_err(app_error)?;
-            let window_id = &opened.last().expect("at least one path").window_id;
+            let window_id = &opened
+                .last()
+                .ok_or_else(|| invalid_request("At least one path must be opened"))?
+                .window_id;
             let doc_ids: Vec<_> = opened.iter().filter_map(|entry| entry.doc_id).collect();
             Ok(json!({"window_id": window_id, "doc_ids": doc_ids, "opened": opened}))
         }
@@ -885,13 +945,7 @@ pub(super) async fn dispatch(
             let source = checked_source(source)?;
             let body = normalize_body(body)?;
             let id = resolve_target(app, target).await?;
-            let _guard = lifecycle::flush_document(app, id)
-                .await
-                .map_err(app_error)?;
-            with_library(app.clone(), move |app, _, Session { db, tracked }| {
-                if let Err(failure) = ensure_open_writable(db, id)? {
-                    return Ok(Err(failure));
-                }
+            with_flushed_writable_doc(app, id, move |app, Session { db, tracked }| {
                 let outcome =
                     match write_body_sourced(db, id, base_version, &body, source.as_deref())? {
                         Ok(outcome) => outcome,
@@ -947,16 +1001,7 @@ pub(super) async fn dispatch(
             // folded: `patch_body` plans the edits exactly as it receives them.
             let edits = patch::normalize_edits(&edits)?;
             let id = resolve_target(app, target).await?;
-            // Freeze the viewports first: the patch is expressed against the body every window
-            // already agrees on, exactly like a full-body write. A dry run needs this too, since
-            // the base it validates against is the flushed body.
-            let _guard = lifecycle::flush_document(app, id)
-                .await
-                .map_err(app_error)?;
-            with_library(app.clone(), move |app, _, Session { db, tracked }| {
-                if let Err(failure) = ensure_open_writable(db, id)? {
-                    return Ok(Err(failure));
-                }
+            with_flushed_writable_doc(app, id, move |app, Session { db, tracked }| {
                 if dry_run {
                     let planned = match plan_patch_dry_run(db, id, base_version, &edits)? {
                         Ok(planned) => planned,
@@ -1085,10 +1130,16 @@ pub(super) async fn dispatch(
                     .map_err(app_error)
                 }
                 None => {
-                    let (window_id, root) =
+                    let (window_id, root, overrides) =
                         with_library(app.clone(), move |app, _, Session { db, .. }| {
                             let layouts = windows::agent_windows(app, db)?;
-                            Ok(resolve_workspace_folder(&layouts, window_id.as_deref()))
+                            let (window_id, root) =
+                                match resolve_workspace_folder(&layouts, window_id.as_deref()) {
+                                    Ok(workspace) => workspace,
+                                    Err(error) => return Ok(Err(error)),
+                                };
+                            let overrides = pending_overrides(db, &root)?;
+                            Ok(Ok((window_id, root, overrides)))
                         })
                         .await
                         .map_err(app_error)??;
@@ -1097,9 +1148,11 @@ pub(super) async fn dispatch(
                     let scan_term = term.clone();
                     let result = tauri::async_runtime::spawn_blocking(move || {
                         let generation = std::sync::atomic::AtomicU64::new(1);
-                        folders::search_folder_contents(
+                        folders::search_folder_with_options(
                             &scan_root,
                             &scan_term,
+                            &folders::SearchOptions::default(),
+                            &overrides,
                             1,
                             &generation,
                             |_| Ok(()),

@@ -19,6 +19,7 @@ const FALLBACK_LOG_FILE: &str = "quany-crash.log";
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 
 static LOG_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static LOG_LOCK: Mutex<()> = Mutex::new(());
 
 fn log_path_cell() -> &'static Mutex<Option<PathBuf>> {
     LOG_PATH.get_or_init(|| Mutex::new(None))
@@ -98,6 +99,9 @@ fn format_panic_entry(info: &PanicHookInfo<'_>, now: SystemTime) -> String {
 }
 
 fn append_entry(path: &Path, entry: &str) {
+    let _guard = LOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }

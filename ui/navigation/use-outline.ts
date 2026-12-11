@@ -33,19 +33,18 @@ export function useOutline(body: ActiveBody | null, format: DocumentExtension, e
   const source = enabled ? body : null;
   const doc = useSyncExternalStore(source?.subscribeBody ?? noSubscription, source?.getBody ?? noBody);
   const cursor = useSyncExternalStore(source?.subscribeCursor ?? noSubscription, source?.getCursorPos ?? noCursor);
-  return useMemo(() => {
-    if (!doc) return empty;
-    const items = parseOutline(doc, format);
-    if (!items.length) return empty;
-    // Binary search for the last heading at or before the caret.
+  const items = useMemo(() => doc ? parseOutline(doc, format) : empty.items, [doc, format]);
+  const currentIndex = useMemo(() => {
+    if (!items.length) return -1;
     let low = 0, high = items.length;
     while (low < high) {
       const middle = (low + high) >>> 1;
       if (items[middle]!.pos <= cursor) low = middle + 1;
       else high = middle;
     }
-    return { items, currentIndex: low - 1 };
-  }, [doc, format, cursor]);
+    return low - 1;
+  }, [items, cursor]);
+  return items.length ? { items, currentIndex } : empty;
 }
 
 /**
@@ -70,12 +69,17 @@ export function usePublishOutline(
   enabled: boolean,
 ) {
   const { items, currentIndex } = outline;
-  const latest = useRef({ items, currentIndex, docId, docTitle });
-  latest.current = { items, currentIndex, docId, docTitle };
+  const itemsSignature = useMemo(() => JSON.stringify(items.map(item => [item.level, item.pos, item.title])), [items]);
+  const latest = useRef({ items, currentIndex, docId, docTitle, itemsSignature });
+  latest.current = { items, currentIndex, docId, docTitle, itemsSignature };
+  const lastPublished = useRef("");
 
   const publishNow = useCallback((force = false) => {
     const snapshot = latest.current;
     if (snapshot.docId === null) return;
+    const signature = JSON.stringify([snapshot.docId, snapshot.docTitle, snapshot.currentIndex, snapshot.itemsSignature]);
+    if (!force && signature === lastPublished.current) return;
+    lastPublished.current = signature;
     void ipc.publishOutline(
       snapshot.docId,
       snapshot.docTitle,
@@ -88,17 +92,21 @@ export function usePublishOutline(
   useEffect(() => {
     if (!enabled || docId === null) return;
     const onFocus = () => publishNow(true);
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [docId, enabled, publishNow]);
+
+  useEffect(() => {
+    if (!enabled || docId === null) return;
     // The host already rejects non-active editors when `force` is false, so we do NOT gate on
     // `document.hasFocus()` here: clicking an item inside the standalone outline window moves the
     // editor's caret while the outline window itself holds OS focus, and that active heading still
     // needs to publish back immediately.
     const timer = window.setTimeout(() => publishNow(false), 120);
-    window.addEventListener("focus", onFocus);
     return () => {
       clearTimeout(timer);
-      window.removeEventListener("focus", onFocus);
     };
-  }, [items, currentIndex, docId, docTitle, enabled, publishNow]);
+  }, [itemsSignature, currentIndex, docId, docTitle, enabled, publishNow]);
 
   return publishNow;
 }

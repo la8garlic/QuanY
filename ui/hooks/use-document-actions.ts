@@ -12,11 +12,13 @@
  * refs the caller owns.
  */
 import { useEffect, useRef, useState } from "react";
+import { Text } from "@codemirror/state";
 import { desktop, ipc, type DocId, type DocumentSummary, type SearchHit, type TabDropTarget, type TabId, type WindowSession } from "../ipc";
 import { documentExtension, draftSaveName, inferDraftFormat, joinPath, parentPath, stripExtension, type OutlineItem } from "../formats";
 import { t } from "../i18n";
 import type { Preferences } from "../preferences";
 import { formatChineseProse } from "../text-tools";
+import { snapshotDiff } from "../diff";
 import type { TabPool } from "../tabs";
 import { jumpReaderToLine } from "../markdown/reader-nav";
 import { moveToLine, placeCaret } from "../editor/reveal";
@@ -299,7 +301,7 @@ export function useDocumentActions(options: DocumentActionOptions) {
       return;
     }
     // One dispatch keeps the whole rewrite a single undo step for Ctrl+Z.
-    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: formatted }, userEvent: "input.format" });
+    view.dispatch({ changes: snapshotDiff(view.state.doc, Text.of(formatted.split("\n"))), userEvent: "input.format" });
     notify(t("已规范排版，Ctrl+Z 可撤回", "Formatted. Ctrl+Z undoes it"));
   }
 

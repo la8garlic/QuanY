@@ -1,7 +1,6 @@
 
 import { CircleAlert, EllipsisVertical, File, FileText, Folder, FolderOpen, Pin, Plus, X } from "lucide-react";
-import { memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
-import { useFloatingPosition } from "./floating-position";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import { stripExtension, type DocumentExtension } from "./formats";
 import { t } from "./i18n";
 import { ipc, asTabId, type DocId, type TabDropTarget, type TabId } from "./ipc";
@@ -73,11 +72,10 @@ interface Drag {
   probe: Promise<void> | null;
   lastProbe: number;
 }
-interface Ghost { x: number; y: number; name: string; hint: string; before: TabId | null; end: boolean }
+interface Ghost { name: string; hint: string }
 
-function TabGhost({ x, y, name, hint }: Ghost) {
-  const card = useFloatingPosition(x, y, "drag");
-  return <div className="tab-ghost" ref={card}><span>{stripExtension(name)}</span><small>{hint}</small></div>;
+function TabGhost({ name, hint, element }: Ghost & { element: RefObject<HTMLDivElement | null> }) {
+  return <div className="tab-ghost" ref={element} style={{ left: 0, top: 0 }}><span>{stripExtension(name)}</span><small>{hint}</small></div>;
 }
 
 function RenameField({ tab, commit, cancel, report }: {
@@ -111,6 +109,12 @@ function RenameField({ tab, commit, cancel, report }: {
 export const Titlebar = memo(function Titlebar(props: Props) {
   const bar = useRef<HTMLElement>(null);
   const tabList = useRef<HTMLDivElement>(null);
+  const addButton = useRef<HTMLButtonElement>(null);
+  const ghostElement = useRef<HTMLDivElement>(null);
+  const active = useRef(props.active);
+  active.current = props.active;
+  const ghostPoint = useRef({ x: 0, y: 0 });
+  const ghostHint = useRef("");
   const gesture = useRef<Drag | null>(null);
   const [ghost, setGhost] = useState<Ghost | null>(null);
   const finishing = useRef(false);
@@ -131,15 +135,23 @@ export const Titlebar = memo(function Titlebar(props: Props) {
     };
   }, []);
 
-  useLayoutEffect(() => {
-    if (props.active === null) return;
+  function revealActive() {
     const list = tabList.current!;
-    const reveal = () => list.querySelector('[data-tab="' + props.active + '"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    reveal();
-    const observer = new ResizeObserver(reveal);
-    observer.observe(list);
+    const id = active.current;
+    if (id !== null) list.querySelector('[data-tab="' + id + '"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+
+  useLayoutEffect(() => { revealActive(); }, [props.active]);
+
+  useLayoutEffect(() => {
+    const observer = new ResizeObserver(revealActive);
+    observer.observe(tabList.current!);
     return () => observer.disconnect();
-  }, [props.active]);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (ghostElement.current) ghostElement.current.style.transform = `translate3d(${ghostPoint.current.x}px, ${ghostPoint.current.y}px, 0)`;
+  }, [ghost]);
 
   function start(event: ReactPointerEvent<HTMLDivElement>, tab: TabLabel) {
     if (event.button !== 0 || props.frozen || finishing.current || gesture.current || (event.target as Element).closest("input,.tab-close")) return;
@@ -189,13 +201,26 @@ export const Titlebar = memo(function Titlebar(props: Props) {
         : props.tabs.length > 1 ? t("松手独立成窗", "Release to detach") : hint;
     }
     drag.inside = inside;
-    setGhost({ x, y, name: drag.tab.name, before, hint, end: inside && before === null });
+    ghostPoint.current = { x: x + 14, y: y + 14 };
+    if (ghostElement.current) ghostElement.current.style.transform = `translate3d(${x + 14}px, ${y + 14}px, 0)`;
+    if (!ghostElement.current || ghostHint.current !== hint) {
+      ghostHint.current = hint;
+      setGhost(previous => previous ? { ...previous, hint } : { name: drag.tab.name, hint });
+    }
+    for (const tab of tabList.current!.querySelectorAll<HTMLElement>("[data-tab]")) {
+      tab.classList.toggle("drop-before", inside && before !== null && Number(tab.dataset.tab) === before);
+    }
+    addButton.current!.classList.toggle("drop-before", inside && before === null);
     if (!inside && !drag.probe && performance.now() - drag.lastProbe >= 65) {
       drag.lastProbe = performance.now();
       drag.probe = ipc.probeTabDrop().then(async target => {
         if (gesture.current === drag && !drag.inside) {
           drag.target = target;
-          if (target.kind === "merge-into") setGhost(previous => previous && { ...previous, hint: t("松手合并", "Release to merge") });
+          if (target.kind === "merge-into") {
+            const mergeHint = t("松手合并", "Release to merge");
+            ghostHint.current = mergeHint;
+            setGhost(previous => previous && { ...previous, hint: mergeHint });
+          }
         } else await ipc.cancelTabDrop();
       }).catch(props.report).finally(() => { drag.probe = null; });
     }
@@ -206,6 +231,9 @@ export const Titlebar = memo(function Titlebar(props: Props) {
     if (!drag || drag.pointer !== event.pointerId) return;
     gesture.current = null;
     setGhost(null);
+    ghostHint.current = "";
+    for (const tab of tabList.current!.querySelectorAll<HTMLElement>("[data-tab]")) tab.classList.remove("drop-before");
+    addButton.current!.classList.remove("drop-before");
     if (!drag.dragging) {
       if (!cancelled) props.activate(drag.tab.id);
       return;
@@ -254,7 +282,7 @@ export const Titlebar = memo(function Titlebar(props: Props) {
           }}>
           {props.tabs.map(tab => (
             <div key={tab.id} data-tab={tab.id} title={tab.path ?? tab.name}
-              className={["tab", tab.dirty && "is-dirty", props.active === tab.id && "active", props.renaming === tab.id && "renaming", props.tabs.length === 1 && "single", tab.draft && "scratch", ghost?.before === tab.id && "drop-before"].filter(Boolean).join(" ")}
+              className={["tab", tab.dirty && "is-dirty", props.active === tab.id && "active", props.renaming === tab.id && "renaming", props.tabs.length === 1 && "single", tab.draft && "scratch"].filter(Boolean).join(" ")}
               onPointerDown={event => start(event, tab)}
               onAuxClick={event => { if (event.button === 1) { event.preventDefault(); props.closeTab(tab.id); } }}
               onDoubleClick={event => { if (!(event.target as Element).closest("input,.tab-close")) props.beginRename(tab.id); }}
@@ -275,7 +303,7 @@ export const Titlebar = memo(function Titlebar(props: Props) {
             </div>
           ))}
         </div>
-        <button className={"icon-button tab-add" + (ghost?.end ? " drop-before" : "")}
+        <button ref={addButton} className="icon-button tab-add"
           type="button" disabled={props.frozen} title={hint(t("新建草稿", "New draft"), props.shortcuts.scratch)}
           aria-label={t("新建草稿", "New draft")} onClick={props.create}><Plus /></button>
       </div>
@@ -292,7 +320,7 @@ export const Titlebar = memo(function Titlebar(props: Props) {
           aria-label={t("更多操作", "More actions")} aria-haspopup="menu" onClick={props.more}><EllipsisVertical /></button>
       </div>
       <WindowControls close={props.closeWindow} report={props.report} />
-      {ghost && <TabGhost {...ghost} />}
+      {ghost && <TabGhost {...ghost} element={ghostElement} />}
     </header>
   );
 });

@@ -15,11 +15,12 @@ use std::{
     fs::OpenOptions,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+mod process;
+#[cfg(test)]
+use process::{decode_output, execute, failure, read_limited};
 
 /// A menu of a dozen tools is already more than anyone reads.
 const MAX_PIPES: usize = 12;
@@ -32,15 +33,8 @@ const NAME_LIMIT: usize = 32;
 const CONFIG_LIMIT: usize = 64 * 1024;
 /// The largest selection a pipe may be handed, in bytes of UTF-8.
 const INPUT_LIMIT: usize = 1024 * 1024;
-/// Output caps: a tool that prints a novel must not pin memory for the whole run.
-const STDOUT_LIMIT: usize = 2 * 1024 * 1024;
-const STDERR_LIMIT: usize = 64 * 1024;
 /// The document formats a pipe may declare. Anything else is dropped.
 const FORMATS: [&str; 2] = ["txt", "md"];
-/// `CREATE_NO_WINDOW`: without it a console tool such as `python` flashes a black window.
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-/// How much of a failing tool's first stderr line is worth showing.
-const FAILURE_LIMIT: usize = 200;
 
 /// One validated row of `pipes.json`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -117,6 +111,39 @@ pub fn inspect_pipes(path: &Path) -> PipeListing {
 /// diagnostics can never disagree about which rows are valid.
 fn scan_pipes(path: &Path) -> (Vec<PipeConfig>, Vec<PipeIssue>) {
     let mut issues: Vec<PipeIssue> = Vec::new();
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => match crate::folders::is_disallowed_reparse_point_with_meta(path, &meta) {
+            Ok(true) => {
+                note(
+                    &mut issues,
+                    None,
+                    None,
+                    "pipes.json is a symlink or junction; no external pipe is available".to_owned(),
+                );
+                return (Vec::new(), issues);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                note(
+                    &mut issues,
+                    None,
+                    None,
+                    format!("pipes.json could not be inspected: {error}"),
+                );
+                return (Vec::new(), issues);
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), issues),
+        Err(error) => {
+            note(
+                &mut issues,
+                None,
+                None,
+                format!("pipes.json could not be inspected: {error}"),
+            );
+            return (Vec::new(), issues);
+        }
+    }
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) => {
@@ -320,6 +347,9 @@ fn validate_pipe(raw: &RawPipe, taken: &[PipeConfig]) -> Result<PipeConfig, Stri
     if command.is_empty() {
         return Err("The pipe names no command".to_owned());
     }
+    if command.contains('\0') || raw.args.iter().any(|arg| arg.contains('\0')) {
+        return Err("The command and arguments must not contain NUL bytes".to_owned());
+    }
     Ok(PipeConfig {
         id: id.to_owned(),
         name: name.to_owned(),
@@ -354,30 +384,41 @@ fn formats_of(raw: Option<Vec<String>>) -> Vec<String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn list_external_pipes(app: AppHandle, window: WebviewWindow) -> Ipc<Vec<PipeSummary>> {
+pub async fn list_external_pipes(app: AppHandle, window: WebviewWindow) -> Ipc<Vec<PipeSummary>> {
     windows::require_editor(&window)?;
-    Ok(inspect_pipes(&pipes_path(&app)).pipes)
+    let path = pipes_path(&app);
+    tokio::task::spawn_blocking(move || inspect_pipes(&path).pipes)
+        .await
+        .map_err(|error| format!("Could not list external pipes: {error}"))
 }
 
 /// What the settings panel shows: the menu rows plus one readable note per skipped row.
 #[tauri::command(rename_all = "snake_case")]
-pub fn inspect_external_pipes(app: AppHandle, window: WebviewWindow) -> Ipc<PipeListing> {
+pub async fn inspect_external_pipes(app: AppHandle, window: WebviewWindow) -> Ipc<PipeListing> {
     windows::require_app_window(&window)?;
-    Ok(inspect_pipes(&pipes_path(&app)))
+    let path = pipes_path(&app);
+    tokio::task::spawn_blocking(move || inspect_pipes(&path))
+        .await
+        .map_err(|error| format!("Could not inspect external pipes: {error}"))
 }
 
 /// Reveal `pipes.json` in Explorer, or its folder when the file has not been created yet.
 #[tauri::command(rename_all = "snake_case")]
-pub fn open_pipes_config_dir(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
+pub async fn open_pipes_config_dir(app: AppHandle, window: WebviewWindow) -> Ipc<()> {
     windows::require_app_window(&window)?;
     let profile = app.state::<RuntimeProfile>();
     let path = pipes_path(&app);
-    let (target, select) = if path.is_file() {
-        (path, true)
-    } else {
-        (profile.data_dir.clone(), false)
-    };
-    super::explorer(&target, select).map_err(|error| error.to_string())
+    let data_dir = profile.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let (target, select) = if path.is_file() {
+            (path, true)
+        } else {
+            (data_dir, false)
+        };
+        super::explorer(&target, select).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("Could not open the pipes config directory: {error}"))?
 }
 
 /// A safe, ready-to-edit example written only when there is nothing to lose.
@@ -396,9 +437,12 @@ const TEMPLATE: &str = r#"[
 
 /// Write the example `pipes.json`, but never over a file the reader already filled in.
 #[tauri::command(rename_all = "snake_case")]
-pub fn create_pipes_template(app: AppHandle, window: WebviewWindow) -> Ipc<String> {
+pub async fn create_pipes_template(app: AppHandle, window: WebviewWindow) -> Ipc<String> {
     windows::require_app_window(&window)?;
-    write_pipes_template(&pipes_path(&app))
+    let path = pipes_path(&app);
+    tokio::task::spawn_blocking(move || write_pipes_template(&path))
+        .await
+        .map_err(|error| format!("Could not create the pipes template: {error}"))?
 }
 
 fn write_pipes_template(path: &Path) -> Result<String, String> {
@@ -491,235 +535,21 @@ pub async fn run_external_pipe(
         ));
     }
     // The front end names a pipe and nothing else: the command line comes from the file only.
-    let config = load_pipes(&pipes_path(&app))
+    let path = pipes_path(&app);
+    let pipes = tokio::task::spawn_blocking(move || load_pipes(&path))
+        .await
+        .map_err(|error| format!("Could not load external pipes: {error}"))?;
+    let config = pipes
         .into_iter()
         .find(|pipe| pipe.id == pipe_id)
         .ok_or_else(|| format!("No external pipe is named {pipe_id}"))?;
-    execute(&config, input).await
-}
-
-/// Feed a selection to a pipe on stdin and hand back what it wrote on stdout.
-async fn execute(config: &PipeConfig, input: String) -> Ipc<String> {
-    let mut command = tokio::process::Command::new(&config.command);
-    command
-        .args(&config.args)
-        .env("PYTHONUTF8", "1")
-        .env("PYTHONIOENCODING", "utf-8")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    // A console tool would otherwise flash a black window for the length of the run.
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW);
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("Could not start the pipe {}: {error}", config.name))?;
-    let mut stdin = child.stdin.take().ok_or("The pipe has no standard input")?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or("The pipe has no standard output")?;
-    let mut stderr = child
-        .stderr
-        .take()
-        .ok_or("The pipe has no standard error")?;
-
-    // Writing, reading stdout and reading stderr all have to make progress at once: a tool that
-    // fills a pipe buffer while the editor is still writing would otherwise deadlock.
-    let mut writer = tauri::async_runtime::spawn(async move {
-        // A tool that stops reading early reports itself through its exit code and stderr, so a
-        // failed write is not an error of its own. Leaving `stdin` to fall out of scope is what
-        // closes the stream and tells the tool the selection is complete.
-        let _ = stdin.write_all(input.as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    });
-    let out_buf = std::sync::Arc::new(std::sync::Mutex::new(ReadBuffer::default()));
-    let err_buf = std::sync::Arc::new(std::sync::Mutex::new(ReadBuffer::default()));
-    let out_shared = out_buf.clone();
-    let err_shared = err_buf.clone();
-    let mut out = tauri::async_runtime::spawn(async move {
-        read_limited_into(&mut stdout, STDOUT_LIMIT, out_shared).await;
-    });
-    let mut err = tauri::async_runtime::spawn(async move {
-        read_limited_into(&mut stderr, STDERR_LIMIT, err_shared).await;
-    });
-
-    // The handles are awaited by reference so that a timeout leaves them ours to abort.
-    let collected = tokio::time::timeout(Duration::from_millis(config.timeout_ms), async {
-        let status = child.wait().await;
-        let _ = tokio::time::timeout(Duration::from_millis(100), &mut writer).await;
-        writer.abort();
-        // Give stdout/stderr a short grace period to drain after child exit; if a grandchild
-        // inherited the handles and keeps them open, abort without stalling until timeout_ms.
-        let _ = tokio::time::timeout(Duration::from_millis(250), async {
-            let _ = (&mut out).await;
-            let _ = (&mut err).await;
-        })
-        .await;
-        out.abort();
-        err.abort();
-        status
-    })
-    .await;
-    let status = match collected {
-        Ok(status) => status,
-        Err(_) => {
-            // The timeout dropped the wait, so the child is still ours to stop, and so are
-            // the three readers: without an explicit abort they would outlive the run.
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            writer.abort();
-            out.abort();
-            err.abort();
-            return Err(format!(
-                "The pipe {} timed out after {} ms",
-                config.name, config.timeout_ms
-            ));
-        }
-    };
-    let status = status.map_err(|error| format!("The pipe {} failed: {error}", config.name))?;
-    let (out, out_truncated, out_error) = out_buf
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    let (err, _err_truncated, err_error) = err_buf
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    if let Some(error) = out_error {
-        return Err(format!("Could not read the pipe output: {error}"));
-    }
-    if !status.success() {
-        if let Some(error) = err_error {
-            return Err(format!("Could not read the pipe errors: {error}"));
-        }
-        return Err(failure(&config.name, status.code(), &err));
-    }
-    if out_truncated {
-        // Silently replacing the selection with a clipped result would lose the user's text.
-        return Err(format!(
-            "The pipe {} output exceeded the {STDOUT_LIMIT} byte limit",
-            config.name
-        ));
-    }
-    decode_output(&config.name, &out)
-}
-
-fn decode_output(name: &str, out: &[u8]) -> Ipc<String> {
-    let text = std::str::from_utf8(out)
-        .map_err(|_| format!("The pipe {name} did not write valid UTF-8"))?;
-    if text.contains('\0') {
-        return Err(format!("The pipe {name} wrote a NUL byte"));
-    }
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
-}
-
-#[derive(Default)]
-struct ReadBuffer {
-    bytes: Vec<u8>,
-    truncated: bool,
-    error: Option<String>,
-}
-
-impl ReadBuffer {
-    fn take(&mut self) -> (Vec<u8>, bool, Option<String>) {
-        (
-            std::mem::take(&mut self.bytes),
-            self.truncated,
-            self.error.take(),
-        )
-    }
-}
-
-async fn read_limited_into<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    limit: usize,
-    shared: std::sync::Arc<std::sync::Mutex<ReadBuffer>>,
-) {
-    let mut chunk = [0u8; 4096];
-    loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) => return,
-            Ok(n) => {
-                let mut guard = shared
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let remaining = (limit + 1).saturating_sub(guard.bytes.len());
-                let take = n.min(remaining);
-                guard.bytes.extend_from_slice(&chunk[..take]);
-                if guard.bytes.len() > limit {
-                    guard.bytes.truncate(limit);
-                    guard.truncated = true;
-                    return;
-                }
-            }
-            Err(error) => {
-                shared
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .error = Some(error.to_string());
-                return;
-            }
-        }
-    }
-}
-
-/// Read at most `limit` bytes, so a runaway tool cannot pin memory for the whole run, and
-/// report whether it had more to say. A truncated stdout is an error for the caller, never
-/// a silently clipped replacement for the selection.
-#[cfg(test)]
-async fn read_limited<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    limit: usize,
-) -> std::io::Result<(Vec<u8>, bool)> {
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(ReadBuffer::default()));
-    read_limited_into(reader, limit, shared.clone()).await;
-    let (bytes, truncated, error) = shared
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    if let Some(error) = error {
-        return Err(std::io::Error::other(error));
-    }
-    Ok((bytes, truncated))
-}
-
-/// Truncate to `limit` bytes without ever splitting a character.
-fn clip(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return text.to_owned();
-    }
-    let mut end = limit;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
-}
-
-/// What the user sees when a pipe fails: its own first line of stderr, or the exit code.
-fn failure(name: &str, code: Option<i32>, stderr: &[u8]) -> String {
-    let text = String::from_utf8_lossy(stderr);
-    let first = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or_default();
-    if first.is_empty() {
-        match code {
-            Some(code) => format!("The pipe {name} exited with code {code}"),
-            None => format!("The pipe {name} was terminated"),
-        }
-    } else {
-        format!("The pipe {name} failed: {}", clip(first, FAILURE_LIMIT))
-    }
+    process::execute(&config, input).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, time::Duration};
 
     fn write(dir: &tempfile::TempDir, body: &str) -> PathBuf {
         let path = dir.path().join("pipes.json");

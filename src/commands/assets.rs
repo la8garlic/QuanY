@@ -27,12 +27,18 @@ fn data_dir(app: &AppHandle) -> std::path::PathBuf {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn open_data_dir(
+pub async fn open_data_dir(
     window: WebviewWindow,
     profile: tauri::State<'_, crate::runtime::RuntimeProfile>,
 ) -> Ipc<()> {
     windows::require_app_window(&window)?;
-    explorer(&profile.data_dir, false).map_err(|error| error.to_string())
+    let dir = profile.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        explorer(&dir, false).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 /// Reveal a document in Explorer.
@@ -222,7 +228,7 @@ pub async fn read_document_asset(
 ) -> Ipc<String> {
     windows::require_editor(&window)?;
     let id = window.label().to_owned();
-    with_library(app, move |app, _, Session { db, tracked }| {
+    let target = with_library(app.clone(), move |app, _, Session { db, tracked }| {
         session::require(db, &id)?.tab_position(doc_id)?;
         match tracked.save_path(db, doc_id)? {
             Some(path) => {
@@ -230,12 +236,22 @@ pub async fn read_document_asset(
                     .parent()
                     .ok_or("The document has no parent directory")?
                     .to_owned();
-                files::read_document_asset(&base_dir, &relative_path)
+                Ok((base_dir, false))
             }
-            None => files::read_scratch_asset(&data_dir(app), doc_id, &relative_path),
+            None => Ok((data_dir(app), true)),
+        }
+    })
+    .await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if target.1 {
+            files::read_scratch_asset(&target.0, doc_id, &relative_path)
+        } else {
+            files::read_document_asset(&target.0, &relative_path)
         }
     })
     .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 /// Store a pasted screenshot and return `assets/<name>`.
@@ -251,7 +267,7 @@ pub async fn save_document_image(
 ) -> Ipc<String> {
     windows::require_editor(&window)?;
     let id = window.label().to_owned();
-    with_library(app, move |app, _, Session { db, tracked }| {
+    let target = with_library(app.clone(), move |app, _, Session { db, tracked }| {
         session::require(db, &id)?.tab_position(doc_id)?;
         if !documents::is_document_writable(db, &id, doc_id)? {
             return Err("Cannot add images to a read-only tab".into());
@@ -262,12 +278,22 @@ pub async fn save_document_image(
                     .parent()
                     .ok_or("The document has no parent directory")?
                     .to_owned();
-                files::save_document_image(&base_dir, &bytes)
+                Ok((base_dir, false))
             }
-            None => files::save_scratch_image(&data_dir(app), doc_id, &bytes),
+            None => Ok((data_dir(app), true)),
+        }
+    })
+    .await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if target.1 {
+            files::save_scratch_image(&target.0, doc_id, &bytes)
+        } else {
+            files::save_document_image(&target.0, &bytes)
         }
     })
     .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 /// The folder of a linked document, proven to be a real `.md` file in this window.
@@ -298,7 +324,51 @@ fn markdown_dir(
 /// The library always holds the newest text — an unsaved paragraph may already reference a
 /// freshly pasted image — so a document with a row is read from there and only a `.md` no row
 /// knows about falls back to the file itself.
-fn markdown_bodies(db: &rusqlite::Connection, dir: &Path) -> crate::error::Result<Vec<String>> {
+fn markdown_body_index(
+    db: &rusqlite::Connection,
+    dir: &Path,
+) -> crate::error::Result<Vec<(std::path::PathBuf, String)>> {
+    let dir = dunce::canonicalize(dir)?;
+    let mut bodies = Vec::new();
+    for document in crate::storage::list_documents(db)? {
+        let Some(path) = document.path else { continue };
+        let path = std::path::PathBuf::from(path);
+        if !path
+            .parent()
+            .is_some_and(|parent| folders::same_path_ci(parent, &dir))
+            || path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_none_or(|ext| !ext.eq_ignore_ascii_case("md"))
+        {
+            continue;
+        }
+        bodies.push((path, crate::chunks::read_body(db, document.id)?));
+    }
+    Ok(bodies)
+}
+
+fn same_path_ci(left: &Path, right: &Path) -> bool {
+    folders::strip_prefix_ci(left, right).is_some_and(|suffix| suffix.as_os_str().is_empty())
+        && folders::strip_prefix_ci(right, left).is_some_and(|suffix| suffix.as_os_str().is_empty())
+}
+
+fn same_markdown_index(
+    left: &[(std::path::PathBuf, String)],
+    right: &[(std::path::PathBuf, String)],
+) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(path, body)| {
+            right.iter().any(|(other_path, other_body)| {
+                same_path_ci(path, other_path) && body == other_body
+            })
+        })
+}
+
+fn markdown_bodies_from_index(
+    dir: &Path,
+    index: &[(std::path::PathBuf, String)],
+) -> crate::error::Result<Vec<String>> {
     let mut bodies = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -314,9 +384,24 @@ fn markdown_bodies(db: &rusqlite::Connection, dir: &Path) -> crate::error::Resul
             continue;
         }
         let canonical = dunce::canonicalize(&path)?;
-        let body = match documents::find_id_by_path(db, &canonical)? {
-            Some(id) => crate::chunks::read_body(db, id)?,
-            None => crate::text::Text::read(&std::fs::read(&path)?)?.body,
+        let body = match index
+            .iter()
+            .find(|(indexed, _)| same_path_ci(indexed, &canonical))
+        {
+            Some((_, body)) => body.clone(),
+            None => {
+                let file = std::fs::File::open(&path)?;
+                let mut bytes = Vec::new();
+                use std::io::Read;
+                file.take(folders::MAX_FILE_BYTES + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > folders::MAX_FILE_BYTES {
+                    return Err(crate::error::Error::validation(
+                        "The Markdown file is too large to inspect",
+                    ));
+                }
+                crate::text::Text::read(&bytes)?.body
+            }
         };
         bodies.push(body);
     }
@@ -332,12 +417,18 @@ pub async fn list_unused_assets(
 ) -> Ipc<Vec<String>> {
     windows::require_editor(&window)?;
     let id = window.label().to_owned();
-    with_library(app, move |_, _, Session { db, tracked }| {
+    let (dir, index) = with_library(app.clone(), move |_, _, Session { db, tracked }| {
         let dir = markdown_dir(db, tracked, &id, doc_id)?;
-        let bodies = markdown_bodies(db, &dir)?;
+        Ok((dir.clone(), markdown_body_index(db, &dir)?))
+    })
+    .await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let bodies = markdown_bodies_from_index(&dir, &index)?;
         files::unused_assets(&dir, &bodies)
     })
     .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 /// Delete the given unused images; every name is a bare file name, checked before any unlink.
@@ -350,25 +441,53 @@ pub async fn delete_unused_assets(
 ) -> Ipc<usize> {
     windows::require_editor(&window)?;
     let id = window.label().to_owned();
-    with_library(app, move |_, _, Session { db, tracked }| {
-        let dir = markdown_dir(db, tracked, &id, doc_id)?;
-        if !documents::is_document_writable(db, &id, doc_id)? {
+    let validation_id = id.clone();
+    let validation_names = names.clone();
+    let (dir, index) = with_library(app.clone(), move |_, _, Session { db, tracked }| {
+        let dir = markdown_dir(db, tracked, &validation_id, doc_id)?;
+        if !documents::is_document_writable(db, &validation_id, doc_id)? {
             return Err("Cannot delete images from a read-only tab".into());
         }
-        for name in &names {
+        for name in &validation_names {
             if !files::is_asset_file_name(name) {
                 return Err("Invalid image file name".into());
             }
         }
-        let unused: std::collections::HashSet<String> =
-            files::unused_assets(&dir, &markdown_bodies(db, &dir)?)?
+        Ok((dir.clone(), markdown_body_index(db, &dir)?))
+    })
+    .await?;
+    let scan_dir = dir.clone();
+    let scan_index = index.clone();
+    let approved: Vec<String> = tauri::async_runtime::spawn_blocking(move || {
+        let unused: std::collections::HashSet<String> = files::unused_assets(
+            &scan_dir,
+            &markdown_bodies_from_index(&scan_dir, &scan_index)?,
+        )?
+        .into_iter()
+        .collect();
+        Ok::<_, crate::error::Error>(
+            names
                 .into_iter()
-                .collect();
-        let safe_names: Vec<String> = names
-            .into_iter()
-            .filter(|name| unused.contains(name))
-            .collect();
-        files::delete_assets(&dir, &safe_names)
+                .filter(|name| unused.contains(name))
+                .collect(),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    with_library(app, move |_, _, Session { db, tracked }| {
+        let current_dir = markdown_dir(db, tracked, &id, doc_id)?;
+        if !same_path_ci(&current_dir, &dir) {
+            return Err("The document folder changed while checking unused images".into());
+        }
+        if !documents::is_document_writable(db, &id, doc_id)? {
+            return Err("Cannot delete images from a read-only tab".into());
+        }
+        let current_index = markdown_body_index(db, &current_dir)?;
+        if !same_markdown_index(&index, &current_index) {
+            return Err("Markdown documents changed while checking unused images".into());
+        }
+        files::delete_assets(&current_dir, &approved)
     })
     .await
 }
@@ -404,7 +523,8 @@ mod asset_cleanup_tests {
             // A window with no session row in this test simply has no document to clean.
             assert!(markdown_dir(db, tracked, "editor-1", first).is_err());
 
-            let bodies = markdown_bodies(db, root.path())?;
+            let index = markdown_body_index(db, root.path())?;
+            let bodies = markdown_bodies_from_index(root.path(), &index)?;
             assert_eq!(bodies.len(), 2);
             assert_eq!(
                 files::unused_assets(root.path(), &bodies)?,

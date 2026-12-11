@@ -47,11 +47,11 @@ function getExportPurify() {
   return exportPurify;
 }
 
-const DANGEROUS_URI = /^\s*(?:javascript|vbscript|data\s*:\s*text\/html)\s*:/i;
+const DANGEROUS_URI = /^\s*(?:javascript|vbscript|data\s*:\s*(?:text\/html|image\/svg\+xml))\s*:/i;
 const URI_ATTR = /^(?:href|src|xlink:href|action)$/i;
 const FORBIDDEN_ATTR = /^(?:on[a-z0-9_-]*|formaction|srcdoc)$/i;
 const FORBIDDEN_TAGS = new Set([
-  "script", "foreignobject", "iframe", "object", "embed", "form", "link", "meta", "base",
+  "script", "style", "foreignobject", "iframe", "object", "embed", "form", "link", "meta", "base",
 ]);
 const FORBIDDEN_BLOCK_TAGS = new Set([
   "script", "foreignobject", "iframe", "object", "embed",
@@ -102,7 +102,14 @@ function stripDangerousTagAttributes(rawAttrs: string): string {
       }
     }
     if (FORBIDDEN_ATTR.test(name)) continue;
-    if (hasVal && URI_ATTR.test(name) && DANGEROUS_URI.test(valText.replace(/[\x00-\x20]/g, ""))) {
+    const decodedValue = valText.replace(/&#(?:x([\da-f]+)|(\d+));?|&(colon|tab|newline);/gi, (match, hex: string | undefined, dec: string | undefined, named: string | undefined) => {
+      if (hex || dec) {
+        const point = parseInt(hex ?? dec!, hex ? 16 : 10);
+        return Number.isInteger(point) && point >= 0 && point <= 0x10ffff ? String.fromCodePoint(point) : match;
+      }
+      return named?.toLowerCase() === "colon" ? ":" : named?.toLowerCase() === "tab" ? "\t" : "\n";
+    });
+    if (hasVal && URI_ATTR.test(name) && DANGEROUS_URI.test(decodedValue.replace(/[\x00-\x20]/g, ""))) {
       out += (out === "" && sep.includes("/") ? " " : sep) + name + '="#"';
       continue;
     }
@@ -241,17 +248,6 @@ function sanitizeExportHtml(html: string): string {
   return sanitizeBodyFallback(html);
 }
 
-function sanitizeSheet(sheet: HTMLElement): void {
-  const purify = getExportPurify();
-  if (!purify) return;
-  const clean = purify.sanitize(sheet.innerHTML, {
-    ...EXPORT_PURIFY_CONFIG,
-    RETURN_DOM_FRAGMENT: true,
-  });
-  if (clean) sheet.replaceChildren(clean);
-  else sheet.replaceChildren();
-}
-
 /**
  * Neutralise `<` inside `<style>` as the very last step so no sequence (even split tags like
  * `</st<script></script>yle>`) can ever close `<style>` early or inject HTML.
@@ -280,6 +276,10 @@ export interface DocumentHtmlOptions {
 export function buildDocumentHtml(options: DocumentHtmlOptions): string {
   const safeCss = sanitizeStyleCss(options.css);
   const safeBody = sanitizeExportHtml(options.body);
+  return serializeDocumentHtml(options, safeBody, safeCss);
+}
+
+function serializeDocumentHtml(options: DocumentHtmlOptions, safeBody: string, safeCss = sanitizeStyleCss(options.css)): string {
   return [
     "<!doctype html>",
     '<html lang="' + escapeHtml(options.language ?? "zh-CN") + '">',
@@ -329,6 +329,7 @@ export const EXPORT_CSS = `
   --draft: #b06000;
   --saved: #146c2e;
   --hl-keyword: #9334e6;
+  --hl-keyword-decl: #0b57d0;
   --hl-string: #137333;
   --hl-number: #b06000;
   --hl-function: #185abc;
@@ -458,17 +459,21 @@ body {
 .md-reader-sheet .md-footnotes ol { margin: 0; padding-left: 1.4em; }
 .md-reader-sheet .md-fn-ref a { color: var(--accent); font-weight: 600; text-decoration: none; }
 .md-reader-sheet .md-fn-back { margin-left: .35em; color: var(--subtle); text-decoration: none; }
-.hljs-comment, .hljs-quote { color: var(--hl-comment); font-style: italic; }
-.hljs-keyword, .hljs-doctag { color: var(--hl-keyword); }
-.hljs-string, .hljs-regexp { color: var(--hl-string); }
+.hljs-comment, .hljs-quote, .hljs-code, .hljs-formula { color: var(--hl-comment); font-style: italic; }
+.hljs-keyword, .hljs-doctag, .hljs-template-tag, .hljs-variable.language_ { color: var(--hl-keyword); }
+.hljs-literal, .hljs-symbol, .hljs-variable.constant_ { color: var(--hl-keyword-decl); }
+.hljs-string, .hljs-regexp, .hljs-char.escape_ { color: var(--hl-string); }
 .hljs-number { color: var(--hl-number); }
 .hljs-title, .hljs-section { color: var(--hl-function); }
-.hljs-type, .hljs-built_in { color: var(--hl-type); }
+.hljs-type, .hljs-built_in, .hljs-title.class_, .hljs-title.class_.inherited__ { color: var(--hl-type); }
 .hljs-variable, .hljs-attr, .hljs-attribute, .hljs-property { color: var(--hl-variable); }
 .hljs-name, .hljs-tag { color: var(--hl-tag); }
 .hljs-meta { color: var(--hl-meta); }
-.hljs-addition { color: var(--hl-addition); }
-.hljs-deletion { color: var(--hl-deletion); }
+.hljs-addition { color: var(--hl-addition); background: color-mix(in srgb, var(--hl-addition) 14%, transparent); }
+.hljs-deletion { color: var(--hl-deletion); background: color-mix(in srgb, var(--hl-deletion) 14%, transparent); }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 700; }
+.hljs-link { text-decoration: underline; }
 @media print {
   body { padding: 0; }
   .md-reader-sheet { max-width: none; }
@@ -509,7 +514,7 @@ export function themeVariablesCss(): string {
     "--canvas", "--chrome", "--surface", "--surface-2", "--ink", "--muted", "--subtle",
     "--line", "--border", "--hover", "--accent", "--accent-soft", "--error", "--draft", "--saved",
     "--writing-font", "--code-font", "--ui-font", "--text-size", "--leading", "--paragraph-gap",
-    "--hl-keyword", "--hl-string", "--hl-number", "--hl-function", "--hl-type", "--hl-variable",
+    "--hl-keyword", "--hl-keyword-decl", "--hl-string", "--hl-number", "--hl-function", "--hl-type", "--hl-variable",
     "--hl-tag", "--hl-meta", "--hl-comment", "--hl-addition", "--hl-deletion",
   ];
   const style = getComputedStyle(document.documentElement);
@@ -569,14 +574,13 @@ async function renderSheet(source: MarkdownSource) {
  */
 export async function buildStandaloneHtml(options: MarkdownSource & { title: string }): Promise<string> {
   const sheet = await renderSheet(options);
-  sanitizeSheet(sheet);
   const body = sheet.innerHTML;
   const css = [themeVariablesCss(), EXPORT_CSS, katexCss()].join("\n");
   // Drop the off-screen tree (and with it every detached widget) before returning.
   sheet.replaceChildren();
   const activeLang = (typeof document !== "undefined" ? document.documentElement.lang : "") || locale;
   const language = /^en\b/i.test(activeLang) ? "en" : "zh-CN";
-  return buildDocumentHtml({ title: options.title, body, css, language });
+  return serializeDocumentHtml({ title: options.title, body, css, language }, body);
 }
 
 /** The inline style every pasted fragment carries, so it survives a plain rich-text target. */
@@ -605,7 +609,6 @@ function scopedCopyCss(): string {
  */
 export async function copyRichHtml(source: MarkdownSource): Promise<void> {
   const sheet = await renderSheet(source);
-  sanitizeSheet(sheet);
   const fragment = '<div class="quany-copy-host md-reader-sheet" style="' + FRAGMENT_STYLE + '"><style>'
     + sanitizeStyleCss(scopedCopyCss()) + "</style>" + sheet.innerHTML + "</div>";
   const plain = sheet.textContent ?? "";

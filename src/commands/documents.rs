@@ -6,7 +6,7 @@ use crate::{
     db::documents as docs,
     error::{Error, Result},
     events::emit::{
-        emit_document_patched, emit_document_reload, emit_metadata, emit_reload,
+        emit_document_patched, emit_document_reload, emit_metadata, emit_published, emit_reload,
         publish_with_events, with_library, ChangeOrigin, PatchEvent,
     },
     files,
@@ -138,54 +138,48 @@ pub async fn publish_document(
 ) -> Ipc<DocumentSummary> {
     windows::require_editor(&window)?;
     with_library(app, move |app, _, Session { db, tracked }| {
-        let was_draft = storage::document_summary(db, doc_id)?.is_draft;
-        let summary =
-            publish_with_events(app, db, tracked, doc_id, destination.as_deref(), automatic)?;
-        if was_draft && !summary.is_draft {
-            return adopt_scratch_assets(app, db, tracked, doc_id, summary);
-        }
-        Ok(summary)
+        publish_document_with_assets(app, db, tracked, doc_id, destination.as_deref(), automatic)
     })
     .await
 }
 
-/// Move a freshly named draft's pasted screenshots beside its new file.
-///
-/// A screenshot that would collide with a different image in the target folder is stored under a
-/// numbered name, and every body reference is rewritten in a single pass so no `![](assets/…)`
-/// can ever point at the wrong picture or chain-replace an earlier rename.
-fn adopt_scratch_assets(
+/// Save a draft with copied assets, retaining its scratch originals until the document commits.
+fn publish_document_with_assets(
     app: &AppHandle,
     db: &mut rusqlite::Connection,
     tracked: &mut TrackedFiles,
     doc_id: i64,
-    summary: DocumentSummary,
+    destination: Option<&Path>,
+    automatic: bool,
 ) -> Result<DocumentSummary> {
-    let Some(path) = summary.path.as_deref() else {
-        return Ok(summary);
+    let summary = storage::document_summary(db, doc_id)?;
+    let Some(destination_path) = destination.filter(|_| summary.is_draft) else {
+        return publish_with_events(app, db, tracked, doc_id, destination, automatic);
     };
-    let Some(directory) = Path::new(path).parent() else {
-        return Ok(summary);
-    };
-    let root = app
-        .state::<crate::runtime::RuntimeProfile>()
-        .data_dir
-        .clone();
-    let renames = files::adopt_scratch_assets(&root, doc_id, directory)?;
-    if renames.is_empty() {
+    if automatic && storage::agent_write_held(db, doc_id)? {
         return Ok(summary);
     }
-    let body = chunks::read_body(db, doc_id)?;
-    let Some(rewritten) = files::rewrite_asset_references(&body, &renames) else {
-        return Ok(summary);
+    let directory = destination_path
+        .parent()
+        .ok_or("The save path has no parent directory")?;
+    std::fs::create_dir_all(directory)?;
+    let profile = app.state::<crate::runtime::RuntimeProfile>();
+    let renames = files::copy_scratch_assets(&profile.data_dir, doc_id, directory)?;
+    let rewritten = if renames.is_empty() {
+        None
+    } else {
+        files::rewrite_asset_references(&chunks::read_body(db, doc_id)?, &renames)
     };
-    chunks::replace_body(db, doc_id, &rewritten)?;
-    let version = storage::advance_version(db, doc_id, false)?;
-    // Put the rewritten references on disk too, with the document's own encoding.
-    let updated_summary = files::publish(db, tracked, doc_id, None)?;
-    emit_document_reload(app, db, doc_id, version)?;
-    emit_metadata(app, db, &updated_summary)?;
-    Ok(updated_summary)
+    let summary =
+        files::publish_draft(db, tracked, doc_id, destination_path, rewritten.as_deref())?;
+    if let Err(error) = files::remove_scratch_assets(&profile.data_dir, doc_id) {
+        eprintln!("Could not remove scratch assets for document {doc_id}: {error}");
+    }
+    emit_published(app, db, &summary)?;
+    if rewritten.is_some() {
+        emit_document_reload(app, db, doc_id, storage::document_version(db, doc_id)?)?;
+    }
+    Ok(summary)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -288,13 +282,18 @@ pub async fn adjacent_document(
     direction: i32,
 ) -> Ipc<Option<PathBuf>> {
     windows::require_editor(&window)?;
-    with_library(app, move |_, _, Session { db, tracked }| {
+    let path = with_library(app, move |_, _, Session { db, tracked }| {
         let Some(path) = tracked.resolve(db, doc_id)? else {
             return Ok(None);
         };
-        folders::adjacent_document(&path, direction)
+        Ok(Some(path))
     })
-    .await
+    .await?;
+    let Some(path) = path else { return Ok(None) };
+    tauri::async_runtime::spawn_blocking(move || folders::adjacent_document(&path, direction))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -440,7 +439,7 @@ pub async fn classify_dropped_paths(
     paths: Vec<PathBuf>,
 ) -> Ipc<Vec<DroppedPath>> {
     windows::require_editor(&window)?;
-    Ok(tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         paths
             .into_iter()
             .map(|path| {
@@ -456,7 +455,7 @@ pub async fn classify_dropped_paths(
             .collect()
     })
     .await
-    .expect("drop classification aborted"))
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -483,10 +482,9 @@ pub async fn publish_named_draft(
                 folder
             }
         };
-        let summary = files::publish(db, tracked, doc_id, Some(&folder.join(name)))?;
-        let summary = adopt_scratch_assets(app, db, tracked, doc_id, summary)?;
-        emit_metadata(app, db, &summary)?;
-        Ok(summary)
+        std::fs::create_dir_all(&folder)?;
+        let destination = folder.join(name);
+        publish_document_with_assets(app, db, tracked, doc_id, Some(&destination), false)
     })
     .await
 }

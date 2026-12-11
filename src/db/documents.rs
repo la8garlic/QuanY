@@ -84,13 +84,19 @@ fn summary(row: &Row<'_>) -> rusqlite::Result<DocumentSummary> {
         name: path.as_ref().map(|path| {
             Path::new(path)
                 .file_name()
-                .expect("linked document has a filename")
+                .unwrap_or_else(|| std::ffi::OsStr::new(path))
                 .to_string_lossy()
                 .into_owned()
         }),
         is_draft: path.is_none(),
         path,
-        encoding: Encoding::from_str(row.get_ref(2)?.as_str()?),
+        encoding: Encoding::from_str(row.get_ref(2)?.as_str()?).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::other(error.to_string())),
+            )
+        })?,
         pending: row.get(3)?,
         modified: row.get(4)?,
     })
@@ -105,7 +111,7 @@ pub fn document_summary(db: &Connection, id: i64) -> rusqlite::Result<DocumentSu
 }
 
 pub fn list_documents(db: &Connection) -> rusqlite::Result<Vec<DocumentSummary>> {
-    let mut statement = db.prepare(
+    let mut statement = db.prepare_cached(
         "SELECT id,path,encoding,pending,modified FROM documents ORDER BY modified DESC,id DESC",
     )?;
     let documents = statement.query_map([], summary)?.collect();
@@ -113,27 +119,17 @@ pub fn list_documents(db: &Connection) -> rusqlite::Result<Vec<DocumentSummary>>
 }
 
 pub fn document(db: &Connection, id: i64) -> Result<Document> {
-    let summary = document_summary(db, id)?;
-    let place = db.query_row(
-        "SELECT cursor_start,cursor_end,scroll_top,scroll_pos FROM documents WHERE id=?1",
+    let (summary, place, doc_version, external_version) = db.query_row(
+        "SELECT d.id,d.path,d.encoding,d.pending,d.modified,d.cursor_start,d.cursor_end,d.scroll_top,d.scroll_pos,
+                COALESCE(s.version,0),s.external_version
+         FROM documents d LEFT JOIN document_sync s ON s.doc_id=d.id WHERE d.id=?1",
         [id],
-        |r| {
-            Ok(Place {
-                cursor_start: r.get(0)?,
-                cursor_end: r.get(1)?,
-                scroll_top: r.get(2)?,
-                scroll_pos: r.get(3)?,
-            })
-        },
+        |row| Ok((
+            summary(row)?,
+            Place { cursor_start: row.get(5)?, cursor_end: row.get(6)?, scroll_top: row.get(7)?, scroll_pos: row.get(8)? },
+            row.get(9)?, row.get(10)?,
+        )),
     )?;
-    let (doc_version, external_version) = db
-        .query_row(
-            "SELECT version,external_version FROM document_sync WHERE doc_id=?1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?
-        .unwrap_or_default();
     Ok(Document {
         encoding_label: (!summary.encoding.is_utf8()).then(|| summary.encoding.label().to_owned()),
         summary,
@@ -535,14 +531,15 @@ pub fn delete_with_viewports(db: &Connection, id: i64) -> rusqlite::Result<()> {
 
 /// Every window holding at least one viewport of the document.
 pub fn recipients(db: &Connection, doc_id: i64) -> rusqlite::Result<Vec<String>> {
-    let mut statement = db.prepare("SELECT DISTINCT window_id FROM window_tabs WHERE doc_id=?1")?;
+    let mut statement =
+        db.prepare_cached("SELECT DISTINCT window_id FROM window_tabs WHERE doc_id=?1")?;
     let windows = statement.query_map([doc_id], |row| row.get(0))?.collect();
     windows
 }
 
 /// Linked documents that at least one window currently shows, with their path.
 pub fn open_documents(db: &Connection) -> rusqlite::Result<HashMap<i64, PathBuf>> {
-    let mut query = db.prepare(
+    let mut query = db.prepare_cached(
         "SELECT DISTINCT d.id,d.path FROM documents d JOIN window_tabs t ON t.doc_id=d.id
          WHERE d.path IS NOT NULL",
     )?;
@@ -558,7 +555,7 @@ pub fn pending_documents(
     only_window: Option<&str>,
     only_document: Option<i64>,
 ) -> rusqlite::Result<Vec<i64>> {
-    let mut query = db.prepare(
+    let mut query = db.prepare_cached(
         "SELECT DISTINCT d.id FROM documents d
         JOIN window_tabs t ON d.id=t.doc_id WHERE d.pending=1 AND d.path IS NOT NULL
         AND (?1 IS NULL OR t.window_id=?1) AND (?2 IS NULL OR d.id=?2) ORDER BY d.id",

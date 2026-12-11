@@ -224,6 +224,10 @@ impl GeometryDebouncer {
         true
     }
 
+    pub(super) fn is_current(&self, id: &str, ticket: u64) -> bool {
+        self.lock().get(id) == Some(&ticket)
+    }
+
     pub(super) fn forget(&self, id: &str) {
         self.lock().remove(id);
     }

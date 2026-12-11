@@ -20,7 +20,7 @@ import { Decoration, type DecorationSet, EditorView, ViewPlugin, WidgetType, typ
 import { t } from "../i18n";
 import type { DocId } from "../ipc";
 import { remoteSync } from "../writing";
-import { hydrateInline, imageSource, renderMarkdown } from "./preview";
+import { imageSource } from "./image-source";
 import { highlightCode } from "./highlight";
 import {
   blockRevealFootprint, isNonEmptyAtxHeading, shouldRevealBlock, shouldRevealInlineNode,
@@ -224,7 +224,7 @@ class CodeBlockWidget extends WidgetType {
       void copyText(this.code).then(copied => {
         if (!copied) return;
         copy.textContent = t("已复制", "Copied");
-        window.setTimeout(() => { copy.textContent = t("复制", "Copy"); }, 1400);
+        window.setTimeout(() => { if (copy.isConnected) copy.textContent = t("复制", "Copy"); }, 1400);
       });
     });
     bar.append(label, copy);
@@ -262,7 +262,6 @@ class TableWidget extends WidgetType {
     shell.className = "md-widget md-widget-block";
     const table = document.createElement("div");
     table.className = "md-table-scroll";
-    table.append(renderMarkdown(this.source));
     shell.append(table);
     shell.addEventListener("mousedown", enterSource(view, shell, event => {
       const row = (event.target as Element | null)?.closest("tr");
@@ -272,7 +271,11 @@ class TableWidget extends WidgetType {
       return { lineOffset: index <= 0 ? 0 : index + 1, colOffset: 0 };
     }));
     this.live.add(shell);
-    hydrateInline(table, this.docId, () => !this.live.has(shell), () => view.requestMeasure());
+    void import("./preview").then(({ hydrateInline, renderMarkdown }) => {
+      if (!this.live.has(shell)) return;
+      table.replaceChildren(renderMarkdown(this.source));
+      hydrateInline(table, this.docId, () => !this.live.has(shell), () => view.requestMeasure());
+    });
     return shell;
   }
   destroy(dom: HTMLElement) { this.live.delete(dom); }
@@ -382,7 +385,7 @@ interface FrontmatterRange {
 function frontmatterRange(doc: Text): FrontmatterRange | null {
   const first = doc.line(1);
   if (!/^---[ \t]*$/.test(first.text)) return null;
-  for (let number = 2; number <= doc.lines; number++) {
+  for (let number = 2; number <= Math.min(doc.lines, 201); number++) {
     const line = doc.line(number);
     if (!/^(?:---|\.\.\.)[ \t]*$/.test(line.text)) continue;
     const raw = doc.sliceString(first.from, line.to);
@@ -471,16 +474,42 @@ function scanContent(state: EditorState) {
   let cursor = frontmatter ? frontmatter.to : 0;
   const scanMath = (end: number) => {
     if (cursor >= end) return;
-    for (const { from, to, tex, display } of mathSpans(doc.sliceString(cursor, end))) {
-      if (!tex) continue;
-      const start = cursor + from;
-      const finish = cursor + to;
-      const first = doc.lineAt(start);
-      const last = doc.lineAt(finish);
-      const block = first.number !== last.number || (display && start === first.from && finish === last.to);
-      if (block) displayMath.push({ from: start, to: finish });
-      const ranges = block ? blocks : inlineMath;
-      ranges.push(Decoration.replace({ widget: new MathWidget(tex, display), block }).range(start, finish));
+    let opening = -1;
+    let position = cursor;
+    while (position < end) {
+      const line = doc.lineAt(position);
+      const from = Math.max(position, line.from);
+      const to = Math.min(end, line.to);
+      const text = doc.sliceString(from, to);
+      let search = 0;
+      while ((search = text.indexOf("$$", search)) >= 0) {
+        let slashes = 0;
+        for (let back = search - 1; back >= 0 && text[back] === "\\"; back--) slashes++;
+        search += 2;
+        if (slashes % 2) continue;
+        const delimiter = from + search - 2;
+        if (opening < 0) {
+          opening = delimiter;
+          continue;
+        }
+        const candidate = doc.sliceString(opening, delimiter + 2);
+        const math = [...mathSpans(candidate)].find(span => span.display);
+        if (!math?.tex) {
+          opening = -1;
+          continue;
+        }
+        const start = opening + math.from;
+        const finish = opening + math.to;
+        const first = doc.lineAt(start);
+        const last = doc.lineAt(finish);
+        const block = first.number !== last.number || (start === first.from && finish === last.to);
+        if (block) {
+          displayMath.push({ from: start, to: finish });
+          blocks.push(Decoration.replace({ widget: new MathWidget(math.tex, true), block: true }).range(start, finish));
+        }
+        opening = -1;
+      }
+      position = line.to + 1;
     }
   };
 
@@ -538,7 +567,7 @@ function scanContent(state: EditorState) {
     },
   });
   scanMath(Math.min(doc.length, tree.length));
-  return { tree, blocks, inlineMath: Decoration.set(inlineMath), displayMath };
+  return { tree, blocks, inlineMath: Decoration.set(inlineMath), displayMath, frontmatter };
 }
 
 const content = StateField.define({
@@ -559,6 +588,14 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
     !shouldRevealBlock(lineRanges, state.doc.lineAt(from).number, state.doc.lineAt(to).number)));
 }
 
+function blockFootprint(state: EditorState) {
+  const blocks = state.field(content).blocks.map(({ from, to }) => ({
+    first: state.doc.lineAt(from).number,
+    last: state.doc.lineAt(to).number,
+  }));
+  return blockRevealFootprint(selectionLineRanges(state), blocks);
+}
+
 const blockDecorations = StateField.define<DecorationSet>({
   create: buildBlockDecorations,
   update(value, transaction) {
@@ -569,8 +606,8 @@ const blockDecorations = StateField.define<DecorationSet>({
       return buildBlockDecorations(transaction.state);
     }
     if (!transaction.selection) return value;
-    return blockRevealFootprint(selectionLineRanges(transaction.startState))
-      === blockRevealFootprint(selectionLineRanges(transaction.state))
+    return blockFootprint(transaction.startState)
+      === blockFootprint(transaction.state)
       ? value
       : buildBlockDecorations(transaction.state);
   },
@@ -597,7 +634,7 @@ function activeRevealSignature(
   const firstLine = doc.lineAt(main.from);
   const lastLine = doc.lineAt(main.to);
   if (firstLine.number !== lastLine.number) return "none";
-  const fm = frontmatterRange(doc);
+  const fm = state.field(content).frontmatter;
   if (fm && firstLine.number <= fm.lastLine) return "none";
 
   const spans = selectionSpans(state);
@@ -688,8 +725,8 @@ function buildInlineDecorations(view: EditorView, docId: DocId | null, pointerSe
   const ranges: Range<Decoration>[] = [];
   const quoted = new Set<number>();
   const mathStarts = new Set<number>();
-  const frontmatterEnd = frontmatterRange(doc)?.to ?? 0;
-  const { tree, inlineMath, displayMath } = state.field(content);
+  const { tree, inlineMath, displayMath, frontmatter } = state.field(content);
+  const frontmatterEnd = frontmatter?.to ?? 0;
 
   for (const { from, to } of view.visibleRanges) {
     const firstVisible = doc.lineAt(from).number;
@@ -880,12 +917,25 @@ function buildInlineDecorations(view: EditorView, docId: DocId | null, pointerSe
         }
       },
     });
-    inlineMath.between(from, to, (start, end, decoration) => {
-      const line = doc.lineAt(start);
-      if (mathStarts.has(start) || shouldRevealInlineNode(spans, start, end, line.from, line.to, pointerSelecting)) return;
+    const protectedMath: { from: number; to: number }[] = [];
+    tree.iterate({ from, to, enter(node) {
+      if (node.name === "FencedCode" || node.name === "CodeBlock" || node.name === "InlineCode" || node.name === "Image") {
+        protectedMath.push({ from: node.from, to: node.to });
+        return false;
+      }
+      return true;
+    } });
+    const visibleText = doc.sliceString(from, to);
+    for (const math of mathSpans(visibleText)) {
+      const start = from + math.from;
+      const end = from + math.to;
+      if (protectedMath.some(range => start < range.to && end > range.from)) continue;
+      if (mathStarts.has(start) || math.display || frontmatter && start < frontmatter.to) continue;
       mathStarts.add(start);
-      ranges.push(decoration.range(start, end));
-    });
+      const line = doc.lineAt(start);
+      if (shouldRevealInlineNode(spans, start, end, line.from, line.to, pointerSelecting)) continue;
+      ranges.push(Decoration.replace({ widget: new MathWidget(math.tex, false) }).range(start, end));
+    }
 
     // `==text==`: the delimiters hide while the caret is elsewhere and the text keeps the wash,
     // exactly like `**bold**` keeps its weight with the asterisks revealed on the active line.

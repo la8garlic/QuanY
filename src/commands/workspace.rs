@@ -11,7 +11,7 @@ use crate::{
     format,
     storage::{self, Library, Session},
     text::Text,
-    tracking::TrackedFiles,
+    tracking::{self, TrackedFiles},
     windows::{
         self, lifecycle,
         session::{self, WindowSession},
@@ -111,6 +111,15 @@ fn workspace(db: &Connection, id: &str) -> Result<PathBuf> {
         .ok_or("Bind a workspace folder first".into())
 }
 
+fn require_workspace_root(db: &Connection, id: &str, root: &Path) -> Result<()> {
+    if !folders::same_path_ci(&workspace(db, id)?, root) {
+        return Err(Error::validation(
+            "The workspace folder changed during the operation",
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn create_file_in_folder(
     app: AppHandle,
@@ -154,11 +163,9 @@ pub async fn open_workspace_document(
 pub async fn scan_folder(app: AppHandle, window: WebviewWindow) -> Ipc<Folder> {
     windows::require_editor(&window)?;
     let folder = current_folder(app, window.label().to_owned()).await?;
-    Ok(
-        tauri::async_runtime::spawn_blocking(move || folders::scan_folder(&folder))
-            .await
-            .expect("folder scanner aborted"),
-    )
+    tauri::async_runtime::spawn_blocking(move || folders::scan_folder(&folder))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 async fn current_folder(app: AppHandle, id: String) -> Ipc<PathBuf> {
@@ -241,7 +248,7 @@ pub async fn search_folder_contents(
         .map_err(|error| error.to_string())
     })
     .await
-    .expect("folder search aborted")
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -282,6 +289,8 @@ struct DiskReplacement {
     body: String,
     encoded: Vec<u8>,
     replacements: usize,
+    original_len: u64,
+    original_modified: std::time::SystemTime,
 }
 
 struct ReplaceSpec<'a> {
@@ -290,10 +299,13 @@ struct ReplaceSpec<'a> {
     literal: bool,
 }
 
-/// Decode one disk file with its own encoding, replace matches, encode back with the same
-/// encoding and line endings, and swap the bytes in atomically. Returns `None` when nothing matched.
+/// Decode one disk file with its own encoding, replace matches, and encode back with the same
+/// encoding and line endings. Returns `None` when nothing matched.
 fn replace_file_on_disk(path: &Path, spec: &ReplaceSpec<'_>) -> Result<Option<DiskReplacement>> {
     let file = File::open(path)?;
+    let before = file.metadata()?;
+    let original_len = before.len();
+    let original_modified = before.modified()?;
     let mut bytes = Vec::new();
     // Bound the read itself: a file that grows after `metadata` must not be pulled in whole.
     file.take(folders::MAX_FILE_BYTES + 1)
@@ -301,6 +313,12 @@ fn replace_file_on_disk(path: &Path, spec: &ReplaceSpec<'_>) -> Result<Option<Di
     if bytes.len() as u64 > folders::MAX_FILE_BYTES {
         return Err(Error::validation(
             "The file is too large to search and replace in",
+        ));
+    }
+    let after = std::fs::metadata(path)?;
+    if after.len() != original_len || after.modified()? != original_modified {
+        return Err(Error::validation(
+            "The file changed while it was being replaced",
         ));
     }
     let text = Text::read(&bytes)?;
@@ -311,52 +329,97 @@ fn replace_file_on_disk(path: &Path, spec: &ReplaceSpec<'_>) -> Result<Option<Di
     }
     let encoded = text.encode(&body)?;
     let body = body.into_owned();
-    let parent = path
-        .parent()
-        .ok_or_else(|| Error::validation("The file has no parent directory"))?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(&encoded)?;
-    temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|error| error.error)?;
     Ok(Some(DiskReplacement {
         text,
         body,
         encoded,
         replacements,
+        original_len,
+        original_modified,
     }))
 }
 
-/// Rewrite one file that no viewport currently holds and, if tracked in SQLite, record a snapshot
-/// and update the database row atomically.
-fn replace_on_disk(
-    db: &mut Connection,
-    doc_id: Option<i64>,
+fn stage_disk_replacement(
     path: &Path,
-    spec: &ReplaceSpec<'_>,
+    replacement: &DiskReplacement,
+) -> Result<tempfile::NamedTempFile> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::validation("The file has no parent directory"))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(&replacement.encoded)?;
+    temp.as_file().sync_all()?;
+    Ok(temp)
+}
+
+fn persist_staged_replacement(
+    path: &Path,
+    original_len: u64,
+    original_modified: std::time::SystemTime,
+    temp: tempfile::NamedTempFile,
+) -> Result<()> {
+    let original = files::open_for_read(path)?;
+    check_replacement_source(&original, original_len, original_modified)?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn check_replacement_source(
+    original: &File,
+    original_len: u64,
+    original_modified: std::time::SystemTime,
+) -> Result<()> {
+    let metadata = original.metadata()?;
+    if metadata.len() != original_len || metadata.modified()? != original_modified {
+        return Err(Error::validation(
+            "The file changed before the replacement could be saved",
+        ));
+    }
+    Ok(())
+}
+
+/// Rewrite one unopened tracked file while serializing its file and SQLite updates under the
+/// library lock.
+fn commit_disk_replacement(
+    db: &mut Connection,
+    tracked: &mut TrackedFiles,
+    doc_id: i64,
+    path: &Path,
+    replacement: DiskReplacement,
+    temp: tempfile::NamedTempFile,
 ) -> Result<usize> {
-    let Some(DiskReplacement {
+    let DiskReplacement {
         text,
         body,
         encoded,
         replacements,
-    }) = replace_file_on_disk(path, spec)?
-    else {
-        return Ok(0);
-    };
-    if let Some(id) = doc_id {
-        let tx = db.transaction()?;
-        // Keep the pre-replacement text as a snapshot before the row moves on.
-        archive::save_body_with_meta(&tx, id, &text.body, "folder-replace", "", false)?;
-        chunks::replace_body(&tx, id, &body)?;
-        doc_repo::clear_stage_receipt(&tx, id)?;
-        doc_repo::rebind(&tx, id, path, &encoded, text.encoding)?;
-        tx.execute(
-            "UPDATE documents SET modified=unixepoch() WHERE id=?1",
-            [id],
-        )?;
-        storage::advance_version(&tx, id, false)?;
-        tx.commit()?;
+        original_len,
+        original_modified,
+    } = replacement;
+    let tx = db.transaction()?;
+    if doc_repo::find_id_by_path(&tx, path)? != Some(doc_id)
+        || doc_repo::check_open_writable(&tx, doc_id)? != OpenAccess::NotOpen
+        || doc_repo::is_pending(&tx, doc_id)?
+    {
+        return Err(Error::validation(
+            "Document state changed during replacement; retry the operation",
+        ));
     }
+    archive::save_body_with_meta(&tx, doc_id, &text.body, "folder-replace", "", false)?;
+    chunks::replace_body(&tx, doc_id, &body)?;
+    doc_repo::clear_stage_receipt(&tx, doc_id)?;
+    doc_repo::rebind(&tx, doc_id, path, &encoded, text.encoding)?;
+    tx.execute(
+        "UPDATE documents SET modified=unixepoch() WHERE id=?1",
+        [doc_id],
+    )?;
+    storage::advance_version(&tx, doc_id, false)?;
+    let original = files::open_for_read(path)?;
+    check_replacement_source(&original, original_len, original_modified)?;
+    let temp = temp.into_temp_path();
+    let new_identity = tracking::metadata_handle(&temp)?;
+    files::replace_with_backup(path, &temp, original, |_| Ok(tx.commit()?))?;
+    tracked.track_file(doc_id, path, new_identity)?;
     Ok(replacements)
 }
 
@@ -364,7 +427,6 @@ fn replace_in_relative(
     app: &AppHandle,
     db: &mut Connection,
     tracked: &mut TrackedFiles,
-    path: &Path,
     relative: &str,
     id: i64,
     spec: &ReplaceSpec<'_>,
@@ -378,8 +440,9 @@ fn replace_in_relative(
     let access = doc_repo::check_open_writable(db, id)?;
     let pending = doc_repo::is_pending(db, id)?;
     if access == OpenAccess::NotOpen && !pending {
-        let replacements = replace_on_disk(db, Some(id), path, spec)?;
-        return Ok(unchanged(Some(id), replacements));
+        return Err(Error::validation(
+            "Disk replacement must be prepared outside the library lock",
+        ));
     }
     if access == OpenAccess::ReadOnly {
         return Err(Error::validation("Document is read-only"));
@@ -465,6 +528,7 @@ pub async fn replace_in_folder(
                 workspace(db, &id)
             })
             .map_err(|error| error.to_string())?;
+        let root = dunce::canonicalize(root).map_err(|error| error.to_string())?;
 
         let spec = ReplaceSpec {
             regex: &regex,
@@ -507,13 +571,20 @@ pub async fn replace_in_folder(
                 .map_err(|error| error.to_string())?;
             enum Step {
                 Tracked(FolderReplaceFileResult),
+                DiskTracked(i64),
                 DiskOnly,
             }
             let outcome = library.access(|Session { db, tracked }| {
                 coordinator.ensure_idle()?;
                 match doc_repo::find_id_by_path(db, &path)? {
+                    Some(doc_id)
+                        if doc_repo::check_open_writable(db, doc_id)? == OpenAccess::NotOpen
+                            && !doc_repo::is_pending(db, doc_id)? =>
+                    {
+                        Ok(Step::DiskTracked(doc_id))
+                    }
                     Some(doc_id) => Ok(Step::Tracked(replace_in_relative(
-                        &app, db, tracked, &path, &relative, doc_id, &spec,
+                        &app, db, tracked, &relative, doc_id, &spec,
                     )?)),
                     None => Ok(Step::DiskOnly),
                 }
@@ -521,14 +592,65 @@ pub async fn replace_in_folder(
 
             let result = match outcome {
                 Ok(Step::Tracked(file_result)) => Ok(file_result),
-                Ok(Step::DiskOnly) => {
-                    replace_file_on_disk(&path, &spec).map(|replaced| FolderReplaceFileResult {
-                        relative: relative.clone(),
-                        replacements: replaced.map_or(0, |item| item.replacements),
-                        doc_id: None,
-                        error: None,
+                Ok(Step::DiskTracked(doc_id)) => {
+                    replace_file_on_disk(&path, &spec).and_then(|replacement| match replacement {
+                        Some(replacement) => {
+                            let replacements = replacement.replacements;
+                            let temp = stage_disk_replacement(&path, &replacement)?;
+                            library
+                                .access(|Session { db, tracked }| {
+                                    coordinator.ensure_idle()?;
+                                    commit_disk_replacement(db, tracked, doc_id, &path, replacement, temp)
+                                })
+                                .map(|_| FolderReplaceFileResult {
+                                    relative: relative.clone(),
+                                    replacements,
+                                    doc_id: Some(doc_id),
+                                    error: None,
+                                })
+                        }
+                        None => Ok(FolderReplaceFileResult {
+                            relative: relative.clone(),
+                            replacements: 0,
+                            doc_id: Some(doc_id),
+                            error: None,
+                        }),
                     })
                 }
+                Ok(Step::DiskOnly) => replace_file_on_disk(&path, &spec).and_then(|replaced| {
+                    let Some(replaced) = replaced else {
+                        return Ok(FolderReplaceFileResult {
+                            relative: relative.clone(),
+                            replacements: 0,
+                            doc_id: None,
+                            error: None,
+                        });
+                    };
+                    let replacements = replaced.replacements;
+                    let temp = stage_disk_replacement(&path, &replaced)?;
+                    library
+                        .access(|Session { db, .. }| {
+                            coordinator.ensure_idle()?;
+                            if doc_repo::find_id_by_path(db, &path)?.is_some() {
+                                return Err(Error::validation(
+                                    "Document state changed during replacement; retry the operation",
+                                ));
+                            }
+                            persist_staged_replacement(
+                                &path,
+                                replaced.original_len,
+                                replaced.original_modified,
+                                temp,
+                            )?;
+                            Ok(())
+                        })
+                        .map(|_| FolderReplaceFileResult {
+                            relative: relative.clone(),
+                            replacements,
+                            doc_id: None,
+                            error: None,
+                        })
+                }),
                 Err(error) => Err(error),
             };
 
@@ -552,7 +674,7 @@ pub async fn replace_in_folder(
         Ok(report)
     })
     .await
-    .expect("folder replace aborted")
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -682,13 +804,25 @@ pub async fn rename_workspace_path(
 ) -> Ipc<String> {
     windows::require_editor(&window)?;
     let target = window.label().to_owned();
-    with_library(app, move |app, _, Session { db, tracked }| {
+    let window_id = target.clone();
+    let root = with_library(app.clone(), move |app, _, Session { db, .. }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
-        let root = workspace(db, &target)?;
-        let _watch_guard = WatchSuspendGuard::new(app, &root, &relative);
-        let change =
-            files::rename_workspace_path(db, tracked, &root, Path::new(&relative), &new_name)?;
-        drop(_watch_guard);
+        workspace(db, &target)
+    })
+    .await?;
+    let guard_relative = relative.clone();
+    let _watch_guard = WatchSuspendGuard::new(&app, &root, &guard_relative);
+    let operation_root = root.clone();
+    with_library(app.clone(), move |app, _, Session { db, tracked }| {
+        app.state::<lifecycle::Coordinator>().ensure_idle()?;
+        require_workspace_root(db, &window_id, &operation_root)?;
+        let change = files::rename_workspace_path(
+            db,
+            tracked,
+            &operation_root,
+            Path::new(&relative),
+            &new_name,
+        )?;
         for id in &change.documents {
             emit_metadata(app, db, &storage::document_summary(db, *id)?)?;
         }
@@ -706,18 +840,25 @@ pub async fn move_workspace_path(
 ) -> Ipc<String> {
     windows::require_editor(&window)?;
     let target = window.label().to_owned();
-    with_library(app, move |app, _, Session { db, tracked }| {
+    let window_id = target.clone();
+    let root = with_library(app.clone(), move |app, _, Session { db, .. }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
-        let root = workspace(db, &target)?;
-        let _watch_guard = WatchSuspendGuard::new(app, &root, &relative);
+        workspace(db, &target)
+    })
+    .await?;
+    let guard_relative = relative.clone();
+    let _watch_guard = WatchSuspendGuard::new(&app, &root, &guard_relative);
+    let operation_root = root.clone();
+    with_library(app.clone(), move |app, _, Session { db, tracked }| {
+        app.state::<lifecycle::Coordinator>().ensure_idle()?;
+        require_workspace_root(db, &window_id, &operation_root)?;
         let change = files::move_workspace_path(
             db,
             tracked,
-            &root,
+            &operation_root,
             Path::new(&relative),
             target_dir.as_deref().map(Path::new),
         )?;
-        drop(_watch_guard);
         for id in &change.documents {
             emit_metadata(app, db, &storage::document_summary(db, *id)?)?;
         }
@@ -735,13 +876,21 @@ pub async fn delete_workspace_path(
 ) -> Ipc<()> {
     windows::require_editor(&window)?;
     let target = window.label().to_owned();
-    with_library(app, move |app, _, Session { db, tracked }| {
+    let window_id = target.clone();
+    let root = with_library(app.clone(), move |app, _, Session { db, .. }| {
         app.state::<lifecycle::Coordinator>().ensure_idle()?;
-        let root = workspace(db, &target)?;
-        let _watch_guard = WatchSuspendGuard::new(app, &root, &relative);
+        workspace(db, &target)
+    })
+    .await?;
+    let guard_relative = relative.clone();
+    let _watch_guard = WatchSuspendGuard::new(&app, &root, &guard_relative);
+    let operation_root = root.clone();
+    with_library(app.clone(), move |app, _, Session { db, tracked }| {
+        app.state::<lifecycle::Coordinator>().ensure_idle()?;
+        require_workspace_root(db, &window_id, &operation_root)?;
         // The viewport rows are dropped by the cascading delete, so the windows that have to be
         // told to fall back to a sibling tab must be collected *before* anything is removed.
-        let affected = match folders::path_in_folder(&root, Path::new(&relative))
+        let affected = match folders::path_in_folder(&operation_root, Path::new(&relative))
             .ok()
             .and_then(|path| {
                 crate::db::documents::find_id_by_path(db, &path)
@@ -754,11 +903,10 @@ pub async fn delete_workspace_path(
         if let Some(deleted_id) = files::delete_workspace_path(
             db,
             tracked,
-            &root,
+            &operation_root,
             Path::new(&relative),
             Path::new(&expected_path),
         )? {
-            drop(_watch_guard);
             windows::history::forget_document(db, deleted_id);
             app.emit("document-deleted", deleted_id)?;
             for id in affected {

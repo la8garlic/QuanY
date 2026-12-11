@@ -57,17 +57,21 @@ export class LiteralIndex {
   }
 
   /** Visits every non-overlapping match offset inside one leaf's text. */
-  private each(text: string, visit: (at: number) => void) {
+  private each(text: string, visit: (at: number) => boolean | void) {
     const folded = this.fold(text);
     if (folded) {
       const { haystack, needle } = folded;
-      for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + needle.length)) visit(at);
+      for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + needle.length)) {
+        if (visit(at) === false) break;
+      }
       return;
     }
     const expression = this.expression();
     expression.lastIndex = 0;
     // The query is never empty, so a global scan always moves forward.
-    for (let match = expression.exec(text); match !== null; match = expression.exec(text)) visit(match.index);
+    for (let match = expression.exec(text); match !== null; match = expression.exec(text)) {
+      if (visit(match.index) === false) break;
+    }
   }
 
   private block(node: Text): Matches {
@@ -110,21 +114,26 @@ export class LiteralIndex {
   }
 
   /** Every match that lies entirely inside `[from, to]`, in document order. */
-  matchesIn(doc: Text, from: number, to: number): number[] {
+  matchesIn(doc: Text, from: number, to: number, maxMatches = Infinity): number[] {
     const found: number[] = [];
+    if (maxMatches <= 0) return found;
     const visit = (node: Text, offset: number) => {
-      if (offset + node.length < from || offset > to) return;
+      if (found.length >= maxMatches || offset + node.length < from || offset > to || this.block(node).count === 0) return;
       if (node.children) {
         let child = offset;
         for (const next of node.children) {
           visit(next, child);
+          if (found.length >= maxMatches) break;
           child += next.length + 1;
         }
         return;
       }
       this.each(node.toString(), at => {
         const position = offset + at;
-        if (position >= from && position + this.width <= to) found.push(position);
+        if (position >= from && position + this.width <= to) {
+          found.push(position);
+          return found.length < maxMatches;
+        }
       });
     };
     visit(doc, 0);
@@ -197,16 +206,16 @@ export class LiteralIndex {
     }
     const text = node.toString();
     let previous = -1, at = anchors[Math.max(0, lo - 1)]!;
+    const folded = this.fold(text);
     while (at >= 0 && at < edge) {
       previous = at;
-      at = this.next(text, at + this.width);
+      at = this.next(text, at + this.width, folded);
     }
     return back ? previous : at;
   }
 
   /** The first match at or after `from` inside one leaf, or -1. */
-  private next(text: string, from: number): number {
-    const folded = this.fold(text);
+  private next(text: string, from: number, folded = this.fold(text)): number {
     if (folded) return folded.haystack.indexOf(folded.needle, from);
     const expression = this.expression();
     expression.lastIndex = from;

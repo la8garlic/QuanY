@@ -220,7 +220,7 @@ export function useWindowSession({ host, pool, preferences, dropPaths, overlays,
       })),
       listen("prefs-changed", pref => afterBootstrap(() => syncPref(pref))),
       listen("tab-merge-preview", ({ active }) => setMergePreview(active)),
-      listen("window-flush-request", request => { void mounted.prepareExit(request).catch(report); }),
+      listen("window-flush-request", request => afterBootstrap(() => { void mounted.prepareExit(request).catch(report); })),
       listen("window-flush-finished", id => mounted.finishExit(id)),
       listen("window-action-error", message => report(message)),
       desktop.onDragDropEvent(({ payload }) => {

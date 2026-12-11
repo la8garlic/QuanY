@@ -11,9 +11,12 @@ use std::{
     collections::{BTreeMap, HashSet},
     env,
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
+    io::{BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
 };
 use winreg::{
     enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_EXPAND_SZ, REG_SZ},
@@ -475,6 +478,7 @@ fn resolve_registry_path(
 
 /// Drop every path whose lower-cased spelling was already seen. Windows paths are
 /// case-insensitive, so `C:\Windows\Fonts\a.ttf` and `c:\windows\fonts\A.TTF` are one file.
+#[cfg(test)]
 fn dedupe(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen: HashSet<String> = HashSet::with_capacity(paths.len());
     let mut kept: Vec<PathBuf> = Vec::with_capacity(paths.len());
@@ -506,13 +510,16 @@ pub fn font_directories() -> Vec<PathBuf> {
 fn candidate_files() -> Vec<PathBuf> {
     let directories = font_directories();
     let mut files: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for directory in &directories {
         let Ok(entries) = fs::read_dir(directory) else {
             continue;
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file() && is_font_file(&path) {
+            let key = path.to_string_lossy().to_lowercase();
+            if !seen.contains(&key) && path.is_file() && is_font_file(&path) {
+                seen.insert(key);
                 files.push(path);
             }
         }
@@ -535,22 +542,25 @@ fn candidate_files() -> Vec<PathBuf> {
             for resolved in
                 resolve_registry_path(&raw, per_user, system.as_deref(), user.as_deref())
             {
-                if resolved.is_file() && is_font_file(&resolved) {
+                let key = resolved.to_string_lossy().to_lowercase();
+                if !seen.contains(&key) && resolved.is_file() && is_font_file(&resolved) {
+                    seen.insert(key);
                     files.push(resolved);
                 }
             }
         }
     }
-    dedupe(files)
+    files
 }
 
 /// Walk the machine and return every readable font family, deduplicated and sorted.
 pub fn scan() -> Vec<SystemFont> {
     let mut fonts: BTreeMap<String, SystemFont> = BTreeMap::new();
     for path in candidate_files() {
-        let Ok(mut file) = File::open(&path) else {
+        let Ok(file) = File::open(&path) else {
             continue;
         };
+        let mut file = BufReader::new(file);
         for face in parse_font(&mut file) {
             // Windows ships vertical-layout aliases such as "@SimSun"; they are not
             // usable as a horizontal `font-family` and would only confuse the picker.
@@ -572,23 +582,28 @@ pub fn scan() -> Vec<SystemFont> {
     fonts.into_values().collect()
 }
 
-static CACHE: OnceLock<Mutex<Option<Vec<SystemFont>>>> = OnceLock::new();
+#[derive(Default)]
+struct FontCache {
+    fonts: Mutex<Option<Vec<SystemFont>>>,
+    generation: AtomicU64,
+}
+
+static CACHE: OnceLock<FontCache> = OnceLock::new();
 
 /// Cached enumeration. `refresh` forces a rescan, which is what the picker's reload
 /// button uses after the user installs a font.
 pub fn system_fonts(refresh: bool) -> Vec<SystemFont> {
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if !refresh {
-        if let Ok(guard) = cache.lock() {
-            if let Some(fonts) = guard.as_ref() {
-                return fonts.clone();
-            }
+    let cache = CACHE.get_or_init(FontCache::default);
+    let generation = cache.generation.load(Ordering::Acquire);
+    let mut guard = cache.fonts.lock().expect("font cache poisoned");
+    if let Some(fonts) = guard.as_ref() {
+        if !refresh || generation != cache.generation.load(Ordering::Relaxed) {
+            return fonts.clone();
         }
     }
     let fonts = scan();
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some(fonts.clone());
-    }
+    *guard = Some(fonts.clone());
+    cache.generation.fetch_add(1, Ordering::Release);
     fonts
 }
 

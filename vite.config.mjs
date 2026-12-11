@@ -2,15 +2,39 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
+let cachedLicenseText;
+
 function licenseText() {
-  return execFileSync(process.execPath, ["scripts/notices.mjs"], { maxBuffer: 32 * 1024 * 1024 });
+  if (cachedLicenseText === undefined) {
+    cachedLicenseText = execFileSync(process.execPath, ["scripts/notices.mjs"], { maxBuffer: 32 * 1024 * 1024 });
+  }
+  return cachedLicenseText;
 }
 
 export default defineConfig({
   root: fileURLToPath(new URL("./ui", import.meta.url)),
   base: "./",
+  resolve: {
+    alias: {
+      katex: fileURLToPath(new URL("./node_modules/katex", import.meta.url)),
+    },
+  },
   server: { host: "127.0.0.1", port: 5173, strictPort: true },
   plugins: [react(), {
+    name: "quany-katex-fonts",
+    enforce: "pre",
+    transform(source, id) {
+      const normalizedId = id.replaceAll("\\", "/");
+      if (!normalizedId.includes("/node_modules/katex/dist/katex.min.css")) return;
+      return source.replace(/@font-face\s*{[^}]*}/gi, (fontFace) =>
+        fontFace
+          .replace(/url\([^)]*\.(?:woff|ttf)(?:[?#][^)]*)?\)\s*format\([^)]*\)/gi, "")
+          .replace(/,\s*,/g, ",")
+          .replace(/:\s*,/g, ":")
+          .replace(/,\s*;/g, ";"),
+      );
+    },
+  }, {
     name: "quany-licenses",
     generateBundle() {
       // Tauri embeds this asset. The editor loads it only when the notices are opened.
@@ -35,11 +59,11 @@ export default defineConfig({
           // Vite's dynamic-import helper is shared by every lazy boundary. Left to Rollup it
           // drifts into whichever chunk is built last, which would make the entry bundle
           // statically import that chunk. Pinning it keeps the graph honest.
-          if (id.includes("vite/preload-helper")) return "vite-preload";
+          if (id.includes("vite/preload-helper") || id.includes("commonjsHelpers")) return "vite-preload";
           // DOMPurify is shared by the reader and by Mermaid. Without an explicit home Rollup
           // folds it into the Mermaid chunk, which would drag Mermaid into the Markdown chunk
           // as a static import.
-          if (id.includes("/node_modules/dompurify/") || id.includes("/node_modules/marked/")) return "sanitize";
+          if (id.includes("/node_modules/dompurify/") || (id.includes("/node_modules/marked/") && !id.includes("/node_modules/mermaid/"))) return "sanitize";
           // Rich content blocks stay out of every statically imported bundle. They are only
           // reached through dynamic import() from ui/markdown/renderers.ts, so a plain .txt or
           // prose-only .md tab never downloads them.
@@ -49,6 +73,7 @@ export default defineConfig({
           // and only once a document actually contains a fenced block in a language we know.
           // Pinning it to its own chunk keeps it out of the entry, the editor and the Markdown
           // chunk, so a plain .txt tab or a prose-only .md never downloads it.
+          if (id.includes("/node_modules/highlight.js/lib/languages/")) return;
           if (id.includes("/node_modules/highlight.js/")) return "highlight";
           // Mermaid pulls one module per diagram type through import(). Folding those into the
           // manual chunk would turn them into eager imports of the entry bundle, so they are

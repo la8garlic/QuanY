@@ -133,17 +133,23 @@ pub struct McpSetupInfo {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn mcp_setup_info(app: AppHandle, window: WebviewWindow) -> Ipc<McpSetupInfo> {
+pub async fn mcp_setup_info(app: AppHandle, window: WebviewWindow) -> Ipc<McpSetupInfo> {
     windows::require_app_window(&window)?;
     let profile = app.state::<RuntimeProfile>();
-    let cli = std::env::current_exe().ok().and_then(|exe| probe_cli(&exe));
+    let data_dir = profile.data_dir.clone();
+    let mode = profile.mode.as_str().to_owned();
+    let cli = tauri::async_runtime::spawn_blocking(|| {
+        std::env::current_exe().ok().and_then(|exe| probe_cli(&exe))
+    })
+    .await
+    .map_err(|error| error.to_string())?;
     Ok(McpSetupInfo {
         cli_command: cli
             .as_ref()
             .map_or_else(|| "quany".to_owned(), |path| path.display().to_string()),
         cli_found: cli.is_some(),
-        workspace_dir: profile.data_dir.display().to_string(),
-        mode: profile.mode.as_str().to_owned(),
+        workspace_dir: data_dir.display().to_string(),
+        mode,
     })
 }
 

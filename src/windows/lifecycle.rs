@@ -11,98 +11,15 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, PoisonError,
     },
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, EventTarget, Manager};
 use tokio::sync::{mpsc, Notify};
-
-/// Which stage of shutting down the process is in.
-///
-/// `Idle` is normal operation. `Draining` starts once every unsaved edit is on disk and the
-/// windows are being torn down, so no new window may register, become editable or start a flush.
-/// `Allowed` is set only after all of them reported `Destroyed`, which is the single moment the
-/// runtime may leave its message loop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-enum ExitPhase {
-    Idle = 0,
-    Draining = 1,
-    Allowed = 2,
-}
-
-impl ExitPhase {
-    fn load(phase: u8) -> Self {
-        match phase {
-            x if x == Self::Draining as u8 => Self::Draining,
-            x if x == Self::Allowed as u8 => Self::Allowed,
-            _ => Self::Idle,
-        }
-    }
-}
-
-/// The windows still expected to report `Destroyed`, plus the wake-up once the set empties.
-///
-/// It lives behind an `Arc` so awaiting the drain never borrows `AppHandle` state across an
-/// `await` point and a finished exit can be inspected from any thread.
-#[derive(Default)]
-struct ExitDrain {
-    phase: AtomicU8,
-    pending: Mutex<HashSet<String>>,
-    drained: Notify,
-}
-
-impl ExitDrain {
-    fn lock_pending(&self) -> MutexGuard<'_, HashSet<String>> {
-        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn phase(&self) -> ExitPhase {
-        ExitPhase::load(self.phase.load(Ordering::Acquire))
-    }
-
-    /// Freeze the coordinator and remember which windows must be counted; `true` means the caller
-    /// has to wait for `Destroyed` events, `false` means there was nothing to destroy.
-    fn begin(&self, labels: impl IntoIterator<Item = String>) -> bool {
-        let waiting = {
-            let mut pending = self.lock_pending();
-            pending.clear();
-            pending.extend(labels);
-            !pending.is_empty()
-        };
-        self.phase
-            .store(ExitPhase::Draining as u8, Ordering::Release);
-        waiting
-    }
-
-    fn note_destroyed(&self, label: &str) {
-        let emptied = {
-            let mut pending = self.lock_pending();
-            pending.remove(label);
-            pending.is_empty()
-        };
-        if emptied {
-            self.drained.notify_waiters();
-        }
-    }
-
-    async fn wait_until_drained(&self) {
-        loop {
-            // Register the wake-up *before* re-reading the set: a `Destroyed` arriving between
-            // the two would otherwise be lost and the wait would hang until the timeout.
-            let notified = self.drained.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let empty = self.lock_pending().is_empty();
-            if empty {
-                return;
-            }
-            notified.await;
-        }
-    }
-}
+mod exit_drain;
+use exit_drain::{ExitDrain, ExitPhase};
 
 #[derive(Default)]
 pub struct Coordinator {
@@ -180,10 +97,11 @@ impl Drop for FlushGuard {
     fn drop(&mut self) {
         let coordinator = self.app.state::<Coordinator>();
         let mut round = coordinator.lock_round();
+        *round = None;
+        drop(round);
         if coordinator.is_exiting() {
             // The windows are already being destroyed: waking them with a flush event would only
             // try to deliver to WebViews that are gone and print a pointless error per window.
-            *round = None;
             coordinator.idle_notify.notify_waiters();
             return;
         }
@@ -199,7 +117,6 @@ impl Drop for FlushGuard {
                 );
             }
         }
-        *round = None;
         coordinator.idle_notify.notify_waiters();
     }
 }
@@ -380,9 +297,7 @@ impl Coordinator {
     }
 
     pub fn allow_exit(&self) {
-        self.exit
-            .phase
-            .store(ExitPhase::Allowed as u8, Ordering::Release);
+        self.exit.allow();
     }
 
     pub fn acknowledge(&self, window_id: &str, result: FlushResult) -> Result<()> {
@@ -936,25 +851,37 @@ async fn exit_after_prepare(app: &AppHandle, guard: FlushGuard) -> std::result::
     //
     // The window list is snapshotted first: closing a webview removes its entry from
     // `webview_windows()` immediately, so iterating it while tearing down would skip half of them.
-    let draining = on_main(app, |app| Ok(teardown_windows_for_exit(app))).await?;
-    if draining {
-        let coordinator = app.state::<Coordinator>();
-        if tokio::time::timeout(Duration::from_secs(2), coordinator.wait_windows_destroyed())
-            .await
-            .is_err()
-        {
-            eprintln!("Timed out waiting for QuanY windows to finish destroying");
+    let result = async {
+        let draining = on_main(app, |app| Ok(teardown_windows_for_exit(app))).await?;
+        if draining {
+            let coordinator = app.state::<Coordinator>();
+            if tokio::time::timeout(Duration::from_secs(2), coordinator.wait_windows_destroyed())
+                .await
+                .is_err()
+            {
+                eprintln!("Timed out waiting for QuanY windows to finish destroying");
+            }
+            // Let the message queue pump whatever the runtime posted behind the last `WM_DESTROY`.
+            on_main(app, |_| Ok(())).await?;
         }
-        // Let the message queue pump whatever the runtime posted behind the last `WM_DESTROY`.
-        on_main(app, |_| Ok(())).await?;
+        drop(guard);
+        on_main(app, |app| {
+            app.state::<Coordinator>().allow_exit();
+            app.exit(0);
+            Ok(())
+        })
+        .await
     }
-    drop(guard);
-    on_main(app, |app| {
-        app.state::<Coordinator>().allow_exit();
-        app.exit(0);
-        Ok(())
-    })
-    .await
+    .await;
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if app.state::<Coordinator>().is_exiting() => {
+            eprintln!("Graceful exit failed after draining began: {error}; forcing exit");
+            force_exit(app.clone()).await?;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn exit_with_outcome(app: AppHandle) -> std::result::Result<(), CloseOutcome> {
@@ -1157,40 +1084,39 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
         }
         tauri::WindowEvent::Focused(true) => {
             crate::events::emit::watch(&app).focus(id.clone());
-            // Keep the SQLite z-order write off the Win32 main thread so focusing a window never
-            // stalls behind a disk save holding `Library::access`.
-            let raise_app = app.clone();
-            let raise_id = id.clone();
-            tauri::async_runtime::spawn(async move {
-                if raise_app.state::<Coordinator>().writes_blocked() {
-                    return;
-                }
-                if let Err(error) = with_library(raise_app, move |app, _, Session { db, .. }| {
-                    if app.state::<Coordinator>().writes_blocked() {
-                        return Ok(());
+            let manager = app.state::<WindowManager>();
+            let changed = manager.active_editor().as_deref() != Some(id.as_str());
+            manager.set_active_editor(&id);
+            // Keep the standalone outline floating above our own editors when the user
+            // switches between editor windows, without ever stealing keyboard focus.
+            if let Some(outline) = app.get_webview_window(TOOL_OUTLINE) {
+                let _ = super::native::raise_without_focus(&outline);
+            }
+            if changed {
+                // Keep the SQLite z-order write off the Win32 main thread.
+                let raise_app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if raise_app.state::<Coordinator>().writes_blocked() {
+                        return;
                     }
-                    Ok(session::raise(db, &raise_id)?)
-                })
-                .await
-                {
-                    eprintln!("Could not record editor focus: {error}");
-                }
-            });
-            tauri::async_runtime::spawn(async move {
-                if let Err(error) = on_main(&app, move |app| {
-                    app.state::<WindowManager>().set_active_editor(&id);
-                    // Keep the standalone outline floating above our own editors when the user
-                    // switches between editor windows, without ever stealing keyboard focus.
-                    if let Some(outline) = app.get_webview_window(TOOL_OUTLINE) {
-                        let _ = super::native::raise_without_focus(&outline);
+                    if let Err(error) =
+                        with_library(raise_app, move |app, _, Session { db, .. }| {
+                            if app.state::<Coordinator>().writes_blocked() {
+                                return Ok(());
+                            }
+                            if app.state::<WindowManager>().active_editor().as_deref()
+                                != Some(id.as_str())
+                            {
+                                return Ok(());
+                            }
+                            Ok(session::raise(db, &id)?)
+                        })
+                        .await
+                    {
+                        eprintln!("Could not record editor focus: {error}");
                     }
-                    Ok(())
-                })
-                .await
-                {
-                    eprintln!("Could not update focused editor state: {error}");
-                }
-            });
+                });
+            }
         }
         // Moving and resizing fire continuously, so the geometry is only written back once the
         // window settles. `windows-changed` is deliberately not emitted: repainting the other

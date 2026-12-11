@@ -36,6 +36,23 @@ const FRONTMATTER_CLOSE = /^(?:---|\.\.\.)[ \t]*$/;
 /** One scalar `key: value` row. Nested maps, lists and comments are deliberately skipped. */
 const FRONTMATTER_ENTRY = /^([^\s:#][^:]*?)[ \t]*:[ \t]*(.*)$/;
 
+function parseFrontmatterLines(lines: readonly string[]): Frontmatter | null {
+  if (!FRONTMATTER_OPEN.test(lines[0] ?? "")) return null;
+  for (let index = 1; index < lines.length; index++) {
+    if (!FRONTMATTER_CLOSE.test(lines[index] ?? "")) continue;
+    const entries: FrontmatterEntry[] = [];
+    for (let row = 1; row < index; row++) {
+      const match = FRONTMATTER_ENTRY.exec(lines[row]!);
+      if (!match) continue;
+      const key = match[1]!.trim();
+      const value = unquote(match[2]!.trim());
+      if (key) entries.push({ key, value });
+    }
+    return { entries, endLine: index + 1 };
+  }
+  return null;
+}
+
 function unquote(value: string) {
   if (value.length >= 2 && (value[0] === '"' || value[0] === "'") && value.endsWith(value[0]!)) {
     return value.slice(1, -1);
@@ -51,21 +68,7 @@ function unquote(value: string) {
  * rule, never an opening fence, and an unclosed `---` stays ordinary text.
  */
 export function parseFrontmatter(source: string): Frontmatter | null {
-  const lines = normalize(source).split("\n");
-  if (!FRONTMATTER_OPEN.test(lines[0] ?? "")) return null;
-  for (let index = 1; index < lines.length; index++) {
-    if (!FRONTMATTER_CLOSE.test(lines[index] ?? "")) continue;
-    const entries: FrontmatterEntry[] = [];
-    for (const line of lines.slice(1, index)) {
-      const match = FRONTMATTER_ENTRY.exec(line);
-      if (!match) continue;
-      const key = match[1]!.trim();
-      const value = unquote(match[2]!.trim());
-      if (key) entries.push({ key, value });
-    }
-    return { entries, endLine: index + 1 };
-  }
-  return null;
+  return parseFrontmatterLines(normalize(source).split("\n"));
 }
 
 /**
@@ -75,9 +78,9 @@ export function parseFrontmatter(source: string): Frontmatter | null {
  * the caret and the outline count.
  */
 export function splitFrontmatter(source: string): { frontmatter: Frontmatter | null; body: string; startLine: number } {
-  const frontmatter = parseFrontmatter(source);
-  if (!frontmatter) return { frontmatter: null, body: source, startLine: 1 };
   const lines = normalize(source).split("\n");
+  const frontmatter = parseFrontmatterLines(lines);
+  if (!frontmatter) return { frontmatter: null, body: source, startLine: 1 };
   return { frontmatter, body: lines.slice(frontmatter.endLine).join("\n"), startLine: frontmatter.endLine + 1 };
 }
 

@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::{future::Future, io, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::windows::named_pipe::{NamedPipeServer, ServerOptions},
+    net::windows::named_pipe::NamedPipeServer,
     sync::{broadcast::error::RecvError, OwnedSemaphorePermit, Semaphore},
 };
 
@@ -25,23 +25,22 @@ pub(super) const SUBSCRIBER_PERMITS: usize = 16;
 pub(super) const EVENT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Idle period after which a quiet subscriber is probed for a closed pipe.
 pub(super) const SUBSCRIBER_IDLE_PROBE: Duration = Duration::from_secs(30);
+const FIRST_BYTE_TIMEOUT: Duration = Duration::from_millis(1500);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Just enough of a frame to answer "is this caller allowed in?".
 ///
 /// `Request` flattens `AgentCommand`, so decoding one walks the whole command schema and reports
 /// which field was wrong. Doing that before the token check hands an unauthenticated caller a free
 /// schema oracle and makes it pay for a full deserialisation of a frame it may not use at all.
-/// This borrowed peek costs a couple of bytes of work and says nothing about the command.
+/// The borrowed peek extracts the token while skipping the command fields.
 #[derive(serde::Deserialize)]
 struct TokenPeek<'a> {
     token: &'a str,
 }
 
 pub(super) fn listener(pipe: &str, first: bool) -> io::Result<NamedPipeServer> {
-    ServerOptions::new()
-        .reject_remote_clients(true)
-        .first_pipe_instance(first)
-        .create(pipe)
+    quany_win::create_user_named_pipe(pipe, first)
 }
 
 pub(super) async fn serve<F, Fut>(
@@ -112,11 +111,13 @@ where
     let mut bytes = Vec::new();
     {
         let mut reader = BufReader::new(&mut stream).take(FRAME_LIMIT as u64 + 1);
-        tokio::time::timeout(Duration::from_secs(5), reader.read_until(b'\n', &mut bytes))
-            .await??;
-    }
-    if bytes.is_empty() {
-        return Ok(());
+        if tokio::time::timeout(FIRST_BYTE_TIMEOUT, reader.fill_buf())
+            .await??
+            .is_empty()
+        {
+            return Ok(());
+        }
+        tokio::time::timeout(REQUEST_TIMEOUT, reader.read_until(b'\n', &mut bytes)).await??;
     }
     let command = if bytes.len() > FRAME_LIMIT || bytes.last() != Some(&b'\n') {
         Err(Failure::new(
@@ -125,18 +126,12 @@ where
         ))
     } else {
         match serde_json::from_slice::<TokenPeek>(&bytes) {
-            // Authenticate on the borrowed peek alone; the command is never decoded for a caller
-            // that cannot prove it holds the bridge token.
-            Ok(peek) if !token_matches(token, peek.token) => {
-                Err(Failure::new("unauthorized", "Invalid bridge token"))
+            Ok(peek) if token_matches(token, peek.token) => {
+                serde_json::from_slice::<Request>(&bytes)
+                    .map(|request| request.command)
+                    .map_err(|error| Failure::new("invalid_request", error.to_string()))
             }
-            Ok(_) => match serde_json::from_slice::<Request>(&bytes) {
-                Ok(request) => Ok(request.command),
-                Err(error) => Err(Failure::new("invalid_request", error.to_string())),
-            },
-            // No readable `token` means the frame cannot be authorised, so it is refused before
-            // the full schema is touched rather than described field by field.
-            Err(_) => Err(Failure::new("unauthorized", "Invalid bridge token")),
+            _ => Err(Failure::new("unauthorized", "Invalid bridge token")),
         }
     };
     let command = match command {

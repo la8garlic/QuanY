@@ -90,10 +90,23 @@ export function shouldRevealBlock(
 }
 
 /** Comparable fingerprint of `lineRanges` so unchanged moves skip rebuilding block decorations. */
-export function blockRevealFootprint(lineRanges: readonly LineRange[]): string {
-  if (lineRanges.length !== 1) return "multi";
-  const range = lineRanges[0]!;
-  return `${range.empty ? "c" : "s"}:${range.first}:${range.last}`;
+export function blockRevealFootprint(
+  lineRanges: readonly LineRange[],
+  blocks?: readonly { first: number; last: number }[],
+): string {
+  if (blocks !== undefined) {
+    if (lineRanges.length !== 1) return "";
+    const range = lineRanges[0]!;
+    const hit: number[] = [];
+    for (let index = 0; index < blocks.length; index++) {
+      const block = blocks[index]!;
+      if (range.first >= block.first && range.last <= block.last) hit.push(index);
+    }
+    return hit.join(",");
+  }
+  return lineRanges
+    .map(range => (range.empty ? `c:${range.first}` : `r:${range.first}-${range.last}`))
+    .join("|");
 }
 
 /**

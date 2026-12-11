@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "allowImportingTsExtensions": true
+  },
+  "include": [
+    "ui/**/*.ts",
+    "ui/**/*.tsx",
+    "scripts/test-types.d.ts"
+  ],
+  "exclude": []
+}

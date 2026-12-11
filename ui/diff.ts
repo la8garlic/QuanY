@@ -42,7 +42,7 @@ function shortestEdit(a: readonly string[], b: readonly string[], limit: number)
   let final = -1;
   for (let d = 0; d <= limit; d++) {
     // Snapshot before this round: the backtracking pass reads `trace[d]` as "state before d".
-    trace.push(v.slice());
+    trace.push(v.subarray(offset - d, offset + d + 1).slice());
     for (let k = -d; k <= d; k += 2) {
       const down = v[offset + k - 1]!, up = v[offset + k + 1]!;
       let x = k === -d || (k !== d && down < up) ? up : down + 1;
@@ -59,9 +59,9 @@ function shortestEdit(a: readonly string[], b: readonly string[], limit: number)
   for (let d = final; d >= 0; d--) {
     const snapshot = trace[d]!;
     const k = x - y;
-    const down = snapshot[offset + k - 1]!, up = snapshot[offset + k + 1]!;
+    const down = snapshot[d + k - 1]!, up = snapshot[d + k + 1]!;
     const previous = k === -d || (k !== d && down < up) ? k + 1 : k - 1;
-    const previousX = snapshot[offset + previous]!;
+    const previousX = snapshot[d + previous]!;
     const previousY = previousX - previous;
     while (x > previousX && y > previousY) { ops.push(0); x--; y--; }
     if (d > 0) {
@@ -127,8 +127,7 @@ function hunkEdit(before: Text, oldLines: readonly string[], newLines: readonly 
 }
 
 /** Character-level head/tail trim: the safety net for a full rewrite, and exact by construction. */
-function coarseDiff(before: Text, after: Text): ChangeSet {
-  const oldBody = before.toString(), body = after.toString();
+function coarseDiff(before: Text, after: Text, oldBody = before.toString(), body = after.toString()): ChangeSet {
   let from = 0, to = oldBody.length, end = body.length;
   while (from < to && from < end && oldBody.charCodeAt(from) === body.charCodeAt(from)) from++;
   while (from < to && from < end && oldBody.charCodeAt(to - 1) === body.charCodeAt(end - 1)) { to--; end--; }
@@ -143,8 +142,9 @@ function coarseDiff(before: Text, after: Text): ChangeSet {
  */
 export function snapshotDiff(before: Text, after: Text): ChangeSet {
   if (before.eq(after)) return ChangeSet.empty(before.length);
-  const oldLines = before.toString().split("\n");
-  const newLines = after.toString().split("\n");
+  const oldBody = before.toString(), newBody = after.toString();
+  const oldLines = oldBody.split("\n");
+  const newLines = newBody.split("\n");
   const shared = Math.min(oldLines.length, newLines.length);
   let head = 0;
   while (head < shared && oldLines[head] === newLines[head]) head++;
@@ -152,7 +152,7 @@ export function snapshotDiff(before: Text, after: Text): ChangeSet {
   while (tail < shared - head && oldLines[oldLines.length - 1 - tail] === newLines[newLines.length - 1 - tail]) tail++;
   const oldEnd = oldLines.length - tail, newEnd = newLines.length - tail;
   const ops = shortestEdit(oldLines.slice(head, oldEnd), newLines.slice(head, newEnd), MAX_D);
-  if (!ops) return coarseDiff(before, after);
+  if (!ops) return coarseDiff(before, after, oldBody, newBody);
   const edits: Edit[] = [];
   let i = head, j = head, index = 0;
   while (index < ops.length) {
@@ -248,27 +248,27 @@ export function inlineLineDiff(before: string, after: string): { before: InlineS
   const suffix = tail > 0 ? before.slice(before.length - tail) : "";
   const oldMiddle = before.slice(start, before.length - tail);
   const newMiddle = after.slice(start, after.length - tail);
-  const ops = oldMiddle.length + newMiddle.length <= INLINE_BUDGET
-    ? shortestEdit([...oldMiddle], [...newMiddle], INLINE_MAX_D)
-    : null;
+  const canDiff = oldMiddle.length + newMiddle.length <= INLINE_BUDGET;
+  const oldPoints = canDiff ? [...oldMiddle] : [];
+  const newPoints = canDiff ? [...newMiddle] : [];
+  const ops = canDiff ? shortestEdit(oldPoints, newPoints, INLINE_MAX_D) : null;
 
   const beforeSegments: InlineSegment[] = [];
   const afterSegments: InlineSegment[] = [];
   pushSegment(beforeSegments, "same", head);
   pushSegment(afterSegments, "same", head);
   if (ops) {
-    const a = [...oldMiddle], b = [...newMiddle];
     let i = 0, j = 0;
     for (const op of ops) {
       if (op === 0) {
-        pushSegment(beforeSegments, "same", a[i] ?? "");
-        pushSegment(afterSegments, "same", b[j] ?? "");
+        pushSegment(beforeSegments, "same", oldPoints[i] ?? "");
+        pushSegment(afterSegments, "same", newPoints[j] ?? "");
         i++; j++;
       } else if (op === -1) {
-        pushSegment(beforeSegments, "remove", a[i] ?? "");
+        pushSegment(beforeSegments, "remove", oldPoints[i] ?? "");
         i++;
       } else {
-        pushSegment(afterSegments, "add", b[j] ?? "");
+        pushSegment(afterSegments, "add", newPoints[j] ?? "");
         j++;
       }
     }

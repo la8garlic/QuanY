@@ -27,18 +27,6 @@ pub fn parse_outline(body: &str, format: DocumentFormat) -> Vec<OutlineItem> {
     }
 }
 
-/// `^ {0,3}(#{1,6})[ \t]+(.+)$` — an ATX heading with at most three spaces of indentation.
-fn heading() -> &'static Regex {
-    static HEADING: OnceLock<Regex> = OnceLock::new();
-    HEADING.get_or_init(|| Regex::new(r"^ {0,3}(#{1,6})[ \t]+(.+)$").expect("valid regex"))
-}
-
-/// The optional closing sequence of an ATX heading (`## 标题 ##`).
-fn closing_hashes() -> &'static Regex {
-    static CLOSING: OnceLock<Regex> = OnceLock::new();
-    CLOSING.get_or_init(|| Regex::new(r"[ \t]+#+[ \t]*$").expect("valid regex"))
-}
-
 /// `^(#{1,2})[ \t\u{00A0}\u{3000}]+(.+)$` — a hand-written `#`/`##` heading in a plain-text manuscript.
 ///
 /// The whitespace is spelled explicitly rather than `\s` on purpose: this build of `regex` is
@@ -104,10 +92,41 @@ fn fence_closes(line: &str, marker: char, open: usize) -> bool {
     run >= open && rest[run..].chars().all(|ch| ch == ' ' || ch == '\t')
 }
 
+/// Parse the ATX subset used by outline extraction without invoking the regex engine.
+fn markdown_heading(line: &str) -> Option<(u8, &str)> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let marks = rest.chars().take_while(|&ch| ch == '#').count();
+    if !(1..=6).contains(&marks) {
+        return None;
+    }
+    let title = &rest[marks..];
+    if !title.starts_with([' ', '\t']) {
+        return None;
+    }
+    let title = title.trim_start_matches([' ', '\t']);
+    if title.is_empty() {
+        return None;
+    }
+    let trailing = title.trim_end_matches([' ', '\t']);
+    let hash_start = trailing.trim_end_matches('#');
+    let hashes = trailing.len() - hash_start.len();
+    let title = if hashes > 0 && hash_start.ends_with([' ', '\t']) {
+        hash_start.trim_end_matches([' ', '\t'])
+    } else {
+        title
+    };
+    Some((marks as u8, title.trim()))
+}
+
 fn parse_markdown(body: &str) -> Vec<OutlineItem> {
     let mut items = Vec::new();
     let mut fence: Option<(char, usize)> = None;
-    for (index, line) in body.split('\n').enumerate() {
+    for (index, raw_line) in body.split('\n').enumerate() {
+        let line = raw_line.trim_end_matches('\r');
         if let Some((marker, open)) = fence {
             if fence_closes(line, marker, open) {
                 fence = None;
@@ -118,19 +137,14 @@ fn parse_markdown(body: &str) -> Vec<OutlineItem> {
             fence = Some(opened);
             continue;
         }
-        let Some(captures) = heading().captures(line) else {
+        let Some((level, title)) = markdown_heading(line) else {
             continue;
         };
-        let (Some(marks), Some(title)) = (captures.get(1), captures.get(2)) else {
-            continue;
-        };
-        let title = closing_hashes().replace(title.as_str(), "");
-        let title = title.trim();
         if title.is_empty() {
             continue;
         }
         items.push(OutlineItem {
-            level: marks.as_str().len() as u8,
+            level,
             title: title.to_owned(),
             line: index + 1,
         });
@@ -140,9 +154,16 @@ fn parse_markdown(body: &str) -> Vec<OutlineItem> {
 
 fn parse_plain_text(body: &str) -> Vec<OutlineItem> {
     let mut items = Vec::new();
-    for (index, raw) in body.split('\n').enumerate() {
+    for (index, raw_line) in body.split('\n').enumerate() {
+        let raw = raw_line.trim_end_matches('\r');
         let trimmed = raw.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        let Some(first) = trimmed.chars().next() else {
+            continue;
+        };
+        if first != '#' && first != '第' && !"0123456789０１２３４５６７８９〇零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟".contains(first) {
             continue;
         }
         if let Some(captures) = hash_heading().captures(trimmed) {

@@ -59,6 +59,14 @@ check("footprint distinguishes caret from range on same line",
   blockRevealFootprint(lineCaret(52)) !== blockRevealFootprint(lineSpan(52, 52)));
 check("footprint matches identical single-line range",
   blockRevealFootprint(lineSpan(50, 53)) === blockRevealFootprint(lineSpan(50, 53)));
+const sampleBlocks = [{ first: 49, last: 54 }, { first: 60, last: 65 }];
+check("prose caret moves keep block footprint empty and stable",
+  blockRevealFootprint(lineCaret(10), sampleBlocks) === ""
+  && blockRevealFootprint(lineCaret(10), sampleBlocks) === blockRevealFootprint(lineCaret(40), sampleBlocks));
+check("caret inside block produces block index footprint",
+  blockRevealFootprint(lineCaret(52), sampleBlocks) === "0");
+check("selection crossing block boundary keeps block footprint empty",
+  blockRevealFootprint(lineSpan(47, 52), sampleBlocks) === "");
 
 /* ---------------------------------------------------------------- multi-line inline & syntax guards */
 

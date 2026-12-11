@@ -75,7 +75,7 @@ pub async fn with_library<T: Send + 'static>(
             .map_err(|error| error.to_string())
     })
     .await
-    .expect("library worker aborted")
+    .map_err(|error| error.to_string())?
 }
 
 /// Where an edit came from. The frontend uses it to choose between a quiet sync pulse (a human
@@ -270,19 +270,9 @@ pub fn publish_with_events(
     if automatic && storage::agent_write_held(db, id)? {
         return Ok(storage::document_summary(db, id)?);
     }
-    let watches = watch(app);
     match files::publish(db, tracked, id, destination) {
         Ok(summary) => {
-            watches.clear(app, db, id)?;
-            emit_metadata(app, db, &summary)?;
-            app.state::<crate::events::EventBus>().emit(
-                quany_protocol::BridgeEvent::DocumentSaved {
-                    ts_ms: crate::events::now_ms(),
-                    doc_id: id,
-                    is_draft: summary.is_draft,
-                    pending: summary.pending,
-                },
-            );
+            emit_published(app, db, &summary)?;
             Ok(summary)
         }
         Err(error) => {
@@ -290,6 +280,7 @@ pub fn publish_with_events(
             let crate::error::Error::ExternalChange { path, missing } = &error else {
                 return Err(error);
             };
+            let watches = watch(app);
             let summary = storage::document_summary(db, id)?;
             if watches.conflict(id).is_none() {
                 // A scratch document has no stored path, so the error's own path is the fallback.
@@ -311,4 +302,21 @@ pub fn publish_with_events(
             Ok(summary)
         }
     }
+}
+
+pub(crate) fn emit_published(
+    app: &AppHandle,
+    db: &Connection,
+    summary: &DocumentSummary,
+) -> Result<()> {
+    watch(app).clear(app, db, summary.id)?;
+    emit_metadata(app, db, summary)?;
+    app.state::<crate::events::EventBus>()
+        .emit(quany_protocol::BridgeEvent::DocumentSaved {
+            ts_ms: crate::events::now_ms(),
+            doc_id: summary.id,
+            is_draft: summary.is_draft,
+            pending: summary.pending,
+        });
+    Ok(())
 }
